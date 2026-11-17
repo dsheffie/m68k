@@ -519,23 +519,32 @@ typedef struct packed {
     * between its uops).  0 (the default of every '0-initialized uop) is a
     * one-uop instruction.
     *
+    * An instruction has at most `FLOW_MAX uops (machine.vh).  That is a decode
+    * rule: a longer sequence must be millicode, with the point-of-no-return
+    * rule (decode_uisa.sv), never a longer flow; core.sv stops a simulation
+    * that allocates one (FLOW LENGTH).
+    *
     * Instructions commit atomically through the instruction completion queue
-    * (core.sv ICQ).  The ROB completes uops and each ROB entry points at its
-    * instruction's ICQ entry; the ICQ entry, allocated with the instruction's
-    * first uop, holds its pc, the count of its allocated uops not yet complete
-    * (+1 per allocated uop, -1 per completion), closed once the flow_cont = 0
-    * uop is allocated, and the OR of its uops' architectural faults.  No uop of
-    * an instruction retires before the count is zero and closed; then, with no
-    * fault, all of them retire in consecutive cycles (the non-final ones alone,
-    * a store-only first uop possibly second behind an older instruction) with
-    * nothing between them.  With a fault NONE retires: the instruction's uops
-    * up to the oldest faulting one leave the ROB unretired and the fault is
-    * taken at the instruction's pc with that uop's cause; recovery restores the
-    * retired state and resets the ICQ with the ROB.  A uop that restarts as it
-    * retires (a mispredicted branch, a serializing op) must be its
-    * instruction's last (checked in core.sv); the non-speculative point that
-    * uncached loads wait for (head_of_rob_ptr) moves past the head
-    * instruction's complete, unfaulted earlier uops. */
+    * (core.sv ICQ), which is implicit in the ROB: no per-instruction storage.
+    * Because a flow is contiguous and bounded, the head instruction lies in a
+    * window of FLOW_MAX + 1 ROB entries from the head; each entry's flow_cont,
+    * complete and architectural-fault bits, rotated so bit 0 is the head,
+    * give the instruction's end (the first flow_cont = 0: none yet means not
+    * fully allocated), whether all its uops up to the end have completed,
+    * whether any faulted (the first such is the oldest faulting uop), and the
+    * same for the next instruction (the second retire slot).  No uop of an
+    * instruction retires before it is fully allocated and complete; then,
+    * with no fault, all of them retire in consecutive cycles (the non-final
+    * ones alone, a store-only first uop possibly second behind an older
+    * one-uop instruction) with nothing between them.  With a fault NONE
+    * retires: the instruction's uops up to the oldest faulting one leave the
+    * ROB unretired and the fault is taken at the instruction's pc (the head
+    * uop's: every uop of a flow carries it) with that uop's cause; recovery
+    * restores the retired state.  A uop that restarts as it retires (a
+    * mispredicted branch, a serializing op) must be its instruction's last
+    * (checked in core.sv); the non-speculative point that uncached loads wait
+    * for (head_of_rob_ptr) moves past the head instruction's complete,
+    * unfaulted earlier uops, from the same window. */
    logic 		       flow_cont;
    logic 		       br_pred;
    logic 		       is_int;

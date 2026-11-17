@@ -83,7 +83,17 @@
  *   CRACK_ST:  a plain store in two -- tmp = rs1 + imm; store (tmp + 0).
  *   CRACK_ALU: a base ALU op (rd != x0) in two -- tmp = op; rd = tmp + 0.
  * A cracked instruction's last uop (uop_wb, or uop_c for three) takes a BTB
- * false hit's serialization; uop_wb.flow_cont says uop_c follows. */
+ * false hit's serialization; uop_wb.flow_cont says uop_c follows.
+ *
+ * Flow length is a decode rule: no instruction decodes into more than
+ * `FLOW_MAX uops (machine.vh; today's longest is CRACK_WB3's three).  The
+ * core's commit (core.sv ICQ, implicit in the ROB) finds an instruction's
+ * uops only within FLOW_MAX ROB entries of the head, and core.sv stops a
+ * simulation that allocates a longer flow (FLOW LENGTH).  A longer sequence
+ * must be millicode instead, under the point-of-no-return rule: its pieces
+ * retire as separate instructions, so it does everything that can fault
+ * before its point of no return and changes architectural state only after
+ * it (a fault before that point restarts the whole sequence). */
 module decode_uisa(
 		   xflush,
 		   xflush_op,

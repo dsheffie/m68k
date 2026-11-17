@@ -253,15 +253,18 @@
  `define ROB_ENTRIES (1<<`LG_ROB_ENTRIES)
 `endif
 
-/* the instruction completion queue (core.sv ICQ, uop.vh flow_cont): one entry
- * per instruction in the ROB.  An instruction has at least one uop, so with as
- * many entries as the ROB it never fills first (allocation still checks).
- * ICQ_CNT_BITS holds an instruction's count of incomplete uops (flows are at
- * most 3 uops: decode_uisa.sv). */
-`ifndef LG_ICQ_ENTRIES
- `define LG_ICQ_ENTRIES `LG_ROB_ENTRIES
+/* FLOW_MAX: the most uops one instruction may decode into (uop.vh flow_cont,
+ * decode_uisa.sv).  The instruction completion queue is implicit in the ROB
+ * (core.sv ICQ): commit looks at a window of FLOW_MAX + 1 ROB entries from the
+ * head, enough for the head instruction and, when the head is a one-uop
+ * instruction (the only time the second retire slot takes a flow's uop), the
+ * whole next one.  This is a decode rule, not a sizing knob: a longer sequence
+ * must be millicode (a point of no return; decode_uisa.sv).  Today's flows are
+ * at most 3 uops (the test-only CRACK_WB3); core.sv stops a simulation that
+ * allocates a longer one. */
+`ifndef FLOW_MAX
+ `define FLOW_MAX 4
 `endif
-`define ICQ_CNT_BITS 3
 
 `define LG_RET_STACK_ENTRIES 2
 

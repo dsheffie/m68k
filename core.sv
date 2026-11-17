@@ -663,33 +663,24 @@ module core(clk,
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_is_mem;
 
    /* ---- the instruction completion queue (ICQ; uop.vh flow_cont) ----
-    * Two completion queues: the ROB completes uops, the ICQ instructions.  Each
-    * ROB entry holds the index of its instruction's ICQ entry (r_rob_icq); an
-    * ICQ entry holds the instruction's pc, the count of its allocated uops that
-    * have not completed (r_icq_cnt), whether its last uop (flow_cont = 0) has
-    * been allocated (r_icq_closed: only then can the count reach a final zero)
-    * and whether any of its uops completed with an architectural fault
-    * (r_icq_xcpt).  The commit rules are at the retire state machine (ACTIVE). */
-   localparam ICQ_ENTRIES = (1 << `LG_ICQ_ENTRIES);
-   logic [`LG_ICQ_ENTRIES:0] 		  r_icq_head, r_icq_tail, n_icq_head, n_icq_tail;
-   logic [`M_WIDTH-1:0] 		  r_icq_pc[ICQ_ENTRIES-1:0];
-   logic [`ICQ_CNT_BITS-1:0] 		  r_icq_cnt[ICQ_ENTRIES-1:0];
-   logic [`ICQ_CNT_BITS-1:0] 		  n_icq_cnt[ICQ_ENTRIES-1:0];
-   logic [ICQ_ENTRIES-1:0] 		  r_icq_closed, n_icq_closed, r_icq_xcpt, n_icq_xcpt;
-   logic [`LG_ICQ_ENTRIES-1:0] 		  r_rob_icq[N_ROB_ENTRIES-1:0];
-   /* per ROB entry: flow_cont, and an architectural fault at completion (the
-    * non-speculative pointer's walk, w_ns_ptr) */
+    * The ICQ is implicit in the ROB.  A flow's uops are contiguous in the ROB
+    * and at most `FLOW_MAX (machine.vh), so everything commit needs about the
+    * head instruction -- whole? complete? faulted? -- is read from three bits
+    * per ROB entry over a short window starting at the head (ICQ_W entries;
+    * the logic is at "(ICQ), implicit in the ROB" below, the commit rules at
+    * the retire state machine, ACTIVE):
+    *   r_rob_fc        flow_cont: 0 ends the entry's instruction
+    *   r_rob_xflt      the uop completed with an architectural fault
+    *   r_rob_complete & r_rob_sd_complete   the uop completed
+    * No per-instruction state, pointer or allocation limit. */
+   localparam ICQ_W = `FLOW_MAX + 1;
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_fc, r_rob_xflt;
-   /* the youngest allocated uop has flow_cont: its instruction is still open */
-   logic 				  r_alloc_open, n_alloc_open;
-   /* a store has been allocated in the open instruction (the FLOW ORDER check) */
-   logic 				  r_alloc_flow_st;
    /* a committed instruction is part-way through retiring its uops */
    logic 				  r_icq_mid, n_icq_mid;
-   logic [`LG_ICQ_ENTRIES-1:0] 		  w_icq_h, w_icq_idx0, w_icq_idx1;
-   logic 				  w_icq_h_ready, w_icq_h_xcpt;
-   logic [`M_WIDTH-1:0] 		  w_icq_h_pc;
-   logic 				  w_icq_ok1, w_icq_ok2, w_icq_new0, w_icq_new1;
+   /* the window, rotated so bit 0 is the ROB head (see the ICQ logic) */
+   logic [ICQ_W-1:0] 			  w_icq_v, w_icq_done, w_icq_flt, w_icq_end;
+   logic [ICQ_W-1:0] 			  w_icq_h_in, w_icq_n_in;
+   logic 				  w_icq_h_closed, w_icq_h_ready, w_icq_h_xcpt;
    logic 				  w_flow_wait, w_flow_disc, w_rob_only_open_flow, w_icq_n_ok;
    logic [`LG_ROB_ENTRIES:0] 		  w_ns_ptr;
    wire [1:0] 				  w_exec_color_pending;
@@ -1222,9 +1213,48 @@ module core(clk,
     * this holds it to that.  So must the ops that cannot wait for their own
     * instruction's later uops: oldest_first (it blocks allocation behind it)
     * on any uop of a flow, and a load after a store in one flow (the load would
-    * wait in the LSU for a store that cannot drain before the flow commits). */
+    * wait in the LSU for a store that cannot drain before the flow commits).
+    * And no flow is longer than `FLOW_MAX uops (machine.vh): commit only looks
+    * that far past the ROB head (the ICQ window). */
+   /* checker state, from allocation: the youngest allocated uop has flow_cont
+    * (its instruction is still open), that instruction's pc, how many of its
+    * uops are allocated, and whether one of them is a store (FLOW ORDER) */
+   logic 		r_alloc_open, r_alloc_flow_st;
+   logic [`M_WIDTH-1:0] r_alloc_pc;
+   logic [7:0] 		r_alloc_n;
+   wire [7:0] 		w_alloc_n0 = (r_alloc_open ? r_alloc_n : 8'd0) + 8'd1;
+   wire [7:0] 		w_alloc_n1 = t_uop.flow_cont ? (w_alloc_n0 + 8'd1) : 8'd1;
+   always_ff@(posedge clk)
+     begin
+	if(reset || t_clr_rob)
+	  begin
+	     /* recovery empties the ROB and the decode queue */
+	     r_alloc_open <= 1'b0;
+	     r_alloc_flow_st <= 1'b0;
+	     r_alloc_n <= 'd0;
+	  end
+	else if(t_alloc)
+	  begin
+	     r_alloc_open <= t_alloc_two ? t_uop2.flow_cont : t_uop.flow_cont;
+	     r_alloc_pc <= t_alloc_two ? t_uop2.pc : t_uop.pc;
+	     r_alloc_n <= t_alloc_two ? (t_uop2.flow_cont ? w_alloc_n1 : 8'd0) :
+			  (t_uop.flow_cont ? w_alloc_n0 : 8'd0);
+	     r_alloc_flow_st <= (t_alloc_two ? t_uop2.flow_cont : t_uop.flow_cont) &
+				((t_alloc_two & !t_uop.flow_cont) ?
+				 (t_uop2.is_mem & t_uop2.is_store) :
+				 ((r_alloc_open & r_alloc_flow_st) |
+				  (t_uop.is_mem & t_uop.is_store) |
+				  (t_alloc_two & t_uop2.is_mem & t_uop2.is_store)));
+	  end
+     end
    always_ff@(negedge clk)
      begin
+	if(!reset && ((t_alloc && (w_alloc_n0 > `FLOW_MAX)) || (t_alloc_two && (w_alloc_n1 > `FLOW_MAX))))
+	  begin
+	     $display("FLOW LENGTH: the instruction at pc %x has more than FLOW_MAX = %0d uops, cycle %0d",
+		      t_uop.pc, `FLOW_MAX, r_cycle);
+	     $stop;
+	  end
 	if(!reset && t_retire && t_rob_head.faulted && t_rob_head.flow_cont)
 	  begin
 	     $display("FLOW SPLIT: a non-final uop at pc %x restarts (mispredict), cycle %0d", t_rob_head.pc, r_cycle);
@@ -1237,12 +1267,13 @@ module core(clk,
 	  end
 	/* an interrupt or an injected ext_flush op replaces a whole instruction at
 	 * decode, so it is an instruction of its own: never inside a flow, and a
-	 * flow's uops all carry its pc */
+	 * flow's uops all carry its pc (the ICQ takes the macro pc -- the trap
+	 * pc -- from whichever of them is at the ROB head) */
 	if(!reset && t_alloc && r_alloc_open &&
-	   ((t_uop.pc != r_icq_pc[w_icq_idx0]) | (t_uop.op == IRQ) | is_xflush(t_uop.op)))
+	   ((t_uop.pc != r_alloc_pc) | (t_uop.op == IRQ) | is_xflush(t_uop.op)))
 	  begin
 	     $display("FLOW SPLIT: pc %x op %0d continues the instruction at pc %x, cycle %0d",
-		      t_uop.pc, t_uop.op, r_icq_pc[w_icq_idx0], r_cycle);
+		      t_uop.pc, t_uop.op, r_alloc_pc, r_cycle);
 	     $stop;
 	  end
 	if(!reset && t_alloc_two && t_uop.flow_cont &&
@@ -2395,21 +2426,24 @@ module core(clk,
 		    /* Instruction commit (the ICQ; uop.vh flow_cont).  The head is
 		     * always an instruction's first uop or, once that has retired, a
 		     * later uop of a committed instruction (r_icq_mid).
-		     *  - one-uop instruction: as ever (its ICQ count is its complete
-		     *    bit, its exception its faulted bit).
+		     *  - one-uop instruction: as ever (its ICQ window is its own
+		     *    complete and fault bits).
 		     *  - a flow's first uop waits (w_flow_wait, t_can_retire_rob_head)
-		     *    until every uop of the instruction has completed (count 0,
-		     *    closed).  Then, unfaulted, its uops retire one per cycle with
-		     *    nothing between them -- no allocation-time interrupt can land
+		     *    until every uop of the instruction is allocated and has
+		     *    completed (w_icq_h_ready: the window has its end bit and
+		     *    every done bit up to it).  Then, unfaulted, its uops retire
+		     *    one per cycle with nothing between them -- no
+		     *    allocation-time interrupt can land
 		     *    there, as an interrupt is an instruction of its own, younger.
-		     *  - if any uop of the flow faulted (r_icq_xcpt), NONE retires: the
+		     *  - if any uop of the flow faulted (w_icq_h_xcpt), NONE retires: the
 		     *    head's clean, complete uops leave the ROB unretired
 		     *    (w_flow_disc: no RAT, free-list, store, return-stack, flags or
 		     *    PSR effect -- all of those happen at t_retire) until the head
 		     *    is the oldest faulting uop, whose fault is then taken as the
 		     *    instruction's (ARCH_FAULT, at the instruction's pc).  This does
-		     *    not wait for the count: uops behind the fault need never
-		     *    complete.  The recovery restores from the retired state. */
+		     *    not wait for the rest of the instruction: uops behind the fault
+		     *    need never complete.  The recovery restores from the retired
+		     *    state. */
 		    if(w_flow_disc)
 		      begin
 			 t_bump_rob_head = 1'b1;
@@ -2461,13 +2495,11 @@ module core(clk,
 					&& t_enough_hlprfs
 					&& t_enough_fprfs
 					&& t_enough_fcrprfs
-					&& w_icq_ok1
 					&& !r_oldest_first_pending
 					&& !r_pending_fault;
 
 
 			      t_alloc_two = t_alloc
-					    && w_icq_ok2
 					    && (t_uop.is_br ? !t_uop2.is_br : 1'b1)   /* one branch per cycle */
 					    && !t_uop.oldest_first
 					    && !t_uop2.serializing_op
@@ -2562,12 +2594,10 @@ module core(clk,
 				   && t_enough_hlprfs
 				   && t_enough_fprfs
 				   && t_enough_fcrprfs
-				   && w_icq_ok1
 				   && !r_oldest_first_pending
 				   && !r_pending_fault;
 
 			 t_alloc_two = t_alloc
-				       && w_icq_ok2
 				       && (t_uop.is_br ? !t_uop2.is_br : 1'b1)   /* one branch per cycle */
 				       && !t_uop.oldest_first
 				       && !t_uop2.serializing_op
@@ -2633,8 +2663,7 @@ module core(clk,
 			 && t_enough_iprfs
 			 && t_enough_hlprfs
 			 && t_enough_fprfs
-			 && t_enough_fcrprfs
-			 && w_icq_ok1;
+			 && t_enough_fcrprfs;
 	       n_state = t_alloc ? WAIT_FOR_SERIALIZE_AND_RESTART : ALLOC_FOR_SERIALIZE;
 	    end
 	  WAIT_FOR_SERIALIZE_AND_RESTART:
@@ -2889,9 +2918,10 @@ module core(clk,
 		* instruction does not retire.  ET=1: the trap is taken (w_take_trap
 		* moves the committed state; WRITE_EPC restarts at the trap table and
 		* TRAP_L1/L2 write %l1/%l2).  ET=0: error mode, which halts. */
-	       /* the faulting instruction's pc (the ICQ; with discarded earlier uops
-		* the head is the oldest faulting uop of the instruction) */
-	       n_epc = w_icq_h_pc;
+	       /* the faulting instruction's pc (the ICQ: with discarded earlier uops
+		* the head is the oldest faulting uop of the instruction, and every
+		* uop of a flow carries the instruction's pc) */
+	       n_epc = t_rob_head.pc;
 	       t_bump_rob_head = 1'b1;
 	       if(r_psr_et | w_nf_skip)
 		 begin
@@ -3789,81 +3819,140 @@ module core(clk,
 	  end
      end // always_ff@ (posedge clk)
 
-   /* ---- the instruction completion queue (ICQ): allocation, completion,
-    * commit (declarations at r_icq_head; the commit rules at the retire state
-    * machine, ACTIVE; uop.vh flow_cont) ---- */
+   /* ---- the instruction completion queue (ICQ), implicit in the ROB
+    * (declarations at ICQ_W; the commit rules at the retire state machine,
+    * ACTIVE; uop.vh flow_cont) ----
+    *
+    * A flow's uops are contiguous in the ROB and there are at most `FLOW_MAX
+    * of them (machine.vh; checked at allocation, FLOW LENGTH), so the head
+    * instruction is entirely within the first FLOW_MAX ROB entries from the
+    * head.  Three bits per ROB entry describe it: flow_cont (r_rob_fc), an
+    * architectural fault at completion (r_rob_xflt) and the complete bits.
+    * They are rotated into a window of ICQ_W = FLOW_MAX + 1 entries, bit k
+    * being ROB entry head + k: ICQ_W N:1 muxes, not a barrel shifter.  In it,
+    *   v[k]     entry head + k is allocated (between head and tail)
+    *   done[k]  it has completed (complete & sd_complete: both are set at
+    *            allocation for a folded uop; sd_complete waits for a store's
+    *            data and an ldd's rd+1, the ldd lo) without an architectural
+    *            fault
+    *   flt[k]   it completed with an architectural fault (the classes
+    *            t_arch_fault takes; a mispredict is not one; II and IRQ are
+    *            set at allocation)
+    *   end[k]   it ends its instruction (flow_cont = 0)
+    * and with e the first k with v & end, the head instruction is bits 0..e
+    * (h_in), the next instruction e+1 up to the next end (n_in):
+    *   w_icq_h_closed  e exists: the instruction is fully allocated
+    *   w_icq_h_ready   closed and done[0..e] all set
+    *   w_icq_h_xcpt    any flt[0..e] (all of v if not closed); the first set
+    *                   one is the oldest faulting uop: the head discards
+    *                   (w_flow_disc) until it is that uop, flt[0]
+    *   w_icq_n_ok      the next instruction is closed in the window and all
+    *                   done -- the second retire slot's rule.  That slot takes
+    *                   a flow's uop only behind a one-uop head instruction
+    *                   (e = 0), so the next instruction is at most bits
+    *                   1..FLOW_MAX: hence FLOW_MAX + 1.  With e > 0 the next
+    *                   instruction may not fit and n_ok is merely 0.
+    *   w_ns_ptr        the head + the first k with !(v & done & !end), at
+    *                   most FLOW_MAX - 1: past the head instruction's
+    *                   complete, unfaulted, non-final uops (head_of_rob_ptr)
+    *   macro pc        the head uop's pc: every uop of a flow carries it
+    *                   (checked at allocation, FLOW SPLIT)
+    * Recovery empties the ROB, and with it the ICQ (r_icq_mid resets).
+    *
+    * (An alternative with no rotation: a full-width thermometer mask from the
+    * head to the head instruction's end and a full-width AND-reduce of
+    * done | ~mask.  Finding the end from the head is a full-width priority
+    * search, though, so the short rotated window is cheaper.) */
 
-   /* allocation: a uop starts an instruction unless the uop allocated before
-    * it had flow_cont (r_alloc_open); slot 2 joins slot 0's instruction when
-    * slot 0 has flow_cont.  An instruction's entry takes its pc, counts its
-    * allocated uops that are not yet complete, closes with its flow_cont = 0
-    * uop and is freed when that uop leaves the ROB head.  Allocation waits for
-    * a free entry (never, with as many entries as the ROB: machine.vh). */
-   wire [`LG_ICQ_ENTRIES:0] w_icq_used = r_icq_tail - r_icq_head;
-   wire [`LG_ICQ_ENTRIES:0] w_icq_free = (`LG_ICQ_ENTRIES+1)'(ICQ_ENTRIES) - w_icq_used;
-   assign w_icq_ok1 = r_alloc_open | (w_icq_free != 'd0);
-   assign w_icq_ok2 = ({{`LG_ICQ_ENTRIES{1'b0}}, !r_alloc_open} + {{`LG_ICQ_ENTRIES{1'b0}}, !t_uop.flow_cont}) <= w_icq_free;
-   assign w_icq_new0 = t_alloc & !r_alloc_open;
-   assign w_icq_idx0 = r_alloc_open ? (r_icq_tail[`LG_ICQ_ENTRIES-1:0] - 'd1) : r_icq_tail[`LG_ICQ_ENTRIES-1:0];
-   assign w_icq_new1 = t_alloc_two & !t_uop.flow_cont;
-   assign w_icq_idx1 = t_uop.flow_cont ? w_icq_idx0 : (w_icq_idx0 + 'd1);
-   /* the ROB holds nothing but the open instruction's earlier uops: its last
-    * uop may serialize (ALLOC_FOR_SERIALIZE) */
-   assign w_rob_only_open_flow = r_alloc_open & (w_icq_used == 'd1);
+   /* head + k (k < ROB_ENTRIES) */
+   function automatic logic [`LG_ROB_ENTRIES:0] rob_ptr_add(input logic [`LG_ROB_ENTRIES:0] p, input logic [`LG_ROB_ENTRIES-1:0] k);
+      logic [`LG_ROB_ENTRIES:0] t_idx;
+      logic 			t_wrap;
+      if(ROB_POW2)
+	begin
+	   return p + {1'b0, k};
+	end
+      t_idx = {1'b0, p[`LG_ROB_ENTRIES-1:0]} + {1'b0, k};
+      t_wrap = (t_idx >= ROB_ENTRIES);
+      if(t_wrap)
+	begin
+	   t_idx = t_idx - ROB_ENTRIES;
+	end
+      return {p[`LG_ROB_ENTRIES] ^ t_wrap, t_idx[`LG_ROB_ENTRIES-1:0]};
+   endfunction // rob_ptr_add
 
-   /* completion: the five ports that set a ROB entry's complete / sd_complete
-    * bits.  A uop is complete with both, and decrements its instruction's count
-    * once, in the cycle the second lands (both may land together: the first
-    * port naming the entry counts it).  A completion's architectural fault (the
-    * classes t_arch_fault takes; a mispredict is not one) sets the
-    * instruction's exception. */
-   localparam N_CPORTS = 5;
-   logic [N_CPORTS-1:0] 	w_cp_v, w_cp_done, w_cp_xflt;
-   logic [`LG_ROB_ENTRIES-1:0] 	w_cp_p[N_CPORTS-1:0];
+   /* the rotation: window bit k is ROB entry head + k */
    always_comb
      begin
-	logic t_c, t_sd;
-	w_cp_v = {w_ldd_lo_done, t_core_store_data_ptr_valid, core_mem_rsp_valid,
-		  t_complete_valid_2, t_complete_valid_1};
-	w_cp_p[0] = t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:0];
-	w_cp_p[1] = t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0];
-	w_cp_p[2] = core_mem_rsp.rob_ptr;
-	w_cp_p[3] = t_core_store_data_ptr;
-	w_cp_p[4] = w_ldd_lo_rob;
-	w_cp_xflt = 'd0;
-	w_cp_xflt[0] = t_complete_bundle_1.faulted &
-		       (t_complete_bundle_1.is_ii | t_complete_bundle_1.overflow | t_complete_bundle_1.trap);
-	w_cp_xflt[1] = t_complete_bundle_2.faulted;   /* is_fpe */
-	w_cp_xflt[2] = core_mem_rsp.bad_addr | core_mem_rsp.bus_err | core_mem_rsp.mmu.fault;
-	for(integer k = 0; k < N_CPORTS; k = k + 1)
+	logic [`LG_ROB_ENTRIES:0] t_p;
+	logic [`LG_ROB_ENTRIES-1:0] t_i;
+	logic 			    t_v;
+	t_v = 1'b1;
+	for(integer k = 0; k < ICQ_W; k = k + 1)
 	  begin
-	     t_c = r_rob_complete[w_cp_p[k]];
-	     t_sd = r_rob_sd_complete[w_cp_p[k]];
-	     w_cp_done[k] = w_cp_v[k] & !(t_c & t_sd);
-	     for(integer j = 0; j < N_CPORTS; j = j + 1)
-	       begin
-		  if(w_cp_v[j] && (w_cp_p[j] == w_cp_p[k]))
-		    begin
-		       if(j < 3)
-			 t_c = 1'b1;
-		       else
-			 t_sd = 1'b1;
-		       if(j < k)
-			 w_cp_done[k] = 1'b0;
-		    end
-	       end
-	     w_cp_done[k] = w_cp_done[k] & t_c & t_sd;
+	     t_p = rob_ptr_add(r_rob_head_ptr, `LG_ROB_ENTRIES'(k));
+	     t_i = t_p[`LG_ROB_ENTRIES-1:0];
+	     t_v = t_v & (t_p != r_rob_tail_ptr);
+	     w_icq_v[k] = t_v;
+	     w_icq_done[k] = r_rob_complete[t_i] & r_rob_sd_complete[t_i] & !r_rob_xflt[t_i];
+	     w_icq_flt[k] = r_rob_xflt[t_i];
+	     w_icq_end[k] = !r_rob_fc[t_i];
 	  end
      end // always_comb
 
+   /* the head instruction (h_in) and the next (n_in) in the window */
    always_comb
      begin
-	n_icq_tail = r_icq_tail + {{`LG_ICQ_ENTRIES{1'b0}}, w_icq_new0} + {{`LG_ICQ_ENTRIES{1'b0}}, w_icq_new1};
-	n_alloc_open = t_alloc_two ? t_uop2.flow_cont : t_alloc ? t_uop.flow_cont : r_alloc_open;
-	/* an entry is freed when its last uop leaves the ROB head, retired or not */
-	n_icq_head = r_icq_head +
-		     {{`LG_ICQ_ENTRIES{1'b0}}, (t_retire | t_bump_rob_head) & !t_rob_head.flow_cont} +
-		     {{`LG_ICQ_ENTRIES{1'b0}}, t_retire_two & !t_rob_next_head.flow_cont};
+	logic t_hend, t_nend;
+	t_hend = 1'b0;
+	t_nend = 1'b0;
+	for(integer k = 0; k < ICQ_W; k = k + 1)
+	  begin
+	     w_icq_h_in[k] = w_icq_v[k] & !t_hend;
+	     w_icq_n_in[k] = w_icq_v[k] & t_hend & !t_nend;
+	     t_nend = t_nend | (w_icq_v[k] & w_icq_end[k] & t_hend);
+	     t_hend = t_hend | (w_icq_v[k] & w_icq_end[k]);
+	  end
+     end // always_comb
+
+   assign w_icq_h_closed = |(w_icq_h_in & w_icq_end);
+   assign w_icq_h_ready = w_icq_h_closed & (&(w_icq_done | ~w_icq_h_in));
+   assign w_icq_h_xcpt = |(w_icq_h_in & w_icq_flt);
+   assign w_icq_n_ok = (|(w_icq_n_in & w_icq_end)) & (&(w_icq_done | ~w_icq_n_in));
+   /* the head is a flow's uop and the flow is neither whole and complete nor
+    * known to have faulted: it cannot retire yet */
+   assign w_flow_wait = !w_rob_empty & t_rob_head.flow_cont & !w_icq_h_ready & !w_icq_h_xcpt;
+   /* the head instruction has faulted and the head is not (yet) its oldest
+    * faulting uop: the head leaves unretired (meaningful once the head is
+    * complete) */
+   assign w_flow_disc = !w_rob_empty & w_icq_h_xcpt & !w_icq_flt[0];
+   /* the ROB holds nothing but the open (youngest, not fully allocated)
+    * instruction's earlier uops: its last uop may serialize
+    * (ALLOC_FOR_SERIALIZE).  Only the youngest instruction can be open, and
+    * all of it is in the window. */
+   assign w_rob_only_open_flow = !w_rob_empty & !w_icq_h_closed;
+
+   /* the non-speculative pointer (head_of_rob_ptr) */
+   always_comb
+     begin
+	logic t_ok;
+	logic [`LG_ROB_ENTRIES-1:0] t_off;
+	t_ok = 1'b1;
+	t_off = 'd0;
+	for(integer k = 0; k < `FLOW_MAX - 1; k = k + 1)
+	  begin
+	     t_ok = t_ok & w_icq_v[k] & w_icq_done[k] & !w_icq_end[k];
+	     if(t_ok)
+	       begin
+		  t_off = `LG_ROB_ENTRIES'(k + 1);
+	       end
+	  end
+	w_ns_ptr = rob_ptr_add(r_rob_head_ptr, t_off);
+     end // always_comb
+
+   /* a committed instruction's later uops retire with nothing between them */
+   always_comb
+     begin
 	n_icq_mid = r_icq_mid;
 	if((t_retire | t_bump_rob_head) & !t_rob_head.flow_cont)
 	  begin
@@ -3877,107 +3966,38 @@ module core(clk,
 	  begin
 	     n_icq_mid = 1'b1;
 	  end
-	for(integer e = 0; e < ICQ_ENTRIES; e = e + 1)
-	  begin
-	     n_icq_cnt[e] = r_icq_cnt[e];
-	     n_icq_closed[e] = r_icq_closed[e];
-	     n_icq_xcpt[e] = r_icq_xcpt[e];
-	     if((w_icq_new0 && (w_icq_idx0 == `LG_ICQ_ENTRIES'(e))) || (w_icq_new1 && (w_icq_idx1 == `LG_ICQ_ENTRIES'(e))))
-	       begin
-		  n_icq_cnt[e] = 'd0;
-		  n_icq_closed[e] = 1'b0;
-		  n_icq_xcpt[e] = 1'b0;
-	       end
-	     if(t_alloc && (w_icq_idx0 == `LG_ICQ_ENTRIES'(e)))
-	       begin
-		  /* a folded uop (NOP, II, IRQ) is complete at allocation */
-		  n_icq_cnt[e] = n_icq_cnt[e] + {{(`ICQ_CNT_BITS-1){1'b0}}, !t_fold_uop};
-		  n_icq_closed[e] = n_icq_closed[e] | !t_uop.flow_cont;
-		  n_icq_xcpt[e] = n_icq_xcpt[e] | (t_uop.op == II) | (t_uop.op == IRQ);
-	       end
-	     if(t_alloc_two && (w_icq_idx1 == `LG_ICQ_ENTRIES'(e)))
-	       begin
-		  n_icq_cnt[e] = n_icq_cnt[e] + {{(`ICQ_CNT_BITS-1){1'b0}}, !t_fold_uop2};
-		  n_icq_closed[e] = n_icq_closed[e] | !t_uop2.flow_cont;
-		  n_icq_xcpt[e] = n_icq_xcpt[e] | (t_uop2.op == II) | (t_uop2.op == IRQ);
-	       end
-	     for(integer k = 0; k < N_CPORTS; k = k + 1)
-	       begin
-		  if(w_cp_done[k] && (r_rob_icq[w_cp_p[k]] == `LG_ICQ_ENTRIES'(e)))
-		    begin
-		       n_icq_cnt[e] = n_icq_cnt[e] - 'd1;
-		    end
-		  if(w_cp_v[k] && w_cp_xflt[k] && (r_rob_icq[w_cp_p[k]] == `LG_ICQ_ENTRIES'(e)))
-		    begin
-		       n_icq_xcpt[e] = 1'b1;
-		    end
-	       end
-	  end
      end // always_comb
 
    always_ff@(posedge clk)
      begin
-	if(reset || t_clr_rob)
-	  begin
-	     /* recovery empties the ROB: the ICQ restarts with it */
-	     r_icq_head <= 'd0;
-	     r_icq_tail <= 'd0;
-	     r_alloc_open <= 1'b0;
-	     r_alloc_flow_st <= 1'b0;
-	     r_icq_mid <= 1'b0;
-	  end
-	else
-	  begin
-	     r_icq_head <= n_icq_head;
-	     r_icq_tail <= n_icq_tail;
-	     r_alloc_open <= n_alloc_open;
-	     if(t_alloc)
-	       begin
-		  /* a store in the open instruction (FLOW ORDER) */
-		  r_alloc_flow_st <= n_alloc_open &
-				     ((t_alloc_two & !t_uop.flow_cont) ?
-				      (t_uop2.is_mem & t_uop2.is_store) :
-				      ((r_alloc_open & r_alloc_flow_st) |
-				       (t_uop.is_mem & t_uop.is_store) |
-				       (t_alloc_two & t_uop2.is_mem & t_uop2.is_store)));
-	       end
-	     r_icq_mid <= n_icq_mid;
-	  end
-	for(integer e = 0; e < ICQ_ENTRIES; e = e + 1)
-	  begin
-	     r_icq_cnt[e] <= n_icq_cnt[e];
-	  end
-	r_icq_closed <= n_icq_closed;
-	r_icq_xcpt <= n_icq_xcpt;
-	if(w_icq_new0)
-	  begin
-	     r_icq_pc[w_icq_idx0] <= t_uop.pc;
-	  end
-	if(w_icq_new1)
-	  begin
-	     r_icq_pc[w_icq_idx1] <= t_uop2.pc;
-	  end
-     end // always_ff@ (posedge clk)
+	r_icq_mid <= (reset || t_clr_rob) ? 1'b0 : n_icq_mid;
+     end
 
-   /* per ROB entry: its ICQ entry, flow_cont, an architectural fault */
+   /* per ROB entry: flow_cont, and an architectural fault (the completion
+    * ports that can report one: the ALU's II / overflow / trap, the FPU's
+    * exception, the memory response's) */
    always_ff@(posedge clk)
      begin
 	if(t_alloc)
 	  begin
-	     r_rob_icq[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= w_icq_idx0;
 	     r_rob_fc[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.flow_cont;
 	  end
 	if(t_alloc_two)
 	  begin
-	     r_rob_icq[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= w_icq_idx1;
 	     r_rob_fc[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.flow_cont;
 	  end
-	for(integer k = 0; k < N_CPORTS; k = k + 1)
+	if(t_complete_valid_1 && t_complete_bundle_1.faulted &&
+	   (t_complete_bundle_1.is_ii | t_complete_bundle_1.overflow | t_complete_bundle_1.trap))
 	  begin
-	     if(w_cp_v[k] && w_cp_xflt[k])
-	       begin
-		  r_rob_xflt[w_cp_p[k]] <= 1'b1;
-	       end
+	     r_rob_xflt[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b1;
+	  end
+	if(t_complete_valid_2 && t_complete_bundle_2.faulted)   /* is_fpe */
+	  begin
+	     r_rob_xflt[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b1;
+	  end
+	if(core_mem_rsp_valid && (core_mem_rsp.bad_addr | core_mem_rsp.bus_err | core_mem_rsp.mmu.fault))
+	  begin
+	     r_rob_xflt[core_mem_rsp.rob_ptr] <= 1'b1;
 	  end
 	if(t_alloc)
 	  begin
@@ -3989,127 +4009,39 @@ module core(clk,
 	  end
      end // always_ff@ (posedge clk)
 
-   /* the head instruction (r_icq_head is the ICQ entry of the ROB head) */
-   assign w_icq_h = r_icq_head[`LG_ICQ_ENTRIES-1:0];
-   assign w_icq_h_ready = (r_icq_cnt[w_icq_h] == 'd0) & r_icq_closed[w_icq_h];
-   assign w_icq_h_xcpt = r_icq_xcpt[w_icq_h];
-   assign w_icq_h_pc = r_icq_pc[w_icq_h];
-   /* the next instruction (the second retire slot's when the head is an
-    * instruction's last uop) is whole, complete and unfaulted */
-   wire [`LG_ICQ_ENTRIES-1:0] w_icq_n = w_icq_h + 'd1;
-   assign w_icq_n_ok = (r_icq_cnt[w_icq_n] == 'd0) & r_icq_closed[w_icq_n] & !r_icq_xcpt[w_icq_n] &
-		       (w_icq_used > 'd1);
-   /* the head is a flow's uop and the flow is neither whole and complete nor
-    * known to have faulted: it cannot retire yet */
-   assign w_flow_wait = !w_rob_empty & t_rob_head.flow_cont & !w_icq_h_ready & !w_icq_h_xcpt;
-   /* the head instruction has faulted and the head is not (yet) the faulting
-    * uop: the head leaves unretired (meaningful once the head is complete) */
-   assign w_flow_disc = !w_rob_empty & w_icq_h_xcpt & !t_rob_head.faulted;
-
-   /* the non-speculative pointer (head_of_rob_ptr): from the head, past the
-    * head instruction's complete, unfaulted, non-final uops (flows are at most
-    * three uops, decode_uisa.sv; the walk allows four) */
-   always_comb
-     begin
-	logic [`LG_ROB_ENTRIES:0] t_p;
-	logic t_ok;
-	t_p = r_rob_head_ptr;
-	t_ok = 1'b1;
-	w_ns_ptr = r_rob_head_ptr;
-	for(integer k = 0; k < 3; k = k + 1)
-	  begin
-	     t_ok = t_ok & (t_p != r_rob_tail_ptr) &
-		    r_rob_fc[t_p[`LG_ROB_ENTRIES-1:0]] &
-		    r_rob_complete[t_p[`LG_ROB_ENTRIES-1:0]] &
-		    r_rob_sd_complete[t_p[`LG_ROB_ENTRIES-1:0]] &
-		    !r_rob_xflt[t_p[`LG_ROB_ENTRIES-1:0]];
-	     t_p = rob_ptr_inc(t_p, 2'd1);
-	     if(t_ok)
-	       begin
-		  w_ns_ptr = t_p;
-	       end
-	  end
-     end // always_comb
-
 `ifdef VERILATOR
-   /* debug only: the ICQ against the ROB.  Every cycle in ACTIVE the head
-    * instruction's count is exactly its uops in the ROB that are not complete,
-    * and its exception is set exactly when one of them completed with an
-    * architectural fault (r_rob_xflt); its entry is the head's.  Nothing of an
-    * instruction with an exception retires, and a flow's uop retires only
-    * once the instruction is whole and complete. */
+   /* debug only: the commit rules, and that the window is wide enough.
+    * Nothing of an instruction with a fault retires, and a flow's uop retires
+    * only once its instruction is whole and complete (as head or second).
+    * The oldest faulting uop of a faulted instruction is an architectural
+    * fault, not a mispredict.  With FLOW_MAX uops in the ROB the head
+    * instruction ends in the window, and so does the next behind a one-uop
+    * head (FLOW LENGTH at allocation is the cause; this is the effect). */
    always_ff@(negedge clk)
      begin
-	logic [`LG_ROB_ENTRIES:0] t_p;
-	logic t_end, t_xf;
-	logic [`ICQ_CNT_BITS:0] t_nd;
-	if(!reset && (r_state == ACTIVE) && !w_rob_empty && !r_ds_done)
-	  begin
-	     t_p = r_rob_head_ptr;
-	     t_end = 1'b0;
-	     t_xf = 1'b0;
-	     t_nd = 'd0;
-	     for(integer k = 0; k < 4; k = k + 1)
-	       begin
-		  if(!t_end && (t_p != r_rob_tail_ptr))
-		    begin
-		       if(!(r_rob_complete[t_p[`LG_ROB_ENTRIES-1:0]] & r_rob_sd_complete[t_p[`LG_ROB_ENTRIES-1:0]]))
-			 t_nd = t_nd + 'd1;
-		       t_xf = t_xf | r_rob_xflt[t_p[`LG_ROB_ENTRIES-1:0]];
-		       t_end = !r_rob_fc[t_p[`LG_ROB_ENTRIES-1:0]];
-		       t_p = rob_ptr_inc(t_p, 2'd1);
-		    end
-	       end
-	     if(r_rob_icq[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] != w_icq_h)
-	       begin
-		  $display("ICQ: rob head %0d maps to icq %0d, icq head %0d, cycle %0d",
-			   r_rob_head_ptr, r_rob_icq[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]], w_icq_h, r_cycle);
-		  $stop;
-	       end
-	     if((`ICQ_CNT_BITS+1)'(r_icq_cnt[w_icq_h]) != t_nd || (r_icq_closed[w_icq_h] != t_end) ||
-		(w_icq_h_xcpt != t_xf))
-	       begin
-		  $display("ICQ: head insn pc %x count %0d (rob: %0d incomplete) closed %b (rob %b) xcpt %b (rob %b), cycle %0d",
-			   w_icq_h_pc, r_icq_cnt[w_icq_h], t_nd, r_icq_closed[w_icq_h], t_end, w_icq_h_xcpt, t_xf, r_cycle);
-		  $stop;
-	       end
-	     if(t_rob_head.pc != w_icq_h_pc)
-	       begin
-		  $display("ICQ: head pc %x, its instruction's %x, cycle %0d", t_rob_head.pc, w_icq_h_pc, r_cycle);
-		  $stop;
-	       end
-	  end
 	if(!reset && t_retire && (w_icq_h_xcpt || (t_rob_head.flow_cont && !w_icq_h_ready)))
 	  begin
 	     $display("ICQ: pc %x retired a uop of an instruction that faulted (%b) or is incomplete, cycle %0d",
 		      t_rob_head.pc, w_icq_h_xcpt, r_cycle);
 	     $stop;
 	  end
-	if(!reset && t_retire_two && (r_rob_icq[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] != w_icq_n ||
-				      (t_rob_next_head.flow_cont && !w_icq_n_ok)))
+	if(!reset && t_retire_two && t_rob_next_head.flow_cont && !w_icq_n_ok)
 	  begin
-	     $display("ICQ: pc %x retired second, a uop of an instruction that is not next or not ready, cycle %0d",
+	     $display("ICQ: pc %x retired second, a uop of an instruction that is not ready, cycle %0d",
 		      t_rob_next_head.pc, r_cycle);
 	     $stop;
 	  end
-	if(!reset && (r_state == ACTIVE) && t_can_retire_rob_head && w_flow_disc && !t_rob_head.flow_cont)
-	  begin
-	     $display("ICQ: pc %x: an instruction with an exception has no faulting uop, cycle %0d", t_rob_head.pc, r_cycle);
-	     $stop;
-	  end
-	if(!reset && (r_state == ACTIVE) && t_can_retire_rob_head && w_icq_h_xcpt && t_rob_head.faulted && !t_arch_fault)
+	if(!reset && (r_state == ACTIVE) && t_can_retire_rob_head && w_icq_h_xcpt && t_rob_head.faulted && !w_icq_flt[0])
 	  begin
 	     $display("ICQ: pc %x: the oldest faulting uop of a faulted instruction is a mispredict, cycle %0d", t_rob_head.pc, r_cycle);
 	     $stop;
 	  end
-	if(!reset && (r_state == ARCH_FAULT) && (t_rob_head.pc != w_icq_h_pc))
+	if(!reset && !t_clr_rob &&
+	   ((w_icq_v[`FLOW_MAX-1] && !w_icq_h_closed) ||
+	    (w_icq_v[`FLOW_MAX] && w_icq_end[0] && !(|(w_icq_n_in & w_icq_end)))))
 	  begin
-	     $display("ICQ: fault at uop pc %x, instruction pc %x, cycle %0d", t_rob_head.pc, w_icq_h_pc, r_cycle);
-	     $stop;
-	  end
-	if(!reset && !t_clr_rob && (w_icq_used > ICQ_ENTRIES))
-	  begin
-	     $display("ICQ: overflow, cycle %0d", r_cycle);
+	     $display("ICQ: an instruction at rob %0d does not end within FLOW_MAX = %0d uops, cycle %0d",
+		      r_rob_head_ptr, `FLOW_MAX, r_cycle);
 	     $stop;
 	  end
      end // always_ff@ (negedge clk)
@@ -4981,7 +4913,7 @@ module core(clk,
 			  r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]][5] ? 3'd2 : 3'd1;
    assign trap_taken = w_take_trap;
    assign trap_taken_tt = w_trap_tt;
-   assign trap_taken_pc = w_icq_h_pc[31:0];
+   assign trap_taken_pc = t_rob_head.pc[31:0];
    /* an interrupt the next decoded instruction takes instead of executing: traps
     * enabled and the level above PIL (15 is non-maskable).  PSR writes serialize
     * decode, so the committed ET/PIL are the ones in force here. */
@@ -5014,7 +4946,7 @@ module core(clk,
 	r_nf_inj <= reset ? 1'b0 : n_nf_inj;
 	if(w_take_trap | w_nf_skip)
 	  begin
-	     r_trap_pc <= w_icq_h_pc;
+	     r_trap_pc <= t_rob_head.pc;
 	  end
      end
 
