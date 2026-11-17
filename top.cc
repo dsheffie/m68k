@@ -607,6 +607,9 @@ static std::map<int,uint64_t> fault_distribution;
 static std::map<int,uint64_t> branch_distribution;
 static std::map<int,uint64_t> fault_to_restart_distribution;
 
+/* uop.vh UISA_CRACK_TMP: the test-only cracking's temporary register */
+static const uint32_t UISA_CRACK_TMP = 54;
+
 static const char* l1d_stall_str[8] =
   {
    "no stall", //0
@@ -1137,6 +1140,13 @@ int main(int argc, char **argv) {
   bool cg14 = false;
   bool no_kbd = false;
   std::map<uint32_t, uint64_t> pushout_histo;
+  /* --crack: decode_uisa.sv's test-only cracking (uop.vh CRACK_*), so faults
+   * land on uops that are not their instruction's first; --xflush-every: an
+   * external page writeback-invalidate (the core's ext_flush_req, an
+   * interrupt-like decode-time replacement of an instruction) every N cycles */
+  uint32_t crack_mode = 0;
+  uint64_t xflush_every = 0;
+  std::string xflush_page = "0";
   std::map<uint64_t, double> tip_map;          /* full per-cycle attribution (TIP, ported from rv64core) */
   int64_t mem_reply_cycle = -1L;
   try {
@@ -1162,6 +1172,9 @@ int main(int argc, char **argv) {
       ("mmu-ctpr", po::value<std::string>(&mmu_ctpr), "SRMMU context table pointer at reset")
       ("mmu-ctx", po::value<std::string>(&mmu_ctx), "SRMMU context at reset")
       ("starttrace,s", po::value<uint64_t>(&start_trace_at)->default_value(~0UL), "start tracing retired instructions")
+      ("crack", po::value<uint32_t>(&crack_mode)->default_value(0), "test-only uop cracking bits (uop.vh CRACK_*: 1 wb store in 3, 2 loads, 4 stores, 8 ALU ops)")
+      ("xflush-every", po::value<uint64_t>(&xflush_every)->default_value(0), "inject an external page writeback-invalidate every N cycles (0: never)")
+      ("xflush-page", po::value<std::string>(&xflush_page), "the physical address of the page --xflush-every flushes")
       ;
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
@@ -1225,6 +1238,17 @@ int main(int argc, char **argv) {
 
   //assert reset
   tb->retire_allowed = 1;
+  tb->crack_mode = crack_mode & 15;
+  tb->ext_flush_req = 0;
+  tb->ext_flush_whole = 0;
+  tb->ext_flush_drop = 0;
+  tb->ext_flush_ppn = static_cast<uint32_t>(std::stoul(xflush_page, nullptr, 0) >> 12);
+  bool xflush_busy = false;
+  uint64_t n_xflush = 0;
+  /* a register write retired by a uop that is not its instruction's last, with
+   * that instruction's last uop not yet retired (the ICQ never allows a stop
+   * there) */
+  bool partial_insn = false;
   tb->mem_rsp_bad = 0;
   /* a checkpoint resume seeds the register file one entry per bank per reset
    * cycle (rf4r2w.sv): hold reset past its depth */
@@ -1294,9 +1318,18 @@ int main(int argc, char **argv) {
     }
     contextp->timeInc(1);
     snoop_drive(tb.get());
+    tb->ext_flush_req = 0;
+    if(xflush_every != 0 and not xflush_busy and globals::cycle != 0 and (globals::cycle % xflush_every) == 0) {
+      tb->ext_flush_req = 1;
+      xflush_busy = true;
+      ++n_xflush;
+    }
     tb->clk = 1;
     tb->eval();
     snoop_sample(tb.get());
+    if(tb->ext_flush_done) {
+      xflush_busy = false;
+    }
     if(tb->trap_taken and ((tb->trap_taken_tt & 0xf0) == 0x10) and (tb->trap_taken_tt & 0xf)) {
       /* an interrupt: its TRAP_L2 retires with the interrupted pc, which the
        * checker then takes the interrupt at instead of executing */
@@ -1307,6 +1340,20 @@ int main(int argc, char **argv) {
 
     if(tb->retire_reg_valid) {
       g_rtl_r[tb->retire_reg_ptr & 63] = tb->retire_reg_data;
+    }
+    /* instruction boundaries: a non-final uop reports a register write with no
+     * architectural retirement in its slot (core.sv retire_valid) */
+    if(tb->retire_valid) {
+      partial_insn = false;
+    }
+    else if(tb->retire_reg_valid) {
+      partial_insn = true;
+    }
+    if(tb->retire_two_valid) {
+      partial_insn = false;
+    }
+    else if(tb->retire_reg_two_valid) {
+      partial_insn = true;
     }
     if(tb->core_state == 9) {   /* core.sv ARCH_FAULT */
       rtl_stop = tb->trap_taken_tt;
@@ -1491,6 +1538,10 @@ int main(int argc, char **argv) {
 	if(rs and (i - 50) >= g_iss->rstack.size()) {
 	  continue;
 	}
+	/* the test-only cracking's temporary is not architectural */
+	if(crack_mode != 0 and i == UISA_CRACK_TMP) {
+	  continue;
+	}
 	const uint32_t want = rs ? g_iss->rstack[i - 50] : g_iss->R[i];
 	if(g_rtl_r[i] != want) {
 	  ++mismatches;
@@ -1572,7 +1623,30 @@ int main(int argc, char **argv) {
 	    ++n_bad_pages;
 	  }
 	}
-	if(n_bad_pages != 0) {
+	/* nothing of the stopped instruction committed: no register write by
+	 * one of its earlier uops (partial_insn), and the registers are the
+	 * ISS's as of the last instruction it executed */
+	if(partial_insn) {
+	  std::cout << "FAIL: the RTL stopped at pc " << std::hex << tb->epc << std::dec
+		    << " with part of an instruction committed (a register write by a uop before its last)\n";
+	  incorrect = true;
+	}
+	for(uint32_t i = 0; i < 64; i++) {
+	  const bool rs = (i >= 50) and (i < 54);
+	  if((rs and (i - 50) >= g_iss->rstack.size()) or (crack_mode != 0 and i == UISA_CRACK_TMP)) {
+	    continue;
+	  }
+	  const uint32_t want = rs ? g_iss->rstack[i - 50] : g_iss->R[i];
+	  if(g_rtl_r[i] != want) {
+	    std::cout << "FAIL: at the stop register r[" << i << "] does not match : rtl " << std::hex
+		      << g_rtl_r[i] << " simulator " << want << std::dec << "\n";
+	    incorrect = true;
+	  }
+	}
+	if(incorrect) {
+	  /* reported above */
+	}
+	else if(n_bad_pages != 0) {
 	  std::cout << "FAIL: memory differs in " << n_bad_pages << " pages, first at "
 		    << std::hex << first_bad << " : rtl " << static_cast<uint32_t>(sm0->mem[first_bad])
 		    << " simulator " << static_cast<uint32_t>(sm1->mem[first_bad]) << std::dec << "\n";
@@ -1589,6 +1663,9 @@ int main(int argc, char **argv) {
 	else {
 	  std::cout << "UISA END: " << uisa_iss::stop_name(rtl_stop) << " at pc " << std::hex << tb->epc
 		    << std::dec << ", " << n_checks << " instructions checked\n";
+	  if(n_xflush != 0) {
+	    std::cout << "UISA XFLUSH: " << n_xflush << " external page flushes injected\n";
+	  }
 	  if(g_n_stale != 0 or g_n_discards != 0) {
 	    std::cout << "UISA SMC: " << g_n_stale << " stale fetches (unflushed SMC), "
 		      << g_n_discards << " dirty lines dropped by cinv\n";

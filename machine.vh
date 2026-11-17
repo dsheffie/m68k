@@ -253,6 +253,16 @@
  `define ROB_ENTRIES (1<<`LG_ROB_ENTRIES)
 `endif
 
+/* the instruction completion queue (core.sv ICQ, uop.vh flow_cont): one entry
+ * per instruction in the ROB.  An instruction has at least one uop, so with as
+ * many entries as the ROB it never fills first (allocation still checks).
+ * ICQ_CNT_BITS holds an instruction's count of incomplete uops (flows are at
+ * most 3 uops: decode_uisa.sv). */
+`ifndef LG_ICQ_ENTRIES
+ `define LG_ICQ_ENTRIES `LG_ROB_ENTRIES
+`endif
+`define ICQ_CNT_BITS 3
+
 `define LG_RET_STACK_ENTRIES 2
 
 /* non-uop queue */

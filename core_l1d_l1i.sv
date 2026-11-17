@@ -7,6 +7,7 @@ module core_l1d_l1i(clk,
 		    sys_reset,
 		    retire_allowed,
 		    single_step,
+		    crack_mode,
 		    bp_enable,
 		    fault_clear,
 		    bp_pc,
@@ -136,6 +137,8 @@ module core_l1d_l1i(clk,
    
    
    input logic single_step;
+   /* test-only uop cracking (decode_uisa.sv crack, uop.vh CRACK_*); 0 in use */
+   input logic [3:0] crack_mode;
    input logic bp_enable;
    input logic fault_clear;
    input logic [31:0] bp_pc;
@@ -1219,6 +1222,7 @@ module core_l1d_l1i(clk,
 	     .clk(clk),
 	     .reset(w_reset),
 	     .single_step(single_step),
+	     .crack_mode(crack_mode),
 	     .bp_enable(bp_enable),
 	     .fault_clear(fault_clear),
 	     .bp_pc(bp_pc),

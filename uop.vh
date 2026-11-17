@@ -326,6 +326,15 @@ typedef enum logic [8:0]
 /* the millicode return stack's 4 entries are arch registers 50..53 (reserved
  * specifiers; decode_uisa.sv) */
 `define UISA_RSTK_REG     50
+/* the test-only cracking modes' temporary (decode_uisa.sv crack): a reserved
+ * specifier no program names.  The co-sim does not compare it (top.cc --crack) */
+`define UISA_CRACK_TMP    54
+/* crack bits (decode_uisa.sv, top.cc --crack): test-only multi-uop flows, so a
+ * fault can arrive on a uop that is not its instruction's first */
+`define CRACK_WB3   0   /* writeback store: tmp = rs1 + imm; store; rd = tmp */
+`define CRACK_LD    1   /* load: rd = rs1 + imm; rd = load (rd) */
+`define CRACK_ST    2   /* store: tmp = rs1 + imm; store (tmp) */
+`define CRACK_ALU   3   /* base ALU op: tmp = op; rd = tmp */
 
 function logic is_mult(opcode_t op);
    logic     x;
@@ -501,14 +510,32 @@ typedef struct packed {
    logic 		       must_restart;
    logic 		       oldest_first;
    /* instruction boundaries (flows): 1 = more uops of this instruction follow
-    * this one (decode_uisa.sv cracks a writeback store into store + add; TRAP_L1
-    * is followed by TRAP_L2).  The uop with flow_cont = 0 ends its instruction:
+    * this one (decode_uisa.sv cracks a writeback store into store + add, and
+    * its test-only crack modes make flows of up to three uops; TRAP_L1 is
+    * followed by TRAP_L2).  The uop with flow_cont = 0 ends its instruction:
     * it is the architectural retirement (the checker step, the PMU count, the
-    * retire trace), and an instruction's uops are contiguous in program order.
-    * 0 (the default of every '0-initialized uop) is a one-uop instruction.  An
-    * instruction completion queue (ICQ) would build on this: an entry per
-    * instruction, allocated at the flow's first uop, counting its uops down as
-    * they complete and committing at the flow_cont = 0 one. */
+    * retire trace), and an instruction's uops are contiguous in program order
+    * (decode pushes a flow whole; nothing, an interrupt included, is inserted
+    * between its uops).  0 (the default of every '0-initialized uop) is a
+    * one-uop instruction.
+    *
+    * Instructions commit atomically through the instruction completion queue
+    * (core.sv ICQ).  The ROB completes uops and each ROB entry points at its
+    * instruction's ICQ entry; the ICQ entry, allocated with the instruction's
+    * first uop, holds its pc, the count of its allocated uops not yet complete
+    * (+1 per allocated uop, -1 per completion), closed once the flow_cont = 0
+    * uop is allocated, and the OR of its uops' architectural faults.  No uop of
+    * an instruction retires before the count is zero and closed; then, with no
+    * fault, all of them retire in consecutive cycles (the non-final ones alone,
+    * a store-only first uop possibly second behind an older instruction) with
+    * nothing between them.  With a fault NONE retires: the instruction's uops
+    * up to the oldest faulting one leave the ROB unretired and the fault is
+    * taken at the instruction's pc with that uop's cause; recovery restores the
+    * retired state and resets the ICQ with the ROB.  A uop that restarts as it
+    * retires (a mispredicted branch, a serializing op) must be its
+    * instruction's last (checked in core.sv); the non-speculative point that
+    * uncached loads wait for (head_of_rob_ptr) moves past the head
+    * instruction's complete, unfaulted earlier uops. */
    logic 		       flow_cont;
    logic 		       br_pred;
    logic 		       is_int;
