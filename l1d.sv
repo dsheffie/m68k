@@ -5,7 +5,7 @@
 // DMA coherence (stale INQUIRY-buffer reads).  Comment out to disable.
 //`define ENABLE_KERNEL_LOAD_FENCE 1
 // EXPERIMENT (speculation-off test): gate EVERY cached mem request (loads AND
-// stores, mapped or kseg0) on being at the ROB head / its committable delay slot,
+// stores, mapped or kseg0) on being at the ROB head,
 // so nothing accesses the L1D speculatively -> no speculative fill of a DMA buffer
 // (the R10000-class non-coherent-DMA hazard).  Very slow (serializes memory), a
 // correctness knob to prove the speculation root cause on silicon.
@@ -14,6 +14,9 @@
 //`define VERBOSE_L1D 1
 
 `ifdef VERILATOR
+/* uisa cinv: a dirty line the L1D dropped without writing it back (top.cc: the checker's
+ * memory loses the same data at the cinv's retirement) */
+import "DPI-C" function void l1d_discard(input longint unsigned pa);
 import "DPI-C" function void record_l1d(input int req, 
 					input int ack,
 					input int ack_st,
@@ -67,9 +70,6 @@ module l1d(clk,
 	   state,
 	   head_of_rob_ptr,
 	   head_of_rob_ptr_valid,
-	   head_of_rob_has_delay_slot,
-	   next_head_of_rob_ptr,
-	   head_of_rob_ds_committable,
 	   retired_rob_ptr_valid,
 	   retired_rob_ptr_two_valid,
 	   retired_rob_ptr,
@@ -94,6 +94,7 @@ module l1d(clk,
 	   probe_dirty,
 	   probe_data,
 	   flush_pg_req,
+	   flush_discard,
 	   pg_drop_dirty_cnt,
 	   //inputs from core
 	   core_mem_req_valid,
@@ -211,9 +212,6 @@ module l1d(clk,
 
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
    input logic 			     head_of_rob_ptr_valid;
-   input logic			     head_of_rob_has_delay_slot;
-   input logic [`LG_ROB_ENTRIES-1:0] next_head_of_rob_ptr;
-   input logic			     head_of_rob_ds_committable;
    
    input logic retired_rob_ptr_valid;
    input logic retired_rob_ptr_two_valid;
@@ -261,6 +259,13 @@ module l1d(clk,
     *   INV:   invalidate an L1D hit, MEM_PGDROP (L2 drops without writeback).
     * One flush_complete pulse at the end of the page. */
    input logic 		      flush_pg_req;
+   /* uisa cinv of the L1D (68040 CINVP / CINVA DC; core.sv CA_UISA): a page walk with
+    * flush_cl_inval, or the whole-cache FLUSH_CACHE, DROPS each dirty line without
+    * writing it back -- the 68040 loses the data -- and sends MEM_INVL instead of
+    * MEM_PGDROP / MEM_SW: the L2's copy is memory's (a dirty L2 line holds data that
+    * was pushed earlier), so it goes to DRAM, not away.  Held by the core for the
+    * walk. */
+   input logic 		      flush_discard;
    /* dirty lines found by XPG_INV walks (L1D + L2): a correctly cleaned page has none,
     * so any nonzero count is a coherence bug (saturating). */
    output logic [15:0] 	      pg_drop_dirty_cnt;
@@ -1454,13 +1459,12 @@ endfunction
      end // always_ff@ (posedge clk)
 
    /* an uncached LOAD must reach memory only when non-speculative (at the ROB
-    * head, the head's committable delay slot, or draining dead ops, which the
-    * t_ucld_dead_drop arm answers without an access) */
+    * head, or draining dead ops, which the t_ucld_dead_drop arm answers without
+    * an access) */
    always_ff@(posedge clk)
      begin
 	if(!reset && (r_state == ACTIVE) && (n_state == INJECT_UNCACHE_LOAD) &&
-	   !(head_of_rob_ptr_valid && (head_of_rob_ptr == r_req.rob_ptr)) &&
-	   !(head_of_rob_ds_committable && (next_head_of_rob_ptr == r_req.rob_ptr)))
+	   !(head_of_rob_ptr_valid && (head_of_rob_ptr == r_req.rob_ptr)))
 	  begin
 	     $display("[UCSPEC] cyc=%0d speculative uncached load pa=%x rob_ptr=%0d head=%0d",
 		      r_cycle, r_req.addr, r_req.rob_ptr, head_of_rob_ptr);
@@ -2551,29 +2555,18 @@ endfunction
 `else
    wire w_fence_load = 1'b0;
 `endif
-   /* Fix A: an uncached op that is the REGULAR delay slot of a complete, faulted
-    * branch at the ROB head is non-speculative (the delay slot is guaranteed to
-    * commit), so let it issue even though it is not itself at the head and the
-    * branch has not retired into DRAIN yet.  Without this, a mispredicted `jr ra`
-    * with an uncached-store delay slot (ip22_eeprom_read) deadlocks: the branch's
-    * retire gate waits for the delay slot to complete, but the delay slot's uncached
-    * issue waits for at-head/drain_ds_complete, which needs the branch to retire. */
-   wire w_uncached_ds_ok = head_of_rob_ds_committable &
-			   (next_head_of_rob_ptr == core_mem_req.rob_ptr);
 `ifdef ENABLE_MEM_HEAD_SERIALIZE
    wire w_serialize_all = core_mem_req_valid;   /* fence EVERY mem op to ROB head */
 `else
    wire w_serialize_all = 1'b0;
 `endif
-   /* the queued head op is non-speculative: at the ROB head, a committable delay
-    * slot of the head, or everything left is dead (drain) */
+   /* the queued head op is non-speculative: at the ROB head, or everything left
+    * is dead (drain) */
    wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? (head_of_rob_ptr == t_mem_head.rob_ptr) : 1'b0) |
-			    drain_ds_complete |
-			    (head_of_rob_ds_committable & (next_head_of_rob_ptr == t_mem_head.rob_ptr));
+			    drain_ds_complete;
    /* the port-2 op is non-speculative (same test as w_uncachable_req) */
    wire	w_req2_nonspec = (head_of_rob_ptr_valid ? (head_of_rob_ptr == r_req2.rob_ptr) : 1'b0) |
-			 drain_ds_complete |
-			 (head_of_rob_ds_committable & (next_head_of_rob_ptr == r_req2.rob_ptr));
+			 drain_ds_complete;
    /* CACHE hit ops are serializing (the LSU issues one only when it is the oldest
     * memory op and holds everything younger): admit it only when non-speculative,
     * then perform it with no graduation wait and answer when it is done */
@@ -2586,7 +2579,7 @@ endfunction
     * so nothing older can be queued behind them. */
    wire	w_uncachable_req = (core_mem_req_valid & (((core_mem_req.cached==1'b0) & !core_mem_req.lsu_hold) |
 						   w_fence_load | w_serialize_all | w_chop_req)) ?
-	(((head_of_rob_ptr_valid ? (head_of_rob_ptr == core_mem_req.rob_ptr) : 1'b0) | drain_ds_complete | w_uncached_ds_ok)): 1'b1;
+	(((head_of_rob_ptr_valid ? (head_of_rob_ptr == core_mem_req.rob_ptr) : 1'b0) | drain_ds_complete)): 1'b1;
 
    //always@(negedge clk)
    //begin
@@ -3967,9 +3960,9 @@ endfunction
 		 end
 	       else
 		 begin
-		    n_mem_req_opcode = flush_cl_inval ? MEM_PGDROP : MEM_INVL;
+		    n_mem_req_opcode = (flush_cl_inval & !flush_discard) ? MEM_PGDROP : MEM_INVL;
 		 end
-	       if(flush_cl_inval & w_pg_hit & r_dirty_out & (r_pg_dirty_cnt != 16'hffff))
+	       if(flush_cl_inval & !flush_discard & w_pg_hit & r_dirty_out & (r_pg_dirty_cnt != 16'hffff))
 		 begin
 		    n_pg_dirty_cnt = r_pg_dirty_cnt + 16'd1;
 		 end
@@ -3980,7 +3973,7 @@ endfunction
 	       if(mem_rsp_valid)
 		 begin
 		    n_inhibit_write = 1'b0;
-		    if(flush_cl_inval & mem_rsp_load_data[0] & (n_pg_dirty_cnt != 16'hffff))
+		    if(flush_cl_inval & !flush_discard & mem_rsp_load_data[0] & (n_pg_dirty_cnt != 16'hffff))
 		      begin
 			 n_pg_dirty_cnt = n_pg_dirty_cnt + 16'd1;
 		      end
@@ -4024,7 +4017,8 @@ endfunction
 		    t_mark_invalid = 1'b1;
 		    n_mem_req_addr = w_line_pa;
 		    n_mem_req_idx = r_cache_idx;
-	       n_mem_req_opcode = MEM_SW;
+	       /* uisa cinv (flush_discard): drop the line; MEM_INVL keeps memory's copy */
+	       n_mem_req_opcode = flush_discard ? MEM_INVL : MEM_SW;
 	       n_mem_req_store_data = t_data;
 	       n_state = (r_cache_idx == (L1D_NUM_SETS-1)) ? FLUSH_CACHE_LAST_WAIT : FLUSH_CACHE_WAIT;
 	       n_inhibit_write = 1'b1;
@@ -4170,8 +4164,26 @@ endfunction
 		   {{32-N_MQ_ENTRIES{1'b0}},r_hit_busy_addrs},
 		   t_stall_reason);
      end
+   /* uisa cinv: each dirty line dropped without a writeback (FLUSH_CL's cinv line, a
+    * discarding page walk, a discarding whole-cache flush) */
+   always_ff@(posedge clk)
+     begin
+	if(!reset && (r_state == FLUSH_CL) && w_cl_inval && !r_cl_is_dma && r_valid_out && r_dirty_out &&
+	   (r_tag_out == w_cl_addr[`PA_WIDTH-1:TAG_LSB]))
+	  begin
+	     l1d_discard(64'({w_cl_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}}));
+	  end
+	if(!reset && (r_state == FLUSH_PG) && flush_cl_inval && flush_discard && w_pg_hit && r_dirty_out)
+	  begin
+	     l1d_discard(64'(w_pg_line));
+	  end
+	if(!reset && (r_state == FLUSH_CACHE) && flush_discard && r_valid_out && r_dirty_out)
+	  begin
+	     l1d_discard(64'(w_line_pa));
+	  end
+     end
 `endif
-    
+
 `ifdef ENABLE_STORE_CHECK
    // forward-ported store-check hook: report each committed store cache-array write
    // (t_wr_array) so henry_tb can diff it against the golden ISS store stream.

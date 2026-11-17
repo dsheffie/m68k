@@ -23,6 +23,8 @@ module mul(clk,
 	   dst_val_in,
 	   cc_in,
 	   icc_ptr_in,
+	   hi_in,
+	   gv_in,
 	   y,
 	   complete,
 	   rob_ptr_out,
@@ -31,7 +33,9 @@ module mul(clk,
 	   dst_ptr_out,
 	   dst_val_out,
 	   cc_out,
-	   icc_ptr_out);
+	   icc_ptr_out,
+	   hi_out,
+	   v_out);
    
    parameter W = 32;   
    input logic clk;
@@ -49,6 +53,11 @@ module mul(clk,
    input logic 			     dst_val_in;
    input logic 			     cc_in;
    input logic [`LG_ICC_PRF_ENTRIES-1:0] icc_ptr_in;   /* the icc version an *cc op writes */
+   input logic 				 hi_in;        /* uisa mulh/mulhu: rd is the high word */
+   /* uisa guest mulu.32 / muls.32: V is the 32-bit result's overflow,
+    * gv_in[0] unsigned (high word nonzero), gv_in[1] signed (the product is
+    * not the low word sign-extended); otherwise V = 0 */
+   input logic [1:0] 			 gv_in;
    
    
    output logic [(2*W)-1:0]		  y;
@@ -60,6 +69,8 @@ module mul(clk,
    output logic 			  dst_val_out;
    output logic 			  cc_out;
    output logic [`LG_ICC_PRF_ENTRIES-1:0] icc_ptr_out;
+   output logic 			  hi_out;
+   output logic 			  v_out;
    
    logic [`MUL_LAT:0] 			   r_complete;
    logic [`MUL_LAT:0] 			   r_hilo_val;
@@ -68,6 +79,8 @@ module mul(clk,
    logic [`LG_PRF_ENTRIES-1:0] 		   r_dst_ptr[`MUL_LAT:0];
    logic [`MUL_LAT:0] 			   r_dst_val;
    logic [`MUL_LAT:0] 			   r_cc;
+   logic [`MUL_LAT:0] 			   r_hi;
+   logic [1:0] 				   r_gv[`MUL_LAT:0];
    logic [`LG_ICC_PRF_ENTRIES-1:0] 	   r_icc_ptr[`MUL_LAT:0];
   
 
@@ -80,6 +93,10 @@ module mul(clk,
    assign dst_val_out = r_dst_val[`MUL_LAT];
    assign cc_out = r_cc[`MUL_LAT];
    assign icc_ptr_out = r_icc_ptr[`MUL_LAT];
+   assign hi_out = r_hi[`MUL_LAT];
+   wire [W-1:0] w_hi = r_mul[`MUL_LAT][(2*W)-1:W];
+   assign v_out = (r_gv[`MUL_LAT][0] & (w_hi != 'd0)) |
+		  (r_gv[`MUL_LAT][1] & (w_hi != {W{r_mul[`MUL_LAT][W-1]}}));
 
    logic [(2*W)-1:0] 			   t_mul;
    logic [(2*W)-1:0]			   r_mul[`MUL_LAT:0];
@@ -136,10 +153,12 @@ module mul(clk,
 		  r_hilo_ptr[i] <= 'd0;
 		  r_dst_ptr[i] <= 'd0;
 		  r_icc_ptr[i] <= 'd0;
+		  r_gv[i] <= 'd0;
 	       end
 	     r_complete <= 'd0;
 	     r_dst_val <= 'd0;
 	     r_cc <= 'd0;
+	     r_hi <= 'd0;
 	     r_hilo_val <= 'd0;
 	  end
 	else
@@ -156,6 +175,8 @@ module mul(clk,
 		       r_icc_ptr[0] <= icc_ptr_in;
 		       r_dst_val[0] <= go & dst_val_in;
 		       r_cc[0] <= cc_in;
+		       r_hi[0] <= hi_in;
+		       r_gv[0] <= gv_in;
 		    end
 		  else
 		    begin
@@ -167,6 +188,8 @@ module mul(clk,
 		       r_icc_ptr[i] <= r_icc_ptr[i-1];
 		       r_dst_val[i] <= r_dst_val[i-1];
 		       r_cc[i] <= r_cc[i-1];
+		       r_hi[i] <= r_hi[i-1];
+		       r_gv[i] <= r_gv[i-1];
 		    end
 	       end
 	  end

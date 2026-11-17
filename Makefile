@@ -5,7 +5,7 @@ DEV_OBJ = sun4m.o esp.o scsi.o lance.o tcx.o cg14.o
 
 OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o $(DEV_OBJ) disassemble.o helper.o sparse_mem.o ckpt.o
 
-SV_SRC = core_l1d_l1i.sv core.sv free_fifo.sv mmu.sv tlb.sv exec.sv decode_sparc.sv mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv predecode.sv
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv free_fifo.sv mmu.sv tlb.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -86,8 +86,20 @@ verilated_vcd_c.o: $(VERILATOR_VCD)
 	$(CXX) -MMD $(CXXFLAGS) -c $< 
 
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
-	$(VERILATOR) -cc core_l1d_l1i.sv +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
+	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
+
+# uisa: the generated decoder (uisa_pkg.sv), guest-op semantics in
+# SystemVerilog (uisa_gop.sv, tools/gen_sv.py), ISS op table (uisa.h) and
+# semantics (uisa_sem.inc) are copies of the uisa tree's build/ outputs (from
+# spec/uisa.yaml), checked in so the core builds on its own; uisa_csr.vh is
+# derived from uisa.h.  `make uisa-gen` refreshes them all.
+UISA_DIR ?= ../uisa
+.PHONY : uisa-gen
+uisa-gen :
+	$(MAKE) -C $(UISA_DIR) gen gen-sv
+	cp $(UISA_DIR)/build/uisa_pkg.sv $(UISA_DIR)/build/uisa_gop.sv $(UISA_DIR)/build/uisa.h $(UISA_DIR)/build/uisa_sem.inc .
+	python3 gen_uisa_csr.py uisa.h uisa_csr.vh
 
 gen_html : gen_html.cc pipeline_record.hh
 	$(CXX) -MMD $(CXXFLAGS) gen_html.cc $(LIBS) -o gen_html
@@ -105,10 +117,11 @@ sparc_iss : $(ISS_OBJ)
 	$(CXX) -o $@ $(ISS_OBJ) $(LIBS)
 -include $(ISS_OBJ:.o=.d)
 
-# decode_sparc.sv unit test against the ISS (sparc_tests/tb_decode_sparc.cc)
+# decode_sparc.sv unit test against the ISS (sparc_tests/tb_decode_sparc.cc); the
+# SPARC decoder is no longer in the core (decode_uisa.sv is)
 DEC_OBJ = tb_decode_sparc.o verilated.o interpret.o $(DEV_OBJ) disassemble.o helper.o sparse_mem.o
-obj_dec/Vtb_decode_sparc__ALL.a : sparc_tests/tb_decode_sparc.sv decode_sparc.sv machine.vh uop.vh rob.vh
-	$(VERILATOR) -cc sparc_tests/tb_decode_sparc.sv decode_sparc.sv -I. --top-module tb_decode_sparc --Mdir obj_dec
+obj_dec/Vtb_decode_sparc__ALL.a : sparc_tests/tb_decode_sparc.sv decode_sparc.sv machine.vh uop.vh rob.vh uisa_pkg.sv
+	$(VERILATOR) -cc uisa_pkg.sv sparc_tests/tb_decode_sparc.sv decode_sparc.sv -I. --top-module tb_decode_sparc --Mdir obj_dec
 	$(MAKE) OPT_FAST="-O2" -C obj_dec -f Vtb_decode_sparc.mk
 tb_decode_sparc.o : sparc_tests/tb_decode_sparc.cc obj_dec/Vtb_decode_sparc__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -I. -Iobj_dec -c $< -o $@

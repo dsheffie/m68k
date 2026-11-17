@@ -152,17 +152,15 @@ module core_l1d_l1i(clk,
    
 
    logic [(`M_WIDTH-1):0] 	restart_pc;
-   logic [(`M_WIDTH-1):0] 	restart_npc;
-   logic 			restart_npc_valid;
    logic 			restart_valid;
    logic 			restart_ack;
    logic [`LG_BPU_TBL_SZ-1:0] 	branch_bpu_idx;
    logic 			took_branch;
 
-   logic 			t_retire_delay_slot;
    logic [(`M_WIDTH-1):0] 	t_branch_pc;
    logic [(`M_WIDTH-1):0] 	t_branch_target;
    logic 			t_branch_is_indirect;
+   br_type_t 			t_branch_type;
    logic 			t_branch_pc_valid;
    logic 			t_branch_fault;
 
@@ -365,9 +363,6 @@ module core_l1d_l1i(clk,
 
    logic 				  head_of_rob_ptr_valid;
    logic [`LG_ROB_ENTRIES-1:0] 		  head_of_rob_ptr;
-   logic				  head_of_rob_has_delay_slot;
-   logic [`LG_ROB_ENTRIES-1:0] 		  next_head_of_rob_ptr;
-   logic				  head_of_rob_ds_committable;
    
 
    wire 				  flush_req_l1i, flush_req_l1d;
@@ -375,6 +370,7 @@ module core_l1d_l1i(clk,
    logic [`M_WIDTH-1:0] 		  flush_cl_addr;
    logic 				  flush_cl_inval;
    logic 				  flush_pg_req;
+   logic 				  flush_discard;   /* uisa cinv: drop dirty L1D lines, keep the L2's */
    wire 				  l1d_flush_complete;
    wire 				  l1i_flush_complete;
    /* per-line L1I invalidate (I-side CACHE ops), core <-> l1i only */
@@ -1068,9 +1064,6 @@ module core_l1d_l1i(clk,
 	       .state(l1d_state),
 	       .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	       .head_of_rob_ptr(head_of_rob_ptr),
-	       .head_of_rob_has_delay_slot(head_of_rob_has_delay_slot),
-	       .next_head_of_rob_ptr(next_head_of_rob_ptr),
-	       .head_of_rob_ds_committable(head_of_rob_ds_committable),
 	       .retired_rob_ptr_valid(retired_rob_ptr_valid),
 	       .retired_rob_ptr_two_valid(retired_rob_ptr_two_valid),
 	       .retired_rob_ptr(retired_rob_ptr),
@@ -1100,6 +1093,7 @@ module core_l1d_l1i(clk,
 	       .probe_dirty(w_probe_dirty),
 	       .probe_data(w_probe_data),
 	       .flush_pg_req(flush_pg_req),
+	       .flush_discard(flush_discard),
 	       .pg_drop_dirty_cnt(ext_flush_dirty_cnt),
 	       .flush_complete(l1d_flush_complete),
 	       .core_mem_req_valid(core_mem_req_valid),
@@ -1182,15 +1176,10 @@ module core_l1d_l1i(clk,
 	      .blk_inv_done(w_l1i_blk_inv_done),
 	      .flush_complete(l1i_flush_complete),
 	      .restart_pc(restart_pc),
-	      .restart_npc(restart_npc),
-	      .restart_npc_valid(restart_npc_valid),
 	      .dbg_arch_hist(w_dbg_arch_hist),
 	      .dbg_spec_hist(w_dbg_spec_hist),
 	      .restart_valid(restart_valid),
 	      .restart_ack(restart_ack),
-	      .retire_reg_ptr(retire_reg_ptr),
-	      .retire_reg_data(retire_reg_data),
-	      .retire_reg_valid(retire_reg_valid),	      
 	      .branch_pc_valid(t_branch_pc_valid),
 	      .branch_pc(t_branch_pc),
 	      .branch_target(t_branch_target),
@@ -1198,9 +1187,7 @@ module core_l1d_l1i(clk,
 	      .took_branch(took_branch),
 	      .branch_fault(t_branch_fault),
 	      .branch_bpu_idx(branch_bpu_idx),
-	      .retire_valid(retire_valid),
-	      .retired_call(retired_call),
-	      .retired_ret(retired_ret),
+	      .branch_type(t_branch_type),
 	      .insn(insn),
 	      .insn_valid(insn_valid),
 	      .insn_ack(insn_ack),
@@ -1246,9 +1233,6 @@ module core_l1d_l1i(clk,
 	     .dead_rob_mask(dead_rob_mask),	     
 	     .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	     .head_of_rob_ptr(head_of_rob_ptr),
-	     .head_of_rob_has_delay_slot(head_of_rob_has_delay_slot),
-	     .next_head_of_rob_ptr(next_head_of_rob_ptr),
-	     .head_of_rob_ds_committable(head_of_rob_ds_committable),
 	     .resume_pc(resume_pc),
 	     .ready_for_resume(ready_for_resume),  
 	     .flush_req_l1d(flush_req_l1d),
@@ -1260,6 +1244,7 @@ module core_l1d_l1i(clk,
 	     .flush_cl_addr(flush_cl_addr),
 	     .flush_cl_inval(flush_cl_inval),
 	     .flush_pg_req(flush_pg_req),
+	     .flush_discard(flush_discard),
 	     .l1d_flush_complete(l1d_flush_complete),
 	     .l1i_flush_complete(l1i_flush_complete),
 	     .l2_flush_complete(w_l2_flush_complete),
@@ -1281,9 +1266,8 @@ module core_l1d_l1i(clk,
 	     .branch_fault(t_branch_fault),
 	     .took_branch(took_branch),
 	     .branch_bpu_idx(branch_bpu_idx),
+	     .branch_type(t_branch_type),
 	     .restart_pc(restart_pc),
-	     .restart_npc(restart_npc),
-	     .restart_npc_valid(restart_npc_valid),
 	     .restart_src_pc(),
 	     .restart_src_is_indirect(),
 	     .restart_valid(restart_valid),
@@ -1327,7 +1311,6 @@ module core_l1d_l1i(clk,
 	     .retire_fcr_reg_two_valid(retire_fcr_reg_two_valid),
 	     .retire_valid(retire_valid),
 	     .retire_two_valid(retire_two_valid),
-	     .retire_delay_slot(t_retire_delay_slot),
 	     .retire_pc(retire_pc),
 	     .retire_two_pc(retire_two_pc),
 `ifdef VERILATOR

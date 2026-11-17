@@ -7,7 +7,6 @@
 typedef struct packed {
    logic       faulted;
    logic       is_ii;
-   logic       is_wmiss;   /* a WMISS (core.sv): a window miss, not a trap */
    logic       is_fpe;   /* FP exception (FPE, cause 15): denorm/enabled IEEE flag */
    logic       fp_set_flags; /* completed on FP port 2 (arith/cmp/cvt): update FCSR Cause/Flags at retire */
    logic       overflow;
@@ -23,11 +22,6 @@ typedef struct packed {
    logic       valid_hilo_dst;
    logic       valid_fp_dst;   /* dst is an FP physical reg (free into the FP free list at retire) */
    logic       valid_fcr_dst;  /* dst is an FCR (FP cond-code) physical reg; pdst/old_pdst hold the FCR ptr */
-   logic       has_delay_slot;
-   logic       has_nullifying_delay_slot;
-   logic       annul_skip;   /* uop.vh: a b<cond>,a whose slot fetch skipped */
-   logic       in_delay_slot;
-   logic       dcti;   /* a CTI in another CTI's delay slot: retires as a mispredict (core.sv) */
    logic       valid_flags_dst;   /* SPARC: writes icc (icc_pdst, the icc rename) */
    logic       valid_dst2;        /* SPARC ldd: pdst2 is rd+1 (arch ldst+1) */
    logic [(`LG_PRF_ENTRIES-1):0] ldst;   /* int: the flat windowed arch index */
@@ -44,6 +38,9 @@ typedef struct packed {
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst;
    logic [(`LG_ICC_PRF_ENTRIES-1):0] icc_pdst;       /* the icc version written */
    logic [(`LG_ICC_PRF_ENTRIES-1):0] old_icc_pdst;   /* the icc RAT's previous version */
+   logic       valid_x_dst;                          /* uisa: writes X (the X rename) */
+   logic [(`LG_X_PRF_ENTRIES-1):0] x_pdst;
+   logic [(`LG_X_PRF_ENTRIES-1):0] old_x_pdst;
    logic [(`LG_PRF_ENTRIES-1):0] pdst2;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
    /* SPARC Y (the HILO rename), its own fields: a multiply writes rd AND Y */
@@ -53,9 +50,11 @@ typedef struct packed {
    logic [(`M_WIDTH-1):0] 	 target_pc;
    logic 			 is_br;
    logic 			 is_indirect;
+   br_type_t 			 br_type;
    logic 			 take_br;
    logic			 is_cache;   /* MIPS CACHE op (serializing flush) */
    cache_act_t		 cache_act;  /* what the CACHE op does at retire (machine.vh) */
+   ucache_t		 ucache;     /* uisa cpush / cinv (CA_UISA) */
    logic [(`MEM_WIDTH-1):0]	 data;
    logic [8:0]			 opcode;
    logic [`LG_BPU_TBL_SZ-1:0] 	 bpu_idx;
@@ -66,6 +65,8 @@ typedef struct packed {
     * were wrong.  Without this bit we cannot tell which one drove that. */
    logic 			 br_pred;
    logic                         oldest_first;
+   logic                         flow_cont;   /* uop.vh: more uops of this instruction follow (not an
+                                               * architectural retirement) */
 
    /* Low 8 bits of the free-running cycle counter, stamped when the uop COMPLETES
     * (for a load: when its memory response lands).  Deliberately OUTSIDE the
@@ -105,11 +106,6 @@ typedef struct packed {
    logic valid_hilo_dst;
    logic valid_fp_dst;
    logic valid_fcr_dst;
-   logic has_delay_slot;
-   logic has_nullifying_delay_slot;
-   logic annul_skip;
-   logic in_delay_slot;
-   logic dcti;
    logic valid_flags_dst;
    logic valid_dst2;
    logic [(`LG_PRF_ENTRIES-1):0] ldst;
@@ -119,6 +115,9 @@ typedef struct packed {
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst;
    logic [(`LG_ICC_PRF_ENTRIES-1):0] icc_pdst;
    logic [(`LG_ICC_PRF_ENTRIES-1):0] old_icc_pdst;
+   logic valid_x_dst;
+   logic [(`LG_X_PRF_ENTRIES-1):0] x_pdst;
+   logic [(`LG_X_PRF_ENTRIES-1):0] old_x_pdst;
    logic [(`LG_PRF_ENTRIES-1):0] pdst2;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
    logic [(`LG_HILO_PRF_ENTRIES-1):0] hilo_pdst;
@@ -126,12 +125,15 @@ typedef struct packed {
    logic [(`M_WIDTH-1):0] pc;
    logic is_br;
    logic is_indirect;
+   br_type_t br_type;
    logic is_cache;
    cache_act_t cache_act;
+   ucache_t ucache;
    logic [8:0] opcode;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    logic br_pred;
    logic oldest_first;
+   logic flow_cont;   /* uop.vh: more uops of this instruction follow */
    logic post_restart;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] fetch_cycle;
@@ -142,7 +144,6 @@ typedef struct packed {
 typedef struct packed {
    logic faulted;
    logic is_ii;
-   logic is_wmiss;   /* a WMISS (core.sv): a window miss, not a trap */
    logic is_fpe;
    logic fp_set_flags;
    logic overflow;
@@ -201,7 +202,6 @@ typedef struct packed {
    logic		    bad_va;       /* i-side AdEL: mipsseg bad_perms (access-level / VA out-of-range) */
    logic		    tlb_miss;     /* instruction_access_exception (mmu has the FSR fields) */
    mmu_fault_t		    mmu;
-   logic		    is_branch;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] 	    fetch_cycle;
 `endif
@@ -220,7 +220,7 @@ typedef enum logic [2:0] {
    BLK_SB_CONFLICT = 3'd4,  /* overlaps older LSU store(s), cannot forward: wait for them to drain */
    BLK_SB_DATA = 3'd5,      /* would forward, but the youngest overlapping store has no data yet */
    BLK_UNCACHEABLE = 3'd6,  /* uncached (segment or TLB C) and not yet non-speculative:
-			     * re-issue once at the ROB head (or its committable delay slot) */
+			     * re-issue once at the ROB head */
    BLK_TLB = 3'd7           /* dtlb miss: re-issue once the walk is done (tlb_busy drops) */
 } blk_code_t;
 

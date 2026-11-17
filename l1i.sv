@@ -36,18 +36,10 @@ module l1i(clk,
 	   blk_inv_line,
 	   blk_inv_done,
 	   restart_pc,
-	   restart_npc,
-	   restart_npc_valid,
 	   dbg_arch_hist,
 	   dbg_spec_hist,
 	   restart_valid,
 	   restart_ack,
-	   retire_valid,
-	   retired_call,
-	   retired_ret,
-	   retire_reg_ptr,
-	   retire_reg_data,
-	   retire_reg_valid,
 	   branch_pc_valid,
 	   branch_pc,
 	   branch_target,
@@ -55,6 +47,7 @@ module l1i(clk,
 	   took_branch,
 	   branch_fault,
 	   branch_bpu_idx,
+	   branch_type,
 	   
 	   insn,
 	   insn_valid,
@@ -124,10 +117,6 @@ module l1i(clk,
    output logic       blk_inv_done;
    //restart signals
    input logic [`M_WIDTH-1:0] restart_pc;
-   /* SPARC jmpl;rett: the restart's NEXT pc -- fetch one instruction at
-    * restart_pc, then continue at restart_npc (a restart into a delay slot) */
-   input logic [`M_WIDTH-1:0] restart_npc;
-   input logic 	      restart_npc_valid;
    /* Global history, read back over the existing trace-index debug port.
     * ARCH is the RETIRED history (updated at branch retirement); SPEC is the
     * speculative copy the PHT is actually indexed with.  Dumping BOTH lets a
@@ -139,19 +128,12 @@ module l1i(clk,
    output logic [63:0]        dbg_spec_hist;
    input logic 	      restart_valid;
    output logic       restart_ack;
-   //return stack signals
-   input logic 			retire_valid;
-   input logic 			retired_call;
-   input logic 			retired_ret;
-
-   input logic [`LG_PRF_ENTRIES-1:0] retire_reg_ptr;
-   input logic [`M_WIDTH-1:0]	retire_reg_data;
-   input logic 			retire_reg_valid;
 
    input logic 			branch_pc_valid;
    input logic [`M_WIDTH-1:0] 		branch_pc;
-   input logic [`M_WIDTH-1:0] 		branch_target;      /* retiring indirect jump's target */
+   input logic [`M_WIDTH-1:0] 		branch_target;      /* the retiring transfer's resolved target */
    input logic 				branch_is_indirect;
+   input 				br_type_t branch_type;
    
    input logic 			took_branch;
    input logic 			branch_fault;
@@ -192,7 +174,9 @@ module l1i(clk,
    localparam N_FQ_ENTRIES = 1 << `LG_FQ_ENTRIES;
    localparam RETURN_STACK_ENTRIES = 1 << `LG_RET_STACK_ENTRIES;
    localparam PHT_ENTRIES = 1 << `LG_PHT_SZ;
-   localparam BTB_ENTRIES = 1 << `LG_BTB_SZ;
+   /* BTB entry: {valid, tag, type, target[M_WIDTH-1:2]} (machine.vh LG_BTB_SZ /
+    * BTB_TAG_W).  One bank per slot of the 16B line, all read with the line. */
+   localparam BTB_W = 1 + `BTB_TAG_W + 3 + (`M_WIDTH-2);
 
    output logic [(`PA_WIDTH-1):0] mem_req_addr;
    output logic [5:0] 			  mem_req_opcode;
@@ -215,12 +199,9 @@ module l1i(clk,
     * it.  LG_PHT_SZ drops 16->14 to keep total storage identical (2^14 x 8 bits ==
     * 2^16 x 2 bits = 128Kbit); the bits-per-predicted-branch is unchanged at 2. */
    logic [7:0] 				  r_pht_out_vec, r_pht_update_out;
-   logic [1:0] 				  t_pht_out;
    logic [7:0] 				  t_pht_val_vec;
    logic [1:0] 				  t_pht_val;
    logic 				  t_do_pht_wr;
-   /* per-slot "is a predicted-TAKEN control transfer" */
-   logic 				  t_tcb0, t_tcb1, t_tcb2, t_tcb3;
    logic [1:0] 				  r_pht_update_slot;
    logic [1:0] 				  t_pht_old;
    
@@ -279,11 +260,16 @@ module l1i(clk,
    
    logic 				  r_take_br;
    
-   logic [(`M_WIDTH-1):0] 		  r_btb[BTB_ENTRIES-1:0];
-   logic [BTB_ENTRIES-1:0] 		  r_btb_valid;
-   
-   
-   logic [(4*WORDS_PER_CL)-1:0] 	  r_jump_out0, r_jump_out1, t_jump_out;
+   logic [BTB_W-1:0] 			  r_btb_out[3:0];   /* the line's 4 slots, read with n_cache_pc */
+   logic [3:0] 				  t_btb_hit;
+   logic [`M_WIDTH-1:0] 		  t_btb_tgt[3:0];
+   /* per slot, the steering code the fetch logic below was written around (it was
+    * predecode's): 0 none / BTB miss, 1 conditional, 4 indirect, 5 call,
+    * 7 return, 8 always taken */
+   logic [(4*WORDS_PER_CL)-1:0] 	  t_btb_pd;
+   logic [`LG_BTB_SZ-1:0] 		  t_btb_n_idx, t_btb_wr_idx;
+   logic [BTB_W-1:0] 			  t_btb_wr_data;
+   logic [3:0] 				  t_btb_wr;
    
    logic [`LG_L1I_NUM_SETS-1:0] 	    t_cache_idx, r_cache_idx;   
    logic [L1I_CL_LEN_BITS-1:0] 		    r_array_out0, r_array_out1, t_array_out;
@@ -305,7 +291,6 @@ module l1i(clk,
    logic [`LG_FQ_ENTRIES:0] r_fq_next_tail_ptr, n_fq_next_tail_ptr;
    
    logic [`LG_FQ_ENTRIES:0] r_fq_tail_ptr, n_fq_tail_ptr;
-   logic 		    r_resteer_bubble, n_resteer_bubble;
    /* WAIT_FOR_TLB: r_iw_mine = this wait's walk is out (a walk left over from
     * before a restart is waited out first), r_iw_done = it answered last cycle
     * (the itlb has the entry this cycle), r_ihold = a faulting fetch was pushed:
@@ -322,7 +307,7 @@ module l1i(clk,
    logic [(`M_WIDTH-1):0]   r_spec_return_stack [RETURN_STACK_ENTRIES-1:0];
    logic [(`M_WIDTH-1):0]   r_arch_return_stack [RETURN_STACK_ENTRIES-1:0];
    logic [`LG_RET_STACK_ENTRIES-1:0] n_arch_rs_tos, r_arch_rs_tos;
-   logic [`LG_RET_STACK_ENTRIES-1:0] n_spec_rs_tos, r_spec_rs_tos, t_next_spec_rs_tos;   
+   logic [`LG_RET_STACK_ENTRIES-1:0] n_spec_rs_tos, r_spec_rs_tos;   
    
    logic [`GBL_HIST_LEN-1:0] 	     n_arch_gbl_hist, r_arch_gbl_hist;
    logic [`GBL_HIST_LEN-1:0] 	     n_spec_gbl_hist, r_spec_gbl_hist;
@@ -379,13 +364,8 @@ endfunction
 			     WAIT_FOR_TLB = 'd8
 			    } state_t;
    
-   logic [(`M_WIDTH-1):0] r_pc, n_pc, r_miss_pc, n_miss_pc;
+   logic [(`M_WIDTH-1):0] r_miss_pc, n_miss_pc;
    logic [(`M_WIDTH-1):0] r_cache_pc, n_cache_pc;
-   logic [(`M_WIDTH-1):0] r_btb_pc;
-   /* BTB: PC-indexed last target, the default indirect predictor; its index is recorded
-    * per fetch group so retire trains the entry it predicted from */
-   logic [`LG_BTB_SZ-1:0] t_btb_n_idx, r_btb_idx;
-   logic [`LG_BTB_SZ-1:0] r_bpu_btb_idx[N_BPU_TBL-1:0];
    /* mini-ITTAGE: one tagged table {valid, tag, 2b conf, target} indexed by pc ^ global
     * history; on a tag hit it overrides the BTB for an indirect jump.  Allocated only when
     * the BTB mispredicts, so monomorphic jumps stay in the BTB.  Blind-written at retire
@@ -417,8 +397,6 @@ endfunction
    
    logic 		  r_restart_req, n_restart_req;
    logic 		  r_restart_ack, n_restart_ack;
-   logic 		  r_npc_pend, n_npc_pend;
-   logic [`M_WIDTH-1:0]   r_npc, n_npc, r_npc_l1, n_npc_l1;
    logic 		  r_req, n_req;
    logic 		  r_valid_out0, r_valid_out1;
    /* L1I way select / replacement: r_lru_out = the set's LRU way (read with the arrays),
@@ -436,38 +414,66 @@ endfunction
    logic [`LG_L1I_NUM_SETS-1:0] r_fline_idx, n_fline_idx;
    logic 		  r_fline_one, n_fline_one;      /* FLUSH_CACHE clears just one set */
    logic 		  r_fline_complete, n_fline_complete;
-   logic 		  n_delay_slot, r_delay_slot;
-   logic 		  t_take_br, t_is_cflow;
-   logic 		  t_update_spec_hist;
-   
+   logic 		  t_fe_two, t_fe_done, t_fe_have;
+   logic [1:0] 		  t_fe_rem;
    logic [31:0] 	  t_insn_data, t_insn_data2;
-   logic [`M_WIDTH-1:0]   t_simm;
-   logic 		  t_is_call, t_is_ret;
-   logic [2:0] 		  t_branch_cnt;
-   logic [4:0] 		  t_branch_marker, t_spec_branch_marker;
-   logic [2:0] 		  t_first_branch;
-   /* branch pair: a predicted-taken direct branch in slot 1 of the fetch group is
-    * pushed together with the insn before it; its delay slot is fetched next */
-   logic [3:0] 		  t_gb_pd1;
-   logic 		  t_gb_ok1;
-   logic 		  t_gb_take1;
-   logic [`M_WIDTH-1:0]   t_gb_pc1, t_gb_target1;
-   logic [`M_WIDTH-1:0]   t_gb_simm1;
+
+   /* ---- decoupled front end (Reinman/Calder/Austin) ----
+    * PREDICTOR: r_bp_pc's BTB/PHT/TAGE/ITT outputs are presented this cycle
+    * (r_bp_req).  Its fetch block runs from r_bp_pc's slot to the first
+    * predicted-taken slot, or the end of the 16B line; the block is pushed into the
+    * FTQ and the predictor moves on (the next line is looked up the same cycle; a
+    * predicted-taken target the next, as fetch used to).  Speculative history and
+    * return-stack updates happen at the push.
+    * FTQ: 2^LG_FTQ_ENTRIES blocks {start pc, end slot, taken, next pc, bpu idx}.
+    * Entries between the head (being fetched) and the tail are what a fetch-directed
+    * prefetcher would scan.
+    * FETCH: reads the I-cache for the head block (2 insns/cycle), pops it after its
+    * last insn is in the fetch queue.  With the FTQ empty it follows the predictor
+    * with no extra latency: it reads the I-cache with the predictor's lookup pc, and
+    * uses the predictor's block as the head the cycle that block is pushed. */
+   localparam N_FTQ = 1 << `LG_FTQ_ENTRIES;
+   logic [`M_WIDTH-1:0]   r_ftq_pc[N_FTQ-1:0];
+   logic [`M_WIDTH-1:0]   r_ftq_next[N_FTQ-1:0];
+   logic [1:0] 		  r_ftq_end[N_FTQ-1:0];
+   logic 		  r_ftq_taken[N_FTQ-1:0];
+   logic [`LG_BPU_TBL_SZ-1:0] r_ftq_bpu[N_FTQ-1:0];
+   logic [`LG_FTQ_ENTRIES:0] r_ftq_head, r_ftq_tail, t_ftq_cnt;
+   logic 		  t_ftq_full, t_ftq_pop;
+   logic [`LG_FTQ_ENTRIES-1:0] t_ftq_h0, t_ftq_h1;
+
+   logic 		  r_bp_active, n_bp_active;
+   logic 		  r_bp_req, n_bp_req;
+   logic [`M_WIDTH-1:0]   r_bp_pc, n_bp_pc, r_bp_next_pc, n_bp_next_pc;
+   logic 		  t_bp_kill, t_bp_push, t_bp_taken, t_bp_call, t_bp_ret;
+   logic [3:0] 		  t_bp_tcb, t_bp_br;
+   logic [1:0] 		  t_bp_slot, t_bp_end;
+   logic [3:0] 		  t_bp_pd;
+   logic [`M_WIDTH-1:0]   t_bp_target, t_bp_seq, t_bp_next, t_bp_call_pc;
+   logic [`GBL_HIST_LEN-1:0] t_bp_hist;
+   /* the history a lookup indexes TAGE / ITT with: the speculative history, except
+    * that a lookup replayed behind a full FTQ reuses its first lookup's, so a
+    * block's indices never depend on FTQ timing */
+   logic 		  t_bp_replay;
+   logic [`GBL_HIST_LEN-1:0] t_bp_lhist, r_bp_lhist;
+   /* the fetch stage's head block (the FTQ head, or the predictor's block being
+    * pushed when the FTQ is empty), and the start pcs of the next two blocks it can
+    * read: FTQ entries, then the predictor's push, then its lookup */
+   logic 		  t_h_valid, t_h_taken;
+   logic [1:0] 		  t_h_end;
+   logic [`M_WIDTH-1:0]   t_h_next;
+   logic [`LG_BPU_TBL_SZ-1:0] t_h_bpu;
+   logic 		  t_s0_valid, t_s1_valid;
+   logic [`M_WIDTH-1:0]   t_s0_pc, t_s1_pc;
 
    logic 		  t_init_pht;
    logic [`LG_PHT_SZ-1:0] r_init_pht_idx, n_init_pht_idx;
    
 
    
-   //always_ff@(negedge clk)
-   //begin
-   //$display("r_cache_pc = %x, t_branch_locs = %b, t_insn_idx = %d, t_branch_marker = %b, first_branch = %d",
-   //r_cache_pc,t_branch_locs, t_insn_idx, t_branch_marker, t_first_branch);
-   //end
    
    
    insn_fetch_t t_insn, t_insn2;
-   logic [3:0] t_pd, r_pd;
 
    
    logic [63:0] 	  r_cycle;
@@ -702,38 +708,77 @@ endfunction
       .rd_data(r_itt_out)
       );
 
-   always_ff@(posedge clk)
+   /* BTB update, at retire, by the transfer's own pc.  A taken transfer writes its
+    * entry (type and target; a last-target policy, the ITT handles polymorphic
+    * indirects).  A not-taken one writes nothing: a conditional keeps its entry
+    * and the PHT learns the direction, and one never taken never allocates.  A
+    * false hit on a non-transfer (BT_NOTBR) clears the entry.  Cleared by the
+    * INIT_PHT sweep. */
+   always_comb
      begin
-	if(reset) 
+	t_btb_wr_idx = branch_pc[`LG_BTB_SZ+3:4];
+	t_btb_wr_data = {1'b1, branch_pc[`LG_BTB_SZ+4 +: `BTB_TAG_W], branch_type, branch_target[`M_WIDTH-1:2]};
+	t_btb_wr = 4'd0;
+	if(t_init_pht)
 	  begin
-	     r_btb_valid <= 'd0;
+	     t_btb_wr_idx = r_init_pht_idx[`LG_BTB_SZ-1:0];
+	     t_btb_wr_data = 'd0;
+	     t_btb_wr = 4'b1111;
 	  end
-	else if(branch_pc_valid && branch_is_indirect)
+	else if(branch_pc_valid && (took_branch || (branch_type == BT_NOTBR)))
 	  begin
-	     r_btb_valid[r_bpu_btb_idx[branch_bpu_idx]] <= 1'b1;
+	     if(branch_type == BT_NOTBR)
+	       begin
+		  t_btb_wr_data = 'd0;
+	       end
+	     t_btb_wr[branch_pc[3:2]] = 1'b1;
 	  end
-     end // always_ff@ (posedge clk)
+     end
 
-   
-   always_ff@(posedge clk)
+   generate
+      for(genvar b = 0; b < 4; b = b + 1)
+	begin : btb_bank
+	   ram1r1w #(.WIDTH(BTB_W), .LG_DEPTH(`LG_BTB_SZ)) btb
+	     (
+	      .clk(clk),
+	      .rd_addr(t_btb_n_idx),
+	      .wr_addr(t_btb_wr_idx),
+	      .wr_data(t_btb_wr_data),
+	      .wr_en(t_btb_wr[b]),
+	      .rd_data(r_btb_out[b])
+	      );
+	end
+   endgenerate
+
+   /* the fetch steering code for an entry's type */
+   function automatic logic [3:0] btb_type_pd(input logic [2:0] ty);
+      begin
+	 case(ty)
+	   BT_COND: btb_type_pd = 4'd1;
+	   BT_UNCOND: btb_type_pd = 4'd8;
+	   BT_CALL: btb_type_pd = 4'd5;
+	   BT_RET: btb_type_pd = 4'd7;
+	   BT_IND: btb_type_pd = 4'd4;
+	   default: btb_type_pd = 4'd0;
+	 endcase
+      end
+   endfunction
+   /* BTB lookup, lined up with r_bp_pc: a slot hits on a valid entry with its tag */
+   always_comb
      begin
-	/* train on every retired indirect jump (not just at a mispredict's restart),
-	 * at the index its fetch group looked up */
-	if(branch_pc_valid && branch_is_indirect)
+	for(integer b = 0; b < 4; b = b + 1)
 	  begin
-	     r_btb[r_bpu_btb_idx[branch_bpu_idx]] <= branch_target;
-	  end	
-     end // always_ff@ (posedge clk)
+	     t_btb_hit[b] = r_btb_out[b][BTB_W-1] &&
+			    (r_btb_out[b][BTB_W-2 -: `BTB_TAG_W] == r_bp_pc[`LG_BTB_SZ+4 +: `BTB_TAG_W]);
+	     t_btb_tgt[b] = {r_btb_out[b][`M_WIDTH-3:0], 2'd0};
+	     t_btb_pd[4*b +: 4] = t_btb_hit[b] ? btb_type_pd(r_btb_out[b][`M_WIDTH:`M_WIDTH-2]) : 4'd0;
+	  end
+     end
 
    always_ff@(posedge clk)
      begin
-	/* cold/invalid entry -> POISON, not zero: see BTB_POISON_PC in machine.vh */
-	r_btb_pc <= reset ? `BTB_POISON_PC : 
-		    r_btb_valid[t_btb_n_idx] ? r_btb[t_btb_n_idx] : `BTB_POISON_PC;
-	r_btb_idx <= t_btb_n_idx;
 	r_itt_idx <= t_itt_n_idx;
 	r_itt_tag <= t_itt_n_tag;
-	
      end
 
 
@@ -855,7 +900,6 @@ endfunction
    always_comb
      begin
 	t_array_out = w_hit1 ? r_array_out1 : r_array_out0;
-	t_jump_out = w_hit1 ? r_jump_out1 : r_jump_out0;
      end
    //always@(negedge clk)
    //begin
@@ -867,24 +911,189 @@ endfunction
    //
    //end
    //end
+   /* ---- predictor stage: the fetch block for r_bp_pc ---- */
    always_comb
      begin
-	n_pc = r_pc;
+	t_bp_slot = r_bp_pc[3:2];
+	/* per slot from the block's start: a BTB hit (a control transfer), and a
+	 * predicted-TAKEN one (a conditional predicted not taken does not end the block) */
+	for(integer b = 0; b < 4; b = b + 1)
+	  begin
+	     t_bp_tcb[b] = (b[1:0] >= t_bp_slot) && (t_btb_pd[4*b +: 4] != 4'd0) &&
+			   !((t_btb_pd[4*b +: 4] == 4'd1) && !t_pred_vec[b]);
+	  end
+	t_bp_taken = |t_bp_tcb;
+	t_bp_end = 2'd3;
+	for(integer b = 3; b >= 0; b = b - 1)
+	  begin
+	     if(t_bp_tcb[b])
+	       begin
+		  t_bp_end = b[1:0];
+	       end
+	  end
+	for(integer b = 0; b < 4; b = b + 1)
+	  begin
+	     t_bp_br[b] = (b[1:0] >= t_bp_slot) && (b[1:0] <= t_bp_end) && t_btb_hit[b];
+	  end
+	t_bp_pd = select_pd(t_btb_pd, t_bp_end);
+	t_bp_call_pc = {r_bp_pc[`M_WIDTH-1:4], t_bp_end, 2'b00};
+	t_bp_call = t_bp_taken && (t_bp_pd == 4'd5);
+	t_bp_ret = t_bp_taken && (t_bp_pd == 4'd7);
+	/* targets: the BTB entry; a return the return stack; an indirect the ITT on a hit */
+	t_bp_target = t_btb_tgt[t_bp_end];
+	if(t_bp_pd == 4'd7)
+	  begin
+	     t_bp_target = r_spec_return_stack[r_spec_rs_tos + 'd1];
+	  end
+	else if((t_bp_pd == 4'd4) && t_itt_hit)
+	  begin
+	     t_bp_target = r_itt_out[`M_WIDTH-1:0];
+	  end
+	t_bp_seq = {r_bp_pc[`M_WIDTH-1:4] + (`M_WIDTH-4)'(1), 4'd0};
+	t_bp_next = t_bp_taken ? t_bp_target : t_bp_seq;
+	/* history: a 1 per predicted-taken block (taken-path history).  Measured
+	 * against the old fetch-group history (a bit per group whose head was a BTB
+	 * hit): a bit per transfer in the block, not-taken ones included, took bp_loops
+	 * from 268 to 583 conditional mispredicts; taken-only is 305 there and level
+	 * with the old elsewhere.  The retired history (n_arch_gbl_hist) is unchanged. */
+	t_bp_hist = t_bp_taken ? {r_spec_gbl_hist[`GBL_HIST_LEN-2:0], 1'b1} : r_spec_gbl_hist;
+
+	t_ftq_cnt = r_ftq_tail - r_ftq_head;
+	t_ftq_full = (t_ftq_cnt == N_FTQ);
+	/* a restart or flush is coming: the FTQ is about to be cleared */
+	t_bp_kill = restart_valid | r_restart_req | flush_req | r_flush_req | flush_line_req | r_fline_req;
+	t_bp_push = r_bp_active & r_bp_req & !t_ftq_full & !t_bp_kill;
+	/* this cycle's lookup: the next line behind a not-taken block, the same pc again
+	 * when the FTQ is full, nothing behind a taken block (its target is looked up
+	 * next cycle, from r_bp_next_pc) */
+	n_bp_req = 1'b0;
+	n_bp_pc = r_bp_next_pc;
+	t_bp_replay = r_bp_active & !t_bp_kill & r_bp_req & t_ftq_full;
+	t_bp_lhist = t_bp_replay ? r_bp_lhist : r_spec_gbl_hist;
+	if(r_bp_active & !t_bp_kill)
+	  begin
+	     if(!r_bp_req)
+	       begin
+		  n_bp_req = 1'b1;
+	       end
+	     else if(t_ftq_full)
+	       begin
+		  n_bp_req = 1'b1;
+		  n_bp_pc = r_bp_pc;
+	       end
+	     else if(!t_bp_taken)
+	       begin
+		  n_bp_req = 1'b1;
+		  n_bp_pc = t_bp_seq;
+	       end
+	  end
+     end // always_comb
+
+   always_comb
+     begin
+	n_bp_active = r_bp_active;
+	n_bp_next_pc = r_bp_next_pc;
+	if(n_restart_ack)
+	  begin
+	     n_bp_active = 1'b1;
+	     n_bp_next_pc = restart_pc;
+	  end
+	else if(t_clear_fq)
+	  begin
+	     n_bp_active = 1'b0;
+	  end
+	else if(t_bp_push)
+	  begin
+	     n_bp_next_pc = t_bp_next;
+	  end
+     end
+
+   /* ---- the FTQ, and the fetch stage's view of it ---- */
+   always_comb
+     begin
+	t_ftq_h0 = r_ftq_head[`LG_FTQ_ENTRIES-1:0];
+	t_ftq_h1 = r_ftq_head[`LG_FTQ_ENTRIES-1:0] + 'd1;
+	t_h_valid = (t_ftq_cnt != 'd0) | t_bp_push;
+	t_h_end = r_ftq_end[t_ftq_h0];
+	t_h_taken = r_ftq_taken[t_ftq_h0];
+	t_h_next = r_ftq_next[t_ftq_h0];
+	t_h_bpu = r_ftq_bpu[t_ftq_h0];
+	if(t_ftq_cnt == 'd0)
+	  begin
+	     /* bypass: the block the predictor pushes this cycle */
+	     t_h_end = t_bp_end;
+	     t_h_taken = t_bp_taken;
+	     t_h_next = t_bp_next;
+	     t_h_bpu = r_bpu_idx;
+	  end
+	/* the next block to start (no block being fetched), and the one after the head */
+	t_s0_valid = 1'b1;
+	t_s0_pc = r_ftq_pc[t_ftq_h0];
+	t_s1_valid = 1'b1;
+	t_s1_pc = r_ftq_pc[t_ftq_h1];
+	if(t_ftq_cnt == 'd0)
+	  begin
+	     t_s0_valid = t_bp_push | n_bp_req;
+	     t_s0_pc = t_bp_push ? r_bp_pc : n_bp_pc;
+	     t_s1_valid = t_bp_push & n_bp_req;
+	     t_s1_pc = n_bp_pc;
+	  end
+	else if(t_ftq_cnt == 'd1)
+	  begin
+	     t_s1_valid = t_bp_push | n_bp_req;
+	     t_s1_pc = t_bp_push ? r_bp_pc : n_bp_pc;
+	  end
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(t_bp_push)
+	  begin
+	     r_ftq_pc[r_ftq_tail[`LG_FTQ_ENTRIES-1:0]] <= r_bp_pc;
+	     r_ftq_end[r_ftq_tail[`LG_FTQ_ENTRIES-1:0]] <= t_bp_end;
+	     r_ftq_taken[r_ftq_tail[`LG_FTQ_ENTRIES-1:0]] <= t_bp_taken;
+	     r_ftq_next[r_ftq_tail[`LG_FTQ_ENTRIES-1:0]] <= t_bp_next;
+	     r_ftq_bpu[r_ftq_tail[`LG_FTQ_ENTRIES-1:0]] <= r_bpu_idx;
+	  end
+     end
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_ftq_head <= 'd0;
+	     r_ftq_tail <= 'd0;
+	     r_bp_active <= 1'b0;
+	     r_bp_req <= 1'b0;
+	     r_bp_pc <= 'd0;
+	     r_bp_next_pc <= 'd0;
+	  end
+	else
+	  begin
+	     r_ftq_head <= t_clear_fq ? 'd0 : (t_ftq_pop ? r_ftq_head + 'd1 : r_ftq_head);
+	     r_ftq_tail <= t_clear_fq ? 'd0 : (t_bp_push ? r_ftq_tail + 'd1 : r_ftq_tail);
+	     r_bp_active <= n_bp_active;
+	     r_bp_req <= n_bp_req;
+	     r_bp_pc <= n_bp_pc;
+	     r_bp_next_pc <= n_bp_next_pc;
+	  end
+	r_bp_lhist <= t_bp_lhist;
+     end // always_ff@ (posedge clk)
+
+   /* ---- fetch stage ---- */
+   always_comb
+     begin
 	n_miss_pc = r_miss_pc;
 	n_fill_way = r_fill_way;
 	n_cache_pc = 'd0;
 	n_state = r_state;
 	n_restart_ack = 1'b0;
-	n_npc_pend = r_npc_pend;
-	n_npc = r_npc;
-	n_npc_l1 = r_npc_l1;
 	n_flush_req = r_flush_req | flush_req;
 	n_fline_req = r_fline_req | flush_line_req;
 	n_fline_idx = flush_line_req ? flush_line_idx : r_fline_idx;
 	n_fline_one = r_fline_one;
 	n_fline_complete = 1'b0;
 	n_flush_complete = 1'b0;
-	n_delay_slot = r_delay_slot;
 	t_cache_idx = 'd0;
 	t_cache_tag = 'd0;
 	n_req = 1'b0;
@@ -892,12 +1101,10 @@ endfunction
 	n_mem_req_addr = r_mem_req_addr;
 	n_mem_req_cacheable = r_mem_req_cacheable;
 	
-	n_resteer_bubble = 1'b0;
 	n_iw_mine = r_iw_mine;
 	n_ihold = r_ihold;
 	t_iwalk_start = 1'b0;
 	t_ifc_use = 1'b0;
-	t_next_spec_rs_tos = r_spec_rs_tos+'d1;
 	n_restart_req = restart_valid | r_restart_req;
 
 	/* an itlb miss or fault: no cache hit/miss (WAIT_FOR_TLB walks, or the
@@ -914,93 +1121,20 @@ endfunction
 	  end
 
 	t_insn_idx = r_cache_pc[WORD_STOP-1:WORD_START];
-	
-	t_pd = select_pd(t_jump_out, t_insn_idx);
-
 	t_insn_data  = select_cl32(t_array_out, t_insn_idx);
 	t_insn_data2 = select_cl32(t_array_out, t_insn_idx + 2'd1);
 
-
-	t_branch_marker = {1'b1,
-			   select_pd(t_jump_out, 'd3) != 4'd0,
-                           select_pd(t_jump_out, 'd2) != 4'd0,
-                           select_pd(t_jump_out, 'd1) != 4'd0,
-                           select_pd(t_jump_out, 'd0) != 4'd0
-                           } >> t_insn_idx;
-
-	/* the 2-bit counter for the instruction actually being fetched */
-	/* only the MSB (the direction) is consumed; the LSB stays the bimodal's */
-	t_pht_out = (t_insn_idx == 2'd0) ? {t_pred_vec[0], r_pht_out_vec[0]} :
-		    (t_insn_idx == 2'd1) ? {t_pred_vec[1], r_pht_out_vec[2]} :
-		    (t_insn_idx == 2'd2) ? {t_pred_vec[2], r_pht_out_vec[4]} :
-		    {t_pred_vec[3], r_pht_out_vec[6]};
-
-	/* Predicted-TAKEN per slot: a conditional branch (pd==1) predicted not-taken
-	 * does NOT end the fetch group, and neither does a non-branch.  This is the
-	 * whole point -- the old marker used (pd != 0), so ~7-8% of instructions
-	 * (not-taken conditional branches) truncated a group for no reason. */
-	t_tcb0 = ~((((select_pd(t_jump_out, 'd0) == 4'd1) & ~t_pred_vec[0]) |
-		    (select_pd(t_jump_out, 'd0) == 4'd0)));
-	t_tcb1 = ~((((select_pd(t_jump_out, 'd1) == 4'd1) & ~t_pred_vec[1]) |
-		    (select_pd(t_jump_out, 'd1) == 4'd0)));
-	t_tcb2 = ~((((select_pd(t_jump_out, 'd2) == 4'd1) & ~t_pred_vec[2]) |
-		    (select_pd(t_jump_out, 'd2) == 4'd0)));
-	t_tcb3 = ~((((select_pd(t_jump_out, 'd3) == 4'd1) & ~t_pred_vec[3]) |
-		    (select_pd(t_jump_out, 'd3) == 4'd0)));
-
-	t_spec_branch_marker = ({1'b1, t_tcb3, t_tcb2, t_tcb1, t_tcb0} >> t_insn_idx);
-
+	/* r_cache_pc is the head block's next insn: push it and the one after while
+	 * the block lasts, then start the next block */
+	t_fe_have = r_req & t_h_valid;
+	t_fe_rem = t_h_end - t_insn_idx;
+	t_fe_two = (t_fe_rem != 2'd0) && !fq_full2 && (r_cache_pc[1:0] == 2'b00);
+	t_fe_done = t_fe_two ? (t_fe_rem == 2'd1) : (t_fe_rem == 2'd0);
 	
-	t_first_branch = 'd7;
-	casez(t_spec_branch_marker)
-	  5'b????1:
-	    t_first_branch = 'd0;
-	  5'b???10:
-	    t_first_branch = 'd1;
-	  5'b??100:
-	    t_first_branch = 'd2;
-	  5'b?1000:
-	    t_first_branch = 'd3;
-	  5'b10000:
-	    t_first_branch = 'd4;
-	  default:
-	    t_first_branch = 'd7;
-	endcase
-
-	/* branch pair: the first predicted-taken insn is slot 1 (relative to
-	 * t_insn_idx) and is a direct branch -- conditional (1, predicted taken by
-	 * the same counter t_tcb* used), likely (2), j (3), b (8).  Calls (5/9)
-	 * push the return stack with their own pc and BTB/return targets (4/6/7)
-	 * are looked up for the head slot, so those keep the branch-alone path.
-	 * [slot 0, branch] are pushed together; the delay slot (next 16B line when
-	 * idx == 2) is fetched sequentially next cycle, then the target. */
-	t_gb_pd1 = select_pd(t_jump_out, t_insn_idx + 2'd1);
-	t_gb_pc1 = r_cache_pc + 'd4;
-	t_gb_simm1 = {{(`M_WIDTH-24){t_insn_data2[21]}}, t_insn_data2[21:0], 2'd0};
-	t_gb_target1 = t_gb_pc1 + t_gb_simm1;
-	/* a b<cond>,a (2) pairs only when predicted taken: predicted not taken, it
-	 * skips its slot, which the branch-alone path below does */
-	t_gb_ok1 = (t_first_branch == 'd1) && (t_insn_idx <= 2'd2) && !fq_full2 &&
-		   ((t_gb_pd1 == 4'd1) || ((t_gb_pd1 == 4'd2) && t_pred_vec[t_insn_idx + 2'd1]) ||
-		    (t_gb_pd1 == 4'd3) || (t_gb_pd1 == 4'd8));
-
-	t_branch_cnt = {2'd0, select_pd(t_jump_out, 'd0) != 4'd0} +
-		       {2'd0, select_pd(t_jump_out, 'd1) != 4'd0} +
-		       {2'd0, select_pd(t_jump_out, 'd2) != 4'd0} +
-		       {2'd0, select_pd(t_jump_out, 'd3) != 4'd0};
-	
-		
-	/* SPARC Bicc/FBfcc: the byte displacement sext(disp22)*4, from the branch's own pc */
-	t_simm = {{(`M_WIDTH-24){t_insn_data[21]}}, t_insn_data[21:0], 2'd0};
 	t_clear_fq = 1'b0;
 	t_push_insn = 1'b0;
 	t_push_insn2 = 1'b0;
-	t_take_br = 1'b0;
-	t_is_cflow = 1'b0;
-	t_gb_take1 = 1'b0;
-	t_update_spec_hist = 1'b0;
-	t_is_call = 1'b0;
-	t_is_ret = 1'b0;
+	t_ftq_pop = 1'b0;
 	t_init_pht = 1'b0;
 	n_init_pht_idx = r_init_pht_idx;
 	
@@ -1025,33 +1159,13 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_pc = restart_pc;
 		    n_state = ACTIVE;
 		    t_clear_fq = 1'b1;
 		 end
 	    end	  
 	  ACTIVE:
 	    begin
-	       t_cache_idx = r_pc[IDX_STOP-1:IDX_START];
-	       t_cache_tag = N_TAG_BITS'(r_pc[(`M_WIDTH-1):TAG_LSB]);
-	       /* accessed with this address */
-	       n_cache_pc = r_pc;
-	       n_req = 1'b1;
-	       n_pc = r_pc + 'd4;
-	       /* a restart into a delay slot (jmpl;rett): the restart pc is looked up
-		* now, the one after it is restart_npc, and it is consumed as a delay
-		* slot (pushed alone) */
-	       if(r_npc_pend && (r_pc == r_npc_l1))
-		 begin
-		    n_pc = r_npc;
-		    n_delay_slot = 1'b1;
-		    n_npc_pend = 1'b0;
-		 end
-	       if(r_resteer_bubble)
-		 begin
-		    //do nothing?
-		 end
-	       else if(n_flush_req)
+	       if(n_flush_req)
 		 begin
 		    n_flush_req = 1'b0;
 		    t_clear_fq = 1'b1;
@@ -1070,48 +1184,47 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_delay_slot = 1'b0;
-		    n_pc = restart_pc;
-		    n_req = 1'b0;
 		    n_state = ACTIVE;
 		    t_clear_fq = 1'b1;
 		 end // if (n_restart_req)
-	       else if(w_itlb_miss1 && r_req && !w_ifc_hit)
+	       else if(!t_fe_have)
 		 begin
-		    /* itlb miss: walk in WAIT_FOR_TLB, then re-present the fetch.
-		     * r_pc (may be a branch target for a delay-slot fetch) is held. */
-		    n_pc = r_pc;
+		    /* nothing being fetched: start the next block */
+		    n_cache_pc = t_s0_pc;
+		    n_req = t_s0_valid;
+		 end
+	       else if(w_itlb_miss1 && !w_ifc_hit)
+		 begin
+		    /* itlb miss: walk in WAIT_FOR_TLB, then re-present the fetch */
 		    n_miss_pc = r_cache_pc;
 		    n_iw_mine = 1'b0;
 		    n_state = WAIT_FOR_TLB;
 		 end
-	       else if(r_req && r_cache_pc[1:0] != 2'b00 && !fq_full)
+	       else if((r_cache_pc[1:0] != 2'b00) || w_ifault)
 		 begin
-		    t_push_insn = 1'b1;
-		    n_pc = r_cache_pc + 'd4;
-		 end
-	       else if(r_req && r_cache_pc[1:0] != 2'b00 && fq_full)
-		 begin
-		    n_pc = r_pc;
-		    n_miss_pc = r_cache_pc;
-		    n_state = WAIT_FOR_NOT_FULL;
-		 end
-	       else if(w_ifault && !fq_full)
-		 begin
-		    /* instruction_access_exception: push the faulting fetch alone and
-		     * fetch nothing more until the trap restarts us */
-		    t_push_insn = 1'b1;
-		    t_ifc_use = w_itlb_miss1;
-		    n_pc = r_pc;
-		    n_miss_pc = r_cache_pc;
-		    n_ihold = 1'b1;
-		    n_state = WAIT_FOR_TLB;
-		 end
-	       else if(w_ifault && fq_full)
-		 begin
-		    n_pc = r_pc;
-		    n_miss_pc = r_cache_pc;
-		    n_state = WAIT_FOR_NOT_FULL;
+		    if(fq_full)
+		      begin
+			 n_miss_pc = r_cache_pc;
+			 n_state = WAIT_FOR_NOT_FULL;
+		      end
+		    else if(r_cache_pc[1:0] != 2'b00)
+		      begin
+			 /* a misaligned pc is pushed (alone) to fault in the core */
+			 t_push_insn = 1'b1;
+			 t_ftq_pop = t_fe_done;
+			 n_cache_pc = t_fe_done ? t_s1_pc : r_cache_pc + 'd4;
+			 n_req = t_fe_done ? t_s1_valid : 1'b1;
+		      end
+		    else
+		      begin
+			 /* instruction_access_exception: push the faulting fetch alone and
+			  * fetch nothing more until the trap restarts us */
+			 t_push_insn = 1'b1;
+			 t_ifc_use = w_itlb_miss1;
+			 n_miss_pc = r_cache_pc;
+			 n_ihold = 1'b1;
+			 n_state = WAIT_FOR_TLB;
+		      end
 		 end
 	       else if(t_miss)
 		 begin
@@ -1121,175 +1234,28 @@ endfunction
 		    n_mem_req_cacheable = w_itlb_c;
 		    n_mem_req_valid = 1'b1;
 		    n_miss_pc = r_cache_pc;
-		    n_pc = r_pc;
 		    /* victim: an invalid way first, else the set's LRU way */
 		    n_fill_way = !r_valid_out0 ? 1'b0 : !r_valid_out1 ? 1'b1 : r_lru_out;
 		 end
-	       else if(t_hit && !fq_full)
+	       else if(fq_full)
 		 begin
-		    t_update_spec_hist = (t_pd != 4'd0);
-		    if(t_pd == 4'd5 || t_pd == 4'd3)
-		      begin
-			 t_is_cflow = 1'b1;
-			 n_delay_slot = 1'b1;
-			 t_take_br = 1'b1;
-			 t_is_call = (t_pd == 4'd5);
-			 //if(t_is_call) $display("predict jal at %x will return to %x",
-			 //r_cache_pc, r_cache_pc+'d8);
-			 n_pc = r_cache_pc + {t_insn_data[29:0], 2'd0};   /* call: pc + disp30*4 */
-		      end
-		    else if(t_pd == 4'd10)
-		      begin
-			 /* ba,a: a jump with no delay slot -- straight to the target.
-			  * The array is already reading the next sequential insn (r_pc);
-			  * a delay-slot branch consumes that read as its slot, but here it
-			  * is the wrong path: drop it (n_req = 0), and the next cycle looks
-			  * up the target.  (Pushing it ran pc+4 after the jump: the branch
-			  * unit checks only the direction, so it retired.) */
-			 t_is_cflow = 1'b1;
-			 t_take_br = 1'b1;
-			 n_pc = r_cache_pc + t_simm;
-			 n_req = 1'b0;
-		      end
-		    else if(t_pd == 4'd8)
-		      begin
-			 t_is_cflow = 1'b1;			 
-			 n_delay_slot = 1'b1;
-			 t_take_br = 1'b1;
-			 n_pc = r_cache_pc + t_simm;
-		      end
-		    else if(t_pd == 4'd2)
-		      begin
-			 /* b<cond>,a: predicted by the PHT like a=0 conditionals.  Taken:
-			  * the slot, then the target.  Not taken, the slot is annulled:
-			  * skip it, as ba,a skips its slot (drop the sequential read,
-			  * fetch pc + 8; decode then gives the branch no slot and a taken
-			  * outcome restarts into it, core.sv annul_skip).  A b<cond>,a
-			  * that is itself a delay slot (a DCTI couple) stays predicted
-			  * taken: core.sv's couple restart reads a slot-less branch as ba,a */
-			 t_is_cflow = 1'b1;
-			 if(t_pht_out[1] | r_delay_slot)
-			   begin
-			      n_delay_slot = 1'b1;
-			      t_take_br = 1'b1;
-			      n_pc = r_cache_pc + t_simm;
-			   end
-			 else
-			   begin
-			      n_pc = r_cache_pc + 'd8;
-			      n_req = 1'b0;
-			   end
-		      end
-		    else if(t_pd == 4'd9)
-		      begin
-			 /* REGIMM branch-and-link: rt 16 BLTZAL / 17 BGEZAL / 18 BLTZALL /
-			  * 19 BGEZALL.  The rs==$zero shortcut below means "this is the
-			  * unconditional-call idiom, always taken" -- but that is only true
-			  * for the BGEZ-flavours (rs>=0).  For the BLTZ-flavours rs<0 is
-			  * NEVER true when rs==$zero, so predicting them taken would be
-			  * exactly backwards.  rt bit0 (insn[16]) selects: 1 = BGEZ-type,
-			  * 0 = BLTZ-type. */
-			 if(t_pht_out[1] || (t_insn_data[16] && t_insn_data[25:21] == 5'd0))
-			   begin
-			      t_is_cflow = 1'b1;
-			      n_delay_slot = 1'b1;			      
-			      n_pc = r_cache_pc + t_simm;
-			      t_is_call = 1'b1;
-			      t_take_br = 1'b1;
-			      //$display("some flavor of branch and link, predicting target %x", n_pc);
-			   end
-		      end
-		    else if(t_pd == 4'd1 && t_pht_out[1])
-		      begin
-			 t_is_cflow = 1'b1;			 
-			 n_delay_slot = 1'b1;
-			 t_take_br = 1'b1;
-			 n_pc = r_cache_pc + t_simm;
-			 //if(t_insn_idx != 'd3 && !fq_full2)
-			 //begin
-			 //t_push_insn2 = 1'b1;
-			 //n_resteer_bubble = 1'b1;
-			 //n_delay_slot = 1'b0;
-			 // end
-		      end
-		    else if(t_pd == 4'd7)
-		      begin
-			 t_is_cflow = 1'b1;
-			 t_is_ret = 1'b1;
-			 n_delay_slot = 1'b1;
-			 t_take_br = 1'b1;
-			 n_pc = r_spec_return_stack[t_next_spec_rs_tos];
-		      end // if (t_pd == 4'd7)
-		    else if(t_pd == 4'd4 || t_pd == 4'd6)
-		      begin
-			 t_is_cflow = 1'b1;			 
-			 n_delay_slot = 1'b1;
-			 t_take_br = 1'b1;
-			 t_is_call = (t_pd == 4'd6);
-			 n_pc = t_itt_hit ? r_itt_out[`M_WIDTH-1:0] : r_btb_pc;
-			 //$display("predicted target for %x is %x", r_cache_pc, n_pc);			 
-		      end
-		    
-		    if(r_delay_slot)
-		      begin
-			 n_delay_slot = 1'b0;
-		      end
-		    
-		    //initial push multiple logic
-		    if(!(t_is_cflow || r_delay_slot))
-		      begin
-			 /* the array was read sequentially this cycle, so the target
-			  * costs one resteer bubble (vs. two single-insn cycles for
-			  * the branch and its delay slot on the branch-alone path) */
-			 if(t_gb_ok1)
-			   begin
-			      /* [slot 0, taken branch]: fetch the delay slot next, then the
-			       * target (r_pc), exactly as the branch-alone path does */
-			      t_push_insn2 = 1'b1;
-			      t_gb_take1 = 1'b1;
-			      t_update_spec_hist = 1'b1;
-			      n_delay_slot = 1'b1;
-			      n_cache_pc = r_cache_pc + 'd8;
-			      t_cache_tag = N_TAG_BITS'(n_cache_pc[(`M_WIDTH-1):TAG_LSB]);
-			      n_pc = t_gb_target1;
-			      if(t_insn_idx == 2'd2)
-				begin
-				   t_cache_idx = r_cache_idx + 'd1;
-				end
-			   end
-			 else if(t_first_branch >= 'd2 && !fq_full2)
-			   begin
-			      /* two sequential insns (no predicted-taken cflow among them);
-			       * idx <= 2 here since the 16B line end bounds t_first_branch */
-			      t_push_insn2 = 1'b1;
-			      n_cache_pc = r_cache_pc + 'd8;
-			      t_cache_tag = N_TAG_BITS'(n_cache_pc[(`M_WIDTH-1):TAG_LSB]);
-			      n_pc = r_cache_pc + 'd12;
-			      if(t_insn_idx == 2'd2)
-				begin
-				   t_cache_idx = r_cache_idx + 'd1;
-				end
-			   end
-			 else
-			   begin
-			      t_push_insn = 1'b1;
-			   end
-		      end // if (!(t_is_cflow || r_delay_slot))
-		    //else if(t_is_cflow && !r_delay_slot && t_insn_idx != 'd3 && !fq_full2)
-		    //begin
-		    //branch delay slot is on the same cacheline
-		    //end
-		    else
-		      begin
-			 t_push_insn = 1'b1;
-		      end
-		 end // if (t_hit && !fq_full)
-	       else if(t_hit && fq_full)
-		 begin
-		    //$display("full insn queue at cycle %d", r_cycle);
-		    n_pc = r_pc;
 		    n_miss_pc = r_cache_pc;
 		    n_state = WAIT_FOR_NOT_FULL;
+		 end
+	       else
+		 begin
+		    /* hit: one or two insns of the block; the next read is the rest of
+		     * the block, else the next block */
+		    t_push_insn = !t_fe_two;
+		    t_push_insn2 = t_fe_two;
+		    t_ftq_pop = t_fe_done;
+		    n_cache_pc = t_fe_done ? t_s1_pc : (r_cache_pc + (t_fe_two ? 'd8 : 'd4));
+		    n_req = t_fe_done ? t_s1_valid : 1'b1;
+		 end
+	       if(n_state == ACTIVE && !t_clear_fq)
+		 begin
+		    t_cache_idx = n_cache_pc[IDX_STOP-1:IDX_START];
+		    t_cache_tag = N_TAG_BITS'(n_cache_pc[(`M_WIDTH-1):TAG_LSB]);
 		 end
 	    end
 	  INJECT_RELOAD:
@@ -1322,9 +1288,6 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_delay_slot = 1'b0;
-		    n_pc = restart_pc;
-		    n_req = 1'b0;
 		    n_state = ACTIVE;
 		    t_clear_fq = 1'b1;
 		 end // if (n_restart_req)
@@ -1366,7 +1329,6 @@ endfunction
 	       else if(n_flush_req)
 		 begin
 		    n_flush_req = 1'b0;
-		    //n_flush_complete = 1'b1;
 		    t_clear_fq = 1'b1;
 		    n_state = FLUSH_CACHE;
 		    t_cache_idx = 0;		    
@@ -1383,8 +1345,6 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_delay_slot = 1'b0;
-		    n_pc = restart_pc;
 		    n_req = 1'b0;
 		    n_state = ACTIVE;
 		    t_clear_fq = 1'b1;
@@ -1396,7 +1356,6 @@ endfunction
 		* before a restart has answered), then re-present it the cycle after
 		* the response, when the itlb holds the entry.  Or (r_ihold) a faulting
 		* fetch went out: wait for the restart. */
-	       n_pc = r_pc;
 	       if(n_flush_req)
 		 begin
 		    n_flush_req = 1'b0;
@@ -1420,9 +1379,6 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_delay_slot = 1'b0;
-		    n_pc = restart_pc;
-		    n_req = 1'b0;
 		    n_state = ACTIVE;
 		    t_clear_fq = 1'b1;
 		    n_iw_mine = 1'b0;
@@ -1450,12 +1406,6 @@ endfunction
 	    begin
 	    end
 	endcase // case (r_state)
-	if(n_restart_ack)
-	  begin
-	     n_npc_pend = restart_npc_valid;
-	     n_npc = restart_npc;
-	     n_npc_l1 = restart_pc;
-	  end
      end // always_comb
 
    always_comb
@@ -1484,11 +1434,10 @@ endfunction
 	t_insn.mmu.level   = w_itlb_miss1 ? r_ifc_level : w_itlb_level;
 	t_insn.mmu.at      = {1'b0, 1'b1, psr_s};
 	t_insn.pc = r_cache_pc;
-	t_insn.pred_target = n_pc;
-	t_insn.pred = t_take_br;
-	t_insn.bpu_idx = r_bpu_idx;
-	t_insn.is_branch = (t_pd != 4'd0) && (t_pd != 4'd10) &&   /* a delay slot follows */
-			   !((t_pd == 4'd2) && !t_take_br);         /* (not a skipped b<cond>,a slot) */
+	/* the block's prediction: its last slot is the predicted-taken transfer */
+	t_insn.pred_target = t_h_next;
+	t_insn.pred = t_h_taken && (t_insn_idx == t_h_end);
+	t_insn.bpu_idx = t_h_bpu;
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn.fetch_cycle = r_cycle;
 `endif
@@ -1498,16 +1447,11 @@ endfunction
 	t_insn2.bad_va = 1'b0;
 	t_insn2.mmu = '0;
 	t_insn2.pc = r_cache_pc + 'd4;
-	t_insn2.pred_target = t_gb_take1 ? n_pc : 'd0;
-	t_insn2.pred = t_gb_take1;
-	/* same 16B line as slot 0 -> SAME PHT entry (the slot is disambiguated at
-	 * retire by branch_pc[3:2]).  Was 'd0: harmless while the fetch group
-	 * truncated at any branch (slots 2-4 could never BE branches), but with
-	 * predicted-taken grouping they can, and they then trained entry 0 -- 2.85
-	 * -> 18.8 mispredicts/kiloinsn. */
-	t_insn2.bpu_idx = r_bpu_idx;
-	t_insn2.is_branch = (select_pd(t_jump_out, t_insn_idx + 2'd1) != 4'd0) &&
-			    (select_pd(t_jump_out, t_insn_idx + 2'd1) != 4'd10);
+	t_insn2.pred_target = t_h_next;
+	t_insn2.pred = t_h_taken && ((t_insn_idx + 2'd1) == t_h_end);
+	/* same block (16B line) as slot 0 -> SAME bpu entry (the slot is
+	 * disambiguated at retire by branch_pc[3:2]) */
+	t_insn2.bpu_idx = t_h_bpu;
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn2.fetch_cycle = r_cycle;
 `endif
@@ -1517,27 +1461,27 @@ endfunction
    logic [`LG_L1I_NUM_SETS-1:0] t_valid_ram_idx;
 
    
-   compute_pht_idx cpi0 (.pc(n_cache_pc), .idx(n_pht_idx));
+   compute_pht_idx cpi0 (.pc(n_bp_pc), .idx(n_pht_idx));
 
    always_comb
      begin
 	t_pred_vec = {r_pht_out_vec[7], r_pht_out_vec[5], r_pht_out_vec[3], r_pht_out_vec[1]};
 	/* tagged table: index/tag from the same pc + history the PHT index uses, so the
-	 * registered read lines up with r_cache_pc.  Fold is written for 16b history,
+	 * registered read lines up with r_bp_pc.  Fold is written for 16b history,
 	 * 10b index, 9b tag. */
-	t_t1_n_idx = n_cache_pc[`LG_TAGE_SZ+3:4] ^ r_spec_gbl_hist[9:0] ^ {4'd0, r_spec_gbl_hist[15:10]};
-	t_btb_n_idx = n_cache_pc[(`LG_BTB_SZ+1):2];
+	t_t1_n_idx = n_bp_pc[`LG_TAGE_SZ+3:4] ^ t_bp_lhist[9:0] ^ {4'd0, t_bp_lhist[15:10]};
+	t_btb_n_idx = n_bp_pc[`LG_BTB_SZ+3:4];
 	/* mini-ITTAGE: word pc ^ the newest 16 history bits (as T1), separate tag fold */
-	t_itt_n_idx = n_cache_pc[`LG_ITT_SZ+1:2] ^ r_spec_gbl_hist[7:0] ^ r_spec_gbl_hist[15:8];
-	t_itt_n_tag = n_cache_pc[`LG_ITT_SZ+`ITT_TAG_W+1:`LG_ITT_SZ+2] ^ r_spec_gbl_hist[15:7] ^ {r_spec_gbl_hist[6:0], 2'd0};
-	t_t1_n_tag = n_cache_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ r_spec_gbl_hist[15:7] ^
-		     {r_spec_gbl_hist[6:0], 2'd0};
+	t_itt_n_idx = n_bp_pc[`LG_ITT_SZ+1:2] ^ t_bp_lhist[7:0] ^ t_bp_lhist[15:8];
+	t_itt_n_tag = n_bp_pc[`LG_ITT_SZ+`ITT_TAG_W+1:`LG_ITT_SZ+2] ^ t_bp_lhist[15:7] ^ {t_bp_lhist[6:0], 2'd0};
+	t_t1_n_tag = n_bp_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ t_bp_lhist[15:7] ^
+		     {t_bp_lhist[6:0], 2'd0};
 	/* T2 folds all 48 history bits (5 index chunks, 6 tag chunks, offset) */
-	t_t2_n_idx = n_cache_pc[`LG_TAGE_SZ+3:4] ^ r_spec_gbl_hist[9:0] ^ r_spec_gbl_hist[19:10] ^
-		     r_spec_gbl_hist[29:20] ^ r_spec_gbl_hist[39:30] ^ {2'd0, r_spec_gbl_hist[47:40]};
-	t_t2_n_tag = n_cache_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ r_spec_gbl_hist[47:39] ^
-		     r_spec_gbl_hist[38:30] ^ r_spec_gbl_hist[29:21] ^ r_spec_gbl_hist[20:12] ^
-		     r_spec_gbl_hist[11:3] ^ {r_spec_gbl_hist[2:0], 6'd0};
+	t_t2_n_idx = n_bp_pc[`LG_TAGE_SZ+3:4] ^ t_bp_lhist[9:0] ^ t_bp_lhist[19:10] ^
+		     t_bp_lhist[29:20] ^ t_bp_lhist[39:30] ^ {2'd0, t_bp_lhist[47:40]};
+	t_t2_n_tag = n_bp_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ t_bp_lhist[47:39] ^
+		     t_bp_lhist[38:30] ^ t_bp_lhist[29:21] ^ t_bp_lhist[20:12] ^
+		     t_bp_lhist[11:3] ^ {t_bp_lhist[2:0], 6'd0};
 	t_t1_hit = r_t1_out[16] && (r_t1_out[15:7] == r_t1_tag);
 	t_t2_hit = r_t2_out[16] && (r_t2_out[15:7] == r_t2_tag);
 	if(t_t1_hit)
@@ -1729,7 +1673,8 @@ endfunction
    
    always_comb
      begin
-	t_bpu_alloc = t_push_insn | t_push_insn2;
+	/* one bpu table entry per predicted block, at its FTQ push */
+	t_bpu_alloc = t_bp_push;
      end
 
    always_ff@(posedge clk)
@@ -1737,7 +1682,6 @@ endfunction
 	if(t_bpu_alloc)
 	  begin
 	     r_bpu_tbl[r_bpu_idx] <= r_pht_idx;
-	     r_bpu_btb_idx[r_bpu_idx] <= r_btb_idx;
 	     r_bpu_itt_idx[r_bpu_idx] <= r_itt_idx;
 	     r_bpu_itt_tag[r_bpu_idx] <= r_itt_tag;
 	     r_bpu_itt_hit[r_bpu_idx] <= t_itt_hit;
@@ -1804,7 +1748,6 @@ endfunction
 	     r_pht_update_idx <= 'd0;
 	     r_pht_update_slot <= 2'd0;
 	     r_take_br <= 1'b0;
-	     r_pd <= 'd0;
 	  end
 	else
 	  begin
@@ -1815,16 +1758,14 @@ endfunction
 	     /* which of the 4 packed counters this retiring branch owns */
 	     r_pht_update_slot <= branch_pc[3:2];
 	     r_take_br <= took_branch;
-	     r_pd <= t_pd;
 	  end
      end // always_ff@
 
 `ifdef TOPDOWN
    /* per-cycle fetch group size and why the group ended (top.cc topdown_fetch):
-    * 0 full 2, 1 cut at the 16B line end, 2 cut before a predicted-taken cflow,
-    * 3 the cflow insn alone, 4 its delay slot alone, 5 fetch queue full,
-    * 6 resteer bubble, 7 miss/tlb/other state, 8 restart/flush redirect,
-    * 9 branch pair: [insn, predicted-taken direct branch] */
+    * 0 full 2, 1 cut at the end of the FTQ block, 5 fetch queue full,
+    * 6 FTQ empty (fetch waits on the predictor), 7 miss/tlb/other state,
+    * 8 restart/flush redirect */
    import "DPI-C" function void topdown_fetch(input int npush, input int why, input int fq_cnt);
    logic [3:0] t_td_why;
    logic [2:0] t_td_n;
@@ -1836,49 +1777,29 @@ endfunction
 	  begin
 	     t_td_why = 4'd7;
 	  end
-	else if(r_resteer_bubble)
-	  begin
-	     t_td_why = 4'd6;
-	  end
 	else if(t_clear_fq)
 	  begin
 	     t_td_why = 4'd8;
+	  end
+	else if(!t_fe_have)
+	  begin
+	     t_td_why = 4'd6;
 	  end
 	else if(!t_hit)
 	  begin
 	     t_td_why = 4'd7;
 	  end
-	else if(fq_full)
-	  begin
-	     t_td_why = 4'd5;
-	  end
-	else if(r_delay_slot)
-	  begin
-	     t_td_why = 4'd4;
-	  end
-	else if(t_is_cflow)
-	  begin
-	     t_td_why = 4'd3;
-	  end
-	else if(t_gb_take1)
-	  begin
-	     t_td_why = 4'd9;
-	  end
 	else if(t_td_n == 3'd2)
 	  begin
 	     t_td_why = 4'd0;
 	  end
-	else if({1'b0, t_td_n} < {1'b0, t_first_branch})
+	else if(fq_full | fq_full2)
 	  begin
 	     t_td_why = 4'd5;
 	  end
-	else if(({1'b0, t_first_branch} + {2'b0, t_insn_idx}) == 4'd4)
-	  begin
-	     t_td_why = 4'd1;
-	  end
 	else
 	  begin
-	     t_td_why = 4'd2;
+	     t_td_why = 4'd1;
 	  end
      end // always_comb
    always_ff@(negedge clk)
@@ -1892,6 +1813,123 @@ endfunction
 `endif
 
 `ifdef VERILATOR
+   /* BTB statistics, printed at the end of the run: per predicted block, its
+    * instructions (lookups) and the BTB hits among them; predicted-taken blocks;
+    * per retired control-transfer type, the count and the mispredicts */
+   logic [63:0] r_btb_lookups, r_btb_hits, r_btb_redirects;
+   logic [63:0] r_bt_retired[7:0];
+   logic [63:0] r_bt_mispred[7:0];
+   /* decoupled front end: FTQ occupancy per cycle the predictor is running, the
+    * predictor blocked by a full FTQ, fetch (ACTIVE) with nothing to fetch, and
+    * the I-cache miss cycles (INJECT_RELOAD) in which the predictor still pushed */
+   logic [63:0] r_ftq_occ[N_FTQ:0];
+   logic [63:0] r_ftq_cycles, r_ftq_blocks, r_ftq_insns, r_bp_full, r_fe_starve, r_fe_bypass;
+   logic [63:0] r_miss_cycles, r_miss_bp_push;
+   logic [2:0] 	t_bp_ninsn;
+   always_comb
+     begin
+	t_bp_ninsn = {1'b0, t_bp_end} - {1'b0, t_bp_slot} + 3'd1;
+     end
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_btb_lookups <= 'd0;
+	     r_btb_hits <= 'd0;
+	     r_btb_redirects <= 'd0;
+	     for(integer i = 0; i < 8; i = i + 1)
+	       begin
+		  r_bt_retired[i] <= 'd0;
+		  r_bt_mispred[i] <= 'd0;
+	       end
+	     for(integer i = 0; i <= N_FTQ; i = i + 1)
+	       begin
+		  r_ftq_occ[i] <= 'd0;
+	       end
+	     r_ftq_cycles <= 'd0;
+	     r_ftq_blocks <= 'd0;
+	     r_ftq_insns <= 'd0;
+	     r_bp_full <= 'd0;
+	     r_fe_starve <= 'd0;
+	     r_fe_bypass <= 'd0;
+	     r_miss_cycles <= 'd0;
+	     r_miss_bp_push <= 'd0;
+	  end
+	else
+	  begin
+	     if(t_bp_push)
+	       begin
+		  r_btb_lookups <= r_btb_lookups + {61'd0, t_bp_ninsn};
+		  r_btb_hits <= r_btb_hits + {63'd0, t_bp_br[0]} + {63'd0, t_bp_br[1]} +
+				{63'd0, t_bp_br[2]} + {63'd0, t_bp_br[3]};
+		  r_btb_redirects <= r_btb_redirects + {63'd0, t_bp_taken};
+		  r_ftq_blocks <= r_ftq_blocks + 'd1;
+		  r_ftq_insns <= r_ftq_insns + {61'd0, t_bp_ninsn};
+	       end
+	     if(r_bp_active)
+	       begin
+		  r_ftq_cycles <= r_ftq_cycles + 'd1;
+		  r_ftq_occ[t_ftq_cnt] <= r_ftq_occ[t_ftq_cnt] + 'd1;
+	       end
+	     if(r_bp_active & r_bp_req & t_ftq_full & !t_bp_kill)
+	       begin
+		  r_bp_full <= r_bp_full + 'd1;
+	       end
+	     if((r_state == ACTIVE) & !t_fe_have & !t_clear_fq & !n_flush_req & !n_fline_req)
+	       begin
+		  r_fe_starve <= r_fe_starve + 'd1;
+	       end
+	     if((r_state == ACTIVE) & t_fe_have & (t_ftq_cnt == 'd0))
+	       begin
+		  r_fe_bypass <= r_fe_bypass + 'd1;
+	       end
+	     if(r_state == INJECT_RELOAD)
+	       begin
+		  r_miss_cycles <= r_miss_cycles + 'd1;
+		  r_miss_bp_push <= r_miss_bp_push + {63'd0, t_bp_push};
+	       end
+	     if(branch_pc_valid)
+	       begin
+		  r_bt_retired[branch_type] <= r_bt_retired[branch_type] + 'd1;
+		  r_bt_mispred[branch_type] <= r_bt_mispred[branch_type] + {63'd0, branch_fault};
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+   final
+     begin
+	$display("[BTB] %0d entries (4 x %0d), %0d tag bits: lookups %0d hits %0d (%0.2f%%), predicted-taken redirects %0d",
+		 4 << `LG_BTB_SZ, 1 << `LG_BTB_SZ, `BTB_TAG_W, r_btb_lookups, r_btb_hits,
+		 (r_btb_lookups == 0) ? 0.0 : 100.0 * $itor(r_btb_hits) / $itor(r_btb_lookups), r_btb_redirects);
+	$display("[BTB] retired cond %0d (mispred %0d), uncond %0d (mispred %0d), call %0d (mispred %0d), ret %0d (mispred %0d), indirect %0d (mispred %0d), false hits %0d",
+		 r_bt_retired[BT_COND], r_bt_mispred[BT_COND], r_bt_retired[BT_UNCOND], r_bt_mispred[BT_UNCOND],
+		 r_bt_retired[BT_CALL], r_bt_mispred[BT_CALL], r_bt_retired[BT_RET], r_bt_mispred[BT_RET],
+		 r_bt_retired[BT_IND], r_bt_mispred[BT_IND],
+		 r_bt_retired[BT_NOTBR]);
+	$display("[FTQ] %0d entries: %0d blocks pushed (%0.2f insns/block), predictor active %0d cycles, avg occupancy %0.2f",
+		 N_FTQ, r_ftq_blocks,
+		 (r_ftq_blocks == 0) ? 0.0 : $itor(r_ftq_insns) / $itor(r_ftq_blocks), r_ftq_cycles,
+		 (r_ftq_cycles == 0) ? 0.0 : ftq_occ_sum() / $itor(r_ftq_cycles));
+	$write("[FTQ] occupancy histogram:");
+	for(integer i = 0; i <= N_FTQ; i = i + 1)
+	  begin
+	     $write(" %0d:%0d", i, r_ftq_occ[i]);
+	  end
+	$write("\n");
+	$display("[FTQ] predictor blocked by full FTQ %0d cycles; fetch starved (FTQ empty, nothing to fetch) %0d cycles; fetch on the FTQ bypass %0d cycles",
+		 r_bp_full, r_fe_starve, r_fe_bypass);
+	$display("[FTQ] I-cache miss cycles %0d, of which the predictor pushed a block in %0d",
+		 r_miss_cycles, r_miss_bp_push);
+     end
+   function automatic real ftq_occ_sum();
+      real acc;
+      acc = 0.0;
+      for(integer i = 0; i <= N_FTQ; i = i + 1)
+	begin
+	   acc = acc + $itor(i) * $itor(r_ftq_occ[i]);
+	end
+      return acc;
+   endfunction
+
    localparam ZP = (64-`M_WIDTH);   
    always_ff@(negedge clk)
      begin
@@ -1904,7 +1942,7 @@ endfunction
 		     {{ZP{1'b0}}, t_insn2.pc},
 		     64'd0,
 		     64'd0,
-		     r_resteer_bubble ? 32'd1 : 32'd0,
+		     32'd0,
 		     fq_full ? 32'd1 : 32'd0);
 	
 	
@@ -1924,13 +1962,6 @@ endfunction
       .rd_data1(r_pht_update_out)
       );
          
-   wire [3:0] w_pd0, w_pd1, w_pd2, w_pd3;
-   predecode pd0 (.insn_(mem_rsp_load_data[31:0]),   .pd(w_pd0));
-   predecode pd1 (.insn_(mem_rsp_load_data[63:32]),  .pd(w_pd1));
-   predecode pd2 (.insn_(mem_rsp_load_data[95:64]),  .pd(w_pd2));
-   predecode pd3 (.insn_(mem_rsp_load_data[127:96]), .pd(w_pd3));   
-   
-   
    ram1r1w #(.WIDTH(1), .LG_DEPTH(`LG_L1I_NUM_SETS))
    valid_array0 (
 	   .clk(clk),
@@ -1964,16 +1995,6 @@ endfunction
 	   .wr_en(mem_rsp_valid && !r_fill_way),
 	   .rd_data(r_array_out0)
 	   );
-
-   ram1r1w #(.WIDTH(4*WORDS_PER_CL), .LG_DEPTH(`LG_L1I_NUM_SETS))
-   pd_data0 (
-	    .clk(clk),
-	    .rd_addr(t_cache_idx),
-	    .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
-	    .wr_data({w_pd3,w_pd2,w_pd1,w_pd0}),
-	    .wr_en(mem_rsp_valid && !r_fill_way),
-	    .rd_data(r_jump_out0)
-	    );
 
    ram1r1w #(.WIDTH(1), .LG_DEPTH(`LG_L1I_NUM_SETS))
    valid_array1 (
@@ -2009,16 +2030,6 @@ endfunction
 	   .rd_data(r_array_out1)
 	   );
 
-   ram1r1w #(.WIDTH(4*WORDS_PER_CL), .LG_DEPTH(`LG_L1I_NUM_SETS))
-   pd_data1 (
-	    .clk(clk),
-	    .rd_addr(t_cache_idx),
-	    .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
-	    .wr_data({w_pd3,w_pd2,w_pd1,w_pd0}),
-	    .wr_en(mem_rsp_valid && r_fill_way),
-	    .rd_data(r_jump_out1)
-	    );
-
    /* 1 bit/set LRU: the way NOT used most recently; a hit marks the other way, a fill
     * marks the way that was not filled */
    always_comb
@@ -2051,22 +2062,46 @@ endfunction
 	   );
 	    
 	     
+   /* the architectural return stack: a uisa call pushes pc + 4 and ret pops,
+    * when it retires (the branch port).  A restart copies it into the
+    * speculative one, n_arch so a push / pop arriving with the restart (a
+    * mispredicted ret's, say) is included. */
+   logic t_arch_rs_push, t_arch_rs_pop;
+   always_comb
+     begin
+	t_arch_rs_push = branch_pc_valid & (branch_type == BT_CALL);
+	t_arch_rs_pop = branch_pc_valid & (branch_type == BT_RET);
+	n_arch_rs_tos = r_arch_rs_tos;
+	if(t_arch_rs_push)
+	  begin
+	     n_arch_rs_tos = r_arch_rs_tos - 'd1;
+	  end
+	else if(t_arch_rs_pop)
+	  begin
+	     n_arch_rs_tos = r_arch_rs_tos + 'd1;
+	  end
+     end
+
+   always_ff@(posedge clk)
+     begin
+	if(t_arch_rs_push)
+	  begin
+	     r_arch_return_stack[r_arch_rs_tos] <= branch_pc + 'd4;
+	  end
+     end
+
    always_comb
      begin
 	n_spec_rs_tos = r_spec_rs_tos;
 	if(n_restart_ack)
 	  begin
-	     /* n_arch, not r_arch: the retire of the mispredicted branch itself
-	      * (retired_call/ret, flopped in core) arrives the same cycle as
-	      * restart_valid, so r_arch_* is one push/pop stale here.  Mirrors
-	      * the n_arch_gbl_hist restore below. */
 	     n_spec_rs_tos = n_arch_rs_tos;
 	  end
-	else if(t_is_call)
+	else if(t_bp_push & t_bp_call)
 	  begin
 	     n_spec_rs_tos = r_spec_rs_tos - 'd1;
 	  end
-	else if(t_is_ret)
+	else if(t_bp_push & t_bp_ret)
 	  begin
 	     n_spec_rs_tos = r_spec_rs_tos + 'd1;
 	  end
@@ -2074,41 +2109,20 @@ endfunction
 
    always_ff@(posedge clk)
      begin
-	if(t_is_call)
+	if(t_bp_push & t_bp_call)
 	  begin
-	     r_spec_return_stack[r_spec_rs_tos] <= r_cache_pc + 'd8;
+	     r_spec_return_stack[r_spec_rs_tos] <= t_bp_call_pc + 'd4;
 	  end
 	else if(n_restart_ack)
 	  begin
 	     r_spec_return_stack <= r_arch_return_stack;
-	     /* the mispredicted call's own arch push lands this same cycle */
-	     if(retire_reg_valid && retire_valid && retired_call)
+	     /* a retiring call's arch push lands this same cycle */
+	     if(t_arch_rs_push)
 	       begin
-		  r_spec_return_stack[r_arch_rs_tos] <= retire_reg_data + 'd8;
+		  r_spec_return_stack[r_arch_rs_tos] <= branch_pc + 'd4;
 	       end
 	  end
      end // always_ff@ (posedge clk)
-   
-   always_ff@(posedge clk)
-     begin
-	/* a SPARC call links its OWN pc (%o7); ret / retl go to %o7 + 8 */
-	if(retire_reg_valid && retire_valid && retired_call)
-	  begin
-	     r_arch_return_stack[r_arch_rs_tos] <= retire_reg_data + 'd8;
-	  end
-     end
-   always_comb
-     begin
-	n_arch_rs_tos = r_arch_rs_tos;
-	if(retire_valid && retired_call)
-	  begin
-	     n_arch_rs_tos = r_arch_rs_tos - 'd1;
-	  end
-	else if(retire_valid && retired_ret)
-	  begin
-	     n_arch_rs_tos = r_arch_rs_tos + 'd1;
-	  end
-     end
 
    always_comb
      begin
@@ -2117,9 +2131,9 @@ endfunction
 	  begin
 	     n_spec_gbl_hist = n_arch_gbl_hist;
 	  end
-	else if(t_update_spec_hist)
+	else if(t_bp_push)
 	  begin
-	     n_spec_gbl_hist = {r_spec_gbl_hist[`GBL_HIST_LEN-2:0], t_take_br | t_gb_take1};
+	     n_spec_gbl_hist = t_bp_hist;
 	  end
      end // always_comb
 
@@ -2158,7 +2172,6 @@ endfunction
 	  begin
 	     r_state <= INITIALIZE;
 	     r_init_pht_idx <= 'd0;
-	     r_pc <= 'd0;
 	     r_miss_pc <= 'd0;
 	     r_fill_way <= 1'b0;
 	     r_cache_pc <= 'd0;
@@ -2174,21 +2187,18 @@ endfunction
 	     r_fq_next_tail_ptr <= 'd1;
 	     r_fq_tail_ptr <= 'd0;
 	     r_restart_req <= 1'b0;
-	     r_npc_pend <= 1'b0;
 	     r_flush_req <= 1'b0;
 	     r_flush_complete <= 1'b0;
 	     r_fline_req <= 1'b0;
 	     r_fline_idx <= 'd0;
 	     r_fline_one <= 1'b0;
 	     r_fline_complete <= 1'b0;
-	     r_delay_slot <= 1'b0;
 	     r_spec_rs_tos <= RETURN_STACK_ENTRIES-1;
 	     r_arch_rs_tos <= RETURN_STACK_ENTRIES-1;
 	     r_arch_gbl_hist <= 'd0;
 	     r_spec_gbl_hist <= 'd0;
 	     r_cache_hits <= 'd0;
 	     r_cache_accesses <= 'd0;
-	     r_resteer_bubble <= 1'b0;
 	     r_iw_mine <= 1'b0;
 	     r_ihold <= 1'b0;
 	  end
@@ -2196,7 +2206,6 @@ endfunction
 	  begin
 	     r_state <= n_state;
 	     r_init_pht_idx <= n_init_pht_idx;
-	     r_pc <= n_pc;
 	     r_miss_pc <= n_miss_pc;
 	     r_fill_way <= n_fill_way;
 	     r_cache_pc <= n_cache_pc;
@@ -2212,23 +2221,18 @@ endfunction
 	     r_fq_next_tail_ptr <= t_clear_fq ? 'd1 : n_fq_next_tail_ptr;
 	     r_fq_tail_ptr <= t_clear_fq ? 'd0 : n_fq_tail_ptr;
 	     r_restart_req <= n_restart_req;
-	     r_npc_pend <= n_npc_pend;
-	     r_npc <= n_npc;
-	     r_npc_l1 <= n_npc_l1;
 	     r_flush_req <= n_flush_req;
 	     r_flush_complete <= n_flush_complete;
 	     r_fline_req <= n_fline_req;
 	     r_fline_idx <= n_fline_idx;
 	     r_fline_one <= n_fline_one;
 	     r_fline_complete <= n_fline_complete;
-	     r_delay_slot <= n_delay_slot;
 	     r_spec_rs_tos <= n_spec_rs_tos;
 	     r_arch_rs_tos <= n_arch_rs_tos;
 	     r_arch_gbl_hist <= n_arch_gbl_hist;
 	     r_spec_gbl_hist <= n_spec_gbl_hist;
 	     r_cache_hits <= n_cache_hits;
 	     r_cache_accesses <= n_cache_accesses;
-	     r_resteer_bubble <= n_resteer_bubble;
 	     r_iw_mine <= n_iw_mine;
 	     r_ihold <= n_ihold;	     
 	  end
@@ -2250,5 +2254,6 @@ endfunction
 	  end
      end // always_ff@ (negedge clk)
 `endif
+
 
 endmodule

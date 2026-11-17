@@ -1,5 +1,6 @@
 `include "uop.vh"
 `include "rob.vh"
+`include "uisa_csr.vh"
 
 `ifdef VERILATOR
 import "DPI-C" function void report_exec(input int int_valid, 
@@ -17,14 +18,9 @@ import "DPI-C" function void report_exec(input int int_valid,
 `endif
 
 module exec(clk, 
-	    win_spill_valid,
-	    win_fill_valid,
-	    win_preg,
-	    win_bidx,
 	    ldd_lo_done,
 	    ldd_lo_rob,
 	    sparc_psr,
-	    sparc_wim,
 	    sparc_tbr,
 	    retired_insns,
 	    reset,
@@ -43,8 +39,6 @@ module exec(clk,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
 	    dbg_exec_snap,
-	    next_head_of_rob_ptr,
-	    head_of_rob_ds_committable,
 	    uq_wait,
 	    mq_wait,
 	    fp_uq_wait,
@@ -98,10 +92,9 @@ module exec(clk,
 	    );
    input logic clk;
    input logic reset;
-   /* SPARC committed state for rdpsr/rdwim/rdtbr (core.sv): the PSR with its icc
-    * and CWP fields zero -- icc comes from the flags register, CWP from the uop */
+   /* SPARC committed state for rdpsr/rdtbr (core.sv): the PSR with its icc and
+    * CWP fields zero -- icc comes from the flags register; CWP is always 0 */
    input logic [31:0] sparc_psr;
-   input logic [31:0] sparc_wim;
    input logic [31:0] sparc_tbr;
    /* the PMU's retired-instruction count (core.sv), read by S_RDASR with r_cycle */
    input logic [63:0] retired_insns;
@@ -136,8 +129,6 @@ module exec(clk,
    input logic head_of_rob_ptr_valid;
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
    output logic [319:0] dbg_exec_snap;   /* STALL_SNAP: head/scheduler/LSU/PRF state for the AXI debug port */
-   input logic [`LG_ROB_ENTRIES-1:0] next_head_of_rob_ptr;
-   input logic			     head_of_rob_ds_committable;
       
    localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);   
    output logic [N_ROB_ENTRIES-1:0]  uq_wait;
@@ -190,13 +181,6 @@ module exec(clk,
     * a block parks it with a code; a wakeup makes it issuable again */
    input logic 			     mem_rsp_valid;
    input logic 			     mem_rsp_lsu_hold;
-   /* core.sv WMISS_SEQ: move one register of a window group between the PRF and
-    * the backing RF (spill: PRF[win_preg] -> backing[win_bidx]; fill: the
-    * reverse).  Only while the machine is drained. */
-   input logic 			     win_spill_valid;
-   input logic 			     win_fill_valid;
-   input logic [`LG_PRF_ENTRIES-1:0] win_preg;
-   input logic [6:0] 		     win_bidx;
    input logic [`LG_MEM_SCHED_ENTRIES-1:0] mem_rsp_lsu_idx;
    input logic 			     mem_blk_valid;
    input 			     blk_code_t mem_blk_code;
@@ -425,6 +409,7 @@ module exec(clk,
    
 
    logic 	t_start_mul;
+   logic 	w_mul_hi;   /* the completing multiply writes the high word (uisa mulh, mulhu) */
    logic 	t_mul_complete;
    logic [`LG_PRF_ENTRIES-1:0] w_mul_dst;
    logic 	w_mul_dst_val, w_mul_cc;
@@ -433,6 +418,12 @@ module exec(clk,
    logic [`M_WIDTH-1:0] t_iwb_data;
    logic [3:0] 	t_iwb_icc;
    logic [`LG_ICC_PRF_ENTRIES-1:0] t_iwb_icc_dst;
+   /* the ALU writes NZVC (t_wr_flags, t_icc_out) / X (t_wr_x, t_x_out), with or
+    * without a register; the X writeback is the ALU's alone */
+   logic 	t_wr_flags, t_wr_x, t_x_out;
+   logic 	t_iwb_x;
+   logic [`LG_X_PRF_ENTRIES-1:0] t_iwb_x_dst;
+   wire 	w_iwb_xwr = r_start_int & t_wr_x;
    logic [31:0] w_s_op2;	/* SPARC operand 2 (the datapath below) */
    logic [127:0] w_div_y;	/* uni_divider: {remainder, quotient} */
    logic [(`M_WIDTH*2)-1:0] t_mul_result;
@@ -923,6 +914,13 @@ module exec(clk,
    localparam N_ICC_PRF_ENTRIES = (1<<`LG_ICC_PRF_ENTRIES);
    logic [3:0] 			   r_icc_prf[N_ICC_PRF_ENTRIES-1:0];   /* {N, Z, V, C}, by icc version */
    logic [N_ICC_PRF_ENTRIES-1:0]   r_icc_inflight, n_icc_inflight;
+   localparam N_X_PRF_ENTRIES = (1<<`LG_X_PRF_ENTRIES);
+   logic 			   r_x_prf[N_X_PRF_ENTRIES-1:0];   /* uisa X, by X version */
+   logic [N_X_PRF_ENTRIES-1:0] 	   r_x_inflight, n_x_inflight;
+   /* the incoming flags: the NZVC and X versions the reader renamed
+    * (flags_src_valid / x_src_valid) */
+   wire [3:0] 			   w_s_icc = r_icc_prf[int_uop.icc_src];
+   wire 			   w_s_x = r_x_prf[int_uop.x_src];
 `ifdef VERILATOR
    /* checkpoint resume: icc, Y and the FSR come from the harness at reset (top.cc) */
    import "DPI-C" function int have_checkpoint();
@@ -940,6 +938,9 @@ module exec(clk,
    /* icc readers (flags_src_valid): the icc version they read is written */
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_icc_rdy, t_alu_icc_match;
    logic 			   t_alu_alloc_icc_match, t_alu_alloc2_icc_match;
+   /* X readers (x_src_valid): likewise, on the X version */
+   logic [N_INT_SCHED_ENTRIES-1:0] r_alu_x_rdy, t_alu_x_match;
+   logic 			   t_alu_alloc_x_match, t_alu_alloc2_x_match;
 
 
 
@@ -1112,9 +1113,11 @@ module exec(clk,
 	t_alu_alloc2_fcr_match = uq2.fcr_src_valid &&
 				 (w_fpu_fcr_valid & (w_fpu_fcr_ptr == uq2.hilo_src[`LG_FCR_PRF_ENTRIES-1:0]));
 	t_alu_alloc_icc_match = uq.flags_src_valid &&
-				(t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq.icc_src));
+				(t_iwb_flags & (t_iwb_icc_dst == uq.icc_src));
 	t_alu_alloc2_icc_match = uq2.flags_src_valid &&
-				 (t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq2.icc_src));
+				 (t_iwb_flags & (t_iwb_icc_dst == uq2.icc_src));
+	t_alu_alloc_x_match = uq.x_src_valid && (w_iwb_xwr & (t_iwb_x_dst == uq.x_src));
+	t_alu_alloc2_x_match = uq2.x_src_valid && (w_iwb_xwr & (t_iwb_x_dst == uq2.x_src));
 `ifdef ENABLE_INT_SRCC
 	t_alu_alloc_srcC_match = uq.srcC_valid && (
 						   (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq.srcC)) ||
@@ -1192,7 +1195,9 @@ module exec(clk,
 		t_alu_fcr_match[i] = r_alu_sched_uops[i].fcr_src_valid &&
 				     (w_fpu_fcr_valid & (w_fpu_fcr_ptr == r_alu_sched_uops[i].hilo_src[`LG_FCR_PRF_ENTRIES-1:0]));
 		t_alu_icc_match[i] = r_alu_sched_uops[i].flags_src_valid &&
-				     (t_iwb & t_iwb_flags & (t_iwb_icc_dst == r_alu_sched_uops[i].icc_src));
+				     (t_iwb_flags & (t_iwb_icc_dst == r_alu_sched_uops[i].icc_src));
+		t_alu_x_match[i] = r_alu_sched_uops[i].x_src_valid &&
+				   (w_iwb_xwr & (t_iwb_x_dst == r_alu_sched_uops[i].x_src));
 `ifdef ENABLE_INT_SRCC
 		t_alu_srcC_match[i] = r_alu_sched_uops[i].srcC_valid && (
 									 (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == r_alu_sched_uops[i].srcC)) ||
@@ -1214,19 +1219,11 @@ module exec(clk,
 					(t_alu_hilo_match[i] |r_alu_hilo_rdy[i]) &
 					(t_alu_fcr_match[i] |r_alu_fcr_rdy[i]) &
 					(t_alu_icc_match[i] |r_alu_icc_rdy[i]) &
+					(t_alu_x_match[i] |r_alu_x_rdy[i]) &
 					t_alu_srcC_ok[i] &
 					(!r_alu_sched_uops[i].oldest_first ||
 					 (head_of_rob_ptr_valid &&
-					  (r_alu_sched_uops[i].rob_ptr == head_of_rob_ptr)) ||
-					 /* Fix A sibling: an oldest_first op (e.g. mfc0) that is the
-					  * REGULAR delay slot of a complete, faulted branch at the head
-					  * is non-speculative (guaranteed to commit), so let it issue
-					  * even though the branch -- not it -- is the head.  Without
-					  * this, the branch's retire waits for the delay slot to
-					  * complete while the delay slot waits to be oldest -> deadlock
-					  * (IRIX boot: faulted beqz + mfc0 c0_cause delay slot). */
-					 (head_of_rob_ds_committable &&
-					  (r_alu_sched_uops[i].rob_ptr == next_head_of_rob_ptr))) ) : 1'b0;
+					  (r_alu_sched_uops[i].rob_ptr == head_of_rob_ptr))) ) : 1'b0;
 	     end // always_comb
 	   
 	   always_ff@(posedge clk)
@@ -1238,6 +1235,7 @@ module exec(clk,
 		     r_alu_hilo_rdy[i] <= 1'b0;
 		     r_alu_fcr_rdy[i] <= 1'b0;
 		     r_alu_icc_rdy[i] <= 1'b0;
+		     r_alu_x_rdy[i] <= 1'b0;
 		  end
 		else
 		  begin
@@ -1248,6 +1246,7 @@ module exec(clk,
 			  r_alu_hilo_rdy[i] <= uq.hilo_src_valid ? (!r_hilo_inflight[uq.hilo_src] | t_alu_alloc_hilo_match) : 1'b1;
 			  r_alu_fcr_rdy[i] <= uq.fcr_src_valid ? (!r_fcr_prf_inflight[uq.hilo_src[`LG_FCR_PRF_ENTRIES-1:0]] | t_alu_alloc_fcr_match) : 1'b1;
 			  r_alu_icc_rdy[i] <= uq.flags_src_valid ? (!r_icc_inflight[uq.icc_src] | t_alu_alloc_icc_match) : 1'b1;
+			  r_alu_x_rdy[i] <= uq.x_src_valid ? (!r_x_inflight[uq.x_src] | t_alu_alloc_x_match) : 1'b1;
 		       end
 		     else if(t_alu_alloc2_entry[i])
 		       begin
@@ -1256,6 +1255,7 @@ module exec(clk,
 			  r_alu_hilo_rdy[i] <= uq2.hilo_src_valid ? (!r_hilo_inflight[uq2.hilo_src] | t_alu_alloc2_hilo_match) : 1'b1;
 			  r_alu_fcr_rdy[i] <= uq2.fcr_src_valid ? (!r_fcr_prf_inflight[uq2.hilo_src[`LG_FCR_PRF_ENTRIES-1:0]] | t_alu_alloc2_fcr_match) : 1'b1;
 			  r_alu_icc_rdy[i] <= uq2.flags_src_valid ? (!r_icc_inflight[uq2.icc_src] | t_alu_alloc2_icc_match) : 1'b1;
+			  r_alu_x_rdy[i] <= uq2.x_src_valid ? (!r_x_inflight[uq2.x_src] | t_alu_alloc2_x_match) : 1'b1;
 		       end
 		     else if(t_alu_select_entry[i])
 		       begin
@@ -1264,6 +1264,7 @@ module exec(clk,
 			  r_alu_hilo_rdy[i] <= 1'b0;
 			  r_alu_fcr_rdy[i] <= 1'b0;
 			  r_alu_icc_rdy[i] <= 1'b0;
+			  r_alu_x_rdy[i] <= 1'b0;
 		       end
 		     else if(r_alu_sched_valid[i])
 		       begin
@@ -1272,6 +1273,7 @@ module exec(clk,
 			  r_alu_hilo_rdy[i] <= r_alu_hilo_rdy[i] | t_alu_hilo_match[i];
 			  r_alu_fcr_rdy[i] <= r_alu_fcr_rdy[i] | t_alu_fcr_match[i];
 			  r_alu_icc_rdy[i] <= r_alu_icc_rdy[i] | t_alu_icc_match[i];
+			  r_alu_x_rdy[i] <= r_alu_x_rdy[i] | t_alu_x_match[i];
 		       end // else: !if(t_pop_uq&&(t_alu_sched_alloc_ptr == i))
 		     
 		  end // else: !if(reset)
@@ -1332,7 +1334,8 @@ module exec(clk,
 		      (uq.srcB_valid ? (!r_prf_inflight[uq.srcB] | t_alu_alloc_srcB_match) : 1'b1) &&
 		      (uq.hilo_src_valid ? (!r_hilo_inflight[uq.hilo_src] | t_alu_alloc_hilo_match) : 1'b1) &&
 		      (uq.fcr_src_valid ? (!r_fcr_prf_inflight[uq.hilo_src] | t_alu_alloc_fcr_match) : 1'b1) &&
-		      (uq.flags_src_valid ? (!r_icc_inflight[uq.icc_src] | t_alu_alloc_icc_match) : 1'b1)
+		      (uq.flags_src_valid ? (!r_icc_inflight[uq.icc_src] | t_alu_alloc_icc_match) : 1'b1) &&
+		      (uq.x_src_valid ? (!r_x_inflight[uq.x_src] | t_alu_alloc_x_match) : 1'b1)
 `ifdef ENABLE_INT_SRCC
 		      && (uq.srcC_valid ? (!r_prf_inflight[uq.srcC] | t_alu_alloc_srcC_match) : 1'b1)
 `endif
@@ -1375,13 +1378,30 @@ module exec(clk,
 	  end // else: !if(reset)
      end
 
+   /* uisa guest multiplies (U_MUL with gform set): mulu / muls at 16 bits take
+    * the low halves zero- or sign-extended, and write the low word; NZVC from
+    * the product, V a .32 overflow (mul.sv gv_in) */
+   wire        w_gmul = (int_uop.op == U_MUL) & (int_uop.gform != 3'd0);
+   wire        w_gmul_s = w_gmul & (int_uop.gfn == 6'd24);   /* muls */
+   wire        w_gmul_16 = w_gmul & (int_uop.gsz == 2'd1);
+   wire [31:0] w_gmul_a = !w_gmul_16 ? t_srcA[31:0] :
+	       w_gmul_s ? {{16{t_srcA[15]}}, t_srcA[15:0]} : {16'd0, t_srcA[15:0]};
+   wire [31:0] w_gmul_b = !w_gmul_16 ? w_s_op2 :
+	       w_gmul_s ? {{16{w_s_op2[15]}}, w_s_op2[15:0]} : {16'd0, w_s_op2[15:0]};
+   wire        w_mul_v;
    mul #(.W(`M_WIDTH)) m(
 			 .clk(clk),
 			 .reset(reset),
-			 .is_signed((int_uop.op == S_SMUL) || (int_uop.op == S_SMULCC)),
+			 .is_signed((int_uop.op == S_SMUL) || (int_uop.op == S_SMULCC) ||
+				    ((int_uop.op == U_MUL) && (int_uop.uisa_op == uisa_pkg::UISA_MULH)) ||
+				    w_gmul_s),
+			 .hi_in((int_uop.op == U_MUL) && !w_gmul && (int_uop.uisa_op != uisa_pkg::UISA_MUL)),
+			 .hi_out(w_mul_hi),
+			 .gv_in({w_gmul_s & !w_gmul_16, w_gmul & !w_gmul_s & !w_gmul_16}),
+			 .v_out(w_mul_v),
 			 .go(t_start_mul&r_start_int),
-			 .src_A(t_srcA),
-			 .src_B(w_s_op2),
+			 .src_A(w_gmul ? w_gmul_a : t_srcA),
+			 .src_B(w_gmul ? w_gmul_b : w_s_op2),
 			 .rob_ptr_in(int_uop.rob_ptr),
 			 .hilo_prf_ptr_in(int_uop.hilo_dst),
 			 .dst_ptr_in(int_uop.dst),
@@ -1409,6 +1429,23 @@ module exec(clk,
    logic [`LG_ICC_PRF_ENTRIES-1:0] r_div_icc_dst;
    wire [`LG_ICC_PRF_ENTRIES-1:0] w_mul_icc_dst;
    logic 		       r_div_dst_val, r_div_cc, r_div_signed, r_div_min_m1;
+   /* uisa div/rem: the 32-bit quotient or remainder, no saturation */
+   logic 		       r_div_uisa, r_div_rem;
+   /* uisa guest divides (U_DIV with gform set): divu / divs, .16 (32 / 16 ->
+    * remainder:quotient) or .32 (the quotient); an overflow keeps rd (the
+    * dividend: rs1 is tied to rd) and N, Z, and sets V.  A zero divisor traps
+    * in the ALU (UISA_TT_GTRAP).  Held from the start, as the rest. */
+   wire        w_gdiv = (int_uop.op == U_DIV) & (int_uop.gform != 3'd0);
+   wire        w_gdiv_s = w_gdiv & (int_uop.gfn == 6'd26);   /* divs */
+   wire        w_gdiv_16 = w_gdiv & (int_uop.gsz == 2'd1);
+   /* the divisor: .16 takes rs2's low half, zero- or sign-extended */
+   wire [31:0] w_div_b = !w_gdiv_16 ? w_s_op2 :
+	       w_gdiv_s ? {{16{w_s_op2[15]}}, w_s_op2[15:0]} : {16'd0, w_s_op2[15:0]};
+   logic       r_div_g, r_div_g16;
+   logic [31:0] r_div_a;
+   logic [1:0] r_div_nz;
+   /* the word a multiply writes: the low one, or the high one (mulh, mulhu) */
+   wire [31:0] 		       w_mul_rd = w_mul_hi ? t_mul_result[63:32] : t_mul_result[31:0];
    always_ff@(posedge clk)
      begin
 	if(t_start_div)
@@ -1418,6 +1455,12 @@ module exec(clk,
 	     r_div_cc <= int_uop.flags_dst_valid;
 	     r_div_icc_dst <= int_uop.icc_dst;
 	     r_div_signed <= t_signed_div;
+	     r_div_uisa <= (int_uop.op == U_DIV);
+	     r_div_rem <= (int_uop.uisa_op == uisa_pkg::UISA_REM) | (int_uop.uisa_op == uisa_pkg::UISA_REMU);
+	     r_div_g <= w_gdiv;
+	     r_div_g16 <= w_gdiv_16;
+	     r_div_a <= t_srcA[31:0];
+	     r_div_nz <= w_s_icc[3:2];
 	     /* INT64_MIN / -1: the only quotient past int64 (interpret.cc) */
 	     r_div_min_m1 <= ({t_src_hilo, t_srcA[31:0]} == 64'h8000000000000000) &&
 			     (w_s_op2 == 32'hffffffff);
@@ -1426,10 +1469,21 @@ module exec(clk,
    wire [63:0] w_div_q = w_div_y[63:0];
    wire        w_div_ovf = r_div_signed ? (r_div_min_m1 | (w_div_q[63:31] != {33{w_div_q[63]}})) :
 		 (w_div_q[63:32] != 32'd0);
-   wire [31:0] w_div_rd = !w_div_ovf ? w_div_q[31:0] :
+   /* guest: the quotient does not fit (.16: 16 bits, .32: 32 bits; divu.32 never) */
+   wire        w_gdiv_ovf = r_div_g16 ? (r_div_signed ? (w_div_q[63:15] != {49{w_div_q[63]}}) : (w_div_q[63:16] != 48'd0)) :
+	       (r_div_signed ? (w_div_q[63:31] != {33{w_div_q[63]}}) : (w_div_q[63:32] != 32'd0));
+   wire [31:0] w_gdiv_rd = w_gdiv_ovf ? r_div_a : r_div_g16 ? {w_div_y[79:64], w_div_q[15:0]} : w_div_q[31:0];
+   /* {N, Z, V, C}: N and Z of the quotient (its 16 bits for .16), kept on overflow */
+   wire [3:0]  w_gdiv_icc = w_gdiv_ovf ? {r_div_nz, 2'b10} :
+	       r_div_g16 ? {w_div_q[15], (w_div_q[15:0] == 16'd0), 2'b00} :
+	       {w_div_q[31], (w_div_q[31:0] == 32'd0), 2'b00};
+   wire [31:0] w_div_rd = r_div_g ? w_gdiv_rd :
+	       r_div_uisa ? (r_div_rem ? w_div_y[95:64] : w_div_q[31:0]) :
+		 !w_div_ovf ? w_div_q[31:0] :
 		 !r_div_signed ? 32'hffffffff :
 		 (r_div_min_m1 | !w_div_q[63]) ? 32'h7fffffff :
 		 32'h80000000;
+   wire [3:0]  w_div_icc = r_div_g ? w_gdiv_icc : {w_div_rd[31], (w_div_rd == 32'd0), w_div_ovf, 1'b0};
    wire        w_mul_wb = t_mul_complete & w_mul_dst_val;
    wire        w_div_wb = t_div_complete & r_div_dst_val;
 
@@ -1440,12 +1494,16 @@ module exec(clk,
      begin
 	t_iwb = (r_start_int & t_wr_int_prf) | w_mul_wb | w_div_wb;
 	t_iwb_dst = w_mul_wb ? w_mul_dst : w_div_wb ? r_div_dst : int_uop.dst;
-	t_iwb_data = w_mul_wb ? t_mul_result[`M_WIDTH-1:0] : w_div_wb ? w_div_rd : t_result;
-	t_iwb_flags = w_mul_wb ? w_mul_cc : w_div_wb ? r_div_cc : int_uop.flags_dst_valid;
-	t_iwb_icc_dst = w_mul_wb ? w_mul_icc_dst : w_div_wb ? r_div_icc_dst : int_uop.icc_dst;
-	t_iwb_icc = w_mul_wb ? {t_mul_result[31], (t_mul_result[31:0] == 32'd0), 2'b00} :
-		    w_div_wb ? {w_div_rd[31], (w_div_rd == 32'd0), w_div_ovf, 1'b0} :
+	t_iwb_data = w_mul_wb ? w_mul_rd : w_div_wb ? w_div_rd : t_result;
+	/* NZVC: written by the ALU, or a multiply or divide completing, with or
+	 * without a register (a uisa compare has none) */
+	t_iwb_flags = (r_start_int & t_wr_flags) | (t_mul_complete & w_mul_cc) | (t_div_complete & r_div_cc);
+	t_iwb_icc_dst = t_mul_complete ? w_mul_icc_dst : t_div_complete ? r_div_icc_dst : int_uop.icc_dst;
+	t_iwb_icc = t_mul_complete ? {t_mul_result[31], (t_mul_result[31:0] == 32'd0), w_mul_v, 1'b0} :
+		    t_div_complete ? w_div_icc :
 		    t_icc_out;
+	t_iwb_x = t_x_out;
+	t_iwb_x_dst = int_uop.x_dst;
      end // always_comb
 `ifdef VERILATOR
    always_ff@(negedge clk)
@@ -1471,7 +1529,8 @@ module exec(clk,
    d0 (
        .clk(clk),
        .reset(reset),
-       /* ds_done: the delay slot (if any) has completed, so an op still in d0 is dead */
+       /* ds_done: the faulting instruction has retired (recovery has begun), so an op
+	* still in d0 is dead */
        .flush(ds_done),
        /* defer the divide's WB drain for ANY int completion, not just HILO-writing
 	* ones: the divide shares the ROB completion port complete_bundle_1 with plain
@@ -1482,8 +1541,10 @@ module exec(clk,
        .wb_slot_used(t_hilo_prf_ptr_val_out | r_start_int),
        .is_32b(1'b0),
        /* {Y, rs1} by operand 2, sign- or zero-extended */
-       .srcA({t_src_hilo, t_srcA[31:0]}),
-       .srcB(t_signed_div ? {{32{w_s_op2[31]}}, w_s_op2} : {32'd0, w_s_op2}),
+       /* uisa: the 32-bit rs1, sign- or zero-extended */
+       .srcA((int_uop.op == U_DIV) ? {{32{t_signed_div & t_srcA[31]}}, t_srcA[31:0]} :
+	     {t_src_hilo, t_srcA[31:0]}),
+       .srcB(t_signed_div ? {{32{w_div_b[31]}}, w_div_b} : {32'd0, w_div_b}),
        .rob_ptr_in(int_uop.rob_ptr),
        .hilo_prf_ptr_in(int_uop.hilo_dst),
        .is_signed_div(t_signed_div),
@@ -1708,10 +1769,6 @@ module exec(clk,
 	if(t_iwb)
 	  begin
 	     n_prf_inflight[t_iwb_dst] = 1'b0;
-	  end
-	if(r_wfl_valid)
-	  begin
-	     n_prf_inflight[r_wfl_preg] = 1'b0;   /* a window fill */
 	  end
      end // always_comb
 
@@ -2302,8 +2359,6 @@ module exec(clk,
    /* ---- SPARC integer datapath (the S_* ops, uop.vh) ---- */
    /* operand 2: rs2, or the sign-extended immediate in {jmp_imm[15:0], imm} */
    assign w_s_op2 = int_uop.srcB_valid ? t_srcB[31:0] : {int_uop.jmp_imm[15:0], int_uop.imm};
-   /* the incoming icc: the icc version the reader renamed (flags_src_valid) */
-   wire [3:0]  w_s_icc = r_icc_prf[int_uop.icc_src];
    wire        w_s_cin = int_uop.flags_src_valid & w_s_icc[0] &
 			 ((int_uop.op == S_ADDX) | (int_uop.op == S_ADDXCC) |
 			  (int_uop.op == S_SUBX) | (int_uop.op == S_SUBXCC));
@@ -2324,7 +2379,7 @@ module exec(clk,
 			   ((int_uop.op == S_XOR) | (int_uop.op == S_XORCC)) ? (t_srcA[31:0] ^ w_s_op2) :
 			   (t_srcA[31:0] ^ ~w_s_op2);
    wire [31:0] w_s_branch_target = int_uop.pc[31:0] + {int_uop.jmp_imm[15:0], int_uop.imm};
-   wire [31:0] w_s_pc8 = int_uop.pc[31:0] + 32'd8;
+   wire [31:0] w_s_pc4 = int_uop.pc[31:0] + 32'd4;
 
    /* Bicc / Ticc condition on {N, Z, V, C} (interpret.cc eval_icc) */
    function automatic logic eval_icc(input logic [3:0] c, input logic [3:0] icc);
@@ -2368,6 +2423,143 @@ module exec(clk,
       end
    endfunction // eval_fcc
 
+   /* ---- uisa (the U_* ops, uop.vh / decode_uisa.sv) ---- */
+   wire [31:0] w_u_imm = {int_uop.jmp_imm[15:0], int_uop.imm};
+   wire [31:0] w_u_alu;
+   uisa_alu ualu(.op(int_uop.uisa_op),
+		 .a(t_srcA[31:0]),
+		 .b(w_s_op2),
+		 .imm(w_u_imm),
+		 .pc(int_uop.pc[31:0]),
+		 .y(w_u_alu));
+
+   /* U_GOP: a guest op from the generated semantics (uisa_gop_pkg, spec/uisa.yaml),
+    * then its form's writeback: merge keeps the old rd's upper bits (the old rd
+    * is rs1, tied), zero-fill clears them, the rest write the whole result.  Or
+    * a base flag op (gform 0): rdccr, wrccr, sel.<c>, s.<c>.  The flag inputs
+    * are the renamed versions (w_s_icc, w_s_x); one the op does not read is
+    * whatever version it names, which its results do not depend on. */
+   uisa_gop_pkg::uisa_gop_out_t t_gop;
+   logic [31:0] t_gop_mask, t_gop_rd;
+   logic [3:0]  t_gop_nzvc;
+   logic        t_gop_x, t_gop_cond;
+   always_comb
+     begin
+	t_gop = uisa_gop_pkg::uisa_gop_alu(int_uop.gfn, int_uop.gsz, t_srcA[31:0], w_s_op2,
+					   w_s_x, w_s_icc[3], w_s_icc[2], w_s_icc[1], w_s_icc[0]);
+	t_gop_mask = (int_uop.gsz == 2'd0) ? 32'h000000ff : (int_uop.gsz == 2'd1) ? 32'h0000ffff : 32'hffffffff;
+	t_gop_cond = uisa_gop_pkg::uisa_guest_cond(int_uop.cond, w_s_icc[3], w_s_icc[2], w_s_icc[1], w_s_icc[0]);
+	t_gop_nzvc = {t_gop.N, t_gop.Z, t_gop.V, t_gop.C};
+	t_gop_x = t_gop.X;
+	case(int_uop.gform)
+	  3'd1: t_gop_rd = (t_srcA[31:0] & ~t_gop_mask) | (t_gop.r & t_gop_mask);   /* merge */
+	  3'd2: t_gop_rd = t_gop.r & t_gop_mask;                                    /* zero-fill */
+	  default: t_gop_rd = t_gop.r;
+	endcase
+	if(int_uop.gform == 3'd0)
+	  begin
+	     /* the base flag ops (ccr layout X N Z V C, bits 4..0) */
+	     case(int_uop.uisa_op)
+	       uisa_pkg::UISA_RDCCR: t_gop_rd = {27'd0, w_s_x, w_s_icc};
+	       uisa_pkg::UISA_WRCCR:
+		 begin
+		    t_gop_rd = 32'd0;
+		    t_gop_nzvc = t_srcA[3:0];
+		    t_gop_x = t_srcA[4];
+		 end
+	       default:
+		 begin
+		    /* sel.<c> rd = cond ? rs1 : rs2, s.<c> rd = cond ? all ones : 0 */
+		    t_gop_rd = int_uop.srcA_valid ? (t_gop_cond ? t_srcA[31:0] : t_srcB[31:0]) :
+			       {32{t_gop_cond}};
+		 end
+	     endcase // case (int_uop.uisa_op)
+	  end
+     end // always_comb
+
+   /* b.<cond> (decode cond: eq ne lt ge ltu geu) on rs1, rs2 */
+   function automatic logic u_br_taken(input logic [3:0] c, input logic [31:0] a, input logic [31:0] b);
+      begin
+	 case(c)
+	   4'd0: u_br_taken = (a == b);
+	   4'd1: u_br_taken = (a != b);
+	   4'd2: u_br_taken = ($signed(a) < $signed(b));
+	   4'd3: u_br_taken = ($signed(a) >= $signed(b));
+	   4'd4: u_br_taken = (a < b);
+	   4'd5: u_br_taken = (a >= b);
+	   default: u_br_taken = 1'b0;
+	 endcase // case (c)
+      end
+   endfunction // u_br_taken
+
+   /* bx: next pc = pc + 4 + (field << 2), the field rs1 >> off, wid bits wide
+    * (descriptor in imm: off [4:0], wid [9:5], 0 means 32) */
+   wire [31:0] w_bx_mask = (w_u_imm[9:5] == 5'd0) ? 32'hffffffff : ~(32'hffffffff << w_u_imm[9:5]);
+   wire [31:0] w_bx_target = int_uop.pc[31:0] + 32'd4 + (((t_srcA[31:0] >> w_u_imm[4:0]) & w_bx_mask) << 2);
+   wire [31:0] w_u_br_target = int_uop.pc[31:0] + w_u_imm;
+
+   /* The CSRs.  Every op that writes them is serializing (csrw/csrs/csrc): it
+    * is allocated into an empty ROB and so executes non-speculatively, alone;
+    * they are updated when it executes.  csrr is not serializing, but a CSR
+    * writer older than it has already executed (it serialized) and a younger one
+    * waits for it.  (The millicode return stack is renamed registers now:
+    * decode_uisa.sv.) */
+   logic [31:0] r_csr[255:0];
+   wire 	w_u_exec = r_start_int & !ds_done;
+   wire [7:0] 	w_csr_idx = int_uop.imm[7:0];
+   wire [31:0] 	w_csr_old = r_csr[w_csr_idx];
+   wire [31:0] 	w_csr_new = ((int_uop.uisa_op == uisa_pkg::UISA_CSRW) ? t_srcA[31:0] :
+			     (int_uop.uisa_op == uisa_pkg::UISA_CSRS) ? (w_csr_old | t_srcA[31:0]) :
+			     (w_csr_old & ~t_srcA[31:0])) & uisa_csr_wmask(w_csr_idx);
+   wire 	w_csr_wr = w_u_exec & (int_uop.op == U_CSR) & (int_uop.uisa_op != uisa_pkg::UISA_CSRR);
+   generate
+      for(genvar i = 0; i < 256; i = i + 1)
+	begin : csr_file
+	   always_ff@(posedge clk)
+	     begin
+		if(reset)
+		  begin
+		     r_csr[i] <= 32'd0;
+		  end
+		else if(w_csr_wr && (w_csr_idx == 8'(i)))
+		  begin
+		     r_csr[i] <= w_csr_new;
+		  end
+	     end
+	end // block: csr_file
+   endgenerate
+
+`ifdef VERILATOR
+   /* how often the fetch target of a call (the BTB's) and of a ret (the l1i
+    * return stack's) was right, per execution (wrong-path ones included); a
+    * wrong one is an ordinary mispredict (l1i.sv [BTB] counts the retired) */
+   logic [63:0] r_call_n, r_call_ok, r_ret_n, r_ret_ok;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_call_n <= 'd0;
+	     r_call_ok <= 'd0;
+	     r_ret_n <= 'd0;
+	     r_ret_ok <= 'd0;
+	  end
+	else if(w_u_exec & (int_uop.op == U_BR) & (int_uop.br_type == BT_CALL))
+	  begin
+	     r_call_n <= r_call_n + 'd1;
+	     r_call_ok <= r_call_ok + {63'd0, int_uop.pred_target[31:0] == w_u_br_target};
+	  end
+	else if(w_u_exec & (int_uop.op == U_BR) & (int_uop.br_type == BT_RET))
+	  begin
+	     r_ret_n <= r_ret_n + 'd1;
+	     r_ret_ok <= r_ret_ok + {63'd0, int_uop.pred_target[31:0] == (t_srcA[31:0] & ~32'd3)};
+	  end
+     end // always_ff@ (posedge clk)
+   final
+     begin
+	$display("[BTB] fetch target right for call %0d of %0d, ret %0d of %0d", r_call_ok, r_call_n, r_ret_ok, r_ret_n);
+     end
+`endif
+
    
    always_comb
      begin
@@ -2392,6 +2584,9 @@ module exec(clk,
 	t_overflow = 1'b0;
 	t_trap = 1'b0;
 	t_icc_out = 4'd0;
+	t_wr_flags = 1'b0;
+	t_wr_x = 1'b0;
+	t_x_out = 1'b0;
 	
 	case(int_uop.op)
 	  /* Overflow-check forms: raise the trap, write NOTHING.  Deliberately no
@@ -2575,22 +2770,13 @@ module exec(clk,
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
-	  S_SAVE, S_RESTORE:
-	    begin
-	       /* rs1 + operand 2 in the old window, into rd in the new one (decode
-		* already named rd in the new window and checked WIM) */
-	       t_result = `M_WIDTH'(w_s_add[31:0]);
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	    end
 	  S_BICC:
 	    begin
-	       /* cond ba with no slot (ba,a) and bn,a (decode: ba to pc+8) are jumps;
-		* a=1 conditionals are predicted like any other (l1i.sv): predicted
-		* taken, the slot follows; predicted not taken, fetch skipped it */
+	       /* no delay slot (the annul bit is ignored): taken, the next insn is
+		* the target; not taken, pc + 4 */
 	       t_take_br = (int_uop.cond == 4'd8) | eval_icc(int_uop.cond, w_s_icc);
 	       t_mispred_br = (int_uop.br_pred != t_take_br);
-	       t_pc = `M_WIDTH'(t_take_br ? w_s_branch_target : w_s_pc8);
+	       t_pc = `M_WIDTH'(t_take_br ? w_s_branch_target : w_s_pc4);
 	       t_alu_valid = 1'b1;
 	    end
 	  S_FBFCC:
@@ -2598,7 +2784,7 @@ module exec(clk,
 	       /* as S_BICC, on fcc (the renamed FCR register's [1:0]) */
 	       t_take_br = eval_fcc(int_uop.cond, r_fcr_prf[int_uop.hilo_src[`LG_FCR_PRF_ENTRIES-1:0]][1:0]);
 	       t_mispred_br = (int_uop.br_pred != t_take_br);
-	       t_pc = `M_WIDTH'(t_take_br ? w_s_branch_target : w_s_pc8);
+	       t_pc = `M_WIDTH'(t_take_br ? w_s_branch_target : w_s_pc4);
 	       t_alu_valid = 1'b1;
 	    end
 	  S_CALL:
@@ -2640,12 +2826,6 @@ module exec(clk,
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
-	  S_RDWIM:
-	    begin
-	       t_result = `M_WIDTH'(sparc_wim);
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	    end
 	  S_RDASR:
 	    begin
 	       /* the PMU, as rv64core's RDCYCLE/RDINSTRET: read when it executes */
@@ -2662,20 +2842,14 @@ module exec(clk,
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
-	  S_WRPSR, S_WRWIM, S_WRTBR:
+	  S_WRPSR, S_WRTBR:
 	    begin
 	       /* rs1 xor operand 2; the core applies it at retire (from the ROB's
-		* data).  WRPSR's icc also lands in its flags register. */
+		* data).  WRPSR's icc also lands in its flags register; its CWP
+		* field is ignored (no register windows). */
 	       t_result = `M_WIDTH'(t_srcA[31:0] ^ w_s_op2);
 	       t_icc_out = t_result[23:20];
-	       /* WRPSR with CWP >= NWINDOWS: illegal_instruction (tt 0x02) */
-	       t_trap = (int_uop.op == S_WRPSR) & (t_result[4:0] >= `NWINDOWS);
-	       t_fault = t_trap;
-	       if(t_trap)
-		 begin
-		    t_result = `M_WIDTH'(8'h02);
-		 end
-	       t_wr_int_prf = int_uop.dst_valid & !t_trap;
+	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
 	  S_FLUSH:
@@ -2686,8 +2860,8 @@ module exec(clk,
 	    end
 	  S_RETT:
 	    begin
-	       /* serializing: the core restarts at the target (behind its jmpl, into
-		* the delay slot -- core.sv restart_npc); a misaligned target is
+	       /* serializing: the core restarts at the target once it is complete at
+		* the ROB head (WAIT_FOR_SERIALIZE_AND_RESTART); a misaligned target is
 		* mem_address_not_aligned */
 	       t_take_br = 1'b1;
 	       t_pc = `M_WIDTH'(w_s_add[31:0]);
@@ -2695,6 +2869,102 @@ module exec(clk,
 	       t_fault = t_trap;
 	       t_result = `M_WIDTH'(8'h07);
 	       t_alu_valid = 1'b1;
+	    end
+	  /* ---- uisa ---- */
+	  U_ALU:
+	    begin
+	       t_result = `M_WIDTH'(w_u_alu);
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  U_BR:
+	    begin
+	       /* jal / jalr link pc + 4 (call is a jal, ret a jalr: decode_uisa.sv);
+		* a mispredict is a next pc other than the fetch's (pred_target: the
+		* BTB's / return stack's target, or pc + 4) */
+	       case(int_uop.uisa_op)
+		 uisa_pkg::UISA_JAL: t_pc = `M_WIDTH'(w_u_br_target);
+		 uisa_pkg::UISA_JALR: t_pc = `M_WIDTH'((t_srcA[31:0] + w_u_imm) & ~32'd3);
+		 uisa_pkg::UISA_BX: t_pc = `M_WIDTH'(w_bx_target);
+		 default: t_pc = (int_uop.flags_src_valid ? t_gop_cond :   /* bcc.<c>: a guest condition */
+				  u_br_taken(int_uop.cond, t_srcA[31:0], t_srcB[31:0])) ?
+				 `M_WIDTH'(w_u_br_target) : t_pc4;
+	       endcase // case (int_uop.uisa_op)
+	       t_take_br = (t_pc != t_pc4);
+	       t_mispred_br = (t_pc != int_uop.pred_target);
+	       t_result = t_pc4;
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  U_CSR:
+	    begin
+	       t_result = `M_WIDTH'(w_csr_old);
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  U_GIDX:
+	    begin
+	       /* the guest register index, for the core's replay (core.sv r_gidx):
+		* the serializing restart refetches this instruction.  Only the guest
+		* registers, indices 0-17, are reachable: 18-31 is a millicode fault
+		* (UISA_TT_GREG, uisa_iss.hh STOP_GREG) */
+	       t_trap = (t_srcA[4:0] > 5'd17);
+	       t_fault = t_trap;
+	       t_result = t_trap ? `M_WIDTH'(`UISA_TT_GREG) : `M_WIDTH'({27'd0, t_srcA[4:0]});
+	       t_pc = int_uop.pc;
+	       t_alu_valid = 1'b1;
+	    end
+	  U_GOP:
+	    begin
+	       t_result = `M_WIDTH'(t_gop_rd);
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_wr_flags = int_uop.flags_dst_valid;
+	       t_icc_out = t_gop_nzvc;
+	       t_wr_x = int_uop.x_dst_valid;
+	       t_x_out = t_gop_x;
+	       /* a trap (no ALU family has one today: the divides' is below) stops
+		* the run here with its code, as the ISS's (uisa_iss.hh STOP_GTRAP) */
+	       t_trap = (t_gop.T != 32'd0);
+	       t_fault = t_trap;
+	       if(t_trap)
+		 begin
+		    t_result = `M_WIDTH'(`UISA_TT_GTRAP);
+		 end
+	       t_alu_valid = 1'b1;
+	    end
+	  U_MUL:
+	    begin
+	       t_start_mul = r_start_int&!ds_done;
+	    end
+	  U_DIV:
+	    begin
+	       /* a zero divisor completes here: the quotient is all ones, the
+		* remainder the dividend (no trap) */
+	       t_signed_div = (int_uop.uisa_op == uisa_pkg::UISA_DIV) | (int_uop.uisa_op == uisa_pkg::UISA_REM) |
+			      w_gdiv_s;
+	       if(w_gdiv && (w_div_b == 32'd0))
+		 begin
+		    /* a guest divide by zero: the zero-divide trap (vector 5) stops
+		     * the run (UISA_TT_GTRAP), the instruction not executed.  Its
+		     * flags are still written, so no reader waits on them. */
+		    t_trap = 1'b1;
+		    t_fault = 1'b1;
+		    t_result = `M_WIDTH'(`UISA_TT_GTRAP);
+		    t_wr_flags = int_uop.flags_dst_valid;
+		    t_icc_out = w_s_icc;
+		    t_alu_valid = 1'b1;
+		 end
+	       else if(w_s_op2 == 32'd0)
+		 begin
+		    t_result = ((int_uop.uisa_op == uisa_pkg::UISA_DIV) | (int_uop.uisa_op == uisa_pkg::UISA_DIVU)) ?
+			       `M_WIDTH'(32'hffffffff) : t_srcA;
+		    t_wr_int_prf = int_uop.dst_valid;
+		    t_alu_valid = 1'b1;
+		 end
+	       else
+		 begin
+		    t_start_div = r_start_int & !ds_done;
+		 end
 	    end
 	  default:
 	    begin
@@ -2801,8 +3071,7 @@ module exec(clk,
 		/* LSU-owned blocks release when the stores they wait on have drained (or,
 		 * for BLK_SB_DATA, have their data); the wait mask drops freed slots */
 		t_blk_release[i] = ((r_mem_sched_blk[i] == BLK_UNCACHEABLE) &&
-				    ((head_of_rob_ptr_valid && (head_of_rob_ptr == r_mem_sched_uops[i].rob_ptr)) ||
-				     (head_of_rob_ds_committable && (next_head_of_rob_ptr == r_mem_sched_uops[i].rob_ptr)))) ||
+				    head_of_rob_ptr_valid && (head_of_rob_ptr == r_mem_sched_uops[i].rob_ptr)) ||
 				   ((r_mem_sched_blk[i] == BLK_SB_CONFLICT) && ((r_mem_sched_blk_st[i] & ~t_mem_free_entry) == 'd0)) ||
 				   ((r_mem_sched_blk[i] == BLK_TLB) && !mem_tlb_busy) ||
 				   ((r_mem_sched_blk[i] == BLK_SB_DATA) &&
@@ -3557,11 +3826,6 @@ module exec(clk,
 	       begin
 		  r_prf_zero[mem_rsp_dst_ptr] <= (w_mem_rsp_int_data == 'd0);
 	       end
-	     /* a window fill (core.sv WMISS_SEQ) writes the PRF too */
-	     if(r_wfl_valid)
-	       begin
-		  r_prf_zero[r_wfl_preg] <= (r_wfl_data == 'd0);
-	       end
 	  end
      end // always_ff@ (posedge clk)
 `endif
@@ -3582,11 +3846,59 @@ module exec(clk,
 	       end
 `endif
 	  end
-	else if(t_iwb && t_iwb_flags)
+	else if(t_iwb_flags)
 	  begin
 	     r_icc_prf[t_iwb_icc_dst] <= t_iwb_icc;
 	  end
      end // always_ff@ (posedge clk)
+
+   /* uisa X: version x_dst written by the ALU (t_wr_x), read by x_src, as icc.
+    * Version 0 is the reset X. */
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_x_prf <= '{default:1'b0};
+	  end
+	else if(w_iwb_xwr)
+	  begin
+	     r_x_prf[t_iwb_x_dst] <= t_iwb_x;
+	  end
+     end // always_ff@ (posedge clk)
+`ifdef VERILATOR
+   /* guest zero-divide traps executed, squashed ones included (a trap down a
+    * mispredicted path must not stop the run) */
+   logic [63:0] r_gtrap_exec;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_gtrap_exec <= 'd0;
+	  end
+	else if(r_start_int && (int_uop.op == U_DIV) && w_gdiv && (w_div_b == 32'd0))
+	  begin
+	     r_gtrap_exec <= r_gtrap_exec + 'd1;
+	  end
+     end
+   final
+     begin
+	$display("[GOP] guest zero-divide traps executed %0d", r_gtrap_exec);
+     end
+   /* the checker's mirror of the flag versions (top.cc; core.sv flags_rrat_wr
+    * names the committed ones) */
+   import "DPI-C" function void flags_prf_wr(input int which, input int idx, input int val);
+   always_ff@(posedge clk)
+     begin
+	if(!reset && t_iwb_flags)
+	  begin
+	     flags_prf_wr(0, 32'(t_iwb_icc_dst), 32'(t_iwb_icc));
+	  end
+	if(!reset && w_iwb_xwr)
+	  begin
+	     flags_prf_wr(1, 32'(t_iwb_x_dst), 32'(t_iwb_x));
+	  end
+     end
+`endif
 
    /* icc versions in flight: set when the writer enters the uop queue, cleared
     * at its writeback (as the FCR versions) */
@@ -3601,7 +3913,7 @@ module exec(clk,
 	  begin
 	     n_icc_inflight[uq_uop_two.icc_dst] = 1'b1;
 	  end
-	if(t_iwb && t_iwb_flags)
+	if(t_iwb_flags)
 	  begin
 	     n_icc_inflight[t_iwb_icc_dst] = 1'b0;
 	  end
@@ -3618,48 +3930,34 @@ module exec(clk,
 	  end
      end
 
-   /* backing RF of the non-resident window groups (core.sv WMISS_SEQ): flat arch
-    * register 8 + i at entry i.  1R/1W.  A spill reads the PRF through the
-    * store-data port (rdptr3, idle while drained) and writes the next cycle; a
-    * fill reads here and writes the PRF through the ALU port the next cycle. */
-   logic [`M_WIDTH-1:0] r_wbk[127:0];
-   logic 		r_wsp_valid, r_wfl_valid;
-   logic [6:0] 		r_wsp_bidx;
-   logic [`LG_PRF_ENTRIES-1:0] r_wfl_preg;
-   logic [`M_WIDTH-1:0] r_wfl_data;
-`ifdef VERILATOR
-   import "DPI-C" function longint loadgpr(input int regid);
-   logic [6:0] 		r_wbk_seed;
-`endif
+   /* X versions in flight, as icc */
+   always_comb
+     begin
+	n_x_inflight = r_x_inflight;
+	if(uq_push && uq_uop.x_dst_valid)
+	  begin
+	     n_x_inflight[uq_uop.x_dst] = 1'b1;
+	  end
+	if(uq_push_two && uq_uop_two.x_dst_valid)
+	  begin
+	     n_x_inflight[uq_uop_two.x_dst] = 1'b1;
+	  end
+	if(w_iwb_xwr)
+	  begin
+	     n_x_inflight[t_iwb_x_dst] = 1'b0;
+	  end
+     end
    always_ff@(posedge clk)
      begin
-	r_wsp_valid <= reset ? 1'b0 : win_spill_valid;
-	r_wfl_valid <= reset ? 1'b0 : win_fill_valid;
-	r_wsp_bidx <= win_bidx;
-	r_wfl_preg <= win_preg;
-	r_wfl_data <= r_wbk[win_bidx];
-`ifdef VERILATOR
-	/* at reset: the checkpoint's window registers (or 0), one per cycle (the
-	 * harness holds reset for at least 128 cycles) */
-	r_wbk_seed <= reset ? (r_wbk_seed + 7'd1) : 7'd0;
-	if(reset)
+	if(reset || t_flash_clear)
 	  begin
-	     r_wbk[r_wbk_seed] <= `M_WIDTH'(loadgpr(32'd8 + 32'(r_wbk_seed)));
+	     r_x_inflight <= 'd0;
 	  end
 	else
-`endif
-	if(r_wsp_valid)
 	  begin
-	     r_wbk[r_wsp_bidx] <= w_mem_srcB;
+	     r_x_inflight <= ds_done ? 'd0 : n_x_inflight;
 	  end
      end
-`ifdef VERILATOR
-   always_ff@(negedge clk)
-     begin
-	if(!reset && r_wfl_valid && t_iwb)
-	  $display("[WMISS] window fill and an ALU writeback share the PRF's ALU port");
-     end
-`endif
 
    rf4r2w #(.WIDTH(`M_WIDTH), .LG_DEPTH(`LG_PRF_ENTRIES))
    intprf (.clk(clk),
@@ -3667,17 +3965,17 @@ module exec(clk,
 	   .rdptr0(t_picked_uop.srcA),
 	   .rdptr1(t_picked_uop.srcB),
 	   .rdptr2(t_picked_mem_uop.srcA),
-	   .rdptr3(win_spill_valid ? win_preg : t_sd_src),
+	   .rdptr3(t_sd_src),
 `ifdef ENABLE_INT_SRCC
 	   .rdptr4(t_picked_mem_uop.srcC),
 `else
 	   .rdptr4('d0),
 `endif
-	   .wrptr0(r_wfl_valid ? r_wfl_preg : t_iwb_dst),
+	   .wrptr0(t_iwb_dst),
 	   .wrptr1(mem_rsp_dst_ptr),
-	   .wen0(t_iwb | r_wfl_valid),
+	   .wen0(t_iwb),
 	   .wen1(mem_rsp_dst_valid & ~mem_rsp_fp_dst),
-	   .wr0(r_wfl_valid ? r_wfl_data : t_iwb_data),
+	   .wr0(t_iwb_data),
 	   .wr1(w_mem_rsp_int_data),
 	   .rd0(w_srcA),
 	   .rd1(w_srcB),
@@ -3807,7 +4105,8 @@ module exec(clk,
 	     complete_bundle_1.overflow <= 1'b0;
 	     complete_bundle_1.trap <= 1'b0;
 	     /* {Y, rd}: the core reports data[63:32] as Y (retire_y_data) */
-	     complete_bundle_1.data <= t_mul_complete ? `MEM_WIDTH'(t_mul_result) : `MEM_WIDTH'(w_div_rd);
+	     complete_bundle_1.data <= t_mul_complete ? (w_mul_hi ? `MEM_WIDTH'(w_mul_rd) : `MEM_WIDTH'(t_mul_result)) :
+					 `MEM_WIDTH'(w_div_rd);
 	     complete_bundle_1.fwd_sel <= 2'b00;
 	     complete_bundle_1.fwd_selB <= 2'b00;
 	     complete_bundle_1.srcB_val <= 32'd0;
@@ -3903,11 +4202,6 @@ module exec(clk,
 		  r_vchk_shadow[mem_rsp_dst_ptr] <= w_mem_rsp_int_data;
 		  r_vchk_valid[mem_rsp_dst_ptr]  <= 1'b1;
 	       end
-	     if(r_wfl_valid)
-	       begin
-		  r_vchk_shadow[r_wfl_preg] <= r_wfl_data;   /* a window fill */
-		  r_vchk_valid[r_wfl_preg]  <= 1'b1;
-	       end
 
 	     if(w_vchk_read & (t_srcA != t_vchk_expect))
 	       begin
@@ -3973,11 +4267,6 @@ module exec(clk,
 	     if(uq_push_two && uq_uop_two.dst_valid)
 	       begin
 		  r_rd_seen[uq_uop_two.dst] <= 1'b0;
-	       end
-	     /* a window fill (core.sv WMISS_SEQ) gives the physreg a new value too */
-	     if(r_wfl_valid)
-	       begin
-		  r_rd_seen[r_wfl_preg] <= 1'b0;
 	       end
 
 	     if(w_rda_valid)

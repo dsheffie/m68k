@@ -213,7 +213,7 @@ typedef enum logic [8:0]
     *   alone (core.sv: its second register takes the second slot's allocator);
     *   std is the 64-bit SD: data {R[srcB] = rd, R[srcD] = rd+1}, the two read
     *   through the one store-data port on consecutive cycles (exec.sv).
-    * Register specifiers are flat windowed arch indices (machine.vh NWINDOWS). */
+    * Register specifiers are the integer register numbers (no register windows). */
    S_ADD,
    S_ADDCC,
    S_ADDX,
@@ -251,15 +251,11 @@ typedef enum logic [8:0]
    S_UDIVCC,
    S_SDIVCC,
    S_SETHI,      /* rd = {jmp_imm, imm} */
-   S_SAVE,       /* rd (new window) = rs1 + op2 (old window); CWP-1 */
-   S_RESTORE,    /* CWP+1 */
    /* state registers: all but RDY/WRY are serializing */
    S_RDY,
    S_WRY,
    S_RDPSR,
    S_WRPSR,
-   S_RDWIM,
-   S_WRWIM,
    S_RDTBR,
    S_WRTBR,
    /* control transfer */
@@ -267,7 +263,7 @@ typedef enum logic [8:0]
    S_FBFCC,
    S_CALL,       /* %o7 = pc, target pc + {jmp_imm, imm} */
    S_JMPL,       /* rd = pc, target rs1 + op2 (prediction in pred_target) */
-   S_RETT,       /* serializing; CWP+1, ET=1, S=PS, target rs1 + op2 */
+   S_RETT,       /* serializing; ET=1, S=PS, target rs1 + op2 */
    S_TICC,       /* trap 0x80 + ((rs1 + op2) & 0x7f) if cond(icc) */
    S_FLUSH,      /* serializing: I-cache coherence at rs1 + op2 */
    /* memory: address rs1 + op2, ASI in uop.asi */
@@ -281,26 +277,61 @@ typedef enum logic [8:0]
    S_FCMPS,      /* imm[6] = fcmpe (signal on unordered) */
    S_FCMPD,
    /* SPARC trap entry (core.sv): injected ahead of the handler, they write the
-    * trapped instruction's PC to %l1 and nPC to %l2 of the new window (the value
+    * trapped instruction's PC to %l1 and PC+4 to %l2, in place (the value
     * in {jmp_imm, imm}, executed as a sethi).  TRAP_L2 retires as the trapped
     * instruction (its pc); TRAP_L1 is not an architectural retirement. */
    TRAP_L1,
    TRAP_L2,
-   /* core.sv: an instruction that names a register of a non-resident window
-    * group (machine.vh WIN_RESIDENT_GROUPS), folded and faulted at alloc: imm
-    * [7:0] = the groups it needs, imm[8] = it was TRAP_L1/L2 (re-inject the trap) */
-   WMISS,
    /* rd %asr16-19, the PMU (user readable): imm[1:0] selects cycles [31:0],
     * cycles [63:32], retired instructions [31:0], retired instructions [63:32] */
    S_RDASR,
    /* casa [rs1] asi, rs2, rd (LEON3's V8 CASA): one l1d RMW like S_SWAP;
     * store-buffer data {rd = swap value, rs2 = compare value} (decode_sparc.sv) */
-   S_CASA
+   S_CASA,
+   /* ---- uisa (decode_uisa.sv).  The uop classes below route and schedule the
+    * op; which uisa operation it is rides in uop.uisa_op (uisa_pkg's generated
+    * enum), and exec.sv computes it from that.  Operand conventions:
+    *   operand 2 = srcB_valid ? R[srcB] : the 32-bit immediate in {jmp_imm, imm};
+    *   the immediate is also always available on its own (bfinsi's descriptor,
+    *   a branch's displacement, bx's field, a csr number).
+    * Loads and stores use the LSU's own ops (LB LBU LH LHU LW SB SH SW, as SPARC). */
+   U_ALU,        /* single-cycle integer op (exec.sv uisa_alu) */
+   U_MUL,        /* mul mulh mulhu: the multiplier, low or high word */
+   U_DIV,        /* div divu rem remu: uni_divider (a zero divisor completes in the ALU) */
+   U_BR,         /* jal jalr b.<cond> bx, and call (a jal) / ret (a jalr) on the
+		  * renamed return stack (decode_uisa.sv): resolved in the ALU */
+   U_CSR,        /* csrr (not serializing) / csrw csrs csrc (serializing, written at execute) */
+   U_GIDX,       /* rdg/wrg first pass (serializing, not architectural): the guest register
+		  * index rs1 & 31 to the ROB; the core then replays the instruction at its
+		  * pc and decode renames it as a plain move (core.sv r_gidx) */
+   U_GOP         /* a guest op in the ALU (the 68k-semantic ops, uisa_gop.sv; uop.gfn /
+		  * gsz / gform), or a base flag op: rdccr wrccr sel.<c> s.<c>.  Guest
+		  * multiplies and divides are U_MUL / U_DIV with uop.gform set.  The
+		  * flags: NZVC on the icc rename (flags_src_valid / flags_dst_valid,
+		  * icc_src / icc_dst), X on its own (x_src_valid / x_dst_valid) */
    } opcode_t;
+
+/* uisa stop codes: a uisa run ends at a fault at the ROB head (core.sv ARCH_FAULT;
+ * PSR.ET stays 0, so every one halts), with the code in the ROB data, as SPARC's
+ * trap types were.  top.cc reports which. */
+`define UISA_TT_IACCESS   8'h01   /* fetch fault */
+`define UISA_TT_ILLEGAL   8'h02   /* not a uisa encoding, or an op the core does not implement (decode_uisa.sv) */
+`define UISA_TT_MISALIGN  8'h07   /* a misaligned load or store (exec.sv mem pipe) */
+`define UISA_TT_GEXIT     8'he0   /* gexit: end of the program */
+`define UISA_TT_HALT      8'he1   /* halt: end of the program */
+`define UISA_TT_RS_OVF    8'he2   /* mfault: call with the return stack full */
+`define UISA_TT_RS_UNF    8'he3   /* mfault: ret with the return stack empty */
+`define UISA_TT_GREG      8'he4   /* mfault: rdg/wrg index 18-31 (not a guest register) */
+`define UISA_TT_GTRAP     8'he5   /* a guest op's trap (gop_eval T: the divides' zero divisor) */
+/* the millicode return stack's 4 entries are arch registers 50..53 (reserved
+ * specifiers; decode_uisa.sv) */
+`define UISA_RSTK_REG     50
 
 function logic is_mult(opcode_t op);
    logic     x;
    case(op)
+     U_MUL:
+       x = 1'b1;
      S_UMUL:
        x = 1'b1;
      S_SMUL:
@@ -333,6 +364,8 @@ endfunction // is_xflush
 function logic is_div(opcode_t op);
    logic     x;
    case(op)
+     U_DIV:
+       x = 1'b1;
      S_UDIV:
        x = 1'b1;
      S_SDIV:
@@ -412,6 +445,7 @@ endfunction // is_load
 
 typedef struct packed {
    opcode_t op;
+   uisa_pkg::uisa_op_t uisa_op;   /* the uisa operation (U_* classes; decode_uisa.sv) */
    
    logic [`LG_PRF_ENTRIES-1:0] srcA;
    logic 		       srcA_valid;
@@ -442,15 +476,22 @@ typedef struct packed {
    logic 			    fcr_src_valid;
    logic 			    flags_src_valid;   /* SPARC: srcC is the icc (flags RAT) */
    logic 			    flags_dst_valid;   /* SPARC: dst also takes icc */
+   /* uisa X, renamed apart from NZVC (machine.vh LG_X_PRF_ENTRIES) */
+   logic [`LG_X_PRF_ENTRIES-1:0]   x_src;
+   logic [`LG_X_PRF_ENTRIES-1:0]   x_dst;
+   logic 			    x_src_valid;
+   logic 			    x_dst_valid;
+   /* uisa guest ops: the family, the size code (0 8, 1 16, 2 32) and the form
+    * (uisa_pkg gform: 1 merge, 2 zero-fill, 3 full32, 4 compare, 5 full,
+    * 6 tiedfull; 0 not a guest op) */
+   logic [5:0] 		    gfn;
+   logic [1:0] 		    gsz;
+   logic [2:0] 		    gform;
    logic [3:0] 		    cond;              /* SPARC Bicc/FBfcc/Ticc condition */
    logic 			    is_call;           /* SPARC call / jmpl rd=%o7 (return stack push) */
-   logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+8 / %o7+8, rd %g0 */
+   logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+4 / %o7+4, rd %g0 */
+   br_type_t 			    br_type;           /* uisa: control-transfer type (machine.vh) */
      
-   logic 		       has_delay_slot;
-   logic 		       has_nullifying_delay_slot;
-   /* SPARC b<cond>,a predicted not taken: fetch skipped its (annulled) slot, so it
-    * has none in the stream; taken, it restarts into the slot (core.sv) */
-   logic 		       annul_skip;
    logic [15:0] 	       imm;
    logic [`M_WIDTH-17:0]       jmp_imm;
    logic [`M_WIDTH-1:0]        pc;
@@ -459,6 +500,16 @@ typedef struct packed {
    logic 		       serializing_op;
    logic 		       must_restart;
    logic 		       oldest_first;
+   /* instruction boundaries (flows): 1 = more uops of this instruction follow
+    * this one (decode_uisa.sv cracks a writeback store into store + add; TRAP_L1
+    * is followed by TRAP_L2).  The uop with flow_cont = 0 ends its instruction:
+    * it is the architectural retirement (the checker step, the PMU count, the
+    * retire trace), and an instruction's uops are contiguous in program order.
+    * 0 (the default of every '0-initialized uop) is a one-uop instruction.  An
+    * instruction completion queue (ICQ) would build on this: an entry per
+    * instruction, allocated at the flow's first uop, counting its uops down as
+    * they complete and committing at the flow_cont = 0 one. */
+   logic 		       flow_cont;
    logic 		       br_pred;
    logic 		       is_int;
    logic 		       is_br;
@@ -466,6 +517,7 @@ typedef struct packed {
    logic 		       is_store;
    logic 		       is_cache;   /* MIPS CACHE op (serializing flush) */
    cache_act_t 	       cache_act;  /* the CACHE op's retire-time action (machine.vh) */
+   ucache_t 	       ucache;     /* uisa cpush / cinv (cache_act CA_UISA) */
    logic 		       is_fp;   /* compute FP op (routes to the FP issue queue) */
    logic [`LG_BPU_TBL_SZ-1:0]      bpu_idx;
    logic [7:0] 	       asi;        /* SPARC memory ops: the address space identifier */

@@ -65,9 +65,15 @@
  * hardware and software relies on it: Linux's viking_flush_sig_insns is a no-op, and OBP
  * patches code with cached stores and runs it with no FLUSH.  Instructions already
  * fetched are not covered (FLUSH still refetches), nor is DMA. */
-`ifndef DISABLE_COHERENT_L1I
-`define ENABLE_COHERENT_L1I 1
-`endif
+/* uisa models the 68040's contract for self-modifying code: stores do NOT reach the
+ * L1I, the FTQ, the fetch queue or in-flight instructions; code changes become
+ * visible only through cpush / cinv (decode_uisa.sv), which invalidate the L1I and
+ * restart the front end.  So the coherent L1I is OFF by default (an L1D fill no
+ * longer drops the line from the L1I, and a stale copy survives until a cpush/cinv
+ * covering it -- or an ordinary replacement).  +define+ENABLE_COHERENT_L1I brings
+ * back the SuperSPARC behaviour.  An L1I fill still probes a dirty L1D copy out
+ * through the inclusive L2 (l2.sv w_ifill_pd), which a 68040 never does: see
+ * decode_uisa.sv's cpush/cinv notes. */
 
 /* FP_FLUSH_TO_ZERO: behave as if FSR.NS were always set -- a denormal operand reads as
  * a zero of its sign and a tiny result is a zero of its sign (UF, NX), so the FPU never
@@ -163,7 +169,7 @@
 `define LG_TAGE_SZ 10
 `define TAGE_TAG_W 9
 
-/* branch-predictor update state stays in the front end: each fetch group's PHT index
+/* branch-predictor update state stays in the front end: each fetch block's PHT index
  * is written to a 2^LG_BPU_TBL_SZ-entry table in l1i, and only that table index rides
  * through decode/ROB to retire (rv64core 291b0cb).  64 entries >> the ~30 insns that
  * can be in flight (FQ 8 + DQ 4 + ROB 16 + stage regs), so a live entry never wraps. */
@@ -172,15 +178,11 @@
 //page size
 `define LG_PG_SZ 12
 
-/* 512: the RF is banked (core.sv: ALU results allocate only from the low half,
- * loads only from the high half), and any one bank must be able to hold all
- * 136 SPARC windowed arch registers (8 globals + 16*NWINDOWS) plus in-flight
- * destinations.  At 256 (128 per bank) ALU writes migrated the arch registers
- * into the ALU bank until it was full: no ALU op could allocate, with half the
- * MEM bank free (the OpenBIOS console loop hung after a few hundred window
- * traps).  512x32 is twice r9999's 128x64 bit count. */
-/* 512 with every window group resident (WIN_RESIDENT_GROUPS 8: 16 * 8 + 16 arch
- * registers per half, plus in flight); TINY_CORE keeps 256 with 5 groups. */
+/* The RF is banked (core.sv: ALU results allocate only from the low half,
+ * loads only from the high half), and any one bank must be able to hold all 64
+ * integer arch registers plus in-flight destinations (so TINY_CORE's 256 is too
+ * small for uisa). (512 dated from register
+ * windows: 136 windowed arch registers per bank; it can shrink now.) */
 `ifndef LG_PRF_ENTRIES
 `ifdef TINY_CORE
  `define LG_PRF_ENTRIES 8
@@ -200,28 +202,10 @@
 `define LG_FP_PRF_ENTRIES 6
 `endif
 
-/* Register windows resident in the integer PRF.  A window group is 16 flat arch
- * registers (window g's outs and locals = window g-1's ins); window w reads
- * groups w and w+1, a save three.  At most WIN_RESIDENT_GROUPS groups (plus the
- * globals) hold physical registers; the rest live in exec.sv's 1R/1W backing
- * RF.  An instruction that names an absent group becomes a WMISS (core.sv dq
- * push), taken at the ROB head like a fault: spill the farthest resident group,
- * fill the missing ones, restart at it.  8 = every group may be resident
- * (misses only on first use).  Each PRF half must hold 16 * groups + 16 arch
- * registers plus the in-flight destinations. */
-/* 8 (2026-11): +10K LUTs over 5 with LG_PRF_ENTRIES 9; bench E +10% on silicon (benchmark) */
-`ifndef WIN_RESIDENT_GROUPS
-`ifdef TINY_CORE
- `define WIN_RESIDENT_GROUPS 5
-`else
- `define WIN_RESIDENT_GROUPS 8
-`endif
-`endif
-
-/* SPARC register windows (power of two: the flat arch index wraps mod 16*NWINDOWS) */
-`define LG_NWINDOWS 3
-`define NWINDOWS (1 << `LG_NWINDOWS)
-`define N_INT_ARCH_REGS (8 + 16 * `NWINDOWS)
+/* uisa: 64 flat integer registers, its 6-bit specifiers (x0-x31, the guest
+ * registers from 32, the rest reserved); no register windows.  The ALU half of
+ * the PRF holds their reset mappings (core.sv reset_preg: p0-p63). */
+`define N_INT_ARCH_REGS 64
 
 
 /* SPARC icc has its own rename (core.sv / exec.sv r_icc_prf), like Y on the
@@ -229,6 +213,11 @@
  * beside each icc writer's value, which made a register ownable by both a GPR
  * mapping and the flags RAT (reference counts on every physical register). */
 `define LG_ICC_PRF_ENTRIES 4
+
+/* uisa: the 68k flags are two renamed resources (spec flags): NZVC is the icc
+ * rename above, and X has its own, the same way (core.sv / exec.sv r_x_prf):
+ * 16 versions of one bit.  An op that leaves X alone never waits for X. */
+`define LG_X_PRF_ENTRIES 4
 
 /* SPARC Y rides the MIPS HILO rename (its own register file, wakeup and
  * forwarding): every umul/smul writes it, so 16 versions, not MIPS's 4 */
@@ -239,6 +228,15 @@
 
 //queue between fetch and decode
 `define LG_FQ_ENTRIES 3
+
+/* fetch target queue (l1i.sv): the decoupled front end's queue of predicted fetch
+ * blocks, between the branch-prediction stage (which runs ahead) and the I-cache
+ * fetch stage.  2^LG_FTQ_ENTRIES blocks.  Each block holds a bpu table entry from
+ * prediction until retire, so FTQ + in-flight blocks must stay under
+ * 2^LG_BPU_TBL_SZ (8 + ~30 << 64). */
+`ifndef LG_FTQ_ENTRIES
+`define LG_FTQ_ENTRIES 3
+`endif
 
 //rob size
 `ifndef LG_ROB_ENTRIES
@@ -437,7 +435,7 @@
 `define MEM_WIDTH 64
 
 /* the ROB's data field.  Retire and the trap logic read only its low M_WIDTH
- * bits: trap types, WMISS info, wrpsr/wrwim/wrtbr values, the fault VA, the
+ * bits: trap types, wrpsr/wrtbr values, the fault VA, the
  * flush address.  The upper half (an ldd's high word, Y) and FP results (FP and
  * FCR state are renamed in their own PRFs) feed only the co-sim checker's retire
  * ports, so a synthesis build stores M_WIDTH and drops the FP completion write. */
@@ -577,12 +575,35 @@ typedef struct packed {
 `define CONFIG_VALUE 32'h0002e483  /* see exec.sv CP0 'd16 */
 `endif
 
+/* BTB (l1i.sv): the only thing that identifies a control transfer at fetch.  Four
+ * banks, one per instruction slot of a 16B fetch line (pc[3:2]), each 2^LG_BTB_SZ
+ * entries indexed by the line address pc[LG_BTB_SZ+3:4] and tagged with the next
+ * BTB_TAG_W pc bits.  The default tag is the whole rest of the pc, so an entry
+ * hits only on the pc it was trained on; a narrower tag trades false hits (on a
+ * non-branch, caught by decode_uisa.sv) for storage. */
 `define LG_BTB_SZ 7
+`ifndef BTB_TAG_W
+`define BTB_TAG_W (`M_WIDTH - 4 - `LG_BTB_SZ)
+`endif
 /* mini-ITTAGE: one tagged indirect-target table over the PC-indexed BTB (see l1i.sv) */
 `define LG_ITT_SZ 8
 `define ITT_TAG_W 9
 
-/* Poison for a COLD/INVALID branch-target prediction.  MUST NOT be zero.
+/* control-transfer type: decoded (uop / ROB br_type), handed to the l1i at retire
+ * (branch_type) and kept in each BTB entry */
+typedef enum logic [2:0] {
+   BT_NONE   = 3'd0,
+   BT_COND   = 3'd1,   /* b.<cond>: the PHT predicts the direction */
+   BT_UNCOND = 3'd2,   /* jal: always taken, direct */
+   BT_CALL   = 3'd3,   /* call: pushes the return stack */
+   BT_RET    = 3'd4,   /* ret: target from the return stack */
+   BT_IND    = 3'd5,   /* jalr / bx: target from the ITT, else the BTB */
+   BT_NOTBR  = 3'd7    /* not a control transfer, but fetch predicted it taken (a
+			* BTB false hit): retire invalidates the entry */
+} br_type_t;
+
+/* Poison for a COLD/INVALID branch-target prediction (no longer produced by the
+ * tagged BTB; the core's null-target debug checks still look for it).  MUST NOT be zero.
  *
  * The tagless BTB returns its "no entry" value straight into n_pc with no
  * validity check at the use site, so every cold indirect call speculatively
@@ -657,8 +678,19 @@ typedef enum logic [3:0] {
    CA_D_HIT_WB        = 4'd7,  /* CHWB mem uop */
    CA_BLK_INDEX_WBINV = 4'd8,  /* R10000 Index WB-Inv S: the 128 B block at the index */
    CA_BLK_HIT_INV     = 4'd9,  /* R10000 Hit Inv S: the 128 B block, translated */
-   CA_BLK_HIT_WBINV   = 4'd10  /* R10000 Hit WB-Inv S */
+   CA_BLK_HIT_WBINV   = 4'd10, /* R10000 Hit WB-Inv S */
+   CA_UISA            = 4'd11  /* uisa cpush / cinv: the action is the uop's ucache */
 } cache_act_t;
+
+/* uisa cpush / cinv (68040 CPUSH / CINV; decode_uisa.sv): which caches, over what,
+ * and whether dirty L1D data is pushed (cpush) or discarded (cinv).  scope: 0 the
+ * 16-byte line at the address, 1 its 4 KB page, 2 (and 3) the whole cache. */
+typedef struct packed {
+   logic       push;
+   logic [1:0] scope;
+   logic       icache;
+   logic       dcache;
+} ucache_t;
 
 /* MIPS R10000 exception ordering 
 * Cold Reset (highest priority)

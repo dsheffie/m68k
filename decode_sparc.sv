@@ -4,25 +4,19 @@
 
 /* SPARC V8 decode: one instruction -> one uop (uop.vh S_* conventions).
  *
- * Register windows (SPARC_V8_PLAN.md section 2, the naive scheme): every integer
- * specifier leaves decode as a flat architectural index,
- *   r0..r7  -> 0..7,   r8..r31 -> 8 + ((r - 8) + 16*CWP) mod (16*NWINDOWS)
- * the same mapping as interpret.hh widx().  cwp is the decode-time (speculative)
- * window; next_cwp is the window the NEXT instruction decodes in, so the second
- * decoder of a pair chains off the first.  SAVE/RESTORE read their sources in the
- * old window and write rd in the new one.  WIM is stable at decode (WRWIM
- * serializes), so a SAVE/RESTORE whose new window is invalid becomes a decode
- * fault here, as does RETT's.
+ * No register windows: the 32 integer registers are flat, and a specifier's
+ * architectural index is its register number (interpret.hh). SAVE, RESTORE,
+ * RDWIM and WRWIM are illegal instructions; RDPSR reads CWP as 0.
  *
- * Decode-time traps (illegal / privileged / fp_disabled / cp_disabled / window
- * overflow+underflow, and the fetch faults) leave as op II with the trap type in
+ * Decode-time traps (illegal / privileged / fp_disabled / cp_disabled, and the
+ * fetch faults) leave as op II with the trap type in
  * imm[7:0].  The checks and their order follow interpret.cc execSparc exactly
  * (tb_decode_sparc.cc holds the two to that).  Operand-dependent traps (alignment,
- * tag overflow, division by zero, Ticc, WRPSR's CWP range, the FP exceptions) are
+ * tag overflow, division by zero, Ticc, the FP exceptions) are
  * the execution units'.
  *
- * Not yet handled here: the jmpl;rett
- * couple, and every other DCTI couple. */
+ * No delay slots: every CTI (Bicc, FBfcc, call, jmpl, rett) takes effect
+ * immediately and the annul bit is ignored (interpret.hh). */
 /* asi_is_memory is in machine.vh: exec.sv uses it too, and the FPGA build runs
  * sv2v one file at a time */
 
@@ -30,8 +24,6 @@ module decode_sparc(
 		    s,
 		    et,
 		    ef,
-		    cwp,
-		    wim,
 		    irq,
 		    irq_level,
 		    xflush,
@@ -47,17 +39,14 @@ module decode_sparc(
 `ifdef ENABLE_CYCLE_ACCOUNTING
 		    fetch_cycle,
 `endif
-		    uop,
-		    next_cwp);
+		    uop);
    input logic			s;     /* PSR.S */
    input logic			et;    /* PSR.ET */
    input logic			ef;    /* PSR.EF */
-   input logic [`LG_NWINDOWS-1:0] cwp;
-   input logic [`NWINDOWS-1:0]	wim;
    input logic			irq;
    input logic [3:0]		irq_level;   /* with irq: the interrupt level taken (1..15) */
-   /* an external cache flush (core.sv ext_flush_req, never in a delay slot):
-    * the instruction is replaced by the flush op, which restarts at its pc */
+   /* an external cache flush (core.sv ext_flush_req): the instruction is
+    * replaced by the flush op, which restarts at its pc */
    input logic			xflush;
    input opcode_t		xflush_op;
    input logic			iacc_exc;   /* instruction_access_exception (MMU fault on fetch) */
@@ -72,18 +61,14 @@ module decode_sparc(
    input logic [63:0]		fetch_cycle;
 `endif
    output			uop_t uop;
-   output logic [`LG_NWINDOWS-1:0] next_cwp;
 
-   localparam LG_NW = `LG_NWINDOWS;
-   localparam ARCH_REGS = 8 + 16 * `NWINDOWS;
+   localparam ARCH_REGS = 32;
 
    /* trap types (interpret.hh trap_type) */
    localparam logic [7:0] TT_IACCESS = 8'h01;
    localparam logic [7:0] TT_ILLEGAL = 8'h02;
    localparam logic [7:0] TT_PRIVILEGED = 8'h03;
    localparam logic [7:0] TT_FP_DISABLED = 8'h04;
-   localparam logic [7:0] TT_WIN_OVERFLOW = 8'h05;
-   localparam logic [7:0] TT_WIN_UNDERFLOW = 8'h06;
    localparam logic [7:0] TT_IACCESS_ERROR = 8'h21;
    localparam logic [7:0] TT_CP_DISABLED = 8'h24;
    localparam logic [7:0] TT_FP_EXCEPTION = 8'h08;
@@ -91,7 +76,7 @@ module decode_sparc(
    generate
       if((1 << `LG_PRF_ENTRIES) < ARCH_REGS)
 	begin
-	   $error("decode_sparc: LG_PRF_ENTRIES too small for the windowed arch registers");
+	   $error("decode_sparc: LG_PRF_ENTRIES too small for the arch registers");
 	end
       if(`M_WIDTH < 32)
 	begin
@@ -99,22 +84,12 @@ module decode_sparc(
 	end
    endgenerate
 
-   /* flat arch index of r in window w (interpret.hh widx); the (LG_NW+4)-bit sum
-    * wraps mod 16*NWINDOWS by itself */
-   function automatic logic [`LG_PRF_ENTRIES-1:0] widx(input logic [LG_NW-1:0] w, input logic [4:0] r);
-      logic [LG_NW+3:0] t;
+   /* the architectural index of integer register r: its number */
+   function automatic logic [`LG_PRF_ENTRIES-1:0] ridx(input logic [4:0] r);
       begin
-	 t = {w, 4'b0000} + {{(LG_NW-1){1'b0}}, r - 5'd8};
-	 if(r < 5'd8)
-	   begin
-	      widx = {{(`LG_PRF_ENTRIES-5){1'b0}}, r};
-	   end
-	 else
-	   begin
-	      widx = 'd8 + {{(`LG_PRF_ENTRIES-LG_NW-4){1'b0}}, t};
-	   end
+	 ridx = {{(`LG_PRF_ENTRIES-5){1'b0}}, r};
       end
-   endfunction // widx
+   endfunction // ridx
 
    /* FP register r (5-bit field) as an FP arch index: the 64-bit pair holding it.
     * d[2k] is f[2k] (the high word) : f[2k+1] (the low word), so a single is half
@@ -145,20 +120,12 @@ module decode_sparc(
    wire [4:0]			rs2 = insn[4:0];
    wire				i = insn[13];
    wire [3:0]			cond = insn[28:25];
-   wire				annul = insn[29];
    wire [8:0]			opf = insn[13:5];
 
-   wire [LG_NW-1:0]		w_cwp_save = cwp - 'd1;
-   wire [LG_NW-1:0]		w_cwp_restore = cwp + 'd1;
-   wire				w_wim_save = wim[w_cwp_save];
-   wire				w_wim_restore = wim[w_cwp_restore];
-
-   wire [`LG_PRF_ENTRIES-1:0]	w_rs1 = widx(cwp, rs1);
-   wire [`LG_PRF_ENTRIES-1:0]	w_rs2 = widx(cwp, rs2);
-   wire [`LG_PRF_ENTRIES-1:0]	w_rd = widx(cwp, rd);
-   wire [`LG_PRF_ENTRIES-1:0]	w_rd_save = widx(w_cwp_save, rd);
-   wire [`LG_PRF_ENTRIES-1:0]	w_rd_restore = widx(w_cwp_restore, rd);
-   wire [`LG_PRF_ENTRIES-1:0]	w_o7 = widx(cwp, 5'd15);
+   wire [`LG_PRF_ENTRIES-1:0]	w_rs1 = ridx(rs1);
+   wire [`LG_PRF_ENTRIES-1:0]	w_rs2 = ridx(rs2);
+   wire [`LG_PRF_ENTRIES-1:0]	w_rd = ridx(rd);
+   wire [`LG_PRF_ENTRIES-1:0]	w_o7 = ridx(5'd15);
    wire [`LG_PRF_ENTRIES-1:0]	w_rd_num = {{(`LG_PRF_ENTRIES-5){1'b0}}, rd};
 
    /* operand 2 is a register only for i=0 with rs2 != %g0: `rs1 + %g0' becomes
@@ -298,6 +265,7 @@ module decode_sparc(
    always_comb
      begin
 	uop.op = II;
+	uop.uisa_op = uisa_pkg::UISA_ILLEGAL;   /* (uop.vh: the uisa ops' field) */
 `ifdef VERILATOR
 	uop.raw_insn = insn;
 	uop.clear_id = 'd0;
@@ -332,10 +300,8 @@ module decode_sparc(
 	uop.srcD_valid = 1'b0;
 	uop.is_call = 1'b0;
 	uop.is_ret = 1'b0;
+	uop.br_type = BT_NONE;
 	uop.is_fp = 1'b0;
-	uop.has_delay_slot = 1'b0;
-	uop.has_nullifying_delay_slot = 1'b0;
-	uop.annul_skip = 1'b0;
 	uop.imm = t_imm32[15:0];
 	uop.jmp_imm = w_imm_hi;
 	uop.pc = pc;
@@ -357,14 +323,13 @@ module decode_sparc(
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	uop.fetch_cycle = fetch_cycle;
 `endif
-	next_cwp = cwp;
 
 	/* `trap(tt)': op stays II, the trap type rides imm */
 	if(irq)
 	  begin
 	     /* an external interrupt: the instruction does not execute; it traps
-	      * like a decode trap with tt = interrupt_level_n (0x10 + n), so PC/nPC
-	      * are its own -- the precise SPARC interrupt point */
+	      * like a decode trap with tt = interrupt_level_n (0x10 + n), so %l1/%l2
+	      * get its PC/PC+4 -- the precise SPARC interrupt point */
 	     uop.op = II;
 	     uop.imm = {8'd0, 4'h1, irq_level};
 	  end
@@ -409,7 +374,7 @@ module decode_sparc(
 		      begin
 			 uop.imm = {8'd0, TT_FP_DISABLED};
 		      end
-		    else if((cond == 4'd0) && !annul) /* bn / fbn: the delay slot just runs */
+		    else if(cond == 4'd0) /* bn / fbn (and bn,a: the annul bit is ignored) */
 		      begin
 			 uop.op = NOP;
 			 uop.is_int = 1'b1;
@@ -424,30 +389,6 @@ module decode_sparc(
 			 uop.br_pred = insn_pred;
 			 uop.is_br = 1'b1;
 			 uop.is_int = 1'b1;
-			 if(cond == 4'd8)
-			   begin
-			      /* ba: always taken; ba,a also annuls the slot -- a jump
-			       * with no delay slot */
-			      uop.has_delay_slot = !annul;
-			   end
-			 else if(cond == 4'd0)
-			   begin
-			      /* bn,a: never taken and the slot annulled == an always-
-			       * taken jump to pc+8 with no delay slot */
-			      uop.op = S_BICC;
-			      uop.cond = 4'd8;
-			      uop.imm = 16'd8;
-			      uop.jmp_imm = 'd0;
-			   end
-			 else
-			   begin
-			      /* conditional: a=1 annuls the slot when not taken, which
-			       * is MIPS branch-likely.  Predicted not taken (l1i.sv), fetch
-			       * skipped that slot: no slot follows in the stream */
-			      uop.annul_skip = annul & !insn_pred;
-			      uop.has_delay_slot = !(annul & !insn_pred);
-			      uop.has_nullifying_delay_slot = annul & insn_pred;
-			   end
 		      end
 		 end // case: 2'd0
 	       2'd1: /* call */
@@ -456,7 +397,6 @@ module decode_sparc(
 		    uop.is_call = 1'b1;
 		    uop.dst = w_o7;
 		    uop.dst_valid = 1'b1;
-		    uop.has_delay_slot = 1'b1;
 		    uop.br_pred = 1'b1;
 		    uop.is_br = 1'b1;
 		    uop.is_int = 1'b1;
@@ -542,7 +482,7 @@ module decode_sparc(
 				     uop.hilo_src_valid = (rd != 5'd0);
 				  end
 			     end
-			   6'h29, 6'h2a, 6'h2b: /* rdpsr rdwim rdtbr */
+			   6'h29, 6'h2b: /* rdpsr rdtbr (rdwim, 0x2a: illegal, no WIM) */
 			     begin
 				uop.srcA_valid = 1'b0;
 				uop.srcB_valid = 1'b0;
@@ -555,12 +495,10 @@ module decode_sparc(
 				  end
 				else
 				  begin
-				     uop.op = (op3 == 6'h29) ? S_RDPSR : (op3 == 6'h2a) ? S_RDWIM : S_RDTBR;
+				     uop.op = (op3 == 6'h29) ? S_RDPSR : S_RDTBR;
 				     uop.flags_src_valid = (op3 == 6'h29);   /* PSR.icc */
 				     uop.srcC_valid = (op3 == 6'h29);
-				     /* RDPSR: the CWP it reads is this decode-time one (older
-				      * SAVE/RESTOREs may not have retired when it executes) */
-				     uop.imm = {{(16-LG_NW){1'b0}}, cwp};
+				     uop.imm = 'd0;   /* RDPSR's CWP field: always 0 */
 				     uop.jmp_imm = 'd0;
 				  end
 			     end
@@ -580,7 +518,7 @@ module decode_sparc(
 				     uop.srcB_valid = 1'b0;
 				  end
 			     end
-			   6'h31, 6'h32, 6'h33: /* wrpsr wrwim wrtbr */
+			   6'h31, 6'h33: /* wrpsr wrtbr (wrwim, 0x32: illegal, no WIM) */
 			     begin
 				uop.dst_valid = 1'b0;
 				if(!s)
@@ -593,7 +531,7 @@ module decode_sparc(
 				  end
 				else
 				  begin
-				     uop.op = (op3 == 6'h31) ? S_WRPSR : (op3 == 6'h32) ? S_WRWIM : S_WRTBR;
+				     uop.op = (op3 == 6'h31) ? S_WRPSR : S_WRTBR;
 				     uop.serializing_op = 1'b1;
 				     /* WRPSR writes icc: into a register of its own (dst %g0) */
 				     uop.flags_dst_valid = (op3 == 6'h31);
@@ -683,20 +621,18 @@ module decode_sparc(
 			     begin
 				uop.op = S_JMPL;
 				uop.is_call = (rd == 5'd15);
-				uop.is_ret = (rd == 5'd0) & i & (insn[12:0] == 13'd8) &
+				uop.is_ret = (rd == 5'd0) & i & (insn[12:0] == 13'd4) &
 					     ((rs1 == 5'd31) | (rs1 == 5'd15));
-				uop.has_delay_slot = 1'b1;
 				uop.br_pred = 1'b1;
 				uop.is_br = 1'b1;
 			     end
 			   6'h39: /* rett */
 			     begin
 				uop.dst_valid = 1'b0;
-				if(et | !s | w_wim_restore)
+				if(et | !s)
 				  begin
 				     uop.op = II;
-				     uop.imm = {8'd0, et ? (s ? TT_ILLEGAL : TT_PRIVILEGED) :
-						!s ? TT_PRIVILEGED : TT_WIN_UNDERFLOW};
+				     uop.imm = {8'd0, et ? (s ? TT_ILLEGAL : TT_PRIVILEGED) : TT_PRIVILEGED};
 				     uop.is_int = 1'b0;
 				     uop.srcA_valid = 1'b0;
 				     uop.srcB_valid = 1'b0;
@@ -736,43 +672,7 @@ module decode_sparc(
 				uop.is_cache = 1'b1;
 				uop.cache_act = CA_I_LINE_INV;
 			     end
-			   6'h3c: /* save */
-			     begin
-				if(w_wim_save)
-				  begin
-				     uop.op = II;
-				     uop.imm = {8'd0, TT_WIN_OVERFLOW};
-				     uop.is_int = 1'b0;
-				     uop.srcA_valid = 1'b0;
-				     uop.srcB_valid = 1'b0;
-				     uop.dst_valid = 1'b0;
-				  end
-				else
-				  begin
-				     uop.op = S_SAVE;
-				     uop.dst = w_rd_save;
-				     next_cwp = w_cwp_save;
-				  end
-			     end
-			   6'h3d: /* restore */
-			     begin
-				if(w_wim_restore)
-				  begin
-				     uop.op = II;
-				     uop.imm = {8'd0, TT_WIN_UNDERFLOW};
-				     uop.is_int = 1'b0;
-				     uop.srcA_valid = 1'b0;
-				     uop.srcB_valid = 1'b0;
-				     uop.dst_valid = 1'b0;
-				  end
-				else
-				  begin
-				     uop.op = S_RESTORE;
-				     uop.dst = w_rd_restore;
-				     next_cwp = w_cwp_restore;
-				  end
-			     end
-			   default: /* 0x2c-0x2f, 0x3e, 0x3f */
+			   default: /* 0x2a rdwim, 0x2c-0x2f, 0x32 wrwim, 0x3c save, 0x3d restore, 0x3e, 0x3f */
 			     begin
 				uop.op = II;
 				uop.imm = {8'd0, TT_ILLEGAL};
