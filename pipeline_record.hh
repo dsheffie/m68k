@@ -30,6 +30,11 @@ public:
    * (LSU issue, l1d port-2 hit/forward/miss, block codes, wakeups, store data);
    * the letters are listed in gen_html.cc */
   std::list<std::pair<uint64_t, char>> events;
+  /* the uop itself (gen_html's uop rows, under their macro-instruction):
+   * its text; mc: a millicode uop (pc is a millicode address); last: it ends
+   * its macro-instruction (m68k: insn_end; uisa: eoi) */
+  std::string uop;
+  bool mc = false, last = true;
   friend class boost::serialization::access;
   template<class Archive>
   void serialize(Archive & ar, const unsigned int version) {
@@ -42,6 +47,9 @@ public:
     ar & retire_cycle;
     ar & faulted;
     ar & events;
+    ar & uop;
+    ar & mc;
+    ar & last;
   }
 public:
   pipeline_record(uint64_t uuid,
@@ -52,10 +60,11 @@ public:
 		  uint64_t complete_cycle,
 		  uint64_t retire_cycle,
 		  bool faulted,
-		  const std::list<std::pair<uint64_t, char>> &events) :
+		  const std::list<std::pair<uint64_t, char>> &events,
+		  const std::string &uop, bool mc, bool last) :
     uuid(uuid), disasm(disasm), pc(pc), fetch_cycle(fetch_cycle), alloc_cycle(alloc_cycle),
     complete_cycle(complete_cycle), retire_cycle(retire_cycle),
-    faulted(faulted), events(events) {}
+    faulted(faulted), events(events), uop(uop), mc(mc), last(last) {}
   pipeline_record() :
     uuid(~0UL), disasm(""), pc(0), fetch_cycle(0), alloc_cycle(0),
     complete_cycle(0), retire_cycle(0), faulted(false) {}
@@ -116,9 +125,10 @@ public:
 	      uint64_t complete_cycle,
 	      uint64_t retire_cycle,
 	      bool faulted,
-	      const std::list<std::pair<uint64_t, char>> &events) {
+	      const std::list<std::pair<uint64_t, char>> &events,
+	      const std::string &uop, bool mc, bool last) {
     records.emplace_back(uuid, disasm, pc, fetch_cycle, alloc_cycle, complete_cycle,
-			 retire_cycle, faulted, events);
+			 retire_cycle, faulted, events, uop, mc, last);
   }
 };
 

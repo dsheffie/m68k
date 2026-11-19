@@ -8,7 +8,13 @@
  * (16 MB), 2 = VA[31:18] (256 KB), 3 = VA[31:12] (4 KB).  The PA keeps the PTE's
  * PPN above the level's offset and the VA below it (interpret.cc pte_pa_of).
  * Permission checks (ACC vs supervisor) are the L1's: the TLB hands back ACC.
- * With the MMU off (active = 0) every lookup hits with PA = VA, cacheable. */
+ * With the MMU off (active = 0) every lookup hits with PA = VA, cacheable.
+ *
+ * Cacheability is a 68040 cache mode (CM), the representation the L1s decide
+ * cacheability from (l1d.sv w_req2_cm): 00 cachable write-through, 01 cachable
+ * copyback, 10 noncachable serialized, 11 noncachable; cachable is cm[1] == 0.
+ * The SRMMU walker's C bit fills an entry as 01 (C) or 10 (not C); the 68040
+ * table walker (not built yet) would fill a page descriptor's CM. */
 module tlb(clk,
 	   reset,
 	   clear,
@@ -20,7 +26,7 @@ module tlb(clk,
 	   hit,
 	   acc,
 	   level,
-	   c,
+	   cm,
 	   m,
 	   replace,
 	   replace_va,
@@ -39,7 +45,7 @@ module tlb(clk,
    output logic hit;
    output logic [2:0] acc;
    output logic [1:0] level;
-   output logic c;
+   output logic [1:0] cm;   /* the entry's 68040 cache mode (above) */
    output logic m;
    /* fill from a walk (the context is the current one) */
    input logic replace;
@@ -69,7 +75,7 @@ module tlb(clk,
 `endif
 
    logic [N-1:0] r_valid;
-   logic [N-1:0] r_c;
+   logic [1:0]	 r_cm[N-1:0];
    logic [N-1:0] r_m;
    logic [2:0]	 r_acc[N-1:0];
    logic [1:0]	 r_level[N-1:0];
@@ -151,7 +157,7 @@ module tlb(clk,
 	pa <= active ? w_pa : `PA_WIDTH'(va);
 	acc <= r_acc[t_idx];
 	level <= w_level;
-	c <= active ? r_c[t_idx] : 1'b1;
+	cm <= active ? r_cm[t_idx] : 2'b01;
 	m <= active ? r_m[t_idx] : 1'b1;
      end // always_ff@ (posedge clk)
 
@@ -186,7 +192,7 @@ module tlb(clk,
      begin
 	if(replace)
 	  begin
-	     r_c[t_rep_idx] <= page_walk_rsp.c;
+	     r_cm[t_rep_idx] <= page_walk_rsp.c ? 2'b01 : 2'b10;   /* SRMMU C -> copyback / noncachable serialized */
 	     r_acc[t_rep_idx] <= page_walk_rsp.acc;
 	     r_level[t_rep_idx] <= page_walk_rsp.level;
 	     r_va_tag[t_rep_idx] <= replace_va[31:12];

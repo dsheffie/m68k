@@ -1,13 +1,15 @@
 ; args: --crack 2 --mmu-ctrl 0x8800
-; the ICQ's non-speculative point (core.sv head_of_rob_ptr, w_ns_ptr): with the
-; data cache off (MCR.DE clear) every load is uncached and must reach memory
-; only when non-speculative, and with CRACK_LD (decode_uisa.sv) every load is
-; the SECOND uop of its instruction (rd = rs1 + imm; rd = load (rd)).  The
-; first uop cannot retire before the load completes (the ICQ), so the load must
-; be let go once all that is ahead of it is retired or a complete, unfaulted
-; uop of its own instruction -- at the plain ROB head it would wait forever
-; (top.cc: no retire).  A loop of loads and stores under data-dependent
-; branches, the loads feeding the branches, checked by a checksum.
+; uncached loads in flows (CRACK_LD, decode_uisa.sv) at the non-speculative
+; point, which is the plain ROB head (core.sv head_of_rob_ptr).  With the
+; hidden data cache off (MCR.DE clear) every hidden-space load is uncached and
+; must reach memory only when non-speculative; a cracked hidden load is its
+; flow's FIRST uop (rd = load; rd = rd + 0), so it is at the head when all
+; older instructions have retired.  The guest loads stay cached (CACR.DE on)
+; and are their flows' SECOND uop (rd = rs1 + imm; rd = load (rd)),
+; speculative as ever.  (An uncached guest load in a flow traps instead:
+; icq_flow_unc_ld.s.)  A loop of loads and stores under data-dependent
+; branches, the loads feeding the branches, checked by a checksum; top.cc
+; stops a run that stops retiring.
 _start:
         li x1, 0x2545f491
         li x9, 0x40000

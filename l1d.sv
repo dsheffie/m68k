@@ -70,6 +70,7 @@ module l1d(clk,
 	   state,
 	   head_of_rob_ptr,
 	   head_of_rob_ptr_valid,
+	   rob_one_insn,
 	   retired_rob_ptr_valid,
 	   retired_rob_ptr_two_valid,
 	   retired_rob_ptr,
@@ -212,6 +213,9 @@ module l1d(clk,
 
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
    input logic 			     head_of_rob_ptr_valid;
+   /* the ROB is one serialized instruction (core.sv): any of its uops is
+    * non-speculative, as the head is */
+   input logic 			     rob_one_insn;
    
    input logic retired_rob_ptr_valid;
    input logic retired_rob_ptr_two_valid;
@@ -576,7 +580,8 @@ endfunction
    logic [`LG_MEM_SCHED_ENTRIES-1:0] 	  n_core_mem_st_done_idx, r_core_mem_st_done_idx;
    mem_rsp_t n_core_mem_rsp, r_core_mem_rsp;
 
-   logic [2:0] w_tlb_c;     /* translated page cacheability (CCA encoding) */
+   logic [2:0] w_tlb_c;     /* translated page cacheability (CCA encoding; trace only) */
+   logic [1:0] w_req2_cm;   /* port 2's 68040 cache mode (below) */
    wire w_req2_cached;      /* port 2's request is cacheable (Viking rules, below) */
 
       
@@ -1073,11 +1078,10 @@ endfunction
 	 * synonym (same PA, other colour) misses here and the L2 probes the old copy. */
 	t_req2_idx = r_req2.addr[IDX_STOP-1:IDX_START];
 `endif
-	/* Viking cacheability: only RAM (machine.vh SUN4M_RAM_PA), only with the
-	 * data cache enabled (MCR.DE), and then for a memory-ASI access the page's C
-	 * with the MMU on, MCR.AC with it off; the bypass ASIs are uncached
-	 * (r_req2.cached).  w_tlb_c and r_xlate2 are registered in lockstep with
-	 * w_mapped_addr, so they line up with r_req2 here. */
+	/* cacheability from the access's 68040 cache mode (w_req2_cm, below): a
+	 * guest access its TTR's / the default CM under CACR.DE (exec.sv w_g_*); a
+	 * hidden one the Viking rules, as a CM.  w_dtlb_cm and r_xlate2 are
+	 * registered in lockstep with w_mapped_addr, so they line up with r_req2. */
 `ifdef FORCE_UNCACHED
 	t_remapped_req2.cached = 1'b0;   /* SCIENCE: force ALL data traffic uncached */
 `else
@@ -1464,12 +1468,13 @@ endfunction
    always_ff@(posedge clk)
      begin
 	if(!reset && (r_state == ACTIVE) && (n_state == INJECT_UNCACHE_LOAD) &&
-	   !(head_of_rob_ptr_valid && (head_of_rob_ptr == r_req.rob_ptr)))
+	   !(head_of_rob_ptr_valid && ((head_of_rob_ptr == r_req.rob_ptr) | rob_one_insn)))
 	  begin
 	     $display("[UCSPEC] cyc=%0d speculative uncached load pa=%x rob_ptr=%0d head=%0d",
 		      r_cycle, r_req.addr, r_req.rob_ptr, head_of_rob_ptr);
 	  end
      end // always_ff@ (posedge clk)
+
 `endif
 
    wire w_buserr_trap = mem_rsp_bad & mmu_ctrl_e & !mmu_ctrl_nf;
@@ -2562,10 +2567,10 @@ endfunction
 `endif
    /* the queued head op is non-speculative: at the ROB head, or everything left
     * is dead (drain) */
-   wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? (head_of_rob_ptr == t_mem_head.rob_ptr) : 1'b0) |
+   wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == t_mem_head.rob_ptr) | rob_one_insn) : 1'b0) |
 			    drain_ds_complete;
    /* the port-2 op is non-speculative (same test as w_uncachable_req) */
-   wire	w_req2_nonspec = (head_of_rob_ptr_valid ? (head_of_rob_ptr == r_req2.rob_ptr) : 1'b0) |
+   wire	w_req2_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == r_req2.rob_ptr) | rob_one_insn) : 1'b0) |
 			 drain_ds_complete;
    /* CACHE hit ops are serializing (the LSU issues one only when it is the oldest
     * memory op and holds everything younger): admit it only when non-speculative,
@@ -2579,7 +2584,35 @@ endfunction
     * so nothing older can be queued behind them. */
    wire	w_uncachable_req = (core_mem_req_valid & (((core_mem_req.cached==1'b0) & !core_mem_req.lsu_hold) |
 						   w_fence_load | w_serialize_all | w_chop_req)) ?
-	(((head_of_rob_ptr_valid ? (head_of_rob_ptr == core_mem_req.rob_ptr) : 1'b0) | drain_ds_complete)): 1'b1;
+	(((head_of_rob_ptr_valid ? ((head_of_rob_ptr == core_mem_req.rob_ptr) | rob_one_insn) : 1'b0) | drain_ds_complete)): 1'b1;
+`ifdef VERILATOR
+   /* FLOW SPLIT (uop.vh eoi): the non-speculative point is the plain ROB
+    * head (or any uop of a serialized instruction, rob_one_insn), so an op that
+    * must wait for it is never a non-first uop of an unserialized flow
+    * (flow_nf): that uop's instruction cannot commit -- the head cannot retire
+    * -- until it completes, so it would wait forever.  An uncached guest access
+    * there traps instead (GFAULT_FLOW, answered above every wait), a hidden-
+    * space load is never there (decode_uisa.sv), and a flow with a cas is
+    * serialized.  Held at admission (w_uncachable_req) or sent back to wait
+    * for the head (BLK_UNCACHEABLE: an uncached load, an atomic, an SRMMU
+    * ASI op or mark walk). */
+   always_ff@(negedge clk)
+     begin
+	if(!reset && core_mem_req_valid && !core_mem_req.commit && !t_req_stale && core_mem_req.flow_nf &&
+	   !w_uncachable_req)
+	  begin
+	     $display("FLOW SPLIT: a non-first uop of an unserialized flow waits for the non-speculative point (admission, rob %0d pc %x), cycle %0d",
+		      core_mem_req.rob_ptr, core_mem_req.pc, r_cycle);
+	     $stop;
+	  end
+	if(!reset && n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_UNCACHEABLE) && r_req2.flow_nf)
+	  begin
+	     $display("FLOW SPLIT: a non-first uop of an unserialized flow waits for the non-speculative point (rob %0d pc %x), cycle %0d",
+		      r_req2.rob_ptr, r_req2.pc, r_cycle);
+	     $stop;
+	  end
+     end
+`endif
 
    //always@(negedge clk)
    //begin
@@ -2614,7 +2647,8 @@ endfunction
     * through a translated ASI with the MMU on goes through the TLB; anything else
     * gets PA = VA (the TLB's MMU-off answer), with PA[35:32] = ASI[3:0] for the
     * bypass ASIs. */
-   wire 		w_dtlb_hit, w_dtlb_c, w_dtlb_m;
+   wire 		w_dtlb_hit, w_dtlb_m;
+   wire [1:0] 		w_dtlb_cm;   /* tlb.sv: the page's 68040 cache mode */
    wire [2:0] 		w_dtlb_acc;
    wire [1:0] 		w_dtlb_level;
    wire [`PA_WIDTH-1:0] w_dtlb_pa;
@@ -2664,7 +2698,7 @@ endfunction
 				   .hit(w_dtlb_hit),
 				   .acc(w_dtlb_acc),
 				   .level(w_dtlb_level),
-				   .c(w_dtlb_c),
+				   .cm(w_dtlb_cm),
 				   .m(w_dtlb_m),
 				   .replace(t_dtlb_replace),
 				   .replace_va(page_walk_req_va),
@@ -2681,11 +2715,29 @@ endfunction
 	r_bmode2 <= !mmu_ctrl_e & mmu_ctrl_bm & !core_mem_req.is_store &
 		    ((core_mem_req.asi == 8'h08) | (core_mem_req.asi == 8'h09));
      end
-   assign w_req2_cached = `SUN4M_RAM_PA(w_mapped_addr) & mmu_ctrl_de &
-			  (r_req2.mapped ? (r_xlate2 ? `CCA_CACHED(w_tlb_c) : mmu_ctrl_ac) : r_req2.cached);
+   /* Port 2's cacheability, from its 68040 cache mode (CM: 00 write-through, 01
+    * copyback, 10 noncachable serialized, 11 noncachable; cachable is CM[1] == 0).
+    *   guest space (r_req2.guest): the CM exec.sv's TTR match chose (or the
+    *     translation-off default, write-through), under CACR.DE, which exec.sv
+    *     already folded into r_req2.cached.  No physical-address rule: a TTR that
+    *     maps a device cachable gets cached accesses to it (the 68040's rule; the
+    *     testbench rejects a cached access to its side-effect device, top.cc).
+    *   hidden space: the Viking rules -- a memory-ASI access with the MMU on takes
+    *     the SRMMU page's C (the dtlb entry's CM: 01 / 10), with it off MCR.AC
+    *     (01 / 10); the bypass ASIs and the rest r_req2.cached (01 / 10) -- and
+    *     only RAM (machine.vh SUN4M_RAM_PA) with the data cache on (MCR.DE).
+    * Both noncachable modes take the uncached path (a load at the non-speculative
+    * point after every older store, a store after retirement): right for 10,
+    * stricter than the 68040 needs for 11, which may be relaxed later.  Write-
+    * through is cached as copyback: the L1D writes back. */
+   assign w_req2_cm = r_req2.guest ? r_req2.cm :
+		      r_req2.mapped ? (r_xlate2 ? w_dtlb_cm : (mmu_ctrl_ac ? 2'b01 : 2'b10)) :
+		      (r_req2.cached ? 2'b01 : 2'b10);
+   assign w_req2_cached = !w_req2_cm[1] &
+			  (r_req2.guest ? r_req2.cached : (`SUN4M_RAM_PA(w_mapped_addr) & mmu_ctrl_de));
    always_comb
      begin
-	w_tlb_c = w_dtlb_c ? 3'd3 : 3'd2;
+	w_tlb_c = w_dtlb_cm[1] ? 3'd2 : 3'd3;
 	w_mapped_addr = r_bmode2 ? (`SUN4M_PROM_PA | `PA_WIDTH'(w_dtlb_pa[18:0])) :
 			{w_dtlb_pa[`PA_WIDTH-1:32] | r_bypass_hi, w_dtlb_pa[31:0]};
      end
@@ -3076,6 +3128,21 @@ endfunction
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp.bad_addr = r_req2.bad_addr;
 			 n_core_mem_rsp_valid = 1'b1;			 
+		      end
+		    else if(r_req2.gfault != GFAULT_NONE)
+		      begin
+			 /* a guest translation fault (exec.sv w_g_fault: a write to a
+			  * TTR W region, or TC.E with no TTR match), as an mmu fault
+			  * with ft FT_GUEST that the ROB head stops on (core.sv
+			  * w_trap_tt); no access is made */
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
+			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
+			 n_core_mem_rsp.mmu.fault = 1'b1;
+			 n_core_mem_rsp.mmu.ft = FT_GUEST;
+			 n_core_mem_rsp.mmu.level = r_req2.gfault;
+			 n_core_mem_rsp.mmu.at = w_at2;
+			 n_core_mem_rsp_valid = 1'b1;
 		      end
 		    else if(w_asi_special2 && r_req2.lsu_hold && !w_req2_nonspec)
 		      begin

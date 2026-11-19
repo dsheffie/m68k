@@ -1,0 +1,5 @@
+*.o
+dhry.elf
+dhry.hex
+dhry.dis
+dhry.ops

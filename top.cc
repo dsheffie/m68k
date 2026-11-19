@@ -5,6 +5,10 @@
 #include <deque>
 #include "sun4m.hh"
 #include "ckpt.hh"
+#include "fe68k.hh"
+#include "m68k_ref.hh"
+#include <map>
+#include <sstream>
 
 /* uisa Verilator testbench.  s holds the memory image the RTL's
  * memory port serves, and g_rtl_r the 64 integer registers the RTL's retire
@@ -49,6 +53,156 @@ static state_t *s = nullptr;
 static state_t *ss = nullptr;
 static uisa_iss::machine *g_iss = nullptr;
 static uint32_t g_rtl_r[64] = {0};
+
+/* --m68k (docs/FE68K.md): the core runs 68k code through the C++ front end
+ * (fe_cxx.sv, fe68k.cc) instead of the l1i and fe_uisa.  The checker is then
+ * q800sim's 68040 interpreter (m68k_ref.hh) on ss's memory, stepped once per
+ * retired 68k instruction (a uop with insn_end); after each retirement slot
+ * that ends one, d0-d7 / a0-a7 (arch registers 32..47) and the CCR are
+ * compared as of that slot (a later slot's writes, the next instruction's
+ * first uops, land after), and the next retirement's pc must be the reference's pc (where
+ * the last went: its fall-through or its branch's target).  The run ends at the end opword (BKPT #0,
+ * fe68k_scope.hh HALT_OPWORD, delivered as a uisa halt): the reference must
+ * be at that pc, and memory (flushed) must match byte for byte.  An
+ * instruction outside the front end's slice is delivered as an illegal uop,
+ * so the core stops at it: "M68K NOT IN SLICE", not a pass.  The core starts
+ * at the image's entry with every register 0; the reference starts there in
+ * supervisor mode (SR 0x2700), translation off (TC 0), no TTRs, as the core's
+ * CSRs reset (the core's gsr is 0: no S1 flow reads it, fe68k_scope.hh). */
+static bool g_m68k = false;
+static m68k_ref *g_ref = nullptr;
+/* the checker's 68k instruction boundary (S4): a uop of the instruction the
+ * reference is at has retired, and its insn_end has not */
+static bool g_m68k_in_insn = false;
+/* millicode instructions retired, by routine entry (its first millicode
+ * pc): instructions and millicode uops */
+static int64_t g_m68k_cur_mc_entry = -1;
+static uint64_t g_m68k_cur_mc_uops = 0;
+static std::map<int64_t, std::pair<uint64_t, uint64_t>> g_m68k_mc_stats;
+/* S5, long flows (fe68k_scope.hh chunk_flow): a 68k instruction the front
+ * end delivers as more than one ICQ instruction.  The ICQ instructions of the
+ * current 68k instruction retired so far (not millicode), the long
+ * instructions retired, those a restart landed inside (more ICQ instructions
+ * retired than the front end delivers it as: the instruction ran again from
+ * its first uop after part of it retired), and the point-of-no-return
+ * probes made (below) */
+static uint64_t g_m68k_cur_icq = 0;
+static uint64_t g_m68k_long_insns = 0, g_m68k_long_restarts = 0, g_m68k_pnr_probes = 0;
+static bool g_m68k_pnr_pending = false;
+static uint64_t m68k_steps_total = 0;
+class sparse_bus : public m68k_bus {
+public:
+  sparse_mem *m = nullptr;
+  bool read(uint32_t pa, int size, uint32_t &v) override {
+    v = 0;
+    for(int i = 0; i < size; i++) {
+      v = (v << 8) | m->mem[static_cast<uint32_t>(pa + i)];
+    }
+    return true;
+  }
+  bool write(uint32_t pa, int size, uint32_t v) override {
+    for(int i = 0; i < size; i++) {
+      m->mem[static_cast<uint32_t>(pa + i)] = static_cast<uint8_t>(v >> (8 * (size - 1 - i)));
+    }
+    return true;
+  }
+};
+static sparse_bus g_ref_bus;
+/* a bus over the reference's memory that keeps its writes apart (the PNR
+ * probe's reference copies must not write the reference's memory) */
+class capture_bus : public m68k_bus {
+public:
+  m68k_bus *under = nullptr;
+  std::map<uint32_t, uint8_t> w;
+  bool read(uint32_t pa, int size, uint32_t &v) override {
+    v = 0;
+    for(int i = 0; i < size; i++) {
+      const uint32_t a = pa + static_cast<uint32_t>(i);
+      const auto it = w.find(a);
+      uint32_t b = 0;
+      if(it != w.end()) {
+	b = it->second;
+      }
+      else {
+	under->read(a, 1, b);
+      }
+      v = (v << 8) | (b & 0xffu);
+    }
+    return true;
+  }
+  bool write(uint32_t pa, int size, uint32_t v) override {
+    for(int i = 0; i < size; i++) {
+      w[pa + static_cast<uint32_t>(i)] = static_cast<uint8_t>(v >> (8 * (size - 1 - i)));
+    }
+    return true;
+  }
+};
+/* The point-of-no-return probe (S5).  After an ICQ instruction of a long
+ * flow retires that is not its last, the instruction must be restartable
+ * from its first uop: a fault on a later access (S6) or a restart between
+ * two of its ICQ instructions (an xflush here) runs it again from the
+ * state the RTL has now.  So a copy of the reference (still at the
+ * instruction: it steps at its end) given the RTL's d0-d7 / a0-a7 and CCR
+ * must reach the same registers, CCR, pc and stores as the reference from
+ * the true state.  (The memory is the reference's, without the stores the
+ * retired part made: chunk_flow's P3 makes those a function of registers
+ * this checks.)  "" or what differs */
+static std::string m68k_pnr_probe(const uint32_t *rtl_r, uint32_t rtl_ccr_v) {
+  capture_bus gb, pb;
+  gb.under = pb.under = &g_ref_bus;
+  m68k_ref gold(*g_ref), pr(*g_ref);
+  gold.set_bus(&gb);
+  pr.set_bus(&pb);
+  for(int i = 0; i < 8; i++) {
+    pr.set_d(i, rtl_r[32 + i]);
+    pr.set_a(i, rtl_r[40 + i]);
+  }
+  pr.set_ccr(rtl_ccr_v);
+  gold.step();
+  pr.step();
+  std::ostringstream o;
+  for(int i = 0; i < 16; i++) {
+    const uint32_t g = (i < 8) ? gold.d(i) : gold.a(i - 8), v = (i < 8) ? pr.d(i) : pr.a(i - 8);
+    if(g != v) {
+      o << " " << ((i < 8) ? "d" : "a") << (i & 7) << " " << std::hex << v << " (not " << g << ")" << std::dec;
+    }
+  }
+  if((gold.sr() & 0x1f) != (pr.sr() & 0x1f)) {
+    o << " ccr " << std::hex << (pr.sr() & 0x1f) << " (not " << (gold.sr() & 0x1f) << ")" << std::dec;
+  }
+  if(gold.pc() != pr.pc()) {
+    o << " pc " << std::hex << pr.pc() << " (not " << gold.pc() << ")" << std::dec;
+  }
+  if(gb.w != pb.w) {
+    o << " stores differ";
+  }
+  return o.str();
+}
+/* S6: the core's CSRs as written (exec.sv: a CSR write is serializing, so it
+ * executes non-speculatively and retires) -- the checker compares the
+ * inactive stack pointer (USP in supervisor state, ISP in user state) and
+ * the VBR with the reference's */
+static uint32_t g_rtl_csr[256] = {0};
+static bool g_rtl_csr_written[256] = {false};
+extern "C" void rtl_csr_wr(int idx, int v) {
+  g_rtl_csr[idx & 255] = static_cast<uint32_t>(v);
+  g_rtl_csr_written[idx & 255] = true;
+}
+/* fe_cxx.sv's fetch port: the big-endian word at a in the RTL's memory image */
+extern "C" int m68k_imem_word(int a) {
+  if(s == nullptr) {
+    return 0;
+  }
+  const uint32_t pa = static_cast<uint32_t>(a);
+  uint32_t v = 0;
+  for(uint32_t i = 0; i < 4; i++) {
+    v = (v << 8) | s->mem.mem[static_cast<uint32_t>(pa + i)];
+  }
+  return static_cast<int>(v);
+}
+static std::string m68k_dis(uint32_t pc) {
+  return g_ref ? g_ref->disasm(pc) : std::string("?");
+}
 
 /* Self-modifying code and the 68040's cache contract (decode_uisa.sv cpush/cinv).
  * The ISS has no caches, so the checker follows the RTL where the architecture
@@ -435,6 +589,68 @@ static void dev_line_access(bool store, uint64_t line, uint16_t mask, uint32_t d
   }
 }
 
+/* the uisa CSRs' reset values (exec.sv r_csr; the ISS starts with the same):
+ * CACR from --cacr, the rest 0 */
+static uint32_t g_csr_preload[256] = {0};
+extern "C" int uisa_csr_preload(int csr) {
+  return static_cast<int>(g_csr_preload[csr & 255]);
+}
+
+/* the RTL's side-effect test device (uisa_iss.hh testdev; the ISS has its own):
+ * its memory-port accesses.  One request is one device access -- an uncached
+ * load or store, whose mask selects the bytes of one register.  A cached access
+ * (a line fill or writeback: a TTR that maps the device cachable, or a guest
+ * access to it with no TTR) would read every register and cache the values, so
+ * it is a FAIL, never served */
+static uisa_iss::testdev g_rtl_dev;
+static uint64_t g_dev_reads = 0, g_dev_writes = 0;
+static bool testdev_line(uint64_t pa) {
+  return (pa & ~15ULL) == uisa_iss::TESTDEV_BASE;
+}
+/* data[] in perform_word_load's layout: byte j of word i at bits 8j of data[i] */
+static bool testdev_access(bool store, bool uncached, uint64_t line, uint16_t mask, const uint32_t sdata[4],
+			   uint32_t ldata[4]) {
+  for(int i = 0; i < 4; i++) {
+    ldata[i] = 0;
+  }
+  if(not uncached) {
+    std::cout << "FAIL: a cached " << (store ? "write" : "read") << " of the side-effect test device (pa "
+	      << std::hex << line << " mask " << mask << std::dec << "): it must be mapped noncachable\n";
+    return false;
+  }
+  int lo = 0;
+  while(lo < 16 and not ((mask >> lo) & 1)) {
+    ++lo;
+  }
+  int hi = lo;
+  while(hi < 16 and ((mask >> hi) & 1)) {
+    ++hi;
+  }
+  const int n = hi - lo;
+  if(lo == 16 or (mask >> hi) != 0 or (n != 1 and n != 2 and n != 4) or ((lo & 3) + n) > 4) {
+    std::cout << "FAIL: a test-device access the device does not take (pa " << std::hex << line
+	      << " mask " << mask << std::dec << ")\n";
+    return false;
+  }
+  const uint32_t a = static_cast<uint32_t>(line) + static_cast<uint32_t>(lo);
+  if(store) {
+    uint32_t v = 0;
+    for(int b = lo; b < hi; b++) {
+      v = (v << 8) | ((sdata[b / 4] >> (8 * (b % 4))) & 0xff);
+    }
+    g_rtl_dev.write(a, n, v);
+    ++g_dev_writes;
+  }
+  else {
+    const uint32_t v = g_rtl_dev.read(a, n);
+    for(int b = lo; b < hi; b++) {
+      ldata[b / 4] |= ((v >> (8 * (hi - 1 - b))) & 0xff) << (8 * (b % 4));
+    }
+    ++g_dev_reads;
+  }
+  return true;
+}
+
 /* SRMMU registers at reset (--mmu-ctrl/--mmu-ctpr/--mmu-ctx), until lda/sta to
  * ASI 0x4 reach the RTL's MMU: mmu.sv reads them at reset and the checker ISS
  * starts with the same values. */
@@ -472,14 +688,33 @@ static uint64_t rtl_fp_pair(uint32_t k) {
 /* uisa: the RTL's committed 68k flags.  NZVC (the icc rename) and X are
  * renamed apart; their versions are mirrored here as exec.sv writes them, and
  * core.sv names the retired version of each (version 0, all clear, at reset) */
-static uint32_t g_rtl_icc_prf[64] = {0}, g_rtl_x_prf[64] = {0};
-static uint32_t g_rtl_icc_rrat = 0, g_rtl_x_rrat = 0;
+static uint32_t g_rtl_icc_prf[64] = {0}, g_rtl_x_prf[64] = {0}, g_rtl_u_prf[64] = {0};
+static uint32_t g_rtl_icc_rrat = 0, g_rtl_x_rrat = 0, g_rtl_u_rrat = 0;
+/* which: 0 NZVC, 1 X, 2 u (the millicode predicate: not guest-visible, but
+ * its committed value is compared with the ISS's U all the same) */
 extern "C" void flags_prf_wr(int which, int idx, int val) {
-  (which ? g_rtl_x_prf : g_rtl_icc_prf)[idx & 63] = static_cast<uint32_t>(val);
+  ((which == 2) ? g_rtl_u_prf : (which == 1) ? g_rtl_x_prf : g_rtl_icc_prf)[idx & 63] = static_cast<uint32_t>(val);
 }
-extern "C" void flags_rrat_wr(int icc, int x) {
-  g_rtl_icc_rrat = static_cast<uint32_t>(icc) & 63;
-  g_rtl_x_rrat = static_cast<uint32_t>(x) & 63;
+/* core.sv reports the versions after slot 0 alone (icc0, x0, u0) and after
+ * the whole cycle; the view (g_rtl_*_rrat) starts at slot 0's, so the m68k
+ * checker can compare after a slot-0 instruction end before slot 1's writes
+ * land, then m68k_slot1_lands() moves it to the cycle's */
+/* core.sv rtl_icq_open: the last retired uop left its ICQ instruction open */
+static bool g_rtl_icq_open = false;
+extern "C" void rtl_icq_open(int open) {
+  g_rtl_icq_open = open != 0;
+}
+static uint32_t g_rtl_icc_rrat_fin = 0, g_rtl_x_rrat_fin = 0, g_rtl_u_rrat_fin = 0;
+extern "C" void flags_rrat_wr(int icc0, int x0, int u0, int icc, int x, int u) {
+  g_rtl_icc_rrat = static_cast<uint32_t>(icc0) & 63;
+  g_rtl_x_rrat = static_cast<uint32_t>(x0) & 63;
+  g_rtl_u_rrat = static_cast<uint32_t>(u0) & 63;
+  g_rtl_icc_rrat_fin = static_cast<uint32_t>(icc) & 63;
+  g_rtl_x_rrat_fin = static_cast<uint32_t>(x) & 63;
+  g_rtl_u_rrat_fin = static_cast<uint32_t>(u) & 63;
+}
+static bool rtl_u() {
+  return (g_rtl_u_prf[g_rtl_u_rrat] & 1) != 0;
 }
 /* the committed CCR, X N Z V C in bits 4..0 */
 static uint32_t rtl_ccr() {
@@ -966,10 +1201,20 @@ static void topdown_report() {
  * when pt_retire names the rob slot record_retirement is about to retire. */
 namespace pt {
   static std::list<std::pair<uint64_t, char>> ev[64];
+  /* the uop in each rob slot, from allocation: raw_insn (uisa mode: the
+   * fetched word; m68k mode: the front end's tag, fe68k::uop_text), and its
+   * eoi / insn_end / mc */
+  static uint32_t raw[64];
+  static bool eoi[64], iend[64], mc[64];
   static int cur = -1;
 }
-extern "C" void pt_alloc(int rob_ptr) {
-  pt::ev[rob_ptr & 63].clear();
+extern "C" void pt_alloc(int rob_ptr, int raw_insn, int eoi, int insn_end, int mc) {
+  const int k = rob_ptr & 63;
+  pt::ev[k].clear();
+  pt::raw[k] = static_cast<uint32_t>(raw_insn);
+  pt::eoi[k] = eoi != 0;
+  pt::iend[k] = insn_end != 0;
+  pt::mc[k] = mc != 0;
 }
 extern "C" void pt_event(int rob_ptr, int letter, long long cycle) {
   if(pl != nullptr) {
@@ -1030,8 +1275,30 @@ void record_retirement(long long pc, long long fetch_cycle, long long alloc_cycl
   
   if((pl != nullptr) and (record_insns_retired >= pipestart) and (record_insns_retired < pipeend)) {
     static const std::list<std::pair<uint64_t, char>> no_events;
-    pl->append(record_insns_retired, getAsmString(insn_at(pc, s), pc), pc, fetch_cycle, alloc_cycle, complete_cycle, retire_cycle, faulted,
-	       (pt::cur >= 0) ? pt::ev[pt::cur] : no_events);
+    const int k = pt::cur;
+    std::string uop = "?";
+    bool mc = false, last = true;
+    if(k >= 0) {
+      mc = pt::mc[k];
+      last = g_m68k ? pt::iend[k] : pt::eoi[k];
+      if(pt::raw[k] != 0) {
+	uop = g_m68k ? fe68k::uop_text(pt::raw[k]) : uisa_iss::disasm(pt::raw[k]);
+      }
+      /* a writeback store is two core uops of one field uop (uisa_uop uop,
+       * uop_wb): the second is the register update */
+      static uint32_t prev_raw = 0;
+      static bool prev_eoi = true;
+      if(g_m68k and not prev_eoi and pt::raw[k] != 0 and pt::raw[k] == prev_raw) {
+	uop = fe68k::uop_wb_text(pt::raw[k]);
+      }
+      prev_raw = pt::raw[k];
+      prev_eoi = pt::eoi[k];
+    }
+    /* a millicode uop's pc is a millicode address: no 68k disassembly */
+    const std::string dis = mc ? std::string("") : g_m68k ? m68k_dis(static_cast<uint32_t>(pc)) : getAsmString(insn_at(pc, s), pc);
+    pl->append(record_insns_retired, dis, pc, fetch_cycle,
+	       alloc_cycle, complete_cycle, retire_cycle, faulted, (k >= 0) ? pt::ev[k] : no_events, uop, mc,
+	       last);
   }
   pt::cur = -1;
   ++record_insns_retired;
@@ -1135,6 +1402,9 @@ int main(int argc, char **argv) {
   /* MBus mode, data cache enabled (DE), MMU-off accesses cacheable (AC): an elf
    * runs cached, as the RTL caches only with DE (and AC with the MMU off) */
   std::string mmu_ctrl = "0x8900", mmu_ctpr = "0", mmu_ctx = "0";
+  /* the uisa CACR at reset: both caches enabled (DE, IE), so guest-space data
+   * runs cached as it did before guest accesses took CACR.DE (exec.sv w_g_*) */
+  std::string cacr = "0x80008000";
   std::string ckpt_file, tcx_rom;
   std::vector<std::string> scsi_disks, scsi_cdroms;
   bool cg14 = false;
@@ -1145,7 +1415,16 @@ int main(int argc, char **argv) {
    * external page writeback-invalidate (the core's ext_flush_req, an
    * interrupt-like decode-time replacement of an instruction) every N cycles */
   uint32_t crack_mode = 0;
+  /* --crack-pre / --crack-post: test-only long flows (fe_uisa.sv, uop.vh
+   * CRACK_PRE_LO): pads before / after an ALU op's or a guest load's uop */
+  uint32_t crack_pre = 0, crack_post = 0;
+  /* S7 (docs/FE68K.md): base-update folding (uop.vh bdst), on in m68k mode
+   * unless --no-fold, off in uisa mode unless --fold-uisa */
+  bool no_fold = false, fold_uisa = false;
   uint64_t xflush_every = 0;
+  /* --m68k, S6: the test interrupt source (autovectored) */
+  uint64_t m68k_irq_every = 0;
+  uint32_t m68k_irq_level_opt = 0;
   std::string xflush_page = "0";
   std::map<uint64_t, double> tip_map;          /* full per-cycle attribution (TIP, ported from rv64core) */
   int64_t mem_reply_cycle = -1L;
@@ -1171,10 +1450,18 @@ int main(int argc, char **argv) {
       ("mmu-ctrl", po::value<std::string>(&mmu_ctrl), "SRMMU control register at reset (sim: until ASI 0x4 is plumbed)")
       ("mmu-ctpr", po::value<std::string>(&mmu_ctpr), "SRMMU context table pointer at reset")
       ("mmu-ctx", po::value<std::string>(&mmu_ctx), "SRMMU context at reset")
+      ("cacr", po::value<std::string>(&cacr), "uisa CACR at reset (DE bit 31: guest-space data cache enable)")
       ("starttrace,s", po::value<uint64_t>(&start_trace_at)->default_value(~0UL), "start tracing retired instructions")
-      ("crack", po::value<uint32_t>(&crack_mode)->default_value(0), "test-only uop cracking bits (uop.vh CRACK_*: 1 wb store in 3, 2 loads, 4 stores, 8 ALU ops)")
+      ("crack-pre", po::value<uint32_t>(&crack_pre)->default_value(0), "test-only long flows: pads before the uop of each plain ALU op / guest load (fe_uisa.sv)")
+      ("crack-post", po::value<uint32_t>(&crack_post)->default_value(0), "test-only long flows: pads after it (pre + post <= 15)")
+      ("no-fold", po::value<bool>(&no_fold)->default_value(false), "--m68k: no base-update folding (S7): writeback stores and (An)+ / -(An) updates as separate addi uops (takes a value, as uisa_tests/run_tests.py --args wants: --no-fold 1)")
+      ("fold-uisa", po::value<bool>(&fold_uisa)->default_value(false), "uisa mode: fold writeback stores (st.N.pre / .post) into one uop with a base update (S7; --fold-uisa 1)")
+      ("crack", po::value<uint32_t>(&crack_mode)->default_value(0), "test-only uop cracking bits (uop.vh CRACK_*: 1 wb store in 3, 2 loads, 4 stores, 8 ALU ops, 16 cas with a read ahead (not exact), 32 cas as the PLA's serialized cas flow)")
       ("xflush-every", po::value<uint64_t>(&xflush_every)->default_value(0), "inject an external page writeback-invalidate every N cycles (0: never)")
       ("xflush-page", po::value<std::string>(&xflush_page), "the physical address of the page --xflush-every flushes")
+      ("m68k", po::bool_switch(&g_m68k), "run 68k code: the C++ 68k front end (fe_cxx.sv) feeds the core, q800sim's 68040 checks it")
+      ("irq-every", po::value<uint64_t>(&m68k_irq_every)->default_value(0), "--m68k: raise an autovectored interrupt request once N 68k instructions have retired since the last was acknowledged (held until the core acknowledges it; 0: never)")
+      ("irq-level", po::value<uint32_t>(&m68k_irq_level_opt)->default_value(4), "--m68k: the level of --irq-every's requests (1-7; 0: a different level 1-6 each time)")
       ;
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
@@ -1213,8 +1500,21 @@ int main(int argc, char **argv) {
     return -1;
   }
   s->pc = ss->pc = entry;
+  if(g_m68k) {
+    g_ref_bus.m = sm1;
+    g_ref = new m68k_ref(&g_ref_bus, entry);
+  }
   g_iss = new uisa_iss::machine(*sm1);
   g_iss->pc = entry;
+  g_csr_preload[3] = static_cast<uint32_t>(std::stoul(cacr, nullptr, 0)) & 0x80008000u;
+  if(g_ref) {
+    /* the 68040's CACR as the core's (MOVEC CACR,Rn reads it: S4) */
+    g_ref->set_cacr(g_csr_preload[3]);
+  }
+  for(int i = 0; i < 256; i++) {
+    g_iss->csr[i] = g_csr_preload[i];
+    g_rtl_csr[i] = g_csr_preload[i];
+  }
   g_mmu_preload[0] = std::stoul(mmu_ctrl, nullptr, 0);
   g_mmu_preload[1] = std::stoul(mmu_ctpr, nullptr, 0) & ~3u;
   g_mmu_preload[2] = std::stoul(mmu_ctx, nullptr, 0) & 0xffffu;
@@ -1238,12 +1538,24 @@ int main(int argc, char **argv) {
 
   //assert reset
   tb->retire_allowed = 1;
-  tb->crack_mode = crack_mode & 15;
+  if(crack_pre + crack_post > 15) {
+    std::cerr << "--crack-pre + --crack-post must be at most 15\n";
+    return -1;
+  }
+  tb->crack_mode = (crack_mode & 63) | ((crack_pre & 15) << 6) | ((crack_post & 15) << 10) |
+    ((fold_uisa ? 1u : 0u) << 14) | ((no_fold ? 1u : 0u) << 15);
+  fe68k::set_fold(not no_fold);
+  tb->m68k_mode = g_m68k ? 1 : 0;
+  g_iss->crack = crack_mode & 63;
+  g_iss->fold = fold_uisa;
   tb->ext_flush_req = 0;
   tb->ext_flush_whole = 0;
   tb->ext_flush_drop = 0;
   tb->ext_flush_ppn = static_cast<uint32_t>(std::stoul(xflush_page, nullptr, 0) >> 12);
   bool xflush_busy = false;
+  uint64_t xflush_done_steps = 0;   /* m68k: the instruction count xflush_streak counts from */
+  int xflush_streak = 0;            /* flushes completed with no instruction ending */
+  const int XFLUSH_STREAK = 3;
   uint64_t n_xflush = 0;
   /* a register write retired by a uop that is not its instruction's last, with
    * that instruction's last uop not yet retired (the ICQ never allows a stop
@@ -1296,6 +1608,9 @@ int main(int argc, char **argv) {
   double t0 = timestamp();
   bool irq_pending = false;
   uint32_t irq_pc = 0, irq_level = 0;
+  uint32_t m68k_irq_pending = 0;
+  uint64_t m68k_irq_next = 0;
+  uint64_t m68k_irq_raised = 0, m68k_irq_acked = 0, m68k_irq_taken = 0;
   while(!Verilated::gotFinish() && (globals::cycle < max_cycle) && (insns_retired < (max_icnt + warmup))) {
     if(g_board) {
       /* an APC halt (sun4m.cc) holds retirement; time skips to the next timer
@@ -1319,7 +1634,32 @@ int main(int argc, char **argv) {
     contextp->timeInc(1);
     snoop_drive(tb.get());
     tb->ext_flush_req = 0;
-    if(xflush_every != 0 and not xflush_busy and globals::cycle != 0 and (globals::cycle % xflush_every) == 0) {
+    /* --m68k, S6: the interrupt source.  Once --irq-every 68k instructions
+     * have retired since the last request was acknowledged (or since the
+     * start) it raises one (the IPL pins, held); the core's acknowledge (the
+     * front end's, once the interrupt routine retired) drops it.  (Counted
+     * in instructions from the acknowledge: a source that interrupts faster
+     * than the handler and its RTE take starves the program on any CPU; this
+     * one lets N instructions through, the handler's two among them.)  The
+     * reference takes it where the core did (below: the interrupt routine's
+     * gexit) */
+    if(g_m68k and m68k_irq_every != 0 and m68k_irq_pending == 0 and m68k_steps_total >= m68k_irq_next) {
+      m68k_irq_pending = (m68k_irq_level_opt != 0) ? (m68k_irq_level_opt & 7) : (1 + (m68k_irq_raised % 6));
+      ++m68k_irq_raised;
+    }
+    tb->m68k_ipl = m68k_irq_pending;
+    /* m68k: a flush restarts the 68k instruction it lands in from its first
+     * uop (a long flow too: docs/FE68K.md S5).  Flushes on a fixed cycle
+     * period can phase-lock with a long flow and restart it forever, so after
+     * XFLUSH_STREAK flushes with no instruction ending in between, the next
+     * waits for one to end (a stimulus property, as --irq-every counts
+     * instructions; the flushes still land inside long flows) */
+    if(m68k_steps_total != xflush_done_steps) {
+      xflush_done_steps = m68k_steps_total;
+      xflush_streak = 0;
+    }
+    if(xflush_every != 0 and not xflush_busy and globals::cycle != 0 and (globals::cycle % xflush_every) == 0 and
+       not(g_m68k and xflush_streak >= XFLUSH_STREAK)) {
       tb->ext_flush_req = 1;
       xflush_busy = true;
       ++n_xflush;
@@ -1329,6 +1669,18 @@ int main(int argc, char **argv) {
     snoop_sample(tb.get());
     if(tb->ext_flush_done) {
       xflush_busy = false;
+      ++xflush_streak;
+    }
+    if(tb->m68k_irq_ack) {
+      if(tb->m68k_irq_ack_level != m68k_irq_pending) {
+	std::cout << "M68K IRQ: acknowledge of level " << static_cast<int>(tb->m68k_irq_ack_level)
+		  << " with level " << m68k_irq_pending << " pending\n";
+	incorrect = true;
+	break;
+      }
+      m68k_irq_pending = 0;
+      ++m68k_irq_acked;
+      m68k_irq_next = m68k_steps_total + m68k_irq_every;
     }
     if(tb->trap_taken and ((tb->trap_taken_tt & 0xf0) == 0x10) and (tb->trap_taken_tt & 0xf)) {
       /* an interrupt: its TRAP_L2 retires with the interrupted pc, which the
@@ -1341,18 +1693,22 @@ int main(int argc, char **argv) {
     if(tb->retire_reg_valid) {
       g_rtl_r[tb->retire_reg_ptr & 63] = tb->retire_reg_data;
     }
+    /* S7: slot 0's folded base update, after its rd (a different register) */
+    if(tb->retire_breg_valid) {
+      g_rtl_r[tb->retire_breg_ptr & 63] = tb->retire_breg_data;
+    }
     /* instruction boundaries: a non-final uop reports a register write with no
      * architectural retirement in its slot (core.sv retire_valid) */
     if(tb->retire_valid) {
       partial_insn = false;
     }
-    else if(tb->retire_reg_valid) {
+    else if(tb->retire_reg_valid or tb->retire_breg_valid) {
       partial_insn = true;
     }
     if(tb->retire_two_valid) {
       partial_insn = false;
     }
-    else if(tb->retire_reg_two_valid) {
+    else if(tb->retire_reg_two_valid or tb->retire_breg_two_valid) {
       partial_insn = true;
     }
     if(tb->core_state == 9) {   /* core.sv ARCH_FAULT */
@@ -1382,25 +1738,122 @@ int main(int argc, char **argv) {
     }
     else {
       double total = static_cast<double>(tb->retire_valid) + static_cast<double>(tb->retire_two_valid);
-      tip_map[tb->retire_pc] += 1.0 / total;
+      if(tb->retire_valid) {
+	tip_map[tb->retire_pc] += 1.0 / total;
+      }
       if(tb->retire_two_valid) {
 	tip_map[tb->retire_two_pc] += 1.0 / total;
       }
     }
 
+    /* the m68k architectural compare: d0-d7, a0-a7 (arch registers 32..47),
+     * the CCR and the SR's system byte (gsr, arch register 49), the inactive
+     * stack pointer and the VBR against the 68040, as of the retirement slot
+     * that ended a 68k instruction.  A later slot's writes (the next
+     * instruction's first uops, which may retire beside it: core.sv
+     * t_retire_two) have not landed yet: m68k_slot1_lands().  CSR writes
+     * serialize, so none belongs to a later instruction. */
+    auto m68k_compare = [&]() -> bool {
+      bool bad = false;
+      if((g_rtl_r[49] & 0xffffu) != (g_ref->sr() & 0xff00u)) {
+	++mismatches;
+	std::cout << "M68K MISMATCH: SR system byte (gsr) does not match : rtl " << std::hex << g_rtl_r[49]
+		  << " reference " << (g_ref->sr() & 0xff00u) << " after " << last_match_pc << std::dec << " : "
+		  << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
+	bad = true;
+      }
+      for(int i = 0; i < 16; i++) {
+	const uint32_t want = (i < 8) ? g_ref->d(i) : g_ref->a(i - 8);
+	if(g_rtl_r[32 + i] != want) {
+	  ++mismatches;
+	  std::cout << "M68K MISMATCH: " << ((i < 8) ? "d" : "a") << (i & 7) << " does not match : rtl "
+		    << std::hex << g_rtl_r[32 + i] << " reference " << want
+		    << " after " << last_match_pc << std::dec << " : "
+		    << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
+	  bad = true;
+	}
+      }
+      /* S6: the inactive stack pointer (the CSR usp in supervisor state, isp
+       * in user state: uisa CSRs 0x0c / 0x0d) and the VBR, once the core has
+       * written them (their reset values are the reference's: 0) */
+      {
+	const bool sup = (g_ref->sr() & 0x2000) != 0;
+	const int ci = sup ? 0x0c : 0x0d;
+	const uint32_t want = g_ref->ctl(sup ? 12 : 13);
+	if(g_rtl_csr[ci] != want) {
+	  ++mismatches;
+	  std::cout << "M68K MISMATCH: " << (sup ? "USP" : "ISP") << " (the inactive stack pointer) does not match : rtl "
+		    << std::hex << g_rtl_csr[ci] << " reference " << want << " after " << last_match_pc << std::dec
+		    << " : " << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
+	  bad = true;
+	}
+	if(g_rtl_csr[0] != g_ref->ctl(0)) {
+	  ++mismatches;
+	  std::cout << "M68K MISMATCH: VBR does not match : rtl " << std::hex << g_rtl_csr[0] << " reference "
+		    << g_ref->ctl(0) << std::dec << "\n";
+	  bad = true;
+	}
+      }
+      if(rtl_ccr() != (g_ref->sr() & 0x1fu)) {
+	++mismatches;
+	std::cout << "M68K MISMATCH: CCR (X N Z V C) does not match : rtl " << std::hex << rtl_ccr()
+		  << " reference " << (g_ref->sr() & 0x1fu) << " after " << last_match_pc << std::dec
+		  << " : " << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
+	bad = true;
+      }
+      if(bad) {
+	std::cout << "rtl/ref:" << std::hex;
+	for(int i = 0; i < 16; i++) {
+	  std::cout << " " << ((i < 8) ? "d" : "a") << (i & 7) << "=" << g_rtl_r[32 + i] << "/"
+		    << ((i < 8) ? g_ref->d(i) : g_ref->a(i - 8));
+	}
+	std::cout << std::dec << "\n";
+      }
+      return bad;
+    };
     /* the checker: the ISS must be at each retiring pc, then steps once.  It
      * holds that invariant across traps because the ISS steps exactly the
      * instructions that retire. */
     uint64_t retire_pcs[2];
+    int retire_slot[2] = {0, 1};
     int n_retire = 0;
+    /* slot 1's register and flags writes land after slot 0's: the m68k
+     * checker compares after a slot-0 instruction end before they do */
+    bool slot1_landed = false;
+    auto m68k_slot1_lands = [&]() {
+      if(slot1_landed) {
+	return;
+      }
+      slot1_landed = true;
+      if(tb->retire_reg_two_valid) {
+	g_rtl_r[tb->retire_reg_two_ptr & 63] = tb->retire_reg_two_data;
+      }
+      /* S7: slot 1's folded base update, after its rd */
+      if(tb->retire_breg_two_valid) {
+	g_rtl_r[tb->retire_breg_two_ptr & 63] = tb->retire_breg_two_data;
+      }
+      g_rtl_icc_rrat = g_rtl_icc_rrat_fin;
+      g_rtl_x_rrat = g_rtl_x_rrat_fin;
+      g_rtl_u_rrat = g_rtl_u_rrat_fin;
+    };
     if(tb->retire_valid) {
       retire_pcs[n_retire++] = tb->retire_pc;
       if(tb->retire_two_valid) {
 	retire_pcs[n_retire++] = tb->retire_two_pc;
       }
     }
-    for(int i = 0; i < n_retire; i++) {
-      const uint32_t rpc = static_cast<uint32_t>(retire_pcs[i]);
+    else if(g_m68k and tb->retire_two_valid) {
+      /* m68k: slot 0 retired a non-final uop (no architectural retirement) and
+       * slot 1 its instruction's last ICQ uop */
+      retire_slot[0] = 1;
+      retire_pcs[n_retire++] = tb->retire_two_pc;
+    }
+    for(int k = 0; k < n_retire; k++) {
+      const int i = retire_slot[k];
+      const uint32_t rpc = static_cast<uint32_t>(retire_pcs[k]);
+      if(i == 1) {
+	m68k_slot1_lands();
+      }
       ++insns_retired;
       if(insns_retired == warmup) {
 	w0.cycle = globals::cycle;
@@ -1426,7 +1879,7 @@ int main(int argc, char **argv) {
 	std::cout << "retiring "
 		  << std::hex << rpc << std::dec
 		  << " cycle " << globals::cycle
-		  << " " << uisa_dis(rpc)
+		  << " " << (g_m68k ? m68k_dis(rpc) : uisa_dis(rpc))
 		  << std::fixed
 		  << ", " << static_cast<double>(insns_retired) / globals::cycle << " IPC "
 		  << ", insns_retired " << insns_retired
@@ -1434,6 +1887,110 @@ int main(int argc, char **argv) {
 		  << std::defaultfloat << " \n";
       }
       if(not(enable_checker)) {
+	continue;
+      }
+      if(g_m68k) {
+	/* S4: every retired uop that is not millicode (a PLA flow's, a
+	 * millicode instruction's entry sequence, the reset sequence) carries
+	 * its 68k instruction's pc, which must be the reference's: where the
+	 * last instruction went (its fall-through, or its branch's target).
+	 * Millicode uops (retire_mc: millicode addresses) come only inside an
+	 * instruction, after its entry sequence.  The reference steps when the
+	 * uop with insn_end retires (uop.vh): a PLA flow's last uop or a
+	 * routine's gexit. */
+	const bool mc = (i == 0) ? tb->retire_mc : tb->retire_two_mc;
+	const bool iend = (i == 0) ? tb->retire_insn_end : tb->retire_two_insn_end;
+	/* S5: an ICQ instruction of a long flow that does not end it: probe
+	 * the point of no return once the cycle's writebacks have landed */
+	if(not mc) {
+	  ++g_m68k_cur_icq;
+	  if(not iend and fe68k::icq_count(rpc) > 1) {
+	    g_m68k_pnr_pending = true;
+	  }
+	}
+	if(mc) {
+	  if(not g_m68k_in_insn) {
+	    incorrect = true;
+	    std::cout << "M68K DESYNC: millicode pc " << std::hex << rpc << " retired outside a 68k instruction, last match "
+		      << last_match_pc << std::dec << " " << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
+	    break;
+	  }
+	  ++g_m68k_cur_mc_uops;
+	  if(g_m68k_cur_mc_entry < 0) {
+	    g_m68k_cur_mc_entry = static_cast<int64_t>(rpc);   /* a routine's first word is its entry */
+	  }
+	}
+	else {
+	  if(rpc != g_ref->pc()) {
+	    incorrect = true;
+	    std::cout << "M68K DESYNC: the core retired pc " << std::hex << rpc << " where the reference is at "
+		      << g_ref->pc() << ", last match " << last_match_pc << std::dec << " "
+		      << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
+	    break;
+	  }
+	  g_m68k_in_insn = true;
+	}
+	if(iend) {
+	  if(not g_m68k_in_insn) {
+	    incorrect = true;
+	    std::cout << "M68K DESYNC: an instruction end retired at " << std::hex << rpc << " outside an instruction\n" << std::dec;
+	    break;
+	  }
+	  last_match_pc = g_ref->pc();
+	  /* (the first instruction ends after the reset sequence, an ICQ
+	   * instruction at its pc: not a restart) */
+	  if(g_m68k_cur_mc_entry < 0 and m68k_steps_total != 0) {
+	    const uint64_t k = static_cast<uint64_t>(fe68k::icq_count(static_cast<uint32_t>(last_match_pc)));
+	    g_m68k_long_insns += (k > 1) ? 1 : 0;
+	    g_m68k_long_restarts += (g_m68k_cur_icq > k) ? 1 : 0;
+	  }
+	  g_m68k_cur_icq = 0;
+	  g_m68k_pnr_pending = false;
+	  ++m68k_steps_total;
+	  /* S6: an interrupt routine's gexit: the core took the interrupt at
+	   * this boundary, so the reference's bus presents that level for this
+	   * step (q800sim's step takes a pending interrupt above the mask
+	   * instead of the instruction; at or below it, it runs the instruction
+	   * and the core's interrupt shows as a desync) */
+	  const int irq_l = fe68k::uop_irq(static_cast<uint32_t>((i == 0) ? tb->retire_insn : tb->retire_two_insn));
+	  if(irq_l != 0) {
+	    if(irq_l != static_cast<int>(m68k_irq_pending) and m68k_irq_pending != 0) {
+	      std::cout << "M68K IRQ: the core took level " << irq_l << " with level " << m68k_irq_pending
+			<< " requested\n";
+	      incorrect = true;
+	      break;
+	    }
+	    const uint16_t sr0 = g_ref->sr();
+	    g_ref->set_irq(irq_l);
+	    g_ref->step();
+	    g_ref->set_irq(0);
+	    ++m68k_irq_taken;
+	    if((g_ref->sr() & 0x2700) != (0x2000 | (irq_l << 8)) or (sr0 & 0x0700) >= (irq_l << 8)) {
+	      std::cout << "M68K IRQ: the reference did not take the level " << irq_l << " interrupt the core took at "
+			<< std::hex << last_match_pc << " (SR " << sr0 << " -> " << g_ref->sr() << ")" << std::dec << "\n";
+	      incorrect = true;
+	      break;
+	    }
+	  }
+	  else {
+	    g_ref->step();
+	  }
+	  ++n_checks;
+	  last_check = 0;
+	  g_m68k_in_insn = false;
+	  /* the architectural compare, as of this slot: its own writes and
+	   * slot 0's have landed, a later slot's have not */
+	  if(m68k_compare()) {
+	    incorrect = true;
+	    break;
+	  }
+	  if(g_m68k_cur_mc_entry >= 0) {
+	    g_m68k_mc_stats[g_m68k_cur_mc_entry].first++;
+	    g_m68k_mc_stats[g_m68k_cur_mc_entry].second += g_m68k_cur_mc_uops;
+	  }
+	  g_m68k_cur_mc_entry = -1;
+	  g_m68k_cur_mc_uops = 0;
+	}
 	continue;
       }
       if(rpc != g_iss->pc) {
@@ -1523,13 +2080,25 @@ int main(int argc, char **argv) {
       break;
     }
 
-    if(tb->retire_reg_two_valid) {
-      g_rtl_r[tb->retire_reg_two_ptr & 63] = tb->retire_reg_two_data;
-    }
+    m68k_slot1_lands();
 
-    /* architectural compare once the cycle's writebacks have landed: the RTL's
-     * retired registers against the ISS */
-    if(enable_checker and (n_retire != 0)) {
+    /* (not while an ICQ instruction is part retired: the second slot may
+     * begin the next chunk, which then retires whole, with no restart point
+     * inside it; the probe waits for that chunk's end) */
+    if(g_m68k and enable_checker and g_m68k_pnr_pending and g_m68k_in_insn and g_m68k_cur_mc_entry < 0 and
+       not g_rtl_icq_open and not incorrect) {
+      g_m68k_pnr_pending = false;
+      ++g_m68k_pnr_probes;
+      const std::string d = m68k_pnr_probe(g_rtl_r, rtl_ccr());
+      if(not d.empty()) {
+	std::cout << "M68K PNR FAIL: restarting the instruction at " << std::hex << g_ref->pc() << std::dec << " ("
+		  << m68k_dis(g_ref->pc()) << ") from the RTL's state after " << g_m68k_cur_icq
+		  << " of its ICQ instructions retired would not give its result:" << d << "\n";
+	incorrect = true;
+	break;
+      }
+    }
+    if(not g_m68k and enable_checker and (n_retire != 0)) {
       for(uint32_t i = 0; i < 64; i++) {
 	/* r50..r53 are the RTL's hidden return-stack registers (decode_uisa.sv):
 	 * their live entries compare against the ISS's return stack, and popped
@@ -1539,7 +2108,7 @@ int main(int argc, char **argv) {
 	  continue;
 	}
 	/* the test-only cracking's temporary is not architectural */
-	if(crack_mode != 0 and i == UISA_CRACK_TMP) {
+	if((crack_mode | crack_pre | crack_post) != 0 and i == UISA_CRACK_TMP) {
 	  continue;
 	}
 	const uint32_t want = rs ? g_iss->rstack[i - 50] : g_iss->R[i];
@@ -1558,6 +2127,14 @@ int main(int argc, char **argv) {
 	++mismatches;
 	std::cout << "flags: CCR (X N Z V C) does not match : rtl " << std::hex << rtl_ccr()
 		  << " simulator " << iss_ccr << std::dec
+		  << " after " << std::hex << last_match_pc << std::dec
+		  << " : " << uisa_dis(last_match_pc) << "\n";
+	incorrect = true;
+      }
+      /* the committed millicode predicate u */
+      if(rtl_u() != g_iss->U) {
+	++mismatches;
+	std::cout << "flags: u does not match : rtl " << rtl_u() << " simulator " << g_iss->U
 		  << " after " << std::hex << last_match_pc << std::dec
 		  << " : " << uisa_dis(last_match_pc) << "\n";
 	incorrect = true;
@@ -1600,6 +2177,101 @@ int main(int argc, char **argv) {
       incorrect = true;
       break;
     }
+    if(tb->got_break and g_m68k) {
+      /* the core stopped at epc: the front end's end opword (a halt) or an
+       * instruction outside its slice (an illegal uop) */
+      const fe68k::stop_info &st = fe68k::last_stop();
+      const uint32_t epc = static_cast<uint32_t>(tb->epc);
+      program_ended = true;
+      std::cout << "RTL stop at pc " << std::hex << epc << std::dec << ": "
+		<< uisa_iss::stop_name(rtl_stop) << " (" << m68k_dis(epc) << ")\n";
+      if(enable_checker) {
+	uint64_t n_bad_pages = 0, first_bad = 0;
+	for(uint64_t pa = 0; pa < sparse_mem::sz; pa += sparse_mem::pgsize) {
+	  if(memcmp(sm0->mem + pa, sm1->mem + pa, sparse_mem::pgsize) != 0) {
+	    if(n_bad_pages == 0) {
+	      first_bad = pa;
+	      while(sm0->mem[first_bad] == sm1->mem[first_bad]) {
+		++first_bad;
+	      }
+	    }
+	    ++n_bad_pages;
+	  }
+	}
+	if(partial_insn) {
+	  std::cout << "FAIL: the core stopped at pc " << std::hex << epc << std::dec
+		    << " with part of an instruction committed\n";
+	  incorrect = true;
+	}
+	/* a stop inside a millicode routine (gfault: an exception, S6; brk)
+	 * comes after the routine's own writes ahead of it (an exception's
+	 * effects, e.g. DIVx.L's (An)+ before the zero check and C cleared):
+	 * the reference has not run the instruction, so only memory compares */
+	for(int i = 0; i < 16 and not st.mc; i++) {
+	  const uint32_t want = (i < 8) ? g_ref->d(i) : g_ref->a(i - 8);
+	  if(g_rtl_r[32 + i] != want) {
+	    std::cout << "FAIL: at the stop " << ((i < 8) ? "d" : "a") << (i & 7) << " does not match : rtl "
+		      << std::hex << g_rtl_r[32 + i] << " reference " << want << std::dec << "\n";
+	    incorrect = true;
+	  }
+	}
+	if(not st.mc and rtl_ccr() != (g_ref->sr() & 0x1fu)) {
+	  std::cout << "FAIL: at the stop the CCR does not match : rtl " << std::hex << rtl_ccr()
+		    << " reference " << (g_ref->sr() & 0x1fu) << std::dec << "\n";
+	  incorrect = true;
+	}
+	if(incorrect) {
+	  /* reported above */
+	}
+	else if(n_bad_pages != 0) {
+	  std::cout << "FAIL: memory differs in " << n_bad_pages << " pages, first at "
+		    << std::hex << first_bad << " : rtl " << static_cast<uint32_t>(sm0->mem[first_bad])
+		    << " reference " << static_cast<uint32_t>(sm1->mem[first_bad]) << std::dec << "\n";
+	  incorrect = true;
+	}
+	else if(not st.valid or st.pc != epc or rtl_stop_pc != epc or g_ref->pc() != (st.mc ? st.insn_pc : epc)) {
+	  std::cout << "FAIL: the core stopped at pc " << std::hex << epc << " / " << rtl_stop_pc
+		    << ", the front end stopped delivering at " << (st.valid ? st.pc : 0)
+		    << ", the reference is at " << g_ref->pc() << std::dec << "\n";
+	  incorrect = true;
+	}
+	else if(st.halt and rtl_stop == uisa_iss::STOP_HALT) {
+	  const fe68k::stats_t &fs = fe68k::stats();
+	  std::cout << "M68K END: halt at pc " << std::hex << epc << std::dec << ", " << n_checks
+		    << " instructions checked\n";
+	  std::cout << "M68K FE: " << fs.insns << " instructions, " << fs.fuops << " field uops delivered, "
+		    << fs.restarts << " restarts, " << fs.rewinds << " rewinds, " << fs.fetches << " lines fetched\n";
+	  std::cout << "M68K BP: " << fe68k::bp_summary() << "\n";
+	  std::cout << "M68K IRQ: " << m68k_irq_raised << " interrupt requests raised, " << m68k_irq_taken
+		    << " taken, " << m68k_irq_acked << " acknowledged, " << fe68k::stats().exc_decode
+		    << " exceptions raised at decode, " << fe68k::stats().exc_gfault << " by millicode, "
+		    << fe68k::stats().assists << " zero-divide assists\n";
+	  std::cout << "M68K LONG: " << g_m68k_long_insns << " long-flow instructions retired, "
+		    << g_m68k_long_restarts << " restarted after part of one retired, " << g_m68k_pnr_probes
+		    << " point-of-no-return probes\n";
+	  for(const auto &kv : g_m68k_mc_stats) {
+	    std::cout << "M68K MC: entry " << std::hex << kv.first << std::dec << " instructions " << kv.second.first
+		      << " uops " << kv.second.second << "\n";
+	  }
+	}
+	else if(not st.halt and rtl_stop == uisa_iss::STOP_ILLEGAL) {
+	  char ow[8];
+	  snprintf(ow, sizeof ow, "%04x", st.opword);
+	  std::cout << "M68K NOT IN SLICE: pc " << std::hex << (st.mc ? st.insn_pc : epc) << std::dec << " opword " << ow
+		    << " (" << m68k_dis(st.mc ? st.insn_pc : epc) << ")"
+		    << (st.mc ? " in its millicode routine" : "") << ": " << st.why << ", " << n_checks
+		    << " instructions checked\n";
+	  clean_fault_stop = true;
+	}
+	else {
+	  std::cout << "FAIL: the core stopped at pc " << std::hex << epc << std::dec << " with "
+		    << uisa_iss::stop_name(rtl_stop) << ", the front end delivered "
+		    << (st.halt ? "the end opword" : "an out-of-slice stop") << " there\n";
+	  incorrect = true;
+	}
+      }
+      break;
+    }
     if(tb->got_break) {
       /* the RTL halted on a fault at epc without retiring that instruction:
        * the ISS must stop there too, for the same reason */
@@ -1633,7 +2305,7 @@ int main(int argc, char **argv) {
 	}
 	for(uint32_t i = 0; i < 64; i++) {
 	  const bool rs = (i >= 50) and (i < 54);
-	  if((rs and (i - 50) >= g_iss->rstack.size()) or (crack_mode != 0 and i == UISA_CRACK_TMP)) {
+	  if((rs and (i - 50) >= g_iss->rstack.size()) or ((crack_mode | crack_pre | crack_post) != 0 and i == UISA_CRACK_TMP)) {
 	    continue;
 	  }
 	  const uint32_t want = rs ? g_iss->rstack[i - 50] : g_iss->R[i];
@@ -1642,6 +2314,15 @@ int main(int argc, char **argv) {
 		      << g_rtl_r[i] << " simulator " << want << std::dec << "\n";
 	    incorrect = true;
 	  }
+	}
+	/* the test device: the RTL made exactly the program's reads of it (each
+	 * architectural load one bus read) and stores to it */
+	if(g_rtl_dev.ticks != g_iss->dev.ticks or g_rtl_dev.count != g_iss->dev.count or
+	   g_rtl_dev.fifo != g_iss->dev.fifo) {
+	  std::cout << "FAIL: the test device differs: rtl ticks " << g_rtl_dev.ticks << " count " << g_rtl_dev.count
+		    << " fifo " << g_rtl_dev.fifo << ", iss ticks " << g_iss->dev.ticks << " count "
+		    << g_iss->dev.count << " fifo " << g_iss->dev.fifo << "\n";
+	  incorrect = true;
 	}
 	if(incorrect) {
 	  /* reported above */
@@ -1665,6 +2346,10 @@ int main(int argc, char **argv) {
 		    << std::dec << ", " << n_checks << " instructions checked\n";
 	  if(n_xflush != 0) {
 	    std::cout << "UISA XFLUSH: " << n_xflush << " external page flushes injected\n";
+	  }
+	  if(g_dev_reads != 0 or g_dev_writes != 0) {
+	    std::cout << "UISA TESTDEV: " << g_dev_reads << " bus reads, " << g_dev_writes << " bus writes, count "
+		      << g_rtl_dev.count << "\n";
 	  }
 	  if(g_n_stale != 0 or g_n_discards != 0) {
 	    std::cout << "UISA SMC: " << g_n_stale << " stale fetches (unflushed SMC), "
@@ -1711,7 +2396,30 @@ int main(int argc, char **argv) {
        * the memory side's atomic read-modify-write -- answer the old line, write
        * the store data under the mask */
       const bool atomic = (tb->mem_req_opcode == 8) or (tb->mem_req_opcode == 9);
-      if(g_board and pa >= s->ram_size) {
+      if(testdev_line(pa)) {
+	/* the side-effect test device (no atomics: the core's cas is cached-only
+	 * or an uncached ldstub/swap-style op the device does not take) */
+	uint32_t sd[4], ld[4];
+	for(int i = 0; i < 4; i++) {
+	  sd[i] = tb->mem_req_store_data[i];
+	}
+	const bool st = (tb->mem_req_opcode == 7);
+	if(atomic or not (st or tb->mem_req_opcode == 4) or
+	   not testdev_access(st, tb->mem_req_uncached, pa, m, sd, ld)) {
+	  if(atomic) {
+	    std::cout << "FAIL: an atomic access to the side-effect test device\n";
+	  }
+	  incorrect = true;
+	  break;
+	}
+	if(not st) {
+	  for(int i = 0; i < 4; i++) {
+	    tb->mem_rsp_load_data[i] = ld[i];
+	  }
+	}
+	tb->mem_rsp_valid = 1;
+      }
+      else if(g_board and pa >= s->ram_size) {
 	/* sun4m device space (uncached, so one access per request) */
 	uint32_t d[4] = {0, 0, 0, 0};
 	bool be = false;

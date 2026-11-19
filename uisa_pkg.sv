@@ -101,579 +101,641 @@ package uisa_pkg;
     UISA_B_GE = 10'd96,
     UISA_B_LTU = 10'd97,
     UISA_B_GEU = 10'd98,
-    UISA_BCC_T = 10'd99,
-    UISA_BCC_F = 10'd100,
-    UISA_BCC_HI = 10'd101,
-    UISA_BCC_LS = 10'd102,
-    UISA_BCC_CC = 10'd103,
-    UISA_BCC_CS = 10'd104,
-    UISA_BCC_NE = 10'd105,
-    UISA_BCC_EQ = 10'd106,
-    UISA_BCC_VC = 10'd107,
-    UISA_BCC_VS = 10'd108,
-    UISA_BCC_PL = 10'd109,
-    UISA_BCC_MI = 10'd110,
-    UISA_BCC_GE = 10'd111,
-    UISA_BCC_LT = 10'd112,
-    UISA_BCC_GT = 10'd113,
-    UISA_BCC_LE = 10'd114,
-    UISA_BFEXTU = 10'd115,
-    UISA_BFEXTS = 10'd116,
-    UISA_BFFFO = 10'd117,
-    UISA_BFEXTUI = 10'd118,
-    UISA_BFEXTSI = 10'd119,
-    UISA_BFINSI = 10'd120,
-    UISA_BX = 10'd121,
-    UISA_GEXIT = 10'd122,
-    UISA_GFAULT = 10'd123,
-    UISA_GFAULTR = 10'd124,
-    UISA_GBCC_T = 10'd125,
-    UISA_GBCC_F = 10'd126,
-    UISA_GBCC_HI = 10'd127,
-    UISA_GBCC_LS = 10'd128,
-    UISA_GBCC_CC = 10'd129,
-    UISA_GBCC_CS = 10'd130,
-    UISA_GBCC_NE = 10'd131,
-    UISA_GBCC_EQ = 10'd132,
-    UISA_GBCC_VC = 10'd133,
-    UISA_GBCC_VS = 10'd134,
-    UISA_GBCC_PL = 10'd135,
-    UISA_GBCC_MI = 10'd136,
-    UISA_GBCC_GE = 10'd137,
-    UISA_GBCC_LT = 10'd138,
-    UISA_GBCC_GT = 10'd139,
-    UISA_GBCC_LE = 10'd140,
-    UISA_GBZ = 10'd141,
-    UISA_GBNZ = 10'd142,
-    UISA_GJR = 10'd143,
-    UISA_GPUSHR = 10'd144,
-    UISA_GPCADDI = 10'd145,
-    UISA_RET = 10'd146,
-    UISA_CSRR = 10'd147,
-    UISA_CSRW = 10'd148,
-    UISA_CSRS = 10'd149,
-    UISA_CSRC = 10'd150,
-    UISA_UNLOCK = 10'd151,
-    UISA_FENCE = 10'd152,
-    UISA_TLBFLUSH = 10'd153,
-    UISA_CPUSH = 10'd154,
-    UISA_CINV = 10'd155,
-    UISA_IRQACK = 10'd156,
-    UISA_STOP = 10'd157,
-    UISA_HALT = 10'd158,
-    UISA_BRK = 10'd159,
-    UISA_LD_8U_H = 10'd160,
-    UISA_LD_8U_GD = 10'd161,
-    UISA_LD_8U_GP = 10'd162,
-    UISA_LD_8U_GA = 10'd163,
-    UISA_LD_8S_H = 10'd164,
-    UISA_LD_8S_GD = 10'd165,
-    UISA_LD_8S_GP = 10'd166,
-    UISA_LD_8S_GA = 10'd167,
-    UISA_LD_16U_H = 10'd168,
-    UISA_LD_16U_GD = 10'd169,
-    UISA_LD_16U_GP = 10'd170,
-    UISA_LD_16U_GA = 10'd171,
-    UISA_LD_16S_H = 10'd172,
-    UISA_LD_16S_GD = 10'd173,
-    UISA_LD_16S_GP = 10'd174,
-    UISA_LD_16S_GA = 10'd175,
-    UISA_LD_32_H = 10'd176,
-    UISA_LD_32_GD = 10'd177,
-    UISA_LD_32_GP = 10'd178,
-    UISA_LD_32_GA = 10'd179,
-    UISA_ST_8_H = 10'd180,
-    UISA_ST_8_GD = 10'd181,
-    UISA_ST_8_GP = 10'd182,
-    UISA_ST_8_GA = 10'd183,
-    UISA_ST_16_H = 10'd184,
-    UISA_ST_16_GD = 10'd185,
-    UISA_ST_16_GP = 10'd186,
-    UISA_ST_16_GA = 10'd187,
-    UISA_ST_32_H = 10'd188,
-    UISA_ST_32_GD = 10'd189,
-    UISA_ST_32_GP = 10'd190,
-    UISA_ST_32_GA = 10'd191,
-    UISA_LDL_8_H = 10'd192,
-    UISA_LDL_8_GD = 10'd193,
-    UISA_LDL_8_GP = 10'd194,
-    UISA_LDL_8_GA = 10'd195,
-    UISA_LDL_16_H = 10'd196,
-    UISA_LDL_16_GD = 10'd197,
-    UISA_LDL_16_GP = 10'd198,
-    UISA_LDL_16_GA = 10'd199,
-    UISA_LDL_32_H = 10'd200,
-    UISA_LDL_32_GD = 10'd201,
-    UISA_LDL_32_GP = 10'd202,
-    UISA_LDL_32_GA = 10'd203,
-    UISA_STU_8_H = 10'd204,
-    UISA_STU_8_GD = 10'd205,
-    UISA_STU_8_GP = 10'd206,
-    UISA_STU_8_GA = 10'd207,
-    UISA_STU_16_H = 10'd208,
-    UISA_STU_16_GD = 10'd209,
-    UISA_STU_16_GP = 10'd210,
-    UISA_STU_16_GA = 10'd211,
-    UISA_STU_32_H = 10'd212,
-    UISA_STU_32_GD = 10'd213,
-    UISA_STU_32_GP = 10'd214,
-    UISA_STU_32_GA = 10'd215,
-    UISA_CAS_8_H = 10'd216,
-    UISA_CAS_8_GD = 10'd217,
-    UISA_CAS_8_GP = 10'd218,
-    UISA_CAS_8_GA = 10'd219,
-    UISA_CAS_16_H = 10'd220,
-    UISA_CAS_16_GD = 10'd221,
-    UISA_CAS_16_GP = 10'd222,
-    UISA_CAS_16_GA = 10'd223,
-    UISA_CAS_32_H = 10'd224,
-    UISA_CAS_32_GD = 10'd225,
-    UISA_CAS_32_GP = 10'd226,
-    UISA_CAS_32_GA = 10'd227,
-    UISA_PROBE_R_H = 10'd228,
-    UISA_PROBE_R_GD = 10'd229,
-    UISA_PROBE_R_GP = 10'd230,
-    UISA_PROBE_R_GA = 10'd231,
-    UISA_PROBE_W_H = 10'd232,
-    UISA_PROBE_W_GD = 10'd233,
-    UISA_PROBE_W_GP = 10'd234,
-    UISA_PROBE_W_GA = 10'd235,
-    UISA_ST_8_PRE_H = 10'd236,
-    UISA_ST_8_PRE_GD = 10'd237,
-    UISA_ST_8_PRE_GP = 10'd238,
-    UISA_ST_8_PRE_GA = 10'd239,
-    UISA_ST_16_PRE_H = 10'd240,
-    UISA_ST_16_PRE_GD = 10'd241,
-    UISA_ST_16_PRE_GP = 10'd242,
-    UISA_ST_16_PRE_GA = 10'd243,
-    UISA_ST_32_PRE_H = 10'd244,
-    UISA_ST_32_PRE_GD = 10'd245,
-    UISA_ST_32_PRE_GP = 10'd246,
-    UISA_ST_32_PRE_GA = 10'd247,
-    UISA_ST_8_POST_H = 10'd248,
-    UISA_ST_8_POST_GD = 10'd249,
-    UISA_ST_8_POST_GP = 10'd250,
-    UISA_ST_8_POST_GA = 10'd251,
-    UISA_ST_16_POST_H = 10'd252,
-    UISA_ST_16_POST_GD = 10'd253,
-    UISA_ST_16_POST_GP = 10'd254,
-    UISA_ST_16_POST_GA = 10'd255,
-    UISA_ST_32_POST_H = 10'd256,
-    UISA_ST_32_POST_GD = 10'd257,
-    UISA_ST_32_POST_GP = 10'd258,
-    UISA_ST_32_POST_GA = 10'd259,
-    UISA_ADD_8 = 10'd260,
-    UISA_ADD_8_NF = 10'd261,
-    UISA_ADD_8Z = 10'd262,
-    UISA_ADD_8Z_NF = 10'd263,
-    UISA_ADD_16 = 10'd264,
-    UISA_ADD_16_NF = 10'd265,
-    UISA_ADD_16Z = 10'd266,
-    UISA_ADD_16Z_NF = 10'd267,
-    UISA_ADD_32 = 10'd268,
-    UISA_ADD_32_NF = 10'd269,
-    UISA_ADDI_8 = 10'd270,
-    UISA_ADDI_8_NF = 10'd271,
-    UISA_ADDI_8Z = 10'd272,
-    UISA_ADDI_8Z_NF = 10'd273,
-    UISA_ADDI_16 = 10'd274,
-    UISA_ADDI_16_NF = 10'd275,
-    UISA_ADDI_16Z = 10'd276,
-    UISA_ADDI_16Z_NF = 10'd277,
-    UISA_ADDI_32 = 10'd278,
-    UISA_ADDI_32_NF = 10'd279,
-    UISA_ADDX_8 = 10'd280,
-    UISA_ADDX_8_NF = 10'd281,
-    UISA_ADDX_8Z = 10'd282,
-    UISA_ADDX_8Z_NF = 10'd283,
-    UISA_ADDX_16 = 10'd284,
-    UISA_ADDX_16_NF = 10'd285,
-    UISA_ADDX_16Z = 10'd286,
-    UISA_ADDX_16Z_NF = 10'd287,
-    UISA_ADDX_32 = 10'd288,
-    UISA_ADDX_32_NF = 10'd289,
-    UISA_SUB_8 = 10'd290,
-    UISA_SUB_8_NF = 10'd291,
-    UISA_SUB_8Z = 10'd292,
-    UISA_SUB_8Z_NF = 10'd293,
-    UISA_SUB_16 = 10'd294,
-    UISA_SUB_16_NF = 10'd295,
-    UISA_SUB_16Z = 10'd296,
-    UISA_SUB_16Z_NF = 10'd297,
-    UISA_SUB_32 = 10'd298,
-    UISA_SUB_32_NF = 10'd299,
-    UISA_SUBI_8 = 10'd300,
-    UISA_SUBI_8_NF = 10'd301,
-    UISA_SUBI_8Z = 10'd302,
-    UISA_SUBI_8Z_NF = 10'd303,
-    UISA_SUBI_16 = 10'd304,
-    UISA_SUBI_16_NF = 10'd305,
-    UISA_SUBI_16Z = 10'd306,
-    UISA_SUBI_16Z_NF = 10'd307,
-    UISA_SUBI_32 = 10'd308,
-    UISA_SUBI_32_NF = 10'd309,
-    UISA_SUBX_8 = 10'd310,
-    UISA_SUBX_8_NF = 10'd311,
-    UISA_SUBX_8Z = 10'd312,
-    UISA_SUBX_8Z_NF = 10'd313,
-    UISA_SUBX_16 = 10'd314,
-    UISA_SUBX_16_NF = 10'd315,
-    UISA_SUBX_16Z = 10'd316,
-    UISA_SUBX_16Z_NF = 10'd317,
-    UISA_SUBX_32 = 10'd318,
-    UISA_SUBX_32_NF = 10'd319,
-    UISA_NEG_8 = 10'd320,
-    UISA_NEG_8_NF = 10'd321,
-    UISA_NEG_8Z = 10'd322,
-    UISA_NEG_8Z_NF = 10'd323,
-    UISA_NEG_16 = 10'd324,
-    UISA_NEG_16_NF = 10'd325,
-    UISA_NEG_16Z = 10'd326,
-    UISA_NEG_16Z_NF = 10'd327,
-    UISA_NEG_32 = 10'd328,
-    UISA_NEG_32_NF = 10'd329,
-    UISA_NEGX_8 = 10'd330,
-    UISA_NEGX_8_NF = 10'd331,
-    UISA_NEGX_8Z = 10'd332,
-    UISA_NEGX_8Z_NF = 10'd333,
-    UISA_NEGX_16 = 10'd334,
-    UISA_NEGX_16_NF = 10'd335,
-    UISA_NEGX_16Z = 10'd336,
-    UISA_NEGX_16Z_NF = 10'd337,
-    UISA_NEGX_32 = 10'd338,
-    UISA_NEGX_32_NF = 10'd339,
-    UISA_CMP_8 = 10'd340,
-    UISA_CMP_16 = 10'd341,
-    UISA_CMP_32 = 10'd342,
-    UISA_CMPI_8 = 10'd343,
-    UISA_CMPI_16 = 10'd344,
-    UISA_CMPI_32 = 10'd345,
-    UISA_AND_8 = 10'd346,
-    UISA_AND_8_NF = 10'd347,
-    UISA_AND_8Z = 10'd348,
-    UISA_AND_8Z_NF = 10'd349,
-    UISA_AND_16 = 10'd350,
-    UISA_AND_16_NF = 10'd351,
-    UISA_AND_16Z = 10'd352,
-    UISA_AND_16Z_NF = 10'd353,
-    UISA_AND_32 = 10'd354,
-    UISA_AND_32_NF = 10'd355,
-    UISA_ANDI_8 = 10'd356,
-    UISA_ANDI_8_NF = 10'd357,
-    UISA_ANDI_8Z = 10'd358,
-    UISA_ANDI_8Z_NF = 10'd359,
-    UISA_ANDI_16 = 10'd360,
-    UISA_ANDI_16_NF = 10'd361,
-    UISA_ANDI_16Z = 10'd362,
-    UISA_ANDI_16Z_NF = 10'd363,
-    UISA_ANDI_32 = 10'd364,
-    UISA_ANDI_32_NF = 10'd365,
-    UISA_OR_8 = 10'd366,
-    UISA_OR_8_NF = 10'd367,
-    UISA_OR_8Z = 10'd368,
-    UISA_OR_8Z_NF = 10'd369,
-    UISA_OR_16 = 10'd370,
-    UISA_OR_16_NF = 10'd371,
-    UISA_OR_16Z = 10'd372,
-    UISA_OR_16Z_NF = 10'd373,
-    UISA_OR_32 = 10'd374,
-    UISA_OR_32_NF = 10'd375,
-    UISA_ORI_8 = 10'd376,
-    UISA_ORI_8_NF = 10'd377,
-    UISA_ORI_8Z = 10'd378,
-    UISA_ORI_8Z_NF = 10'd379,
-    UISA_ORI_16 = 10'd380,
-    UISA_ORI_16_NF = 10'd381,
-    UISA_ORI_16Z = 10'd382,
-    UISA_ORI_16Z_NF = 10'd383,
-    UISA_ORI_32 = 10'd384,
-    UISA_ORI_32_NF = 10'd385,
-    UISA_EOR_8 = 10'd386,
-    UISA_EOR_8_NF = 10'd387,
-    UISA_EOR_8Z = 10'd388,
-    UISA_EOR_8Z_NF = 10'd389,
-    UISA_EOR_16 = 10'd390,
-    UISA_EOR_16_NF = 10'd391,
-    UISA_EOR_16Z = 10'd392,
-    UISA_EOR_16Z_NF = 10'd393,
-    UISA_EOR_32 = 10'd394,
-    UISA_EOR_32_NF = 10'd395,
-    UISA_EORI_8 = 10'd396,
-    UISA_EORI_8_NF = 10'd397,
-    UISA_EORI_8Z = 10'd398,
-    UISA_EORI_8Z_NF = 10'd399,
-    UISA_EORI_16 = 10'd400,
-    UISA_EORI_16_NF = 10'd401,
-    UISA_EORI_16Z = 10'd402,
-    UISA_EORI_16Z_NF = 10'd403,
-    UISA_EORI_32 = 10'd404,
-    UISA_EORI_32_NF = 10'd405,
-    UISA_NOT_8 = 10'd406,
-    UISA_NOT_8_NF = 10'd407,
-    UISA_NOT_8Z = 10'd408,
-    UISA_NOT_8Z_NF = 10'd409,
-    UISA_NOT_16 = 10'd410,
-    UISA_NOT_16_NF = 10'd411,
-    UISA_NOT_16Z = 10'd412,
-    UISA_NOT_16Z_NF = 10'd413,
-    UISA_NOT_32 = 10'd414,
-    UISA_NOT_32_NF = 10'd415,
-    UISA_MOV_8 = 10'd416,
-    UISA_MOV_8_NF = 10'd417,
-    UISA_MOV_8Z = 10'd418,
-    UISA_MOV_8Z_NF = 10'd419,
-    UISA_MOV_16 = 10'd420,
-    UISA_MOV_16_NF = 10'd421,
-    UISA_MOV_16Z = 10'd422,
-    UISA_MOV_16Z_NF = 10'd423,
-    UISA_MOV_32 = 10'd424,
-    UISA_MOV_32_NF = 10'd425,
-    UISA_MOVI_8 = 10'd426,
-    UISA_MOVI_8_NF = 10'd427,
-    UISA_MOVI_8Z = 10'd428,
-    UISA_MOVI_8Z_NF = 10'd429,
-    UISA_MOVI_16 = 10'd430,
-    UISA_MOVI_16_NF = 10'd431,
-    UISA_MOVI_16Z = 10'd432,
-    UISA_MOVI_16Z_NF = 10'd433,
-    UISA_MOVI_32 = 10'd434,
-    UISA_MOVI_32_NF = 10'd435,
-    UISA_LSL_8 = 10'd436,
-    UISA_LSL_8_NF = 10'd437,
-    UISA_LSL_8Z = 10'd438,
-    UISA_LSL_8Z_NF = 10'd439,
-    UISA_LSL_16 = 10'd440,
-    UISA_LSL_16_NF = 10'd441,
-    UISA_LSL_16Z = 10'd442,
-    UISA_LSL_16Z_NF = 10'd443,
-    UISA_LSL_32 = 10'd444,
-    UISA_LSL_32_NF = 10'd445,
-    UISA_LSLI_8 = 10'd446,
-    UISA_LSLI_8_NF = 10'd447,
-    UISA_LSLI_8Z = 10'd448,
-    UISA_LSLI_8Z_NF = 10'd449,
-    UISA_LSLI_16 = 10'd450,
-    UISA_LSLI_16_NF = 10'd451,
-    UISA_LSLI_16Z = 10'd452,
-    UISA_LSLI_16Z_NF = 10'd453,
-    UISA_LSLI_32 = 10'd454,
-    UISA_LSLI_32_NF = 10'd455,
-    UISA_LSR_8 = 10'd456,
-    UISA_LSR_8_NF = 10'd457,
-    UISA_LSR_8Z = 10'd458,
-    UISA_LSR_8Z_NF = 10'd459,
-    UISA_LSR_16 = 10'd460,
-    UISA_LSR_16_NF = 10'd461,
-    UISA_LSR_16Z = 10'd462,
-    UISA_LSR_16Z_NF = 10'd463,
-    UISA_LSR_32 = 10'd464,
-    UISA_LSR_32_NF = 10'd465,
-    UISA_LSRI_8 = 10'd466,
-    UISA_LSRI_8_NF = 10'd467,
-    UISA_LSRI_8Z = 10'd468,
-    UISA_LSRI_8Z_NF = 10'd469,
-    UISA_LSRI_16 = 10'd470,
-    UISA_LSRI_16_NF = 10'd471,
-    UISA_LSRI_16Z = 10'd472,
-    UISA_LSRI_16Z_NF = 10'd473,
-    UISA_LSRI_32 = 10'd474,
-    UISA_LSRI_32_NF = 10'd475,
-    UISA_ASL_8 = 10'd476,
-    UISA_ASL_8_NF = 10'd477,
-    UISA_ASL_8Z = 10'd478,
-    UISA_ASL_8Z_NF = 10'd479,
-    UISA_ASL_16 = 10'd480,
-    UISA_ASL_16_NF = 10'd481,
-    UISA_ASL_16Z = 10'd482,
-    UISA_ASL_16Z_NF = 10'd483,
-    UISA_ASL_32 = 10'd484,
-    UISA_ASL_32_NF = 10'd485,
-    UISA_ASLI_8 = 10'd486,
-    UISA_ASLI_8_NF = 10'd487,
-    UISA_ASLI_8Z = 10'd488,
-    UISA_ASLI_8Z_NF = 10'd489,
-    UISA_ASLI_16 = 10'd490,
-    UISA_ASLI_16_NF = 10'd491,
-    UISA_ASLI_16Z = 10'd492,
-    UISA_ASLI_16Z_NF = 10'd493,
-    UISA_ASLI_32 = 10'd494,
-    UISA_ASLI_32_NF = 10'd495,
-    UISA_ASR_8 = 10'd496,
-    UISA_ASR_8_NF = 10'd497,
-    UISA_ASR_8Z = 10'd498,
-    UISA_ASR_8Z_NF = 10'd499,
-    UISA_ASR_16 = 10'd500,
-    UISA_ASR_16_NF = 10'd501,
-    UISA_ASR_16Z = 10'd502,
-    UISA_ASR_16Z_NF = 10'd503,
-    UISA_ASR_32 = 10'd504,
-    UISA_ASR_32_NF = 10'd505,
-    UISA_ASRI_8 = 10'd506,
-    UISA_ASRI_8_NF = 10'd507,
-    UISA_ASRI_8Z = 10'd508,
-    UISA_ASRI_8Z_NF = 10'd509,
-    UISA_ASRI_16 = 10'd510,
-    UISA_ASRI_16_NF = 10'd511,
-    UISA_ASRI_16Z = 10'd512,
-    UISA_ASRI_16Z_NF = 10'd513,
-    UISA_ASRI_32 = 10'd514,
-    UISA_ASRI_32_NF = 10'd515,
-    UISA_ROL_8 = 10'd516,
-    UISA_ROL_8_NF = 10'd517,
-    UISA_ROL_8Z = 10'd518,
-    UISA_ROL_8Z_NF = 10'd519,
-    UISA_ROL_16 = 10'd520,
-    UISA_ROL_16_NF = 10'd521,
-    UISA_ROL_16Z = 10'd522,
-    UISA_ROL_16Z_NF = 10'd523,
-    UISA_ROL_32 = 10'd524,
-    UISA_ROL_32_NF = 10'd525,
-    UISA_ROLI_8 = 10'd526,
-    UISA_ROLI_8_NF = 10'd527,
-    UISA_ROLI_8Z = 10'd528,
-    UISA_ROLI_8Z_NF = 10'd529,
-    UISA_ROLI_16 = 10'd530,
-    UISA_ROLI_16_NF = 10'd531,
-    UISA_ROLI_16Z = 10'd532,
-    UISA_ROLI_16Z_NF = 10'd533,
-    UISA_ROLI_32 = 10'd534,
-    UISA_ROLI_32_NF = 10'd535,
-    UISA_ROR_8 = 10'd536,
-    UISA_ROR_8_NF = 10'd537,
-    UISA_ROR_8Z = 10'd538,
-    UISA_ROR_8Z_NF = 10'd539,
-    UISA_ROR_16 = 10'd540,
-    UISA_ROR_16_NF = 10'd541,
-    UISA_ROR_16Z = 10'd542,
-    UISA_ROR_16Z_NF = 10'd543,
-    UISA_ROR_32 = 10'd544,
-    UISA_ROR_32_NF = 10'd545,
-    UISA_RORI_8 = 10'd546,
-    UISA_RORI_8_NF = 10'd547,
-    UISA_RORI_8Z = 10'd548,
-    UISA_RORI_8Z_NF = 10'd549,
-    UISA_RORI_16 = 10'd550,
-    UISA_RORI_16_NF = 10'd551,
-    UISA_RORI_16Z = 10'd552,
-    UISA_RORI_16Z_NF = 10'd553,
-    UISA_RORI_32 = 10'd554,
-    UISA_RORI_32_NF = 10'd555,
-    UISA_ROXL_8 = 10'd556,
-    UISA_ROXL_8_NF = 10'd557,
-    UISA_ROXL_8Z = 10'd558,
-    UISA_ROXL_8Z_NF = 10'd559,
-    UISA_ROXL_16 = 10'd560,
-    UISA_ROXL_16_NF = 10'd561,
-    UISA_ROXL_16Z = 10'd562,
-    UISA_ROXL_16Z_NF = 10'd563,
-    UISA_ROXL_32 = 10'd564,
-    UISA_ROXL_32_NF = 10'd565,
-    UISA_ROXLI_8 = 10'd566,
-    UISA_ROXLI_8_NF = 10'd567,
-    UISA_ROXLI_8Z = 10'd568,
-    UISA_ROXLI_8Z_NF = 10'd569,
-    UISA_ROXLI_16 = 10'd570,
-    UISA_ROXLI_16_NF = 10'd571,
-    UISA_ROXLI_16Z = 10'd572,
-    UISA_ROXLI_16Z_NF = 10'd573,
-    UISA_ROXLI_32 = 10'd574,
-    UISA_ROXLI_32_NF = 10'd575,
-    UISA_ROXR_8 = 10'd576,
-    UISA_ROXR_8_NF = 10'd577,
-    UISA_ROXR_8Z = 10'd578,
-    UISA_ROXR_8Z_NF = 10'd579,
-    UISA_ROXR_16 = 10'd580,
-    UISA_ROXR_16_NF = 10'd581,
-    UISA_ROXR_16Z = 10'd582,
-    UISA_ROXR_16Z_NF = 10'd583,
-    UISA_ROXR_32 = 10'd584,
-    UISA_ROXR_32_NF = 10'd585,
-    UISA_ROXRI_8 = 10'd586,
-    UISA_ROXRI_8_NF = 10'd587,
-    UISA_ROXRI_8Z = 10'd588,
-    UISA_ROXRI_8Z_NF = 10'd589,
-    UISA_ROXRI_16 = 10'd590,
-    UISA_ROXRI_16_NF = 10'd591,
-    UISA_ROXRI_16Z = 10'd592,
-    UISA_ROXRI_16Z_NF = 10'd593,
-    UISA_ROXRI_32 = 10'd594,
-    UISA_ROXRI_32_NF = 10'd595,
-    UISA_ABCD_8 = 10'd596,
-    UISA_ABCD_8_NF = 10'd597,
-    UISA_ABCD_8Z = 10'd598,
-    UISA_ABCD_8Z_NF = 10'd599,
-    UISA_SBCD_8 = 10'd600,
-    UISA_SBCD_8_NF = 10'd601,
-    UISA_SBCD_8Z = 10'd602,
-    UISA_SBCD_8Z_NF = 10'd603,
-    UISA_NBCD_8 = 10'd604,
-    UISA_NBCD_8_NF = 10'd605,
-    UISA_NBCD_8Z = 10'd606,
-    UISA_NBCD_8Z_NF = 10'd607,
-    UISA_MULU_16 = 10'd608,
-    UISA_MULU_16_NF = 10'd609,
-    UISA_MULU_32 = 10'd610,
-    UISA_MULU_32_NF = 10'd611,
-    UISA_MULS_16 = 10'd612,
-    UISA_MULS_16_NF = 10'd613,
-    UISA_MULS_32 = 10'd614,
-    UISA_MULS_32_NF = 10'd615,
-    UISA_DIVU_16 = 10'd616,
-    UISA_DIVU_16_NF = 10'd617,
-    UISA_DIVU_32 = 10'd618,
-    UISA_DIVU_32_NF = 10'd619,
-    UISA_DIVS_16 = 10'd620,
-    UISA_DIVS_16_NF = 10'd621,
-    UISA_DIVS_32 = 10'd622,
-    UISA_DIVS_32_NF = 10'd623,
-    UISA_EXT_16 = 10'd624,
-    UISA_EXT_16_NF = 10'd625,
-    UISA_EXT_16Z = 10'd626,
-    UISA_EXT_16Z_NF = 10'd627,
-    UISA_EXT_32 = 10'd628,
-    UISA_EXT_32_NF = 10'd629,
-    UISA_EXTB_32 = 10'd630,
-    UISA_EXTB_32_NF = 10'd631,
-    UISA_BTST_8 = 10'd632,
-    UISA_BTST_32 = 10'd633,
-    UISA_BTSTI_8 = 10'd634,
-    UISA_BTSTI_32 = 10'd635,
-    UISA_BCHG_8 = 10'd636,
-    UISA_BCHG_8_NF = 10'd637,
-    UISA_BCHG_8Z = 10'd638,
-    UISA_BCHG_8Z_NF = 10'd639,
-    UISA_BCHG_32 = 10'd640,
-    UISA_BCHG_32_NF = 10'd641,
-    UISA_BCHGI_8 = 10'd642,
-    UISA_BCHGI_8_NF = 10'd643,
-    UISA_BCHGI_8Z = 10'd644,
-    UISA_BCHGI_8Z_NF = 10'd645,
-    UISA_BCHGI_32 = 10'd646,
-    UISA_BCHGI_32_NF = 10'd647,
-    UISA_BCLR_8 = 10'd648,
-    UISA_BCLR_8_NF = 10'd649,
-    UISA_BCLR_8Z = 10'd650,
-    UISA_BCLR_8Z_NF = 10'd651,
-    UISA_BCLR_32 = 10'd652,
-    UISA_BCLR_32_NF = 10'd653,
-    UISA_BCLRI_8 = 10'd654,
-    UISA_BCLRI_8_NF = 10'd655,
-    UISA_BCLRI_8Z = 10'd656,
-    UISA_BCLRI_8Z_NF = 10'd657,
-    UISA_BCLRI_32 = 10'd658,
-    UISA_BCLRI_32_NF = 10'd659,
-    UISA_BSET_8 = 10'd660,
-    UISA_BSET_8_NF = 10'd661,
-    UISA_BSET_8Z = 10'd662,
-    UISA_BSET_8Z_NF = 10'd663,
-    UISA_BSET_32 = 10'd664,
-    UISA_BSET_32_NF = 10'd665,
-    UISA_BSETI_8 = 10'd666,
-    UISA_BSETI_8_NF = 10'd667,
-    UISA_BSETI_8Z = 10'd668,
-    UISA_BSETI_8Z_NF = 10'd669,
-    UISA_BSETI_32 = 10'd670,
-    UISA_BSETI_32_NF = 10'd671
+    UISA_B_U = 10'd99,
+    UISA_B_NU = 10'd100,
+    UISA_BCC_T = 10'd101,
+    UISA_BCC_F = 10'd102,
+    UISA_BCC_HI = 10'd103,
+    UISA_BCC_LS = 10'd104,
+    UISA_BCC_CC = 10'd105,
+    UISA_BCC_CS = 10'd106,
+    UISA_BCC_NE = 10'd107,
+    UISA_BCC_EQ = 10'd108,
+    UISA_BCC_VC = 10'd109,
+    UISA_BCC_VS = 10'd110,
+    UISA_BCC_PL = 10'd111,
+    UISA_BCC_MI = 10'd112,
+    UISA_BCC_GE = 10'd113,
+    UISA_BCC_LT = 10'd114,
+    UISA_BCC_GT = 10'd115,
+    UISA_BCC_LE = 10'd116,
+    UISA_BFEXTU = 10'd117,
+    UISA_BFEXTS = 10'd118,
+    UISA_BFFFO = 10'd119,
+    UISA_BFEXTUI = 10'd120,
+    UISA_BFEXTSI = 10'd121,
+    UISA_BFINSI = 10'd122,
+    UISA_BX = 10'd123,
+    UISA_GEXIT = 10'd124,
+    UISA_GFAULT = 10'd125,
+    UISA_GFAULTR = 10'd126,
+    UISA_GBCC_T = 10'd127,
+    UISA_GBCC_F = 10'd128,
+    UISA_GBCC_HI = 10'd129,
+    UISA_GBCC_LS = 10'd130,
+    UISA_GBCC_CC = 10'd131,
+    UISA_GBCC_CS = 10'd132,
+    UISA_GBCC_NE = 10'd133,
+    UISA_GBCC_EQ = 10'd134,
+    UISA_GBCC_VC = 10'd135,
+    UISA_GBCC_VS = 10'd136,
+    UISA_GBCC_PL = 10'd137,
+    UISA_GBCC_MI = 10'd138,
+    UISA_GBCC_GE = 10'd139,
+    UISA_GBCC_LT = 10'd140,
+    UISA_GBCC_GT = 10'd141,
+    UISA_GBCC_LE = 10'd142,
+    UISA_GBZ = 10'd143,
+    UISA_GBNZ = 10'd144,
+    UISA_GJR = 10'd145,
+    UISA_GPUSHR = 10'd146,
+    UISA_GPCADDI = 10'd147,
+    UISA_RET = 10'd148,
+    UISA_CSRR = 10'd149,
+    UISA_CSRW = 10'd150,
+    UISA_CSRS = 10'd151,
+    UISA_CSRC = 10'd152,
+    UISA_UNLOCK = 10'd153,
+    UISA_FENCE = 10'd154,
+    UISA_TLBFLUSH = 10'd155,
+    UISA_CPUSH = 10'd156,
+    UISA_CINV = 10'd157,
+    UISA_IRQACK = 10'd158,
+    UISA_STOP = 10'd159,
+    UISA_HALT = 10'd160,
+    UISA_BRK = 10'd161,
+    UISA_LD_8U_H = 10'd162,
+    UISA_LD_8U_GD = 10'd163,
+    UISA_LD_8U_GP = 10'd164,
+    UISA_LD_8U_GA = 10'd165,
+    UISA_LD_8S_H = 10'd166,
+    UISA_LD_8S_GD = 10'd167,
+    UISA_LD_8S_GP = 10'd168,
+    UISA_LD_8S_GA = 10'd169,
+    UISA_LD_16U_H = 10'd170,
+    UISA_LD_16U_GD = 10'd171,
+    UISA_LD_16U_GP = 10'd172,
+    UISA_LD_16U_GA = 10'd173,
+    UISA_LD_16S_H = 10'd174,
+    UISA_LD_16S_GD = 10'd175,
+    UISA_LD_16S_GP = 10'd176,
+    UISA_LD_16S_GA = 10'd177,
+    UISA_LD_32_H = 10'd178,
+    UISA_LD_32_GD = 10'd179,
+    UISA_LD_32_GP = 10'd180,
+    UISA_LD_32_GA = 10'd181,
+    UISA_ST_8_H = 10'd182,
+    UISA_ST_8_GD = 10'd183,
+    UISA_ST_8_GP = 10'd184,
+    UISA_ST_8_GA = 10'd185,
+    UISA_ST_16_H = 10'd186,
+    UISA_ST_16_GD = 10'd187,
+    UISA_ST_16_GP = 10'd188,
+    UISA_ST_16_GA = 10'd189,
+    UISA_ST_32_H = 10'd190,
+    UISA_ST_32_GD = 10'd191,
+    UISA_ST_32_GP = 10'd192,
+    UISA_ST_32_GA = 10'd193,
+    UISA_LDL_8_H = 10'd194,
+    UISA_LDL_8_GD = 10'd195,
+    UISA_LDL_8_GP = 10'd196,
+    UISA_LDL_8_GA = 10'd197,
+    UISA_LDL_16_H = 10'd198,
+    UISA_LDL_16_GD = 10'd199,
+    UISA_LDL_16_GP = 10'd200,
+    UISA_LDL_16_GA = 10'd201,
+    UISA_LDL_32_H = 10'd202,
+    UISA_LDL_32_GD = 10'd203,
+    UISA_LDL_32_GP = 10'd204,
+    UISA_LDL_32_GA = 10'd205,
+    UISA_STU_8_H = 10'd206,
+    UISA_STU_8_GD = 10'd207,
+    UISA_STU_8_GP = 10'd208,
+    UISA_STU_8_GA = 10'd209,
+    UISA_STU_16_H = 10'd210,
+    UISA_STU_16_GD = 10'd211,
+    UISA_STU_16_GP = 10'd212,
+    UISA_STU_16_GA = 10'd213,
+    UISA_STU_32_H = 10'd214,
+    UISA_STU_32_GD = 10'd215,
+    UISA_STU_32_GP = 10'd216,
+    UISA_STU_32_GA = 10'd217,
+    UISA_CAS_8_H = 10'd218,
+    UISA_CAS_8_GD = 10'd219,
+    UISA_CAS_8_GP = 10'd220,
+    UISA_CAS_8_GA = 10'd221,
+    UISA_CAS_16_H = 10'd222,
+    UISA_CAS_16_GD = 10'd223,
+    UISA_CAS_16_GP = 10'd224,
+    UISA_CAS_16_GA = 10'd225,
+    UISA_CAS_32_H = 10'd226,
+    UISA_CAS_32_GD = 10'd227,
+    UISA_CAS_32_GP = 10'd228,
+    UISA_CAS_32_GA = 10'd229,
+    UISA_PROBE_R_H = 10'd230,
+    UISA_PROBE_R_GD = 10'd231,
+    UISA_PROBE_R_GP = 10'd232,
+    UISA_PROBE_R_GA = 10'd233,
+    UISA_PROBE_R_US_H = 10'd234,
+    UISA_PROBE_R_US_GD = 10'd235,
+    UISA_PROBE_R_US_GP = 10'd236,
+    UISA_PROBE_R_US_GA = 10'd237,
+    UISA_PROBE_R_UA_H = 10'd238,
+    UISA_PROBE_R_UA_GD = 10'd239,
+    UISA_PROBE_R_UA_GP = 10'd240,
+    UISA_PROBE_R_UA_GA = 10'd241,
+    UISA_PROBE_W_H = 10'd242,
+    UISA_PROBE_W_GD = 10'd243,
+    UISA_PROBE_W_GP = 10'd244,
+    UISA_PROBE_W_GA = 10'd245,
+    UISA_PROBE_W_US_H = 10'd246,
+    UISA_PROBE_W_US_GD = 10'd247,
+    UISA_PROBE_W_US_GP = 10'd248,
+    UISA_PROBE_W_US_GA = 10'd249,
+    UISA_PROBE_W_UA_H = 10'd250,
+    UISA_PROBE_W_UA_GD = 10'd251,
+    UISA_PROBE_W_UA_GP = 10'd252,
+    UISA_PROBE_W_UA_GA = 10'd253,
+    UISA_LD_C_8U_H = 10'd254,
+    UISA_LD_C_8U_GD = 10'd255,
+    UISA_LD_C_8U_GP = 10'd256,
+    UISA_LD_C_8U_GA = 10'd257,
+    UISA_LD_C_8S_H = 10'd258,
+    UISA_LD_C_8S_GD = 10'd259,
+    UISA_LD_C_8S_GP = 10'd260,
+    UISA_LD_C_8S_GA = 10'd261,
+    UISA_LD_C_16U_H = 10'd262,
+    UISA_LD_C_16U_GD = 10'd263,
+    UISA_LD_C_16U_GP = 10'd264,
+    UISA_LD_C_16U_GA = 10'd265,
+    UISA_LD_C_16S_H = 10'd266,
+    UISA_LD_C_16S_GD = 10'd267,
+    UISA_LD_C_16S_GP = 10'd268,
+    UISA_LD_C_16S_GA = 10'd269,
+    UISA_LD_C_32_H = 10'd270,
+    UISA_LD_C_32_GD = 10'd271,
+    UISA_LD_C_32_GP = 10'd272,
+    UISA_LD_C_32_GA = 10'd273,
+    UISA_ST_C_8_H = 10'd274,
+    UISA_ST_C_8_GD = 10'd275,
+    UISA_ST_C_8_GP = 10'd276,
+    UISA_ST_C_8_GA = 10'd277,
+    UISA_ST_C_16_H = 10'd278,
+    UISA_ST_C_16_GD = 10'd279,
+    UISA_ST_C_16_GP = 10'd280,
+    UISA_ST_C_16_GA = 10'd281,
+    UISA_ST_C_32_H = 10'd282,
+    UISA_ST_C_32_GD = 10'd283,
+    UISA_ST_C_32_GP = 10'd284,
+    UISA_ST_C_32_GA = 10'd285,
+    UISA_STU_C_8_H = 10'd286,
+    UISA_STU_C_8_GD = 10'd287,
+    UISA_STU_C_8_GP = 10'd288,
+    UISA_STU_C_8_GA = 10'd289,
+    UISA_STU_C_16_H = 10'd290,
+    UISA_STU_C_16_GD = 10'd291,
+    UISA_STU_C_16_GP = 10'd292,
+    UISA_STU_C_16_GA = 10'd293,
+    UISA_STU_C_32_H = 10'd294,
+    UISA_STU_C_32_GD = 10'd295,
+    UISA_STU_C_32_GP = 10'd296,
+    UISA_STU_C_32_GA = 10'd297,
+    UISA_ST_8_PRE_H = 10'd298,
+    UISA_ST_8_PRE_GD = 10'd299,
+    UISA_ST_8_PRE_GP = 10'd300,
+    UISA_ST_8_PRE_GA = 10'd301,
+    UISA_ST_16_PRE_H = 10'd302,
+    UISA_ST_16_PRE_GD = 10'd303,
+    UISA_ST_16_PRE_GP = 10'd304,
+    UISA_ST_16_PRE_GA = 10'd305,
+    UISA_ST_32_PRE_H = 10'd306,
+    UISA_ST_32_PRE_GD = 10'd307,
+    UISA_ST_32_PRE_GP = 10'd308,
+    UISA_ST_32_PRE_GA = 10'd309,
+    UISA_ST_8_POST_H = 10'd310,
+    UISA_ST_8_POST_GD = 10'd311,
+    UISA_ST_8_POST_GP = 10'd312,
+    UISA_ST_8_POST_GA = 10'd313,
+    UISA_ST_16_POST_H = 10'd314,
+    UISA_ST_16_POST_GD = 10'd315,
+    UISA_ST_16_POST_GP = 10'd316,
+    UISA_ST_16_POST_GA = 10'd317,
+    UISA_ST_32_POST_H = 10'd318,
+    UISA_ST_32_POST_GD = 10'd319,
+    UISA_ST_32_POST_GP = 10'd320,
+    UISA_ST_32_POST_GA = 10'd321,
+    UISA_ADD_8 = 10'd322,
+    UISA_ADD_8_NF = 10'd323,
+    UISA_ADD_8Z = 10'd324,
+    UISA_ADD_8Z_NF = 10'd325,
+    UISA_ADD_16 = 10'd326,
+    UISA_ADD_16_NF = 10'd327,
+    UISA_ADD_16Z = 10'd328,
+    UISA_ADD_16Z_NF = 10'd329,
+    UISA_ADD_32 = 10'd330,
+    UISA_ADD_32_NF = 10'd331,
+    UISA_ADDI_8 = 10'd332,
+    UISA_ADDI_8_NF = 10'd333,
+    UISA_ADDI_8Z = 10'd334,
+    UISA_ADDI_8Z_NF = 10'd335,
+    UISA_ADDI_16 = 10'd336,
+    UISA_ADDI_16_NF = 10'd337,
+    UISA_ADDI_16Z = 10'd338,
+    UISA_ADDI_16Z_NF = 10'd339,
+    UISA_ADDI_32 = 10'd340,
+    UISA_ADDI_32_NF = 10'd341,
+    UISA_ADDX_8 = 10'd342,
+    UISA_ADDX_8_NF = 10'd343,
+    UISA_ADDX_8Z = 10'd344,
+    UISA_ADDX_8Z_NF = 10'd345,
+    UISA_ADDX_16 = 10'd346,
+    UISA_ADDX_16_NF = 10'd347,
+    UISA_ADDX_16Z = 10'd348,
+    UISA_ADDX_16Z_NF = 10'd349,
+    UISA_ADDX_32 = 10'd350,
+    UISA_ADDX_32_NF = 10'd351,
+    UISA_SUB_8 = 10'd352,
+    UISA_SUB_8_NF = 10'd353,
+    UISA_SUB_8Z = 10'd354,
+    UISA_SUB_8Z_NF = 10'd355,
+    UISA_SUB_16 = 10'd356,
+    UISA_SUB_16_NF = 10'd357,
+    UISA_SUB_16Z = 10'd358,
+    UISA_SUB_16Z_NF = 10'd359,
+    UISA_SUB_32 = 10'd360,
+    UISA_SUB_32_NF = 10'd361,
+    UISA_SUBI_8 = 10'd362,
+    UISA_SUBI_8_NF = 10'd363,
+    UISA_SUBI_8Z = 10'd364,
+    UISA_SUBI_8Z_NF = 10'd365,
+    UISA_SUBI_16 = 10'd366,
+    UISA_SUBI_16_NF = 10'd367,
+    UISA_SUBI_16Z = 10'd368,
+    UISA_SUBI_16Z_NF = 10'd369,
+    UISA_SUBI_32 = 10'd370,
+    UISA_SUBI_32_NF = 10'd371,
+    UISA_SUBX_8 = 10'd372,
+    UISA_SUBX_8_NF = 10'd373,
+    UISA_SUBX_8Z = 10'd374,
+    UISA_SUBX_8Z_NF = 10'd375,
+    UISA_SUBX_16 = 10'd376,
+    UISA_SUBX_16_NF = 10'd377,
+    UISA_SUBX_16Z = 10'd378,
+    UISA_SUBX_16Z_NF = 10'd379,
+    UISA_SUBX_32 = 10'd380,
+    UISA_SUBX_32_NF = 10'd381,
+    UISA_NEG_8 = 10'd382,
+    UISA_NEG_8_NF = 10'd383,
+    UISA_NEG_8Z = 10'd384,
+    UISA_NEG_8Z_NF = 10'd385,
+    UISA_NEG_16 = 10'd386,
+    UISA_NEG_16_NF = 10'd387,
+    UISA_NEG_16Z = 10'd388,
+    UISA_NEG_16Z_NF = 10'd389,
+    UISA_NEG_32 = 10'd390,
+    UISA_NEG_32_NF = 10'd391,
+    UISA_NEGX_8 = 10'd392,
+    UISA_NEGX_8_NF = 10'd393,
+    UISA_NEGX_8Z = 10'd394,
+    UISA_NEGX_8Z_NF = 10'd395,
+    UISA_NEGX_16 = 10'd396,
+    UISA_NEGX_16_NF = 10'd397,
+    UISA_NEGX_16Z = 10'd398,
+    UISA_NEGX_16Z_NF = 10'd399,
+    UISA_NEGX_32 = 10'd400,
+    UISA_NEGX_32_NF = 10'd401,
+    UISA_CMP_8 = 10'd402,
+    UISA_CMP_16 = 10'd403,
+    UISA_CMP_32 = 10'd404,
+    UISA_CMPI_8 = 10'd405,
+    UISA_CMPI_16 = 10'd406,
+    UISA_CMPI_32 = 10'd407,
+    UISA_AND_8 = 10'd408,
+    UISA_AND_8_NF = 10'd409,
+    UISA_AND_8Z = 10'd410,
+    UISA_AND_8Z_NF = 10'd411,
+    UISA_AND_16 = 10'd412,
+    UISA_AND_16_NF = 10'd413,
+    UISA_AND_16Z = 10'd414,
+    UISA_AND_16Z_NF = 10'd415,
+    UISA_AND_32 = 10'd416,
+    UISA_AND_32_NF = 10'd417,
+    UISA_ANDI_8 = 10'd418,
+    UISA_ANDI_8_NF = 10'd419,
+    UISA_ANDI_8Z = 10'd420,
+    UISA_ANDI_8Z_NF = 10'd421,
+    UISA_ANDI_16 = 10'd422,
+    UISA_ANDI_16_NF = 10'd423,
+    UISA_ANDI_16Z = 10'd424,
+    UISA_ANDI_16Z_NF = 10'd425,
+    UISA_ANDI_32 = 10'd426,
+    UISA_ANDI_32_NF = 10'd427,
+    UISA_OR_8 = 10'd428,
+    UISA_OR_8_NF = 10'd429,
+    UISA_OR_8Z = 10'd430,
+    UISA_OR_8Z_NF = 10'd431,
+    UISA_OR_16 = 10'd432,
+    UISA_OR_16_NF = 10'd433,
+    UISA_OR_16Z = 10'd434,
+    UISA_OR_16Z_NF = 10'd435,
+    UISA_OR_32 = 10'd436,
+    UISA_OR_32_NF = 10'd437,
+    UISA_ORI_8 = 10'd438,
+    UISA_ORI_8_NF = 10'd439,
+    UISA_ORI_8Z = 10'd440,
+    UISA_ORI_8Z_NF = 10'd441,
+    UISA_ORI_16 = 10'd442,
+    UISA_ORI_16_NF = 10'd443,
+    UISA_ORI_16Z = 10'd444,
+    UISA_ORI_16Z_NF = 10'd445,
+    UISA_ORI_32 = 10'd446,
+    UISA_ORI_32_NF = 10'd447,
+    UISA_EOR_8 = 10'd448,
+    UISA_EOR_8_NF = 10'd449,
+    UISA_EOR_8Z = 10'd450,
+    UISA_EOR_8Z_NF = 10'd451,
+    UISA_EOR_16 = 10'd452,
+    UISA_EOR_16_NF = 10'd453,
+    UISA_EOR_16Z = 10'd454,
+    UISA_EOR_16Z_NF = 10'd455,
+    UISA_EOR_32 = 10'd456,
+    UISA_EOR_32_NF = 10'd457,
+    UISA_EORI_8 = 10'd458,
+    UISA_EORI_8_NF = 10'd459,
+    UISA_EORI_8Z = 10'd460,
+    UISA_EORI_8Z_NF = 10'd461,
+    UISA_EORI_16 = 10'd462,
+    UISA_EORI_16_NF = 10'd463,
+    UISA_EORI_16Z = 10'd464,
+    UISA_EORI_16Z_NF = 10'd465,
+    UISA_EORI_32 = 10'd466,
+    UISA_EORI_32_NF = 10'd467,
+    UISA_NOT_8 = 10'd468,
+    UISA_NOT_8_NF = 10'd469,
+    UISA_NOT_8Z = 10'd470,
+    UISA_NOT_8Z_NF = 10'd471,
+    UISA_NOT_16 = 10'd472,
+    UISA_NOT_16_NF = 10'd473,
+    UISA_NOT_16Z = 10'd474,
+    UISA_NOT_16Z_NF = 10'd475,
+    UISA_NOT_32 = 10'd476,
+    UISA_NOT_32_NF = 10'd477,
+    UISA_MOV_8 = 10'd478,
+    UISA_MOV_8_NF = 10'd479,
+    UISA_MOV_8Z = 10'd480,
+    UISA_MOV_8Z_NF = 10'd481,
+    UISA_MOV_16 = 10'd482,
+    UISA_MOV_16_NF = 10'd483,
+    UISA_MOV_16Z = 10'd484,
+    UISA_MOV_16Z_NF = 10'd485,
+    UISA_MOV_32 = 10'd486,
+    UISA_MOV_32_NF = 10'd487,
+    UISA_MOVI_8 = 10'd488,
+    UISA_MOVI_8_NF = 10'd489,
+    UISA_MOVI_8Z = 10'd490,
+    UISA_MOVI_8Z_NF = 10'd491,
+    UISA_MOVI_16 = 10'd492,
+    UISA_MOVI_16_NF = 10'd493,
+    UISA_MOVI_16Z = 10'd494,
+    UISA_MOVI_16Z_NF = 10'd495,
+    UISA_MOVI_32 = 10'd496,
+    UISA_MOVI_32_NF = 10'd497,
+    UISA_LSL_8 = 10'd498,
+    UISA_LSL_8_NF = 10'd499,
+    UISA_LSL_8Z = 10'd500,
+    UISA_LSL_8Z_NF = 10'd501,
+    UISA_LSL_16 = 10'd502,
+    UISA_LSL_16_NF = 10'd503,
+    UISA_LSL_16Z = 10'd504,
+    UISA_LSL_16Z_NF = 10'd505,
+    UISA_LSL_32 = 10'd506,
+    UISA_LSL_32_NF = 10'd507,
+    UISA_LSLI_8 = 10'd508,
+    UISA_LSLI_8_NF = 10'd509,
+    UISA_LSLI_8Z = 10'd510,
+    UISA_LSLI_8Z_NF = 10'd511,
+    UISA_LSLI_16 = 10'd512,
+    UISA_LSLI_16_NF = 10'd513,
+    UISA_LSLI_16Z = 10'd514,
+    UISA_LSLI_16Z_NF = 10'd515,
+    UISA_LSLI_32 = 10'd516,
+    UISA_LSLI_32_NF = 10'd517,
+    UISA_LSR_8 = 10'd518,
+    UISA_LSR_8_NF = 10'd519,
+    UISA_LSR_8Z = 10'd520,
+    UISA_LSR_8Z_NF = 10'd521,
+    UISA_LSR_16 = 10'd522,
+    UISA_LSR_16_NF = 10'd523,
+    UISA_LSR_16Z = 10'd524,
+    UISA_LSR_16Z_NF = 10'd525,
+    UISA_LSR_32 = 10'd526,
+    UISA_LSR_32_NF = 10'd527,
+    UISA_LSRI_8 = 10'd528,
+    UISA_LSRI_8_NF = 10'd529,
+    UISA_LSRI_8Z = 10'd530,
+    UISA_LSRI_8Z_NF = 10'd531,
+    UISA_LSRI_16 = 10'd532,
+    UISA_LSRI_16_NF = 10'd533,
+    UISA_LSRI_16Z = 10'd534,
+    UISA_LSRI_16Z_NF = 10'd535,
+    UISA_LSRI_32 = 10'd536,
+    UISA_LSRI_32_NF = 10'd537,
+    UISA_ASL_8 = 10'd538,
+    UISA_ASL_8_NF = 10'd539,
+    UISA_ASL_8Z = 10'd540,
+    UISA_ASL_8Z_NF = 10'd541,
+    UISA_ASL_16 = 10'd542,
+    UISA_ASL_16_NF = 10'd543,
+    UISA_ASL_16Z = 10'd544,
+    UISA_ASL_16Z_NF = 10'd545,
+    UISA_ASL_32 = 10'd546,
+    UISA_ASL_32_NF = 10'd547,
+    UISA_ASLI_8 = 10'd548,
+    UISA_ASLI_8_NF = 10'd549,
+    UISA_ASLI_8Z = 10'd550,
+    UISA_ASLI_8Z_NF = 10'd551,
+    UISA_ASLI_16 = 10'd552,
+    UISA_ASLI_16_NF = 10'd553,
+    UISA_ASLI_16Z = 10'd554,
+    UISA_ASLI_16Z_NF = 10'd555,
+    UISA_ASLI_32 = 10'd556,
+    UISA_ASLI_32_NF = 10'd557,
+    UISA_ASR_8 = 10'd558,
+    UISA_ASR_8_NF = 10'd559,
+    UISA_ASR_8Z = 10'd560,
+    UISA_ASR_8Z_NF = 10'd561,
+    UISA_ASR_16 = 10'd562,
+    UISA_ASR_16_NF = 10'd563,
+    UISA_ASR_16Z = 10'd564,
+    UISA_ASR_16Z_NF = 10'd565,
+    UISA_ASR_32 = 10'd566,
+    UISA_ASR_32_NF = 10'd567,
+    UISA_ASRI_8 = 10'd568,
+    UISA_ASRI_8_NF = 10'd569,
+    UISA_ASRI_8Z = 10'd570,
+    UISA_ASRI_8Z_NF = 10'd571,
+    UISA_ASRI_16 = 10'd572,
+    UISA_ASRI_16_NF = 10'd573,
+    UISA_ASRI_16Z = 10'd574,
+    UISA_ASRI_16Z_NF = 10'd575,
+    UISA_ASRI_32 = 10'd576,
+    UISA_ASRI_32_NF = 10'd577,
+    UISA_ROL_8 = 10'd578,
+    UISA_ROL_8_NF = 10'd579,
+    UISA_ROL_8Z = 10'd580,
+    UISA_ROL_8Z_NF = 10'd581,
+    UISA_ROL_16 = 10'd582,
+    UISA_ROL_16_NF = 10'd583,
+    UISA_ROL_16Z = 10'd584,
+    UISA_ROL_16Z_NF = 10'd585,
+    UISA_ROL_32 = 10'd586,
+    UISA_ROL_32_NF = 10'd587,
+    UISA_ROLI_8 = 10'd588,
+    UISA_ROLI_8_NF = 10'd589,
+    UISA_ROLI_8Z = 10'd590,
+    UISA_ROLI_8Z_NF = 10'd591,
+    UISA_ROLI_16 = 10'd592,
+    UISA_ROLI_16_NF = 10'd593,
+    UISA_ROLI_16Z = 10'd594,
+    UISA_ROLI_16Z_NF = 10'd595,
+    UISA_ROLI_32 = 10'd596,
+    UISA_ROLI_32_NF = 10'd597,
+    UISA_ROR_8 = 10'd598,
+    UISA_ROR_8_NF = 10'd599,
+    UISA_ROR_8Z = 10'd600,
+    UISA_ROR_8Z_NF = 10'd601,
+    UISA_ROR_16 = 10'd602,
+    UISA_ROR_16_NF = 10'd603,
+    UISA_ROR_16Z = 10'd604,
+    UISA_ROR_16Z_NF = 10'd605,
+    UISA_ROR_32 = 10'd606,
+    UISA_ROR_32_NF = 10'd607,
+    UISA_RORI_8 = 10'd608,
+    UISA_RORI_8_NF = 10'd609,
+    UISA_RORI_8Z = 10'd610,
+    UISA_RORI_8Z_NF = 10'd611,
+    UISA_RORI_16 = 10'd612,
+    UISA_RORI_16_NF = 10'd613,
+    UISA_RORI_16Z = 10'd614,
+    UISA_RORI_16Z_NF = 10'd615,
+    UISA_RORI_32 = 10'd616,
+    UISA_RORI_32_NF = 10'd617,
+    UISA_ROXL_8 = 10'd618,
+    UISA_ROXL_8_NF = 10'd619,
+    UISA_ROXL_8Z = 10'd620,
+    UISA_ROXL_8Z_NF = 10'd621,
+    UISA_ROXL_16 = 10'd622,
+    UISA_ROXL_16_NF = 10'd623,
+    UISA_ROXL_16Z = 10'd624,
+    UISA_ROXL_16Z_NF = 10'd625,
+    UISA_ROXL_32 = 10'd626,
+    UISA_ROXL_32_NF = 10'd627,
+    UISA_ROXLI_8 = 10'd628,
+    UISA_ROXLI_8_NF = 10'd629,
+    UISA_ROXLI_8Z = 10'd630,
+    UISA_ROXLI_8Z_NF = 10'd631,
+    UISA_ROXLI_16 = 10'd632,
+    UISA_ROXLI_16_NF = 10'd633,
+    UISA_ROXLI_16Z = 10'd634,
+    UISA_ROXLI_16Z_NF = 10'd635,
+    UISA_ROXLI_32 = 10'd636,
+    UISA_ROXLI_32_NF = 10'd637,
+    UISA_ROXR_8 = 10'd638,
+    UISA_ROXR_8_NF = 10'd639,
+    UISA_ROXR_8Z = 10'd640,
+    UISA_ROXR_8Z_NF = 10'd641,
+    UISA_ROXR_16 = 10'd642,
+    UISA_ROXR_16_NF = 10'd643,
+    UISA_ROXR_16Z = 10'd644,
+    UISA_ROXR_16Z_NF = 10'd645,
+    UISA_ROXR_32 = 10'd646,
+    UISA_ROXR_32_NF = 10'd647,
+    UISA_ROXRI_8 = 10'd648,
+    UISA_ROXRI_8_NF = 10'd649,
+    UISA_ROXRI_8Z = 10'd650,
+    UISA_ROXRI_8Z_NF = 10'd651,
+    UISA_ROXRI_16 = 10'd652,
+    UISA_ROXRI_16_NF = 10'd653,
+    UISA_ROXRI_16Z = 10'd654,
+    UISA_ROXRI_16Z_NF = 10'd655,
+    UISA_ROXRI_32 = 10'd656,
+    UISA_ROXRI_32_NF = 10'd657,
+    UISA_ABCD_8 = 10'd658,
+    UISA_ABCD_8_NF = 10'd659,
+    UISA_ABCD_8Z = 10'd660,
+    UISA_ABCD_8Z_NF = 10'd661,
+    UISA_SBCD_8 = 10'd662,
+    UISA_SBCD_8_NF = 10'd663,
+    UISA_SBCD_8Z = 10'd664,
+    UISA_SBCD_8Z_NF = 10'd665,
+    UISA_NBCD_8 = 10'd666,
+    UISA_NBCD_8_NF = 10'd667,
+    UISA_NBCD_8Z = 10'd668,
+    UISA_NBCD_8Z_NF = 10'd669,
+    UISA_MULU_16 = 10'd670,
+    UISA_MULU_16_NF = 10'd671,
+    UISA_MULU_32 = 10'd672,
+    UISA_MULU_32_NF = 10'd673,
+    UISA_MULS_16 = 10'd674,
+    UISA_MULS_16_NF = 10'd675,
+    UISA_MULS_32 = 10'd676,
+    UISA_MULS_32_NF = 10'd677,
+    UISA_DIVU_16 = 10'd678,
+    UISA_DIVU_16_NF = 10'd679,
+    UISA_DIVU_32 = 10'd680,
+    UISA_DIVU_32_NF = 10'd681,
+    UISA_DIVS_16 = 10'd682,
+    UISA_DIVS_16_NF = 10'd683,
+    UISA_DIVS_32 = 10'd684,
+    UISA_DIVS_32_NF = 10'd685,
+    UISA_EXT_16 = 10'd686,
+    UISA_EXT_16_NF = 10'd687,
+    UISA_EXT_16Z = 10'd688,
+    UISA_EXT_16Z_NF = 10'd689,
+    UISA_EXT_32 = 10'd690,
+    UISA_EXT_32_NF = 10'd691,
+    UISA_EXTB_32 = 10'd692,
+    UISA_EXTB_32_NF = 10'd693,
+    UISA_BTST_8 = 10'd694,
+    UISA_BTST_32 = 10'd695,
+    UISA_BTSTI_8 = 10'd696,
+    UISA_BTSTI_32 = 10'd697,
+    UISA_BCHG_8 = 10'd698,
+    UISA_BCHG_8_NF = 10'd699,
+    UISA_BCHG_8Z = 10'd700,
+    UISA_BCHG_8Z_NF = 10'd701,
+    UISA_BCHG_32 = 10'd702,
+    UISA_BCHG_32_NF = 10'd703,
+    UISA_BCHGI_8 = 10'd704,
+    UISA_BCHGI_8_NF = 10'd705,
+    UISA_BCHGI_8Z = 10'd706,
+    UISA_BCHGI_8Z_NF = 10'd707,
+    UISA_BCHGI_32 = 10'd708,
+    UISA_BCHGI_32_NF = 10'd709,
+    UISA_BCLR_8 = 10'd710,
+    UISA_BCLR_8_NF = 10'd711,
+    UISA_BCLR_8Z = 10'd712,
+    UISA_BCLR_8Z_NF = 10'd713,
+    UISA_BCLR_32 = 10'd714,
+    UISA_BCLR_32_NF = 10'd715,
+    UISA_BCLRI_8 = 10'd716,
+    UISA_BCLRI_8_NF = 10'd717,
+    UISA_BCLRI_8Z = 10'd718,
+    UISA_BCLRI_8Z_NF = 10'd719,
+    UISA_BCLRI_32 = 10'd720,
+    UISA_BCLRI_32_NF = 10'd721,
+    UISA_BSET_8 = 10'd722,
+    UISA_BSET_8_NF = 10'd723,
+    UISA_BSET_8Z = 10'd724,
+    UISA_BSET_8Z_NF = 10'd725,
+    UISA_BSET_32 = 10'd726,
+    UISA_BSET_32_NF = 10'd727,
+    UISA_BSETI_8 = 10'd728,
+    UISA_BSETI_8_NF = 10'd729,
+    UISA_BSETI_8Z = 10'd730,
+    UISA_BSETI_8Z_NF = 10'd731,
+    UISA_BSETI_32 = 10'd732,
+    UISA_BSETI_32_NF = 10'd733
   } uisa_op_t;
 
   // unit: 0=alu, 1=mul, 2=div, 3=mem, 4=br, 5=sys
@@ -687,6 +749,7 @@ package uisa_pkg;
     logic [31:0] imm;
     logic        reads_rs1, reads_rs2, reads_rd, writes_rd;
     logic        reads_nzvc, reads_x, writes_nzvc, writes_x;
+    logic        reads_u, writes_u;   // millicode predicate u (probe .us/.ua, ld.c/st.c/stu.c, b.u/b.nu)
     logic        serialize, tied, tie_violation;
     logic        is_load, is_store, is_probe, lock_begin, lock_end, load_signed;
     logic [2:0]  mem_bytes;
@@ -996,6 +1059,12 @@ package uisa_pkg;
       end
       32'b010000????????????101???????????: begin // b.geu
         d.op = UISA_B_GEU; d.valid = 1'b1; d.rs1 = insn[25:20]; d.rs2 = insn[19:14]; d.cond = 4'd5; d.imm = {{19{insn[10]}}, insn[10:0], 2'b0}; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      32'b010000????????????110???????????: begin // b.u
+        d.op = UISA_B_U; d.valid = 1'b1; d.rs1 = insn[25:20]; d.rs2 = insn[19:14]; d.cond = 4'd6; d.imm = {{19{insn[10]}}, insn[10:0], 2'b0}; d.reads_u = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      32'b010000????????????111???????????: begin // b.nu
+        d.op = UISA_B_NU; d.valid = 1'b1; d.rs1 = insn[25:20]; d.rs2 = insn[19:14]; d.cond = 4'd7; d.imm = {{19{insn[10]}}, insn[10:0], 2'b0}; d.reads_u = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
       end
       32'b0100010000??????????????????????: begin // bcc.t
         d.op = UISA_BCC_T; d.valid = 1'b1; d.cond = 4'd0; d.imm = {{8{insn[21]}}, insn[21:0], 2'b0}; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
@@ -1384,29 +1453,209 @@ package uisa_pkg;
       32'b110111??????????????????1110????: begin // cas.32.ga
         d.op = UISA_CAS_32_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.rs2 = insn[13:8]; d.space = insn[7:6]; d.imm = {{28{insn[3]}}, insn[3:0]}; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
       end
-      32'b100100????????????00????????????: begin // probe.r.h
-        d.op = UISA_PROBE_R_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{20{insn[11]}}, insn[11:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      32'b100100????????????0000??????????: begin // probe.r.h
+        d.op = UISA_PROBE_R_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
       end
-      32'b100100????????????01????????????: begin // probe.r.gd
-        d.op = UISA_PROBE_R_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{20{insn[11]}}, insn[11:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      32'b100100????????????0100??????????: begin // probe.r.gd
+        d.op = UISA_PROBE_R_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
       end
-      32'b100100????????????10????????????: begin // probe.r.gp
-        d.op = UISA_PROBE_R_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{20{insn[11]}}, insn[11:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      32'b100100????????????1000??????????: begin // probe.r.gp
+        d.op = UISA_PROBE_R_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
       end
-      32'b100100????????????11????????????: begin // probe.r.ga
-        d.op = UISA_PROBE_R_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{20{insn[11]}}, insn[11:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      32'b100100????????????1100??????????: begin // probe.r.ga
+        d.op = UISA_PROBE_R_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
       end
-      32'b100101????????????00????????????: begin // probe.w.h
-        d.op = UISA_PROBE_W_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{20{insn[11]}}, insn[11:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      32'b100100????????????0001??????????: begin // probe.r.us.h
+        d.op = UISA_PROBE_R_US_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
       end
-      32'b100101????????????01????????????: begin // probe.w.gd
-        d.op = UISA_PROBE_W_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{20{insn[11]}}, insn[11:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      32'b100100????????????0101??????????: begin // probe.r.us.gd
+        d.op = UISA_PROBE_R_US_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
       end
-      32'b100101????????????10????????????: begin // probe.w.gp
-        d.op = UISA_PROBE_W_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{20{insn[11]}}, insn[11:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      32'b100100????????????1001??????????: begin // probe.r.us.gp
+        d.op = UISA_PROBE_R_US_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
       end
-      32'b100101????????????11????????????: begin // probe.w.ga
-        d.op = UISA_PROBE_W_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{20{insn[11]}}, insn[11:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      32'b100100????????????1101??????????: begin // probe.r.us.ga
+        d.op = UISA_PROBE_R_US_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100100????????????0010??????????: begin // probe.r.ua.h
+        d.op = UISA_PROBE_R_UA_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100100????????????0110??????????: begin // probe.r.ua.gd
+        d.op = UISA_PROBE_R_UA_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100100????????????1010??????????: begin // probe.r.ua.gp
+        d.op = UISA_PROBE_R_UA_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100100????????????1110??????????: begin // probe.r.ua.ga
+        d.op = UISA_PROBE_R_UA_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????0000??????????: begin // probe.w.h
+        d.op = UISA_PROBE_W_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????0100??????????: begin // probe.w.gd
+        d.op = UISA_PROBE_W_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????1000??????????: begin // probe.w.gp
+        d.op = UISA_PROBE_W_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????1100??????????: begin // probe.w.ga
+        d.op = UISA_PROBE_W_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????0001??????????: begin // probe.w.us.h
+        d.op = UISA_PROBE_W_US_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????0101??????????: begin // probe.w.us.gd
+        d.op = UISA_PROBE_W_US_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????1001??????????: begin // probe.w.us.gp
+        d.op = UISA_PROBE_W_US_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????1101??????????: begin // probe.w.us.ga
+        d.op = UISA_PROBE_W_US_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????0010??????????: begin // probe.w.ua.h
+        d.op = UISA_PROBE_W_UA_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????0110??????????: begin // probe.w.ua.gd
+        d.op = UISA_PROBE_W_UA_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????1010??????????: begin // probe.w.ua.gp
+        d.op = UISA_PROBE_W_UA_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b100101????????????1110??????????: begin // probe.w.ua.ga
+        d.op = UISA_PROBE_W_UA_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{22{insn[9]}}, insn[9:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      32'b110110????????????00000?????????: begin // ld.c.8u.h
+        d.op = UISA_LD_C_8U_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110110????????????01000?????????: begin // ld.c.8u.gd
+        d.op = UISA_LD_C_8U_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110110????????????10000?????????: begin // ld.c.8u.gp
+        d.op = UISA_LD_C_8U_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110110????????????11000?????????: begin // ld.c.8u.ga
+        d.op = UISA_LD_C_8U_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110110????????????00001?????????: begin // ld.c.8s.h
+        d.op = UISA_LD_C_8S_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110110????????????01001?????????: begin // ld.c.8s.gd
+        d.op = UISA_LD_C_8S_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110110????????????10001?????????: begin // ld.c.8s.gp
+        d.op = UISA_LD_C_8S_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110110????????????11001?????????: begin // ld.c.8s.ga
+        d.op = UISA_LD_C_8S_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110110????????????00010?????????: begin // ld.c.16u.h
+        d.op = UISA_LD_C_16U_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110110????????????01010?????????: begin // ld.c.16u.gd
+        d.op = UISA_LD_C_16U_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110110????????????10010?????????: begin // ld.c.16u.gp
+        d.op = UISA_LD_C_16U_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110110????????????11010?????????: begin // ld.c.16u.ga
+        d.op = UISA_LD_C_16U_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110110????????????00011?????????: begin // ld.c.16s.h
+        d.op = UISA_LD_C_16S_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110110????????????01011?????????: begin // ld.c.16s.gd
+        d.op = UISA_LD_C_16S_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110110????????????10011?????????: begin // ld.c.16s.gp
+        d.op = UISA_LD_C_16S_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110110????????????11011?????????: begin // ld.c.16s.ga
+        d.op = UISA_LD_C_16S_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110110????????????00100?????????: begin // ld.c.32.h
+        d.op = UISA_LD_C_32_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110110????????????01100?????????: begin // ld.c.32.gd
+        d.op = UISA_LD_C_32_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110110????????????10100?????????: begin // ld.c.32.gp
+        d.op = UISA_LD_C_32_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110110????????????11100?????????: begin // ld.c.32.ga
+        d.op = UISA_LD_C_32_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110101????????????00000?????????: begin // st.c.8.h
+        d.op = UISA_ST_C_8_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110101????????????01000?????????: begin // st.c.8.gd
+        d.op = UISA_ST_C_8_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110101????????????10000?????????: begin // st.c.8.gp
+        d.op = UISA_ST_C_8_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110101????????????11000?????????: begin // st.c.8.ga
+        d.op = UISA_ST_C_8_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110101????????????00010?????????: begin // st.c.16.h
+        d.op = UISA_ST_C_16_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110101????????????01010?????????: begin // st.c.16.gd
+        d.op = UISA_ST_C_16_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110101????????????10010?????????: begin // st.c.16.gp
+        d.op = UISA_ST_C_16_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110101????????????11010?????????: begin // st.c.16.ga
+        d.op = UISA_ST_C_16_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110101????????????00100?????????: begin // st.c.32.h
+        d.op = UISA_ST_C_32_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110101????????????01100?????????: begin // st.c.32.gd
+        d.op = UISA_ST_C_32_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110101????????????10100?????????: begin // st.c.32.gp
+        d.op = UISA_ST_C_32_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110101????????????11100?????????: begin // st.c.32.ga
+        d.op = UISA_ST_C_32_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110101????????????00001?????????: begin // stu.c.8.h
+        d.op = UISA_STU_C_8_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110101????????????01001?????????: begin // stu.c.8.gd
+        d.op = UISA_STU_C_8_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110101????????????10001?????????: begin // stu.c.8.gp
+        d.op = UISA_STU_C_8_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110101????????????11001?????????: begin // stu.c.8.ga
+        d.op = UISA_STU_C_8_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      32'b110101????????????00011?????????: begin // stu.c.16.h
+        d.op = UISA_STU_C_16_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110101????????????01011?????????: begin // stu.c.16.gd
+        d.op = UISA_STU_C_16_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110101????????????10011?????????: begin // stu.c.16.gp
+        d.op = UISA_STU_C_16_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110101????????????11011?????????: begin // stu.c.16.ga
+        d.op = UISA_STU_C_16_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      32'b110101????????????00101?????????: begin // stu.c.32.h
+        d.op = UISA_STU_C_32_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110101????????????01101?????????: begin // stu.c.32.gd
+        d.op = UISA_STU_C_32_GD; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110101????????????10101?????????: begin // stu.c.32.gp
+        d.op = UISA_STU_C_32_GP; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      32'b110101????????????11101?????????: begin // stu.c.32.ga
+        d.op = UISA_STU_C_32_GA; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.space = insn[13:12]; d.imm = {{23{insn[8]}}, insn[8:0]}; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
       end
       32'b111010??????????????????00??????: begin // st.8.pre.h
         d.op = UISA_ST_8_PRE_H; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.rs2 = insn[13:8]; d.space = insn[7:6]; d.imm = {{26{insn[5]}}, insn[5:0]}; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3; d.tie_violation = (insn[19:14] != insn[25:20]);
@@ -2715,6 +2964,2215 @@ package uisa_pkg;
       end
       32'b101110????????????10000010??????: begin // bseti.32.nf
         d.op = UISA_BSETI_32_NF; d.valid = 1'b1; d.rd = insn[25:20]; d.rs1 = insn[19:14]; d.imm = {26'b0, insn[5:0]}; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd32; d.gsize = 2'd2;
+      end
+      default: d.op = UISA_ILLEGAL;
+    endcase
+    return d;
+  endfunction
+
+  // the attributes of op, as uisa_decode gives them (fields and tie_violation zero)
+  function automatic uisa_dec_t uisa_attrs(input uisa_op_t op);
+    uisa_dec_t d;
+    d = '0;
+    unique case (op)
+      UISA_ADD: begin
+        d.op = UISA_ADD; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SUB: begin
+        d.op = UISA_SUB; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_AND: begin
+        d.op = UISA_AND; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_OR: begin
+        d.op = UISA_OR; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_XOR: begin
+        d.op = UISA_XOR; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ANDN: begin
+        d.op = UISA_ANDN; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ORN: begin
+        d.op = UISA_ORN; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SLL: begin
+        d.op = UISA_SLL; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SRL: begin
+        d.op = UISA_SRL; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SRA: begin
+        d.op = UISA_SRA; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ROL: begin
+        d.op = UISA_ROL; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ROR: begin
+        d.op = UISA_ROR; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SLT: begin
+        d.op = UISA_SLT; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SLTU: begin
+        d.op = UISA_SLTU; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_MIN: begin
+        d.op = UISA_MIN; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_MAX: begin
+        d.op = UISA_MAX; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_MINU: begin
+        d.op = UISA_MINU; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_MAXU: begin
+        d.op = UISA_MAXU; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_MUL: begin
+        d.op = UISA_MUL; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd1;
+      end
+      UISA_MULH: begin
+        d.op = UISA_MULH; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd1;
+      end
+      UISA_MULHU: begin
+        d.op = UISA_MULHU; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd1;
+      end
+      UISA_DIV: begin
+        d.op = UISA_DIV; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd2;
+      end
+      UISA_DIVU: begin
+        d.op = UISA_DIVU; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd2;
+      end
+      UISA_REM: begin
+        d.op = UISA_REM; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd2;
+      end
+      UISA_REMU: begin
+        d.op = UISA_REMU; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd2;
+      end
+      UISA_CLZ: begin
+        d.op = UISA_CLZ; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_CTZ: begin
+        d.op = UISA_CTZ; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_CPOP: begin
+        d.op = UISA_CPOP; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_REV8: begin
+        d.op = UISA_REV8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEXT8: begin
+        d.op = UISA_SEXT8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEXT16: begin
+        d.op = UISA_SEXT16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ZEXT8: begin
+        d.op = UISA_ZEXT8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ZEXT16: begin
+        d.op = UISA_ZEXT16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_CZEQZ: begin
+        d.op = UISA_CZEQZ; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_CZNEZ: begin
+        d.op = UISA_CZNEZ; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_MRG8: begin
+        d.op = UISA_MRG8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_MRG16: begin
+        d.op = UISA_MRG16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_RDCCR: begin
+        d.op = UISA_RDCCR; d.valid = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0;
+      end
+      UISA_WRCCR: begin
+        d.op = UISA_WRCCR; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0;
+      end
+      UISA_RDG: begin
+        d.op = UISA_RDG; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.unit = 3'd0;
+      end
+      UISA_WRG: begin
+        d.op = UISA_WRG; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.serialize = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SH1ADD: begin
+        d.op = UISA_SH1ADD; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SH2ADD: begin
+        d.op = UISA_SH2ADD; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SH3ADD: begin
+        d.op = UISA_SH3ADD; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_BFMASK: begin
+        d.op = UISA_BFMASK; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_T: begin
+        d.op = UISA_SEL_T; d.valid = 1'b1; d.cond = 4'd0; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_F: begin
+        d.op = UISA_SEL_F; d.valid = 1'b1; d.cond = 4'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_HI: begin
+        d.op = UISA_SEL_HI; d.valid = 1'b1; d.cond = 4'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_LS: begin
+        d.op = UISA_SEL_LS; d.valid = 1'b1; d.cond = 4'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_CC: begin
+        d.op = UISA_SEL_CC; d.valid = 1'b1; d.cond = 4'd4; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_CS: begin
+        d.op = UISA_SEL_CS; d.valid = 1'b1; d.cond = 4'd5; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_NE: begin
+        d.op = UISA_SEL_NE; d.valid = 1'b1; d.cond = 4'd6; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_EQ: begin
+        d.op = UISA_SEL_EQ; d.valid = 1'b1; d.cond = 4'd7; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_VC: begin
+        d.op = UISA_SEL_VC; d.valid = 1'b1; d.cond = 4'd8; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_VS: begin
+        d.op = UISA_SEL_VS; d.valid = 1'b1; d.cond = 4'd9; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_PL: begin
+        d.op = UISA_SEL_PL; d.valid = 1'b1; d.cond = 4'd10; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_MI: begin
+        d.op = UISA_SEL_MI; d.valid = 1'b1; d.cond = 4'd11; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_GE: begin
+        d.op = UISA_SEL_GE; d.valid = 1'b1; d.cond = 4'd12; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_LT: begin
+        d.op = UISA_SEL_LT; d.valid = 1'b1; d.cond = 4'd13; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_GT: begin
+        d.op = UISA_SEL_GT; d.valid = 1'b1; d.cond = 4'd14; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SEL_LE: begin
+        d.op = UISA_SEL_LE; d.valid = 1'b1; d.cond = 4'd15; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_T: begin
+        d.op = UISA_S_T; d.valid = 1'b1; d.cond = 4'd0; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_F: begin
+        d.op = UISA_S_F; d.valid = 1'b1; d.cond = 4'd1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_HI: begin
+        d.op = UISA_S_HI; d.valid = 1'b1; d.cond = 4'd2; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_LS: begin
+        d.op = UISA_S_LS; d.valid = 1'b1; d.cond = 4'd3; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_CC: begin
+        d.op = UISA_S_CC; d.valid = 1'b1; d.cond = 4'd4; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_CS: begin
+        d.op = UISA_S_CS; d.valid = 1'b1; d.cond = 4'd5; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_NE: begin
+        d.op = UISA_S_NE; d.valid = 1'b1; d.cond = 4'd6; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_EQ: begin
+        d.op = UISA_S_EQ; d.valid = 1'b1; d.cond = 4'd7; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_VC: begin
+        d.op = UISA_S_VC; d.valid = 1'b1; d.cond = 4'd8; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_VS: begin
+        d.op = UISA_S_VS; d.valid = 1'b1; d.cond = 4'd9; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_PL: begin
+        d.op = UISA_S_PL; d.valid = 1'b1; d.cond = 4'd10; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_MI: begin
+        d.op = UISA_S_MI; d.valid = 1'b1; d.cond = 4'd11; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_GE: begin
+        d.op = UISA_S_GE; d.valid = 1'b1; d.cond = 4'd12; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_LT: begin
+        d.op = UISA_S_LT; d.valid = 1'b1; d.cond = 4'd13; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_GT: begin
+        d.op = UISA_S_GT; d.valid = 1'b1; d.cond = 4'd14; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_S_LE: begin
+        d.op = UISA_S_LE; d.valid = 1'b1; d.cond = 4'd15; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ADDI: begin
+        d.op = UISA_ADDI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ANDI: begin
+        d.op = UISA_ANDI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_ORI: begin
+        d.op = UISA_ORI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_XORI: begin
+        d.op = UISA_XORI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SLTI: begin
+        d.op = UISA_SLTI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SLTIU: begin
+        d.op = UISA_SLTIU; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SLLI: begin
+        d.op = UISA_SLLI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SRLI: begin
+        d.op = UISA_SRLI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_SRAI: begin
+        d.op = UISA_SRAI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_RORI: begin
+        d.op = UISA_RORI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_LUI: begin
+        d.op = UISA_LUI; d.valid = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_AUIPC: begin
+        d.op = UISA_AUIPC; d.valid = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_JAL: begin
+        d.op = UISA_JAL; d.valid = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd4; d.cti = 4'd2;
+      end
+      UISA_JALR: begin
+        d.op = UISA_JALR; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd4; d.cti = 4'd3;
+      end
+      UISA_CALL: begin
+        d.op = UISA_CALL; d.valid = 1'b1; d.unit = 3'd4; d.cti = 4'd4;
+      end
+      UISA_B_EQ: begin
+        d.op = UISA_B_EQ; d.valid = 1'b1; d.cond = 4'd0; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_B_NE: begin
+        d.op = UISA_B_NE; d.valid = 1'b1; d.cond = 4'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_B_LT: begin
+        d.op = UISA_B_LT; d.valid = 1'b1; d.cond = 4'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_B_GE: begin
+        d.op = UISA_B_GE; d.valid = 1'b1; d.cond = 4'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_B_LTU: begin
+        d.op = UISA_B_LTU; d.valid = 1'b1; d.cond = 4'd4; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_B_GEU: begin
+        d.op = UISA_B_GEU; d.valid = 1'b1; d.cond = 4'd5; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_B_U: begin
+        d.op = UISA_B_U; d.valid = 1'b1; d.cond = 4'd6; d.reads_u = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_B_NU: begin
+        d.op = UISA_B_NU; d.valid = 1'b1; d.cond = 4'd7; d.reads_u = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_T: begin
+        d.op = UISA_BCC_T; d.valid = 1'b1; d.cond = 4'd0; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_F: begin
+        d.op = UISA_BCC_F; d.valid = 1'b1; d.cond = 4'd1; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_HI: begin
+        d.op = UISA_BCC_HI; d.valid = 1'b1; d.cond = 4'd2; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_LS: begin
+        d.op = UISA_BCC_LS; d.valid = 1'b1; d.cond = 4'd3; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_CC: begin
+        d.op = UISA_BCC_CC; d.valid = 1'b1; d.cond = 4'd4; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_CS: begin
+        d.op = UISA_BCC_CS; d.valid = 1'b1; d.cond = 4'd5; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_NE: begin
+        d.op = UISA_BCC_NE; d.valid = 1'b1; d.cond = 4'd6; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_EQ: begin
+        d.op = UISA_BCC_EQ; d.valid = 1'b1; d.cond = 4'd7; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_VC: begin
+        d.op = UISA_BCC_VC; d.valid = 1'b1; d.cond = 4'd8; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_VS: begin
+        d.op = UISA_BCC_VS; d.valid = 1'b1; d.cond = 4'd9; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_PL: begin
+        d.op = UISA_BCC_PL; d.valid = 1'b1; d.cond = 4'd10; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_MI: begin
+        d.op = UISA_BCC_MI; d.valid = 1'b1; d.cond = 4'd11; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_GE: begin
+        d.op = UISA_BCC_GE; d.valid = 1'b1; d.cond = 4'd12; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_LT: begin
+        d.op = UISA_BCC_LT; d.valid = 1'b1; d.cond = 4'd13; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_GT: begin
+        d.op = UISA_BCC_GT; d.valid = 1'b1; d.cond = 4'd14; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BCC_LE: begin
+        d.op = UISA_BCC_LE; d.valid = 1'b1; d.cond = 4'd15; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd1;
+      end
+      UISA_BFEXTU: begin
+        d.op = UISA_BFEXTU; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_BFEXTS: begin
+        d.op = UISA_BFEXTS; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_BFFFO: begin
+        d.op = UISA_BFFFO; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_BFEXTUI: begin
+        d.op = UISA_BFEXTUI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_BFEXTSI: begin
+        d.op = UISA_BFEXTSI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_BFINSI: begin
+        d.op = UISA_BFINSI; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_BX: begin
+        d.op = UISA_BX; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.unit = 3'd4; d.cti = 4'd3;
+      end
+      UISA_GEXIT: begin
+        d.op = UISA_GEXIT; d.valid = 1'b1; d.unit = 3'd5; d.cti = 4'd6;
+      end
+      UISA_GFAULT: begin
+        d.op = UISA_GFAULT; d.valid = 1'b1; d.unit = 3'd5; d.cti = 4'd7;
+      end
+      UISA_GFAULTR: begin
+        d.op = UISA_GFAULTR; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.unit = 3'd5; d.cti = 4'd7;
+      end
+      UISA_GBCC_T: begin
+        d.op = UISA_GBCC_T; d.valid = 1'b1; d.cond = 4'd0; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_F: begin
+        d.op = UISA_GBCC_F; d.valid = 1'b1; d.cond = 4'd1; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_HI: begin
+        d.op = UISA_GBCC_HI; d.valid = 1'b1; d.cond = 4'd2; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_LS: begin
+        d.op = UISA_GBCC_LS; d.valid = 1'b1; d.cond = 4'd3; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_CC: begin
+        d.op = UISA_GBCC_CC; d.valid = 1'b1; d.cond = 4'd4; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_CS: begin
+        d.op = UISA_GBCC_CS; d.valid = 1'b1; d.cond = 4'd5; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_NE: begin
+        d.op = UISA_GBCC_NE; d.valid = 1'b1; d.cond = 4'd6; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_EQ: begin
+        d.op = UISA_GBCC_EQ; d.valid = 1'b1; d.cond = 4'd7; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_VC: begin
+        d.op = UISA_GBCC_VC; d.valid = 1'b1; d.cond = 4'd8; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_VS: begin
+        d.op = UISA_GBCC_VS; d.valid = 1'b1; d.cond = 4'd9; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_PL: begin
+        d.op = UISA_GBCC_PL; d.valid = 1'b1; d.cond = 4'd10; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_MI: begin
+        d.op = UISA_GBCC_MI; d.valid = 1'b1; d.cond = 4'd11; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_GE: begin
+        d.op = UISA_GBCC_GE; d.valid = 1'b1; d.cond = 4'd12; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_LT: begin
+        d.op = UISA_GBCC_LT; d.valid = 1'b1; d.cond = 4'd13; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_GT: begin
+        d.op = UISA_GBCC_GT; d.valid = 1'b1; d.cond = 4'd14; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBCC_LE: begin
+        d.op = UISA_GBCC_LE; d.valid = 1'b1; d.cond = 4'd15; d.reads_nzvc = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBZ: begin
+        d.op = UISA_GBZ; d.valid = 1'b1; d.cond = 4'd0; d.reads_rs1 = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GBNZ: begin
+        d.op = UISA_GBNZ; d.valid = 1'b1; d.cond = 4'd1; d.reads_rs1 = 1'b1; d.unit = 3'd4; d.cti = 4'd8;
+      end
+      UISA_GJR: begin
+        d.op = UISA_GJR; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.unit = 3'd4; d.cti = 4'd9;
+      end
+      UISA_GPUSHR: begin
+        d.op = UISA_GPUSHR; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_GPCADDI: begin
+        d.op = UISA_GPCADDI; d.valid = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0;
+      end
+      UISA_RET: begin
+        d.op = UISA_RET; d.valid = 1'b1; d.unit = 3'd4; d.cti = 4'd5;
+      end
+      UISA_CSRR: begin
+        d.op = UISA_CSRR; d.valid = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd5;
+      end
+      UISA_CSRW: begin
+        d.op = UISA_CSRW; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_CSRS: begin
+        d.op = UISA_CSRS; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_CSRC: begin
+        d.op = UISA_CSRC; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_UNLOCK: begin
+        d.op = UISA_UNLOCK; d.valid = 1'b1; d.serialize = 1'b1; d.unit = 3'd3;
+      end
+      UISA_FENCE: begin
+        d.op = UISA_FENCE; d.valid = 1'b1; d.serialize = 1'b1; d.unit = 3'd3;
+      end
+      UISA_TLBFLUSH: begin
+        d.op = UISA_TLBFLUSH; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_CPUSH: begin
+        d.op = UISA_CPUSH; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_CINV: begin
+        d.op = UISA_CINV; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_IRQACK: begin
+        d.op = UISA_IRQACK; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_STOP: begin
+        d.op = UISA_STOP; d.valid = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_HALT: begin
+        d.op = UISA_HALT; d.valid = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_BRK: begin
+        d.op = UISA_BRK; d.valid = 1'b1; d.serialize = 1'b1; d.unit = 3'd5;
+      end
+      UISA_LD_8U_H: begin
+        d.op = UISA_LD_8U_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_8U_GD: begin
+        d.op = UISA_LD_8U_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_8U_GP: begin
+        d.op = UISA_LD_8U_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_8U_GA: begin
+        d.op = UISA_LD_8U_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_8S_H: begin
+        d.op = UISA_LD_8S_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_8S_GD: begin
+        d.op = UISA_LD_8S_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_8S_GP: begin
+        d.op = UISA_LD_8S_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_8S_GA: begin
+        d.op = UISA_LD_8S_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_16U_H: begin
+        d.op = UISA_LD_16U_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_16U_GD: begin
+        d.op = UISA_LD_16U_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_16U_GP: begin
+        d.op = UISA_LD_16U_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_16U_GA: begin
+        d.op = UISA_LD_16U_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_16S_H: begin
+        d.op = UISA_LD_16S_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_16S_GD: begin
+        d.op = UISA_LD_16S_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_16S_GP: begin
+        d.op = UISA_LD_16S_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_16S_GA: begin
+        d.op = UISA_LD_16S_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_32_H: begin
+        d.op = UISA_LD_32_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LD_32_GD: begin
+        d.op = UISA_LD_32_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LD_32_GP: begin
+        d.op = UISA_LD_32_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LD_32_GA: begin
+        d.op = UISA_LD_32_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_8_H: begin
+        d.op = UISA_ST_8_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_GD: begin
+        d.op = UISA_ST_8_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_GP: begin
+        d.op = UISA_ST_8_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_GA: begin
+        d.op = UISA_ST_8_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_16_H: begin
+        d.op = UISA_ST_16_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_GD: begin
+        d.op = UISA_ST_16_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_GP: begin
+        d.op = UISA_ST_16_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_GA: begin
+        d.op = UISA_ST_16_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_32_H: begin
+        d.op = UISA_ST_32_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_GD: begin
+        d.op = UISA_ST_32_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_GP: begin
+        d.op = UISA_ST_32_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_GA: begin
+        d.op = UISA_ST_32_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LDL_8_H: begin
+        d.op = UISA_LDL_8_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LDL_8_GD: begin
+        d.op = UISA_LDL_8_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LDL_8_GP: begin
+        d.op = UISA_LDL_8_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LDL_8_GA: begin
+        d.op = UISA_LDL_8_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LDL_16_H: begin
+        d.op = UISA_LDL_16_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LDL_16_GD: begin
+        d.op = UISA_LDL_16_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LDL_16_GP: begin
+        d.op = UISA_LDL_16_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LDL_16_GA: begin
+        d.op = UISA_LDL_16_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LDL_32_H: begin
+        d.op = UISA_LDL_32_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LDL_32_GD: begin
+        d.op = UISA_LDL_32_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LDL_32_GP: begin
+        d.op = UISA_LDL_32_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LDL_32_GA: begin
+        d.op = UISA_LDL_32_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.lock_begin = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_STU_8_H: begin
+        d.op = UISA_STU_8_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_STU_8_GD: begin
+        d.op = UISA_STU_8_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_STU_8_GP: begin
+        d.op = UISA_STU_8_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_STU_8_GA: begin
+        d.op = UISA_STU_8_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_STU_16_H: begin
+        d.op = UISA_STU_16_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_STU_16_GD: begin
+        d.op = UISA_STU_16_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_STU_16_GP: begin
+        d.op = UISA_STU_16_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_STU_16_GA: begin
+        d.op = UISA_STU_16_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_STU_32_H: begin
+        d.op = UISA_STU_32_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_STU_32_GD: begin
+        d.op = UISA_STU_32_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_STU_32_GP: begin
+        d.op = UISA_STU_32_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_STU_32_GA: begin
+        d.op = UISA_STU_32_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_CAS_8_H: begin
+        d.op = UISA_CAS_8_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_CAS_8_GD: begin
+        d.op = UISA_CAS_8_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_CAS_8_GP: begin
+        d.op = UISA_CAS_8_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_CAS_8_GA: begin
+        d.op = UISA_CAS_8_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_CAS_16_H: begin
+        d.op = UISA_CAS_16_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_CAS_16_GD: begin
+        d.op = UISA_CAS_16_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_CAS_16_GP: begin
+        d.op = UISA_CAS_16_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_CAS_16_GA: begin
+        d.op = UISA_CAS_16_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_CAS_32_H: begin
+        d.op = UISA_CAS_32_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_CAS_32_GD: begin
+        d.op = UISA_CAS_32_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_CAS_32_GP: begin
+        d.op = UISA_CAS_32_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_CAS_32_GA: begin
+        d.op = UISA_CAS_32_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_rd = 1'b1; d.writes_rd = 1'b1; d.serialize = 1'b1; d.is_load = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_H: begin
+        d.op = UISA_PROBE_R_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_GD: begin
+        d.op = UISA_PROBE_R_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_GP: begin
+        d.op = UISA_PROBE_R_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_GA: begin
+        d.op = UISA_PROBE_R_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_US_H: begin
+        d.op = UISA_PROBE_R_US_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_US_GD: begin
+        d.op = UISA_PROBE_R_US_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_US_GP: begin
+        d.op = UISA_PROBE_R_US_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_US_GA: begin
+        d.op = UISA_PROBE_R_US_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_UA_H: begin
+        d.op = UISA_PROBE_R_UA_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_UA_GD: begin
+        d.op = UISA_PROBE_R_UA_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_UA_GP: begin
+        d.op = UISA_PROBE_R_UA_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_R_UA_GA: begin
+        d.op = UISA_PROBE_R_UA_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_H: begin
+        d.op = UISA_PROBE_W_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_GD: begin
+        d.op = UISA_PROBE_W_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_GP: begin
+        d.op = UISA_PROBE_W_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_GA: begin
+        d.op = UISA_PROBE_W_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_US_H: begin
+        d.op = UISA_PROBE_W_US_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_US_GD: begin
+        d.op = UISA_PROBE_W_US_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_US_GP: begin
+        d.op = UISA_PROBE_W_US_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_US_GA: begin
+        d.op = UISA_PROBE_W_US_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_UA_H: begin
+        d.op = UISA_PROBE_W_UA_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_UA_GD: begin
+        d.op = UISA_PROBE_W_UA_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_UA_GP: begin
+        d.op = UISA_PROBE_W_UA_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_PROBE_W_UA_GA: begin
+        d.op = UISA_PROBE_W_UA_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.writes_u = 1'b1; d.is_probe = 1'b1; d.unit = 3'd3;
+      end
+      UISA_LD_C_8U_H: begin
+        d.op = UISA_LD_C_8U_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_C_8U_GD: begin
+        d.op = UISA_LD_C_8U_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_C_8U_GP: begin
+        d.op = UISA_LD_C_8U_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_C_8U_GA: begin
+        d.op = UISA_LD_C_8U_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_C_8S_H: begin
+        d.op = UISA_LD_C_8S_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_C_8S_GD: begin
+        d.op = UISA_LD_C_8S_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_C_8S_GP: begin
+        d.op = UISA_LD_C_8S_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_C_8S_GA: begin
+        d.op = UISA_LD_C_8S_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_LD_C_16U_H: begin
+        d.op = UISA_LD_C_16U_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_C_16U_GD: begin
+        d.op = UISA_LD_C_16U_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_C_16U_GP: begin
+        d.op = UISA_LD_C_16U_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_C_16U_GA: begin
+        d.op = UISA_LD_C_16U_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_C_16S_H: begin
+        d.op = UISA_LD_C_16S_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_C_16S_GD: begin
+        d.op = UISA_LD_C_16S_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_C_16S_GP: begin
+        d.op = UISA_LD_C_16S_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_C_16S_GA: begin
+        d.op = UISA_LD_C_16S_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.load_signed = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_LD_C_32_H: begin
+        d.op = UISA_LD_C_32_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LD_C_32_GD: begin
+        d.op = UISA_LD_C_32_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LD_C_32_GP: begin
+        d.op = UISA_LD_C_32_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_LD_C_32_GA: begin
+        d.op = UISA_LD_C_32_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_u = 1'b1; d.is_load = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_C_8_H: begin
+        d.op = UISA_ST_C_8_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_C_8_GD: begin
+        d.op = UISA_ST_C_8_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_C_8_GP: begin
+        d.op = UISA_ST_C_8_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_C_8_GA: begin
+        d.op = UISA_ST_C_8_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_C_16_H: begin
+        d.op = UISA_ST_C_16_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_C_16_GD: begin
+        d.op = UISA_ST_C_16_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_C_16_GP: begin
+        d.op = UISA_ST_C_16_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_C_16_GA: begin
+        d.op = UISA_ST_C_16_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_C_32_H: begin
+        d.op = UISA_ST_C_32_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_C_32_GD: begin
+        d.op = UISA_ST_C_32_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_C_32_GP: begin
+        d.op = UISA_ST_C_32_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_C_32_GA: begin
+        d.op = UISA_ST_C_32_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_STU_C_8_H: begin
+        d.op = UISA_STU_C_8_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_STU_C_8_GD: begin
+        d.op = UISA_STU_C_8_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_STU_C_8_GP: begin
+        d.op = UISA_STU_C_8_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_STU_C_8_GA: begin
+        d.op = UISA_STU_C_8_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_STU_C_16_H: begin
+        d.op = UISA_STU_C_16_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_STU_C_16_GD: begin
+        d.op = UISA_STU_C_16_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_STU_C_16_GP: begin
+        d.op = UISA_STU_C_16_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_STU_C_16_GA: begin
+        d.op = UISA_STU_C_16_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_STU_C_32_H: begin
+        d.op = UISA_STU_C_32_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_STU_C_32_GD: begin
+        d.op = UISA_STU_C_32_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_STU_C_32_GP: begin
+        d.op = UISA_STU_C_32_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_STU_C_32_GA: begin
+        d.op = UISA_STU_C_32_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rd = 1'b1; d.reads_u = 1'b1; d.serialize = 1'b1; d.is_store = 1'b1; d.lock_end = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_8_PRE_H: begin
+        d.op = UISA_ST_8_PRE_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_PRE_GD: begin
+        d.op = UISA_ST_8_PRE_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_PRE_GP: begin
+        d.op = UISA_ST_8_PRE_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_PRE_GA: begin
+        d.op = UISA_ST_8_PRE_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_16_PRE_H: begin
+        d.op = UISA_ST_16_PRE_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_PRE_GD: begin
+        d.op = UISA_ST_16_PRE_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_PRE_GP: begin
+        d.op = UISA_ST_16_PRE_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_PRE_GA: begin
+        d.op = UISA_ST_16_PRE_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_32_PRE_H: begin
+        d.op = UISA_ST_32_PRE_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_PRE_GD: begin
+        d.op = UISA_ST_32_PRE_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_PRE_GP: begin
+        d.op = UISA_ST_32_PRE_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_PRE_GA: begin
+        d.op = UISA_ST_32_PRE_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_8_POST_H: begin
+        d.op = UISA_ST_8_POST_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_POST_GD: begin
+        d.op = UISA_ST_8_POST_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_POST_GP: begin
+        d.op = UISA_ST_8_POST_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_8_POST_GA: begin
+        d.op = UISA_ST_8_POST_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd1; d.unit = 3'd3;
+      end
+      UISA_ST_16_POST_H: begin
+        d.op = UISA_ST_16_POST_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_POST_GD: begin
+        d.op = UISA_ST_16_POST_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_POST_GP: begin
+        d.op = UISA_ST_16_POST_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_16_POST_GA: begin
+        d.op = UISA_ST_16_POST_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd2; d.unit = 3'd3;
+      end
+      UISA_ST_32_POST_H: begin
+        d.op = UISA_ST_32_POST_H; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_POST_GD: begin
+        d.op = UISA_ST_32_POST_GD; d.valid = 1'b1; d.space = 2'd1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_POST_GP: begin
+        d.op = UISA_ST_32_POST_GP; d.valid = 1'b1; d.space = 2'd2; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ST_32_POST_GA: begin
+        d.op = UISA_ST_32_POST_GA; d.valid = 1'b1; d.space = 2'd3; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.is_store = 1'b1; d.mem_bytes = 3'd4; d.unit = 3'd3;
+      end
+      UISA_ADD_8: begin
+        d.op = UISA_ADD_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd0; d.gsize = 2'd0;
+      end
+      UISA_ADD_8_NF: begin
+        d.op = UISA_ADD_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd0; d.gsize = 2'd0;
+      end
+      UISA_ADD_8Z: begin
+        d.op = UISA_ADD_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd0; d.gsize = 2'd0;
+      end
+      UISA_ADD_8Z_NF: begin
+        d.op = UISA_ADD_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd0; d.gsize = 2'd0;
+      end
+      UISA_ADD_16: begin
+        d.op = UISA_ADD_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd0; d.gsize = 2'd1;
+      end
+      UISA_ADD_16_NF: begin
+        d.op = UISA_ADD_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd0; d.gsize = 2'd1;
+      end
+      UISA_ADD_16Z: begin
+        d.op = UISA_ADD_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd0; d.gsize = 2'd1;
+      end
+      UISA_ADD_16Z_NF: begin
+        d.op = UISA_ADD_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd0; d.gsize = 2'd1;
+      end
+      UISA_ADD_32: begin
+        d.op = UISA_ADD_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd0; d.gsize = 2'd2;
+      end
+      UISA_ADD_32_NF: begin
+        d.op = UISA_ADD_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd0; d.gsize = 2'd2;
+      end
+      UISA_ADDI_8: begin
+        d.op = UISA_ADDI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd0; d.gsize = 2'd0;
+      end
+      UISA_ADDI_8_NF: begin
+        d.op = UISA_ADDI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd0; d.gsize = 2'd0;
+      end
+      UISA_ADDI_8Z: begin
+        d.op = UISA_ADDI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd0; d.gsize = 2'd0;
+      end
+      UISA_ADDI_8Z_NF: begin
+        d.op = UISA_ADDI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd0; d.gsize = 2'd0;
+      end
+      UISA_ADDI_16: begin
+        d.op = UISA_ADDI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd0; d.gsize = 2'd1;
+      end
+      UISA_ADDI_16_NF: begin
+        d.op = UISA_ADDI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd0; d.gsize = 2'd1;
+      end
+      UISA_ADDI_16Z: begin
+        d.op = UISA_ADDI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd0; d.gsize = 2'd1;
+      end
+      UISA_ADDI_16Z_NF: begin
+        d.op = UISA_ADDI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd0; d.gsize = 2'd1;
+      end
+      UISA_ADDI_32: begin
+        d.op = UISA_ADDI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd0; d.gsize = 2'd2;
+      end
+      UISA_ADDI_32_NF: begin
+        d.op = UISA_ADDI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd0; d.gsize = 2'd2;
+      end
+      UISA_ADDX_8: begin
+        d.op = UISA_ADDX_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd1; d.gsize = 2'd0;
+      end
+      UISA_ADDX_8_NF: begin
+        d.op = UISA_ADDX_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd1; d.gsize = 2'd0;
+      end
+      UISA_ADDX_8Z: begin
+        d.op = UISA_ADDX_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd1; d.gsize = 2'd0;
+      end
+      UISA_ADDX_8Z_NF: begin
+        d.op = UISA_ADDX_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd1; d.gsize = 2'd0;
+      end
+      UISA_ADDX_16: begin
+        d.op = UISA_ADDX_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd1; d.gsize = 2'd1;
+      end
+      UISA_ADDX_16_NF: begin
+        d.op = UISA_ADDX_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd1; d.gsize = 2'd1;
+      end
+      UISA_ADDX_16Z: begin
+        d.op = UISA_ADDX_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd1; d.gsize = 2'd1;
+      end
+      UISA_ADDX_16Z_NF: begin
+        d.op = UISA_ADDX_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd1; d.gsize = 2'd1;
+      end
+      UISA_ADDX_32: begin
+        d.op = UISA_ADDX_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd1; d.gsize = 2'd2;
+      end
+      UISA_ADDX_32_NF: begin
+        d.op = UISA_ADDX_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd1; d.gsize = 2'd2;
+      end
+      UISA_SUB_8: begin
+        d.op = UISA_SUB_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd2; d.gsize = 2'd0;
+      end
+      UISA_SUB_8_NF: begin
+        d.op = UISA_SUB_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd2; d.gsize = 2'd0;
+      end
+      UISA_SUB_8Z: begin
+        d.op = UISA_SUB_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd2; d.gsize = 2'd0;
+      end
+      UISA_SUB_8Z_NF: begin
+        d.op = UISA_SUB_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd2; d.gsize = 2'd0;
+      end
+      UISA_SUB_16: begin
+        d.op = UISA_SUB_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd2; d.gsize = 2'd1;
+      end
+      UISA_SUB_16_NF: begin
+        d.op = UISA_SUB_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd2; d.gsize = 2'd1;
+      end
+      UISA_SUB_16Z: begin
+        d.op = UISA_SUB_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd2; d.gsize = 2'd1;
+      end
+      UISA_SUB_16Z_NF: begin
+        d.op = UISA_SUB_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd2; d.gsize = 2'd1;
+      end
+      UISA_SUB_32: begin
+        d.op = UISA_SUB_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd2; d.gsize = 2'd2;
+      end
+      UISA_SUB_32_NF: begin
+        d.op = UISA_SUB_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd2; d.gsize = 2'd2;
+      end
+      UISA_SUBI_8: begin
+        d.op = UISA_SUBI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd2; d.gsize = 2'd0;
+      end
+      UISA_SUBI_8_NF: begin
+        d.op = UISA_SUBI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd2; d.gsize = 2'd0;
+      end
+      UISA_SUBI_8Z: begin
+        d.op = UISA_SUBI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd2; d.gsize = 2'd0;
+      end
+      UISA_SUBI_8Z_NF: begin
+        d.op = UISA_SUBI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd2; d.gsize = 2'd0;
+      end
+      UISA_SUBI_16: begin
+        d.op = UISA_SUBI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd2; d.gsize = 2'd1;
+      end
+      UISA_SUBI_16_NF: begin
+        d.op = UISA_SUBI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd2; d.gsize = 2'd1;
+      end
+      UISA_SUBI_16Z: begin
+        d.op = UISA_SUBI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd2; d.gsize = 2'd1;
+      end
+      UISA_SUBI_16Z_NF: begin
+        d.op = UISA_SUBI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd2; d.gsize = 2'd1;
+      end
+      UISA_SUBI_32: begin
+        d.op = UISA_SUBI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd2; d.gsize = 2'd2;
+      end
+      UISA_SUBI_32_NF: begin
+        d.op = UISA_SUBI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd2; d.gsize = 2'd2;
+      end
+      UISA_SUBX_8: begin
+        d.op = UISA_SUBX_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd3; d.gsize = 2'd0;
+      end
+      UISA_SUBX_8_NF: begin
+        d.op = UISA_SUBX_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd3; d.gsize = 2'd0;
+      end
+      UISA_SUBX_8Z: begin
+        d.op = UISA_SUBX_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd3; d.gsize = 2'd0;
+      end
+      UISA_SUBX_8Z_NF: begin
+        d.op = UISA_SUBX_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd3; d.gsize = 2'd0;
+      end
+      UISA_SUBX_16: begin
+        d.op = UISA_SUBX_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd3; d.gsize = 2'd1;
+      end
+      UISA_SUBX_16_NF: begin
+        d.op = UISA_SUBX_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd3; d.gsize = 2'd1;
+      end
+      UISA_SUBX_16Z: begin
+        d.op = UISA_SUBX_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd3; d.gsize = 2'd1;
+      end
+      UISA_SUBX_16Z_NF: begin
+        d.op = UISA_SUBX_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd3; d.gsize = 2'd1;
+      end
+      UISA_SUBX_32: begin
+        d.op = UISA_SUBX_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd3; d.gsize = 2'd2;
+      end
+      UISA_SUBX_32_NF: begin
+        d.op = UISA_SUBX_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd3; d.gsize = 2'd2;
+      end
+      UISA_NEG_8: begin
+        d.op = UISA_NEG_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd4; d.gsize = 2'd0;
+      end
+      UISA_NEG_8_NF: begin
+        d.op = UISA_NEG_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd4; d.gsize = 2'd0;
+      end
+      UISA_NEG_8Z: begin
+        d.op = UISA_NEG_8Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd4; d.gsize = 2'd0;
+      end
+      UISA_NEG_8Z_NF: begin
+        d.op = UISA_NEG_8Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd4; d.gsize = 2'd0;
+      end
+      UISA_NEG_16: begin
+        d.op = UISA_NEG_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd4; d.gsize = 2'd1;
+      end
+      UISA_NEG_16_NF: begin
+        d.op = UISA_NEG_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd4; d.gsize = 2'd1;
+      end
+      UISA_NEG_16Z: begin
+        d.op = UISA_NEG_16Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd4; d.gsize = 2'd1;
+      end
+      UISA_NEG_16Z_NF: begin
+        d.op = UISA_NEG_16Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd4; d.gsize = 2'd1;
+      end
+      UISA_NEG_32: begin
+        d.op = UISA_NEG_32; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd4; d.gsize = 2'd2;
+      end
+      UISA_NEG_32_NF: begin
+        d.op = UISA_NEG_32_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd4; d.gsize = 2'd2;
+      end
+      UISA_NEGX_8: begin
+        d.op = UISA_NEGX_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd5; d.gsize = 2'd0;
+      end
+      UISA_NEGX_8_NF: begin
+        d.op = UISA_NEGX_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd5; d.gsize = 2'd0;
+      end
+      UISA_NEGX_8Z: begin
+        d.op = UISA_NEGX_8Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd5; d.gsize = 2'd0;
+      end
+      UISA_NEGX_8Z_NF: begin
+        d.op = UISA_NEGX_8Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd5; d.gsize = 2'd0;
+      end
+      UISA_NEGX_16: begin
+        d.op = UISA_NEGX_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd5; d.gsize = 2'd1;
+      end
+      UISA_NEGX_16_NF: begin
+        d.op = UISA_NEGX_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd5; d.gsize = 2'd1;
+      end
+      UISA_NEGX_16Z: begin
+        d.op = UISA_NEGX_16Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd5; d.gsize = 2'd1;
+      end
+      UISA_NEGX_16Z_NF: begin
+        d.op = UISA_NEGX_16Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd5; d.gsize = 2'd1;
+      end
+      UISA_NEGX_32: begin
+        d.op = UISA_NEGX_32; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd5; d.gsize = 2'd2;
+      end
+      UISA_NEGX_32_NF: begin
+        d.op = UISA_NEGX_32_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd5; d.gsize = 2'd2;
+      end
+      UISA_CMP_8: begin
+        d.op = UISA_CMP_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd6; d.gsize = 2'd0;
+      end
+      UISA_CMP_16: begin
+        d.op = UISA_CMP_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd6; d.gsize = 2'd1;
+      end
+      UISA_CMP_32: begin
+        d.op = UISA_CMP_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd6; d.gsize = 2'd2;
+      end
+      UISA_CMPI_8: begin
+        d.op = UISA_CMPI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd6; d.gsize = 2'd0;
+      end
+      UISA_CMPI_16: begin
+        d.op = UISA_CMPI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd6; d.gsize = 2'd1;
+      end
+      UISA_CMPI_32: begin
+        d.op = UISA_CMPI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd6; d.gsize = 2'd2;
+      end
+      UISA_AND_8: begin
+        d.op = UISA_AND_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd7; d.gsize = 2'd0;
+      end
+      UISA_AND_8_NF: begin
+        d.op = UISA_AND_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd7; d.gsize = 2'd0;
+      end
+      UISA_AND_8Z: begin
+        d.op = UISA_AND_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd7; d.gsize = 2'd0;
+      end
+      UISA_AND_8Z_NF: begin
+        d.op = UISA_AND_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd7; d.gsize = 2'd0;
+      end
+      UISA_AND_16: begin
+        d.op = UISA_AND_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd7; d.gsize = 2'd1;
+      end
+      UISA_AND_16_NF: begin
+        d.op = UISA_AND_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd7; d.gsize = 2'd1;
+      end
+      UISA_AND_16Z: begin
+        d.op = UISA_AND_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd7; d.gsize = 2'd1;
+      end
+      UISA_AND_16Z_NF: begin
+        d.op = UISA_AND_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd7; d.gsize = 2'd1;
+      end
+      UISA_AND_32: begin
+        d.op = UISA_AND_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd7; d.gsize = 2'd2;
+      end
+      UISA_AND_32_NF: begin
+        d.op = UISA_AND_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd7; d.gsize = 2'd2;
+      end
+      UISA_ANDI_8: begin
+        d.op = UISA_ANDI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd7; d.gsize = 2'd0;
+      end
+      UISA_ANDI_8_NF: begin
+        d.op = UISA_ANDI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd7; d.gsize = 2'd0;
+      end
+      UISA_ANDI_8Z: begin
+        d.op = UISA_ANDI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd7; d.gsize = 2'd0;
+      end
+      UISA_ANDI_8Z_NF: begin
+        d.op = UISA_ANDI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd7; d.gsize = 2'd0;
+      end
+      UISA_ANDI_16: begin
+        d.op = UISA_ANDI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd7; d.gsize = 2'd1;
+      end
+      UISA_ANDI_16_NF: begin
+        d.op = UISA_ANDI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd7; d.gsize = 2'd1;
+      end
+      UISA_ANDI_16Z: begin
+        d.op = UISA_ANDI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd7; d.gsize = 2'd1;
+      end
+      UISA_ANDI_16Z_NF: begin
+        d.op = UISA_ANDI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd7; d.gsize = 2'd1;
+      end
+      UISA_ANDI_32: begin
+        d.op = UISA_ANDI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd7; d.gsize = 2'd2;
+      end
+      UISA_ANDI_32_NF: begin
+        d.op = UISA_ANDI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd7; d.gsize = 2'd2;
+      end
+      UISA_OR_8: begin
+        d.op = UISA_OR_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd8; d.gsize = 2'd0;
+      end
+      UISA_OR_8_NF: begin
+        d.op = UISA_OR_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd8; d.gsize = 2'd0;
+      end
+      UISA_OR_8Z: begin
+        d.op = UISA_OR_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd8; d.gsize = 2'd0;
+      end
+      UISA_OR_8Z_NF: begin
+        d.op = UISA_OR_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd8; d.gsize = 2'd0;
+      end
+      UISA_OR_16: begin
+        d.op = UISA_OR_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd8; d.gsize = 2'd1;
+      end
+      UISA_OR_16_NF: begin
+        d.op = UISA_OR_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd8; d.gsize = 2'd1;
+      end
+      UISA_OR_16Z: begin
+        d.op = UISA_OR_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd8; d.gsize = 2'd1;
+      end
+      UISA_OR_16Z_NF: begin
+        d.op = UISA_OR_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd8; d.gsize = 2'd1;
+      end
+      UISA_OR_32: begin
+        d.op = UISA_OR_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd8; d.gsize = 2'd2;
+      end
+      UISA_OR_32_NF: begin
+        d.op = UISA_OR_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd8; d.gsize = 2'd2;
+      end
+      UISA_ORI_8: begin
+        d.op = UISA_ORI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd8; d.gsize = 2'd0;
+      end
+      UISA_ORI_8_NF: begin
+        d.op = UISA_ORI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd8; d.gsize = 2'd0;
+      end
+      UISA_ORI_8Z: begin
+        d.op = UISA_ORI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd8; d.gsize = 2'd0;
+      end
+      UISA_ORI_8Z_NF: begin
+        d.op = UISA_ORI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd8; d.gsize = 2'd0;
+      end
+      UISA_ORI_16: begin
+        d.op = UISA_ORI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd8; d.gsize = 2'd1;
+      end
+      UISA_ORI_16_NF: begin
+        d.op = UISA_ORI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd8; d.gsize = 2'd1;
+      end
+      UISA_ORI_16Z: begin
+        d.op = UISA_ORI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd8; d.gsize = 2'd1;
+      end
+      UISA_ORI_16Z_NF: begin
+        d.op = UISA_ORI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd8; d.gsize = 2'd1;
+      end
+      UISA_ORI_32: begin
+        d.op = UISA_ORI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd8; d.gsize = 2'd2;
+      end
+      UISA_ORI_32_NF: begin
+        d.op = UISA_ORI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd8; d.gsize = 2'd2;
+      end
+      UISA_EOR_8: begin
+        d.op = UISA_EOR_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd9; d.gsize = 2'd0;
+      end
+      UISA_EOR_8_NF: begin
+        d.op = UISA_EOR_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd9; d.gsize = 2'd0;
+      end
+      UISA_EOR_8Z: begin
+        d.op = UISA_EOR_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd9; d.gsize = 2'd0;
+      end
+      UISA_EOR_8Z_NF: begin
+        d.op = UISA_EOR_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd9; d.gsize = 2'd0;
+      end
+      UISA_EOR_16: begin
+        d.op = UISA_EOR_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd9; d.gsize = 2'd1;
+      end
+      UISA_EOR_16_NF: begin
+        d.op = UISA_EOR_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd9; d.gsize = 2'd1;
+      end
+      UISA_EOR_16Z: begin
+        d.op = UISA_EOR_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd9; d.gsize = 2'd1;
+      end
+      UISA_EOR_16Z_NF: begin
+        d.op = UISA_EOR_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd9; d.gsize = 2'd1;
+      end
+      UISA_EOR_32: begin
+        d.op = UISA_EOR_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd9; d.gsize = 2'd2;
+      end
+      UISA_EOR_32_NF: begin
+        d.op = UISA_EOR_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd9; d.gsize = 2'd2;
+      end
+      UISA_EORI_8: begin
+        d.op = UISA_EORI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd9; d.gsize = 2'd0;
+      end
+      UISA_EORI_8_NF: begin
+        d.op = UISA_EORI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd9; d.gsize = 2'd0;
+      end
+      UISA_EORI_8Z: begin
+        d.op = UISA_EORI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd9; d.gsize = 2'd0;
+      end
+      UISA_EORI_8Z_NF: begin
+        d.op = UISA_EORI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd9; d.gsize = 2'd0;
+      end
+      UISA_EORI_16: begin
+        d.op = UISA_EORI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd9; d.gsize = 2'd1;
+      end
+      UISA_EORI_16_NF: begin
+        d.op = UISA_EORI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd9; d.gsize = 2'd1;
+      end
+      UISA_EORI_16Z: begin
+        d.op = UISA_EORI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd9; d.gsize = 2'd1;
+      end
+      UISA_EORI_16Z_NF: begin
+        d.op = UISA_EORI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd9; d.gsize = 2'd1;
+      end
+      UISA_EORI_32: begin
+        d.op = UISA_EORI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd9; d.gsize = 2'd2;
+      end
+      UISA_EORI_32_NF: begin
+        d.op = UISA_EORI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd9; d.gsize = 2'd2;
+      end
+      UISA_NOT_8: begin
+        d.op = UISA_NOT_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd10; d.gsize = 2'd0;
+      end
+      UISA_NOT_8_NF: begin
+        d.op = UISA_NOT_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd10; d.gsize = 2'd0;
+      end
+      UISA_NOT_8Z: begin
+        d.op = UISA_NOT_8Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd10; d.gsize = 2'd0;
+      end
+      UISA_NOT_8Z_NF: begin
+        d.op = UISA_NOT_8Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd10; d.gsize = 2'd0;
+      end
+      UISA_NOT_16: begin
+        d.op = UISA_NOT_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd10; d.gsize = 2'd1;
+      end
+      UISA_NOT_16_NF: begin
+        d.op = UISA_NOT_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd10; d.gsize = 2'd1;
+      end
+      UISA_NOT_16Z: begin
+        d.op = UISA_NOT_16Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd10; d.gsize = 2'd1;
+      end
+      UISA_NOT_16Z_NF: begin
+        d.op = UISA_NOT_16Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd10; d.gsize = 2'd1;
+      end
+      UISA_NOT_32: begin
+        d.op = UISA_NOT_32; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd10; d.gsize = 2'd2;
+      end
+      UISA_NOT_32_NF: begin
+        d.op = UISA_NOT_32_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd10; d.gsize = 2'd2;
+      end
+      UISA_MOV_8: begin
+        d.op = UISA_MOV_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd11; d.gsize = 2'd0;
+      end
+      UISA_MOV_8_NF: begin
+        d.op = UISA_MOV_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd11; d.gsize = 2'd0;
+      end
+      UISA_MOV_8Z: begin
+        d.op = UISA_MOV_8Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd11; d.gsize = 2'd0;
+      end
+      UISA_MOV_8Z_NF: begin
+        d.op = UISA_MOV_8Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd11; d.gsize = 2'd0;
+      end
+      UISA_MOV_16: begin
+        d.op = UISA_MOV_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd11; d.gsize = 2'd1;
+      end
+      UISA_MOV_16_NF: begin
+        d.op = UISA_MOV_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd11; d.gsize = 2'd1;
+      end
+      UISA_MOV_16Z: begin
+        d.op = UISA_MOV_16Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd11; d.gsize = 2'd1;
+      end
+      UISA_MOV_16Z_NF: begin
+        d.op = UISA_MOV_16Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd11; d.gsize = 2'd1;
+      end
+      UISA_MOV_32: begin
+        d.op = UISA_MOV_32; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd11; d.gsize = 2'd2;
+      end
+      UISA_MOV_32_NF: begin
+        d.op = UISA_MOV_32_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd11; d.gsize = 2'd2;
+      end
+      UISA_MOVI_8: begin
+        d.op = UISA_MOVI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd11; d.gsize = 2'd0;
+      end
+      UISA_MOVI_8_NF: begin
+        d.op = UISA_MOVI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd11; d.gsize = 2'd0;
+      end
+      UISA_MOVI_8Z: begin
+        d.op = UISA_MOVI_8Z; d.valid = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd11; d.gsize = 2'd0;
+      end
+      UISA_MOVI_8Z_NF: begin
+        d.op = UISA_MOVI_8Z_NF; d.valid = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd11; d.gsize = 2'd0;
+      end
+      UISA_MOVI_16: begin
+        d.op = UISA_MOVI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd11; d.gsize = 2'd1;
+      end
+      UISA_MOVI_16_NF: begin
+        d.op = UISA_MOVI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd11; d.gsize = 2'd1;
+      end
+      UISA_MOVI_16Z: begin
+        d.op = UISA_MOVI_16Z; d.valid = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd11; d.gsize = 2'd1;
+      end
+      UISA_MOVI_16Z_NF: begin
+        d.op = UISA_MOVI_16Z_NF; d.valid = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd11; d.gsize = 2'd1;
+      end
+      UISA_MOVI_32: begin
+        d.op = UISA_MOVI_32; d.valid = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd11; d.gsize = 2'd2;
+      end
+      UISA_MOVI_32_NF: begin
+        d.op = UISA_MOVI_32_NF; d.valid = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd11; d.gsize = 2'd2;
+      end
+      UISA_LSL_8: begin
+        d.op = UISA_LSL_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd12; d.gsize = 2'd0;
+      end
+      UISA_LSL_8_NF: begin
+        d.op = UISA_LSL_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd12; d.gsize = 2'd0;
+      end
+      UISA_LSL_8Z: begin
+        d.op = UISA_LSL_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd12; d.gsize = 2'd0;
+      end
+      UISA_LSL_8Z_NF: begin
+        d.op = UISA_LSL_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd12; d.gsize = 2'd0;
+      end
+      UISA_LSL_16: begin
+        d.op = UISA_LSL_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd12; d.gsize = 2'd1;
+      end
+      UISA_LSL_16_NF: begin
+        d.op = UISA_LSL_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd12; d.gsize = 2'd1;
+      end
+      UISA_LSL_16Z: begin
+        d.op = UISA_LSL_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd12; d.gsize = 2'd1;
+      end
+      UISA_LSL_16Z_NF: begin
+        d.op = UISA_LSL_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd12; d.gsize = 2'd1;
+      end
+      UISA_LSL_32: begin
+        d.op = UISA_LSL_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd12; d.gsize = 2'd2;
+      end
+      UISA_LSL_32_NF: begin
+        d.op = UISA_LSL_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd12; d.gsize = 2'd2;
+      end
+      UISA_LSLI_8: begin
+        d.op = UISA_LSLI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd12; d.gsize = 2'd0;
+      end
+      UISA_LSLI_8_NF: begin
+        d.op = UISA_LSLI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd12; d.gsize = 2'd0;
+      end
+      UISA_LSLI_8Z: begin
+        d.op = UISA_LSLI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd12; d.gsize = 2'd0;
+      end
+      UISA_LSLI_8Z_NF: begin
+        d.op = UISA_LSLI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd12; d.gsize = 2'd0;
+      end
+      UISA_LSLI_16: begin
+        d.op = UISA_LSLI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd12; d.gsize = 2'd1;
+      end
+      UISA_LSLI_16_NF: begin
+        d.op = UISA_LSLI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd12; d.gsize = 2'd1;
+      end
+      UISA_LSLI_16Z: begin
+        d.op = UISA_LSLI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd12; d.gsize = 2'd1;
+      end
+      UISA_LSLI_16Z_NF: begin
+        d.op = UISA_LSLI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd12; d.gsize = 2'd1;
+      end
+      UISA_LSLI_32: begin
+        d.op = UISA_LSLI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd12; d.gsize = 2'd2;
+      end
+      UISA_LSLI_32_NF: begin
+        d.op = UISA_LSLI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd12; d.gsize = 2'd2;
+      end
+      UISA_LSR_8: begin
+        d.op = UISA_LSR_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd13; d.gsize = 2'd0;
+      end
+      UISA_LSR_8_NF: begin
+        d.op = UISA_LSR_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd13; d.gsize = 2'd0;
+      end
+      UISA_LSR_8Z: begin
+        d.op = UISA_LSR_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd13; d.gsize = 2'd0;
+      end
+      UISA_LSR_8Z_NF: begin
+        d.op = UISA_LSR_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd13; d.gsize = 2'd0;
+      end
+      UISA_LSR_16: begin
+        d.op = UISA_LSR_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd13; d.gsize = 2'd1;
+      end
+      UISA_LSR_16_NF: begin
+        d.op = UISA_LSR_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd13; d.gsize = 2'd1;
+      end
+      UISA_LSR_16Z: begin
+        d.op = UISA_LSR_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd13; d.gsize = 2'd1;
+      end
+      UISA_LSR_16Z_NF: begin
+        d.op = UISA_LSR_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd13; d.gsize = 2'd1;
+      end
+      UISA_LSR_32: begin
+        d.op = UISA_LSR_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd13; d.gsize = 2'd2;
+      end
+      UISA_LSR_32_NF: begin
+        d.op = UISA_LSR_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd13; d.gsize = 2'd2;
+      end
+      UISA_LSRI_8: begin
+        d.op = UISA_LSRI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd13; d.gsize = 2'd0;
+      end
+      UISA_LSRI_8_NF: begin
+        d.op = UISA_LSRI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd13; d.gsize = 2'd0;
+      end
+      UISA_LSRI_8Z: begin
+        d.op = UISA_LSRI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd13; d.gsize = 2'd0;
+      end
+      UISA_LSRI_8Z_NF: begin
+        d.op = UISA_LSRI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd13; d.gsize = 2'd0;
+      end
+      UISA_LSRI_16: begin
+        d.op = UISA_LSRI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd13; d.gsize = 2'd1;
+      end
+      UISA_LSRI_16_NF: begin
+        d.op = UISA_LSRI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd13; d.gsize = 2'd1;
+      end
+      UISA_LSRI_16Z: begin
+        d.op = UISA_LSRI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd13; d.gsize = 2'd1;
+      end
+      UISA_LSRI_16Z_NF: begin
+        d.op = UISA_LSRI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd13; d.gsize = 2'd1;
+      end
+      UISA_LSRI_32: begin
+        d.op = UISA_LSRI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd13; d.gsize = 2'd2;
+      end
+      UISA_LSRI_32_NF: begin
+        d.op = UISA_LSRI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd13; d.gsize = 2'd2;
+      end
+      UISA_ASL_8: begin
+        d.op = UISA_ASL_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd14; d.gsize = 2'd0;
+      end
+      UISA_ASL_8_NF: begin
+        d.op = UISA_ASL_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd14; d.gsize = 2'd0;
+      end
+      UISA_ASL_8Z: begin
+        d.op = UISA_ASL_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd14; d.gsize = 2'd0;
+      end
+      UISA_ASL_8Z_NF: begin
+        d.op = UISA_ASL_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd14; d.gsize = 2'd0;
+      end
+      UISA_ASL_16: begin
+        d.op = UISA_ASL_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd14; d.gsize = 2'd1;
+      end
+      UISA_ASL_16_NF: begin
+        d.op = UISA_ASL_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd14; d.gsize = 2'd1;
+      end
+      UISA_ASL_16Z: begin
+        d.op = UISA_ASL_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd14; d.gsize = 2'd1;
+      end
+      UISA_ASL_16Z_NF: begin
+        d.op = UISA_ASL_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd14; d.gsize = 2'd1;
+      end
+      UISA_ASL_32: begin
+        d.op = UISA_ASL_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd14; d.gsize = 2'd2;
+      end
+      UISA_ASL_32_NF: begin
+        d.op = UISA_ASL_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd14; d.gsize = 2'd2;
+      end
+      UISA_ASLI_8: begin
+        d.op = UISA_ASLI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd14; d.gsize = 2'd0;
+      end
+      UISA_ASLI_8_NF: begin
+        d.op = UISA_ASLI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd14; d.gsize = 2'd0;
+      end
+      UISA_ASLI_8Z: begin
+        d.op = UISA_ASLI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd14; d.gsize = 2'd0;
+      end
+      UISA_ASLI_8Z_NF: begin
+        d.op = UISA_ASLI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd14; d.gsize = 2'd0;
+      end
+      UISA_ASLI_16: begin
+        d.op = UISA_ASLI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd14; d.gsize = 2'd1;
+      end
+      UISA_ASLI_16_NF: begin
+        d.op = UISA_ASLI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd14; d.gsize = 2'd1;
+      end
+      UISA_ASLI_16Z: begin
+        d.op = UISA_ASLI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd14; d.gsize = 2'd1;
+      end
+      UISA_ASLI_16Z_NF: begin
+        d.op = UISA_ASLI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd14; d.gsize = 2'd1;
+      end
+      UISA_ASLI_32: begin
+        d.op = UISA_ASLI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd14; d.gsize = 2'd2;
+      end
+      UISA_ASLI_32_NF: begin
+        d.op = UISA_ASLI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd14; d.gsize = 2'd2;
+      end
+      UISA_ASR_8: begin
+        d.op = UISA_ASR_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd15; d.gsize = 2'd0;
+      end
+      UISA_ASR_8_NF: begin
+        d.op = UISA_ASR_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd15; d.gsize = 2'd0;
+      end
+      UISA_ASR_8Z: begin
+        d.op = UISA_ASR_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd15; d.gsize = 2'd0;
+      end
+      UISA_ASR_8Z_NF: begin
+        d.op = UISA_ASR_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd15; d.gsize = 2'd0;
+      end
+      UISA_ASR_16: begin
+        d.op = UISA_ASR_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd15; d.gsize = 2'd1;
+      end
+      UISA_ASR_16_NF: begin
+        d.op = UISA_ASR_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd15; d.gsize = 2'd1;
+      end
+      UISA_ASR_16Z: begin
+        d.op = UISA_ASR_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd15; d.gsize = 2'd1;
+      end
+      UISA_ASR_16Z_NF: begin
+        d.op = UISA_ASR_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd15; d.gsize = 2'd1;
+      end
+      UISA_ASR_32: begin
+        d.op = UISA_ASR_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd15; d.gsize = 2'd2;
+      end
+      UISA_ASR_32_NF: begin
+        d.op = UISA_ASR_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd15; d.gsize = 2'd2;
+      end
+      UISA_ASRI_8: begin
+        d.op = UISA_ASRI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd15; d.gsize = 2'd0;
+      end
+      UISA_ASRI_8_NF: begin
+        d.op = UISA_ASRI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd15; d.gsize = 2'd0;
+      end
+      UISA_ASRI_8Z: begin
+        d.op = UISA_ASRI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd15; d.gsize = 2'd0;
+      end
+      UISA_ASRI_8Z_NF: begin
+        d.op = UISA_ASRI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd15; d.gsize = 2'd0;
+      end
+      UISA_ASRI_16: begin
+        d.op = UISA_ASRI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd15; d.gsize = 2'd1;
+      end
+      UISA_ASRI_16_NF: begin
+        d.op = UISA_ASRI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd15; d.gsize = 2'd1;
+      end
+      UISA_ASRI_16Z: begin
+        d.op = UISA_ASRI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd15; d.gsize = 2'd1;
+      end
+      UISA_ASRI_16Z_NF: begin
+        d.op = UISA_ASRI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd15; d.gsize = 2'd1;
+      end
+      UISA_ASRI_32: begin
+        d.op = UISA_ASRI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd15; d.gsize = 2'd2;
+      end
+      UISA_ASRI_32_NF: begin
+        d.op = UISA_ASRI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd15; d.gsize = 2'd2;
+      end
+      UISA_ROL_8: begin
+        d.op = UISA_ROL_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd16; d.gsize = 2'd0;
+      end
+      UISA_ROL_8_NF: begin
+        d.op = UISA_ROL_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd16; d.gsize = 2'd0;
+      end
+      UISA_ROL_8Z: begin
+        d.op = UISA_ROL_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd16; d.gsize = 2'd0;
+      end
+      UISA_ROL_8Z_NF: begin
+        d.op = UISA_ROL_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd16; d.gsize = 2'd0;
+      end
+      UISA_ROL_16: begin
+        d.op = UISA_ROL_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd16; d.gsize = 2'd1;
+      end
+      UISA_ROL_16_NF: begin
+        d.op = UISA_ROL_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd16; d.gsize = 2'd1;
+      end
+      UISA_ROL_16Z: begin
+        d.op = UISA_ROL_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd16; d.gsize = 2'd1;
+      end
+      UISA_ROL_16Z_NF: begin
+        d.op = UISA_ROL_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd16; d.gsize = 2'd1;
+      end
+      UISA_ROL_32: begin
+        d.op = UISA_ROL_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd16; d.gsize = 2'd2;
+      end
+      UISA_ROL_32_NF: begin
+        d.op = UISA_ROL_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd16; d.gsize = 2'd2;
+      end
+      UISA_ROLI_8: begin
+        d.op = UISA_ROLI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd16; d.gsize = 2'd0;
+      end
+      UISA_ROLI_8_NF: begin
+        d.op = UISA_ROLI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd16; d.gsize = 2'd0;
+      end
+      UISA_ROLI_8Z: begin
+        d.op = UISA_ROLI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd16; d.gsize = 2'd0;
+      end
+      UISA_ROLI_8Z_NF: begin
+        d.op = UISA_ROLI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd16; d.gsize = 2'd0;
+      end
+      UISA_ROLI_16: begin
+        d.op = UISA_ROLI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd16; d.gsize = 2'd1;
+      end
+      UISA_ROLI_16_NF: begin
+        d.op = UISA_ROLI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd16; d.gsize = 2'd1;
+      end
+      UISA_ROLI_16Z: begin
+        d.op = UISA_ROLI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd16; d.gsize = 2'd1;
+      end
+      UISA_ROLI_16Z_NF: begin
+        d.op = UISA_ROLI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd16; d.gsize = 2'd1;
+      end
+      UISA_ROLI_32: begin
+        d.op = UISA_ROLI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd16; d.gsize = 2'd2;
+      end
+      UISA_ROLI_32_NF: begin
+        d.op = UISA_ROLI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd16; d.gsize = 2'd2;
+      end
+      UISA_ROR_8: begin
+        d.op = UISA_ROR_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd17; d.gsize = 2'd0;
+      end
+      UISA_ROR_8_NF: begin
+        d.op = UISA_ROR_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd17; d.gsize = 2'd0;
+      end
+      UISA_ROR_8Z: begin
+        d.op = UISA_ROR_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd17; d.gsize = 2'd0;
+      end
+      UISA_ROR_8Z_NF: begin
+        d.op = UISA_ROR_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd17; d.gsize = 2'd0;
+      end
+      UISA_ROR_16: begin
+        d.op = UISA_ROR_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd17; d.gsize = 2'd1;
+      end
+      UISA_ROR_16_NF: begin
+        d.op = UISA_ROR_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd17; d.gsize = 2'd1;
+      end
+      UISA_ROR_16Z: begin
+        d.op = UISA_ROR_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd17; d.gsize = 2'd1;
+      end
+      UISA_ROR_16Z_NF: begin
+        d.op = UISA_ROR_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd17; d.gsize = 2'd1;
+      end
+      UISA_ROR_32: begin
+        d.op = UISA_ROR_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd17; d.gsize = 2'd2;
+      end
+      UISA_ROR_32_NF: begin
+        d.op = UISA_ROR_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd17; d.gsize = 2'd2;
+      end
+      UISA_RORI_8: begin
+        d.op = UISA_RORI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd17; d.gsize = 2'd0;
+      end
+      UISA_RORI_8_NF: begin
+        d.op = UISA_RORI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd17; d.gsize = 2'd0;
+      end
+      UISA_RORI_8Z: begin
+        d.op = UISA_RORI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd17; d.gsize = 2'd0;
+      end
+      UISA_RORI_8Z_NF: begin
+        d.op = UISA_RORI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd17; d.gsize = 2'd0;
+      end
+      UISA_RORI_16: begin
+        d.op = UISA_RORI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd17; d.gsize = 2'd1;
+      end
+      UISA_RORI_16_NF: begin
+        d.op = UISA_RORI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd17; d.gsize = 2'd1;
+      end
+      UISA_RORI_16Z: begin
+        d.op = UISA_RORI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd17; d.gsize = 2'd1;
+      end
+      UISA_RORI_16Z_NF: begin
+        d.op = UISA_RORI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd17; d.gsize = 2'd1;
+      end
+      UISA_RORI_32: begin
+        d.op = UISA_RORI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd17; d.gsize = 2'd2;
+      end
+      UISA_RORI_32_NF: begin
+        d.op = UISA_RORI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd17; d.gsize = 2'd2;
+      end
+      UISA_ROXL_8: begin
+        d.op = UISA_ROXL_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd18; d.gsize = 2'd0;
+      end
+      UISA_ROXL_8_NF: begin
+        d.op = UISA_ROXL_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd18; d.gsize = 2'd0;
+      end
+      UISA_ROXL_8Z: begin
+        d.op = UISA_ROXL_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd18; d.gsize = 2'd0;
+      end
+      UISA_ROXL_8Z_NF: begin
+        d.op = UISA_ROXL_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd18; d.gsize = 2'd0;
+      end
+      UISA_ROXL_16: begin
+        d.op = UISA_ROXL_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd18; d.gsize = 2'd1;
+      end
+      UISA_ROXL_16_NF: begin
+        d.op = UISA_ROXL_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd18; d.gsize = 2'd1;
+      end
+      UISA_ROXL_16Z: begin
+        d.op = UISA_ROXL_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd18; d.gsize = 2'd1;
+      end
+      UISA_ROXL_16Z_NF: begin
+        d.op = UISA_ROXL_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd18; d.gsize = 2'd1;
+      end
+      UISA_ROXL_32: begin
+        d.op = UISA_ROXL_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd18; d.gsize = 2'd2;
+      end
+      UISA_ROXL_32_NF: begin
+        d.op = UISA_ROXL_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd18; d.gsize = 2'd2;
+      end
+      UISA_ROXLI_8: begin
+        d.op = UISA_ROXLI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd18; d.gsize = 2'd0;
+      end
+      UISA_ROXLI_8_NF: begin
+        d.op = UISA_ROXLI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd18; d.gsize = 2'd0;
+      end
+      UISA_ROXLI_8Z: begin
+        d.op = UISA_ROXLI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd18; d.gsize = 2'd0;
+      end
+      UISA_ROXLI_8Z_NF: begin
+        d.op = UISA_ROXLI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd18; d.gsize = 2'd0;
+      end
+      UISA_ROXLI_16: begin
+        d.op = UISA_ROXLI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd18; d.gsize = 2'd1;
+      end
+      UISA_ROXLI_16_NF: begin
+        d.op = UISA_ROXLI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd18; d.gsize = 2'd1;
+      end
+      UISA_ROXLI_16Z: begin
+        d.op = UISA_ROXLI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd18; d.gsize = 2'd1;
+      end
+      UISA_ROXLI_16Z_NF: begin
+        d.op = UISA_ROXLI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd18; d.gsize = 2'd1;
+      end
+      UISA_ROXLI_32: begin
+        d.op = UISA_ROXLI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd18; d.gsize = 2'd2;
+      end
+      UISA_ROXLI_32_NF: begin
+        d.op = UISA_ROXLI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd18; d.gsize = 2'd2;
+      end
+      UISA_ROXR_8: begin
+        d.op = UISA_ROXR_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd19; d.gsize = 2'd0;
+      end
+      UISA_ROXR_8_NF: begin
+        d.op = UISA_ROXR_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd19; d.gsize = 2'd0;
+      end
+      UISA_ROXR_8Z: begin
+        d.op = UISA_ROXR_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd19; d.gsize = 2'd0;
+      end
+      UISA_ROXR_8Z_NF: begin
+        d.op = UISA_ROXR_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd19; d.gsize = 2'd0;
+      end
+      UISA_ROXR_16: begin
+        d.op = UISA_ROXR_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd19; d.gsize = 2'd1;
+      end
+      UISA_ROXR_16_NF: begin
+        d.op = UISA_ROXR_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd19; d.gsize = 2'd1;
+      end
+      UISA_ROXR_16Z: begin
+        d.op = UISA_ROXR_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd19; d.gsize = 2'd1;
+      end
+      UISA_ROXR_16Z_NF: begin
+        d.op = UISA_ROXR_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd19; d.gsize = 2'd1;
+      end
+      UISA_ROXR_32: begin
+        d.op = UISA_ROXR_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd19; d.gsize = 2'd2;
+      end
+      UISA_ROXR_32_NF: begin
+        d.op = UISA_ROXR_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd19; d.gsize = 2'd2;
+      end
+      UISA_ROXRI_8: begin
+        d.op = UISA_ROXRI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd19; d.gsize = 2'd0;
+      end
+      UISA_ROXRI_8_NF: begin
+        d.op = UISA_ROXRI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd19; d.gsize = 2'd0;
+      end
+      UISA_ROXRI_8Z: begin
+        d.op = UISA_ROXRI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd19; d.gsize = 2'd0;
+      end
+      UISA_ROXRI_8Z_NF: begin
+        d.op = UISA_ROXRI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd19; d.gsize = 2'd0;
+      end
+      UISA_ROXRI_16: begin
+        d.op = UISA_ROXRI_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd19; d.gsize = 2'd1;
+      end
+      UISA_ROXRI_16_NF: begin
+        d.op = UISA_ROXRI_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd19; d.gsize = 2'd1;
+      end
+      UISA_ROXRI_16Z: begin
+        d.op = UISA_ROXRI_16Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd19; d.gsize = 2'd1;
+      end
+      UISA_ROXRI_16Z_NF: begin
+        d.op = UISA_ROXRI_16Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd19; d.gsize = 2'd1;
+      end
+      UISA_ROXRI_32: begin
+        d.op = UISA_ROXRI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd19; d.gsize = 2'd2;
+      end
+      UISA_ROXRI_32_NF: begin
+        d.op = UISA_ROXRI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd19; d.gsize = 2'd2;
+      end
+      UISA_ABCD_8: begin
+        d.op = UISA_ABCD_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd20; d.gsize = 2'd0;
+      end
+      UISA_ABCD_8_NF: begin
+        d.op = UISA_ABCD_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd20; d.gsize = 2'd0;
+      end
+      UISA_ABCD_8Z: begin
+        d.op = UISA_ABCD_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd20; d.gsize = 2'd0;
+      end
+      UISA_ABCD_8Z_NF: begin
+        d.op = UISA_ABCD_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd20; d.gsize = 2'd0;
+      end
+      UISA_SBCD_8: begin
+        d.op = UISA_SBCD_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd21; d.gsize = 2'd0;
+      end
+      UISA_SBCD_8_NF: begin
+        d.op = UISA_SBCD_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd21; d.gsize = 2'd0;
+      end
+      UISA_SBCD_8Z: begin
+        d.op = UISA_SBCD_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd21; d.gsize = 2'd0;
+      end
+      UISA_SBCD_8Z_NF: begin
+        d.op = UISA_SBCD_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd21; d.gsize = 2'd0;
+      end
+      UISA_NBCD_8: begin
+        d.op = UISA_NBCD_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd22; d.gsize = 2'd0;
+      end
+      UISA_NBCD_8_NF: begin
+        d.op = UISA_NBCD_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd22; d.gsize = 2'd0;
+      end
+      UISA_NBCD_8Z: begin
+        d.op = UISA_NBCD_8Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.reads_x = 1'b1; d.writes_nzvc = 1'b1; d.writes_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd22; d.gsize = 2'd0;
+      end
+      UISA_NBCD_8Z_NF: begin
+        d.op = UISA_NBCD_8Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_x = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd22; d.gsize = 2'd0;
+      end
+      UISA_MULU_16: begin
+        d.op = UISA_MULU_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd1; d.gform = 3'd5; d.gfn = 6'd23; d.gsize = 2'd1;
+      end
+      UISA_MULU_16_NF: begin
+        d.op = UISA_MULU_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd1; d.gform = 3'd5; d.gfn = 6'd23; d.gsize = 2'd1;
+      end
+      UISA_MULU_32: begin
+        d.op = UISA_MULU_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd1; d.gform = 3'd5; d.gfn = 6'd23; d.gsize = 2'd2;
+      end
+      UISA_MULU_32_NF: begin
+        d.op = UISA_MULU_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd1; d.gform = 3'd5; d.gfn = 6'd23; d.gsize = 2'd2;
+      end
+      UISA_MULS_16: begin
+        d.op = UISA_MULS_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd1; d.gform = 3'd5; d.gfn = 6'd24; d.gsize = 2'd1;
+      end
+      UISA_MULS_16_NF: begin
+        d.op = UISA_MULS_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd1; d.gform = 3'd5; d.gfn = 6'd24; d.gsize = 2'd1;
+      end
+      UISA_MULS_32: begin
+        d.op = UISA_MULS_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd1; d.gform = 3'd5; d.gfn = 6'd24; d.gsize = 2'd2;
+      end
+      UISA_MULS_32_NF: begin
+        d.op = UISA_MULS_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd1; d.gform = 3'd5; d.gfn = 6'd24; d.gsize = 2'd2;
+      end
+      UISA_DIVU_16: begin
+        d.op = UISA_DIVU_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd2; d.gform = 3'd6; d.gfn = 6'd25; d.gsize = 2'd1;
+      end
+      UISA_DIVU_16_NF: begin
+        d.op = UISA_DIVU_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd2; d.gform = 3'd6; d.gfn = 6'd25; d.gsize = 2'd1;
+      end
+      UISA_DIVU_32: begin
+        d.op = UISA_DIVU_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd2; d.gform = 3'd6; d.gfn = 6'd25; d.gsize = 2'd2;
+      end
+      UISA_DIVU_32_NF: begin
+        d.op = UISA_DIVU_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd2; d.gform = 3'd6; d.gfn = 6'd25; d.gsize = 2'd2;
+      end
+      UISA_DIVS_16: begin
+        d.op = UISA_DIVS_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd2; d.gform = 3'd6; d.gfn = 6'd26; d.gsize = 2'd1;
+      end
+      UISA_DIVS_16_NF: begin
+        d.op = UISA_DIVS_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd2; d.gform = 3'd6; d.gfn = 6'd26; d.gsize = 2'd1;
+      end
+      UISA_DIVS_32: begin
+        d.op = UISA_DIVS_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd2; d.gform = 3'd6; d.gfn = 6'd26; d.gsize = 2'd2;
+      end
+      UISA_DIVS_32_NF: begin
+        d.op = UISA_DIVS_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd2; d.gform = 3'd6; d.gfn = 6'd26; d.gsize = 2'd2;
+      end
+      UISA_EXT_16: begin
+        d.op = UISA_EXT_16; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd27; d.gsize = 2'd1;
+      end
+      UISA_EXT_16_NF: begin
+        d.op = UISA_EXT_16_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd27; d.gsize = 2'd1;
+      end
+      UISA_EXT_16Z: begin
+        d.op = UISA_EXT_16Z; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd27; d.gsize = 2'd1;
+      end
+      UISA_EXT_16Z_NF: begin
+        d.op = UISA_EXT_16Z_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd27; d.gsize = 2'd1;
+      end
+      UISA_EXT_32: begin
+        d.op = UISA_EXT_32; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd27; d.gsize = 2'd2;
+      end
+      UISA_EXT_32_NF: begin
+        d.op = UISA_EXT_32_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd27; d.gsize = 2'd2;
+      end
+      UISA_EXTB_32: begin
+        d.op = UISA_EXTB_32; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd28; d.gsize = 2'd2;
+      end
+      UISA_EXTB_32_NF: begin
+        d.op = UISA_EXTB_32_NF; d.valid = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd28; d.gsize = 2'd2;
+      end
+      UISA_BTST_8: begin
+        d.op = UISA_BTST_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd29; d.gsize = 2'd0;
+      end
+      UISA_BTST_32: begin
+        d.op = UISA_BTST_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd29; d.gsize = 2'd2;
+      end
+      UISA_BTSTI_8: begin
+        d.op = UISA_BTSTI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd29; d.gsize = 2'd0;
+      end
+      UISA_BTSTI_32: begin
+        d.op = UISA_BTSTI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd4; d.gfn = 6'd29; d.gsize = 2'd2;
+      end
+      UISA_BCHG_8: begin
+        d.op = UISA_BCHG_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd30; d.gsize = 2'd0;
+      end
+      UISA_BCHG_8_NF: begin
+        d.op = UISA_BCHG_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd30; d.gsize = 2'd0;
+      end
+      UISA_BCHG_8Z: begin
+        d.op = UISA_BCHG_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd30; d.gsize = 2'd0;
+      end
+      UISA_BCHG_8Z_NF: begin
+        d.op = UISA_BCHG_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd30; d.gsize = 2'd0;
+      end
+      UISA_BCHG_32: begin
+        d.op = UISA_BCHG_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd30; d.gsize = 2'd2;
+      end
+      UISA_BCHG_32_NF: begin
+        d.op = UISA_BCHG_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd30; d.gsize = 2'd2;
+      end
+      UISA_BCHGI_8: begin
+        d.op = UISA_BCHGI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd30; d.gsize = 2'd0;
+      end
+      UISA_BCHGI_8_NF: begin
+        d.op = UISA_BCHGI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd30; d.gsize = 2'd0;
+      end
+      UISA_BCHGI_8Z: begin
+        d.op = UISA_BCHGI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd30; d.gsize = 2'd0;
+      end
+      UISA_BCHGI_8Z_NF: begin
+        d.op = UISA_BCHGI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd30; d.gsize = 2'd0;
+      end
+      UISA_BCHGI_32: begin
+        d.op = UISA_BCHGI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd30; d.gsize = 2'd2;
+      end
+      UISA_BCHGI_32_NF: begin
+        d.op = UISA_BCHGI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd30; d.gsize = 2'd2;
+      end
+      UISA_BCLR_8: begin
+        d.op = UISA_BCLR_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd31; d.gsize = 2'd0;
+      end
+      UISA_BCLR_8_NF: begin
+        d.op = UISA_BCLR_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd31; d.gsize = 2'd0;
+      end
+      UISA_BCLR_8Z: begin
+        d.op = UISA_BCLR_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd31; d.gsize = 2'd0;
+      end
+      UISA_BCLR_8Z_NF: begin
+        d.op = UISA_BCLR_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd31; d.gsize = 2'd0;
+      end
+      UISA_BCLR_32: begin
+        d.op = UISA_BCLR_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd31; d.gsize = 2'd2;
+      end
+      UISA_BCLR_32_NF: begin
+        d.op = UISA_BCLR_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd31; d.gsize = 2'd2;
+      end
+      UISA_BCLRI_8: begin
+        d.op = UISA_BCLRI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd31; d.gsize = 2'd0;
+      end
+      UISA_BCLRI_8_NF: begin
+        d.op = UISA_BCLRI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd31; d.gsize = 2'd0;
+      end
+      UISA_BCLRI_8Z: begin
+        d.op = UISA_BCLRI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd31; d.gsize = 2'd0;
+      end
+      UISA_BCLRI_8Z_NF: begin
+        d.op = UISA_BCLRI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd31; d.gsize = 2'd0;
+      end
+      UISA_BCLRI_32: begin
+        d.op = UISA_BCLRI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd31; d.gsize = 2'd2;
+      end
+      UISA_BCLRI_32_NF: begin
+        d.op = UISA_BCLRI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd31; d.gsize = 2'd2;
+      end
+      UISA_BSET_8: begin
+        d.op = UISA_BSET_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd32; d.gsize = 2'd0;
+      end
+      UISA_BSET_8_NF: begin
+        d.op = UISA_BSET_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd32; d.gsize = 2'd0;
+      end
+      UISA_BSET_8Z: begin
+        d.op = UISA_BSET_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd32; d.gsize = 2'd0;
+      end
+      UISA_BSET_8Z_NF: begin
+        d.op = UISA_BSET_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd32; d.gsize = 2'd0;
+      end
+      UISA_BSET_32: begin
+        d.op = UISA_BSET_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd32; d.gsize = 2'd2;
+      end
+      UISA_BSET_32_NF: begin
+        d.op = UISA_BSET_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.reads_rs2 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd32; d.gsize = 2'd2;
+      end
+      UISA_BSETI_8: begin
+        d.op = UISA_BSETI_8; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd32; d.gsize = 2'd0;
+      end
+      UISA_BSETI_8_NF: begin
+        d.op = UISA_BSETI_8_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.tied = 1'b1; d.unit = 3'd0; d.gform = 3'd1; d.gfn = 6'd32; d.gsize = 2'd0;
+      end
+      UISA_BSETI_8Z: begin
+        d.op = UISA_BSETI_8Z; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd32; d.gsize = 2'd0;
+      end
+      UISA_BSETI_8Z_NF: begin
+        d.op = UISA_BSETI_8Z_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd2; d.gfn = 6'd32; d.gsize = 2'd0;
+      end
+      UISA_BSETI_32: begin
+        d.op = UISA_BSETI_32; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.reads_nzvc = 1'b1; d.writes_nzvc = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd32; d.gsize = 2'd2;
+      end
+      UISA_BSETI_32_NF: begin
+        d.op = UISA_BSETI_32_NF; d.valid = 1'b1; d.reads_rs1 = 1'b1; d.writes_rd = 1'b1; d.unit = 3'd0; d.gform = 3'd3; d.gfn = 6'd32; d.gsize = 2'd2;
       end
       default: d.op = UISA_ILLEGAL;
     endcase

@@ -41,12 +41,22 @@ typedef struct packed {
    logic       valid_x_dst;                          /* uisa: writes X (the X rename) */
    logic [(`LG_X_PRF_ENTRIES-1):0] x_pdst;
    logic [(`LG_X_PRF_ENTRIES-1):0] old_x_pdst;
+   logic       valid_u_dst;                          /* uisa: writes u (the millicode predicate's rename) */
+   logic [(`LG_U_PRF_ENTRIES-1):0] u_pdst;
+   logic [(`LG_U_PRF_ENTRIES-1):0] old_u_pdst;
    logic [(`LG_PRF_ENTRIES-1):0] pdst2;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
+   /* S7: a folded base update (uop.vh bdst): arch bldst, physical pbdst, the
+    * mapping it displaces old_pbdst */
+   logic       valid_bdst;
+   logic [(`LG_PRF_ENTRIES-1):0] bldst;
+   logic [(`LG_PRF_ENTRIES-1):0] pbdst;
+   logic [(`LG_PRF_ENTRIES-1):0] old_pbdst;
    /* SPARC Y (the HILO rename), its own fields: a multiply writes rd AND Y */
    logic [(`LG_HILO_PRF_ENTRIES-1):0] hilo_pdst;
    logic [(`LG_HILO_PRF_ENTRIES-1):0] old_hilo_pdst;
    logic [(`M_WIDTH-1):0] 	 pc;
+   logic [(`M_WIDTH-1):0] 	 npc;   /* uop.vh npc: the fall-through */
    logic [(`M_WIDTH-1):0] 	 target_pc;
    logic 			 is_br;
    logic 			 is_indirect;
@@ -65,8 +75,10 @@ typedef struct packed {
     * were wrong.  Without this bit we cannot tell which one drove that. */
    logic 			 br_pred;
    logic                         oldest_first;
-   logic                         flow_cont;   /* uop.vh: more uops of this instruction follow (not an
+   logic                         eoi;         /* uop.vh: this uop ends its instruction (an
                                                * architectural retirement) */
+   logic                         mc;          /* uop.vh mc: pc / npc are millicode addresses */
+   logic                         insn_end;    /* uop.vh insn_end: ends its 68k instruction */
 
    /* Low 8 bits of the free-running cycle counter, stamped when the uop COMPLETES
     * (for a load: when its memory response lands).  Deliberately OUTSIDE the
@@ -118,11 +130,21 @@ typedef struct packed {
    logic valid_x_dst;
    logic [(`LG_X_PRF_ENTRIES-1):0] x_pdst;
    logic [(`LG_X_PRF_ENTRIES-1):0] old_x_pdst;
+   logic       valid_u_dst;                          /* uisa: writes u (the millicode predicate's rename) */
+   logic [(`LG_U_PRF_ENTRIES-1):0] u_pdst;
+   logic [(`LG_U_PRF_ENTRIES-1):0] old_u_pdst;
    logic [(`LG_PRF_ENTRIES-1):0] pdst2;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
+   /* S7: a folded base update (uop.vh bdst): arch bldst, physical pbdst, the
+    * mapping it displaces old_pbdst */
+   logic       valid_bdst;
+   logic [(`LG_PRF_ENTRIES-1):0] bldst;
+   logic [(`LG_PRF_ENTRIES-1):0] pbdst;
+   logic [(`LG_PRF_ENTRIES-1):0] old_pbdst;
    logic [(`LG_HILO_PRF_ENTRIES-1):0] hilo_pdst;
    logic [(`LG_HILO_PRF_ENTRIES-1):0] old_hilo_pdst;
    logic [(`M_WIDTH-1):0] pc;
+   logic [(`M_WIDTH-1):0] npc;
    logic is_br;
    logic is_indirect;
    br_type_t br_type;
@@ -133,7 +155,9 @@ typedef struct packed {
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    logic br_pred;
    logic oldest_first;
-   logic flow_cont;   /* uop.vh: more uops of this instruction follow */
+   logic eoi;   /* uop.vh: this uop ends its instruction */
+   logic mc;          /* uop.vh mc */
+   logic insn_end;    /* uop.vh insn_end */
    logic post_restart;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] fetch_cycle;
@@ -248,6 +272,17 @@ typedef struct packed {
    logic	mapped;     /* SRMMU-translated ASI (0x8-0xb) */
    logic	cached;
    logic [7:0]	asi;
+   /* uisa guest-space access (decode_uisa.sv usp != 0): translated in the exec mem
+    * pipe (the 68040 TTRs, TC.E; exec.sv w_g_*), PA = VA, mapped = 0.  cm is its
+    * 68040 cache mode (l1d.sv: cachable when CACR.DE and cm[1] == 0; cached
+    * already carries both), gfault a translation fault the l1d answers with
+    * (GFAULT_*, below) */
+   logic 	guest;
+   logic [1:0]	cm;
+   logic [1:0]	gfault;
+   /* uop.vh flow_nf: a non-first uop of an unserialized flow, which must never
+    * wait for the non-speculative point (l1d.sv FLOW SPLIT; debug) */
+   logic 	flow_nf;
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
@@ -335,5 +370,11 @@ localparam logic [2:0] FT_PROTECTION  = 3'd2;
 localparam logic [2:0] FT_PRIVILEGE   = 3'd3;
 localparam logic [2:0] FT_TRANSLATION = 3'd4;
 localparam logic [2:0] FT_BUS_ERROR   = 3'd5;   /* access bus error (a data_access_error) */
+/* (SRMMU reserved) a uisa guest-space translation fault; mmu.level is GFAULT_* */
+localparam logic [2:0] FT_GUEST       = 3'd7;
+localparam logic [1:0] GFAULT_NONE    = 2'd0;
+localparam logic [1:0] GFAULT_WP      = 2'd1;   /* write to a TTR W region: UISA_TT_GACCESS */
+localparam logic [1:0] GFAULT_WALK    = 2'd2;   /* TC.E, no TTR match: UISA_TT_GWALK */
+localparam logic [1:0] GFAULT_FLOW    = 2'd3;   /* uncached access by a uop of a flow: UISA_TT_GFLOW */
 
 `endif

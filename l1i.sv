@@ -784,7 +784,8 @@ endfunction
 
    /* SRMMU itlb: looked up with the next fetch pc, so its (registered) outputs
     * line up with r_cache_pc.  MMU off: PA = VA, cached. */
-   wire 		w_itlb_hit, w_itlb_c, w_itlb_m;
+   wire 		w_itlb_hit, w_itlb_m;
+   wire [1:0] 		w_itlb_cm;   /* tlb.sv: the 68040 cache mode, cachable when cm[1] == 0 */
    wire [2:0] 		w_itlb_acc;
    wire [1:0] 		w_itlb_level;
    wire [`PA_WIDTH-1:0] w_itlb_pa;
@@ -803,7 +804,7 @@ endfunction
 				   .hit(w_itlb_hit),
 				   .acc(w_itlb_acc),
 				   .level(w_itlb_level),
-				   .c(w_itlb_c),
+				   .cm(w_itlb_cm),
 				   .m(w_itlb_m),
 				   .replace(t_itlb_replace),
 				   .replace_va(r_iwalk_va),
@@ -1231,7 +1232,7 @@ endfunction
 		    n_state = INJECT_RELOAD;
 		    n_mem_req_addr = {w_tlb_pc[`PA_WIDTH-1:`LG_L1D_CL_LEN],
 				      {`LG_L1D_CL_LEN{1'b0}}};
-		    n_mem_req_cacheable = w_itlb_c;
+		    n_mem_req_cacheable = !w_itlb_cm[1];
 		    n_mem_req_valid = 1'b1;
 		    n_miss_pc = r_cache_pc;
 		    /* victim: an invalid way first, else the set's LRU way */

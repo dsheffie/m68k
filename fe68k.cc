@@ -1,0 +1,2085 @@
+/* The C++ 68k front end: the model behind fe_cxx.sv (docs/FE68K.md).
+ *
+ * Clocked once a cycle by fe68k_tick with the signals a hardware front end
+ * sees (fe_cxx.sv lists them); its outputs (fe68k_out) are registered there.
+ * It reaches memory only through the fetch port (request a 16-byte line,
+ * the response comes back later with the same tag), and the back end only
+ * through the lane acks, the queue clear, decode active / hold, the restart
+ * and the core's retire-time branch report (branch_pc_valid and the rest).
+ *
+ * Pipeline:
+ *   fetch   one fetch block a cycle from the fetch pc, from the L1I (S6:
+ *           4 KB, 4-way, 16-byte lines with predecode, l1i_line below): a
+ *           hit gives the line now, a miss requests it over the fetch port
+ *           (at most FETCH_OUTSTANDING in flight, FETCH_AHEAD bytes
+ *           buffered; the fill installs the line and its predecode).  The
+ *           block is predicted as it is fetched (below; on a hit the
+ *           predecode adds predictions where the BTB has none, pd_scan): it
+ *           ends at its line's end, or at a predicted-taken branch's end,
+ *           and the next block starts at the line's end or at the predicted
+ *           target.  A restart flushes the blocks, bumps the tag and
+ *           refetches; an I-cache invalidate (CPUSH / CINV) drops lines and
+ *           their predecode and holds fetch until the restart that follows.
+ *   decode  up to DECODE_WIDTH instructions a cycle from the blocks' bytes,
+ *           in order: the opword and the first extension word (select_flow's
+ *           second-level XSEL decode may read it), then the instruction's
+ *           ilen bytes.  The flow comes from uisa_model::select_flow (the
+ *           uisa tree's generated tables); each flow uop's G_XREG / G_XREG2
+ *           become the registers select_flow names, its immediate (ik / ioff)
+ *           is resolved against the extension words (uisa_model::Machine::imm,
+ *           the reference resolver, reading the blocks' bytes), and the flow
+ *           is lowered (fe68k_scope.hh lower(): the guest-pc ops become core
+ *           ops, decision 3, and each idx uop -- (d8,An,Xn), (d8,PC,Xn), the
+ *           full formats -- expands from its extension word).  A full-format
+ *           index word lengthens the instruction by its bd / od words
+ *           (Machine::scan_full, the length decoder).  The uops carry pc = the instruction's address,
+ *           npc = pc + ilen, eoi on the last, and on the branch (always the
+ *           last uop) the prediction: taken, target and a bpu index.  Decode
+ *           checks fetch's prediction against the instruction (below).
+ *           A flow of more than FLOW_MAX core uops (S5: MOVEM, long index and
+ *           bitfield forms; fe68k_scope.hh chunk_flow) goes out as several ICQ
+ *           instructions at the 68k pc (eoi on each, insn_end on the last),
+ *           through the long-flow sequencer queue (seqq), which feeds the uop
+ *           queue as it drains; decode waits behind it.  A restart drops it.
+ *   deliver two field lanes from the uop queue's head; pair = the two are one
+ *           instruction.  The queue keeps the accepted uops of an instruction
+ *           whose last uop has not been accepted, so a queue clear re-delivers
+ *           the instruction from its first uop.
+ * An instruction outside the slice (fe68k_scope.hh) is delivered as one
+ * illegal uop at its pc (the core stops there when it is the oldest) and
+ * decode stops until a restart; so does the end opword, as a halt uop.
+ * S6: exceptions (enter_exc: raised at decode; lower_gfault: a routine's
+ * gfault / gfaultr; the zero-divide assist: the back end's trap, the
+ * instruction re-run as its routine) all run the uisa `exception` routine
+ * within the instruction; a pending interrupt (be_irq_level) is entered at
+ * a 68k instruction boundary in decode (never inside a routine or a long
+ * flow) and acknowledged when its routine retires (docs/FE68K.md S6).
+ *
+ * Branch prediction (all of it front-end state):
+ *   BTB      BTB_SETS x BTB_WAYS, indexed and tagged by the line holding a
+ *            taken branch's last byte; an entry holds the branch's end (its
+ *            npc: the fall-through, the full address), its last target and
+ *            its class (fe68k_scope.hh BC_*: cond, uncond, call, ret, ind).
+ *            Allocated by a taken branch at retire, replaced LRU.
+ *   PHT      gshare: 2^LG_PHT 2-bit counters, index (end >> 1) ^ ghr, ghr the
+ *            outcomes of the BTB-predicted conditional branches (GHR_LEN).
+ *   RAS      RAS_DEPTH return addresses, circular (an overflow overwrites the
+ *            oldest; an underflow predicts a stale entry).
+ *   At fetch, the BTB entries of the block's line that end after its start
+ *   are taken in order: a cond is predicted by the PHT (the ghr shifts), a
+ *   call pushes its end, a ret pops its target, and the first predicted taken
+ *   ends the block.  Each block keeps the history (ghr, RAS) from before its
+ *   predictions, so decode can redo them.
+ *   At decode: the instruction ending where fetch predicted a branch must be
+ *   that branch (else the prediction is dropped and fetch goes on from the
+ *   line's end: a "bogus" prediction), and a direct branch's predicted target
+ *   is checked.  A direct unconditional jump or call that fetch did not
+ *   predict, and a return, redirect fetch from decode (a return pops the RAS
+ *   there).  Other branches without a fetch prediction go as not taken.
+ *   Each delivered branch takes a bpu table entry (2^LG_BPU_TBL_SZ; the index
+ *   rides with the uop to retire, as l1i.sv's does) recording what the front
+ *   end knew: pc, npc, class, the PHT index and whether the ghr shifted.
+ *   Training is from the core's retire-time branch report only (the bpu
+ *   index names the entry): the BTB allocates / updates on a taken branch,
+ *   the PHT counts the outcome, and a retired copy of the ghr and RAS follows
+ *   the retired branches.  A restart (a mispredict restarts at retirement,
+ *   after every older branch retired) reloads the speculative ghr and RAS
+ *   from the retired copies: the RAS repair. */
+#include "fe68k.hh"
+#include "fe68k_scope.hh"
+#include "uisa_iss.hh"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <iostream>
+#include <sstream>
+#include <unordered_map>
+#include <vector>
+
+namespace fe68k {
+
+namespace {
+
+const int FETCH_OUTSTANDING = 4;
+const uint32_t FETCH_AHEAD = 64;
+const int DECODE_WIDTH = 2;
+const size_t UOPQ_MAX = 8;
+
+/* the predictor */
+const int LG_BTB_SETS = 8;
+const int BTB_WAYS = 4;
+const int LG_PHT = 12;
+const int GHR_LEN = 12;
+const int RAS_DEPTH = 8;
+const int BPU_TBL = 64;   /* machine.vh LG_BPU_TBL_SZ = 6 */
+
+struct fuop {
+  uint16_t op;
+  uint8_t rd, rs1, rs2;
+  uint32_t imm, pc, npc;
+  bool eoi;
+  bool pred;
+  uint32_t ptgt;
+  uint8_t bpu;
+  bool rewound;
+  bool mc = false;    /* uop.vh mc: pc / npc are millicode addresses */
+  bool end = false;   /* uop.vh insn_end: the 68k instruction ends here */
+  /* the pipetrace tag (0: none yet): given when the uop is first presented
+   * on a lane (fe68k_out FO_TAG), carried as the uop's raw_insn (a
+   * Verilator-only debug field; the checker reads raw_insn only in uisa
+   * mode), and looked up at retire (uop_text) */
+  uint32_t tag = 0;
+  /* S6, for the harness (the checker; no interface signal): an interrupt
+   * routine's gexit carries the level it took (top.cc presents that level
+   * to the reference for the step this gexit ends) */
+  uint8_t irq = 0;
+  /* S7: the folded base update (fe68k_scope.hh fold_bwb; FO_BWB) */
+  bool bwb = false;
+  int16_t binc = 0;
+};
+
+/* S7: base-update folding (top.cc --no-fold turns it off; fe_cxx.sv no_fold
+ * then cracks writeback stores again) */
+static bool g_fold = true;
+
+/* the pipetrace's tag table: the fields of the last TAG_TAB uops given a tag,
+ * by tag (far more than the ROB and queues hold) */
+const uint32_t TAG_TAB = 1u << 16;
+static std::vector<fuop> g_tag_tab(TAG_TAB);
+static uint32_t g_next_tag = 1;
+
+stop_info g_stop;
+stats_t g_stats;
+/* S5: the ICQ instructions of each long flow decoded, by its pc (for the
+ * harness: top.cc counts restarts that land inside one) */
+std::unordered_map<uint32_t, int> g_icq;
+
+/* the speculative (or retired) predictor history: ghr and RAS */
+struct hist_t {
+  uint32_t ghr = 0;
+  uint32_t ras[RAS_DEPTH] = {0};
+  int tos = 0;
+  void shift(bool t) { ghr = ((ghr << 1) | (t ? 1u : 0u)) & ((1u << GHR_LEN) - 1); }
+  void push(uint32_t v) {
+    tos = (tos + 1) % RAS_DEPTH;
+    ras[tos] = v;
+  }
+  uint32_t pop() {
+    const uint32_t v = ras[tos];
+    tos = (tos + RAS_DEPTH - 1) % RAS_DEPTH;
+    return v;
+  }
+};
+
+/* a prediction fetch made in a block: the branch ending at end */
+struct pred_rec {
+  uint32_t end;
+  int cls;
+  bool taken;
+  uint32_t target;
+  int pht;
+  bool from_pd = false;   /* S6: from the predecode (a BTB miss), not the BTB */
+};
+
+void apply(hist_t &h, const pred_rec &r) {
+  switch(r.cls) {
+  case BC_COND: h.shift(r.taken); break;
+  case BC_CALL: h.push(r.end); break;
+  case BC_RET: h.pop(); break;
+  default: break;
+  }
+}
+
+/* ---- S6: the L1I's predecode, per 16-bit parcel (AMD-style: computed when
+ * a line is filled, from the line's bytes alone) ----
+ *   len    the instruction's length in bytes if one starts at this parcel
+ *          (the length decoder's: select_flow's ilen plus full-format
+ *          index words; a millicode instruction's brief-format length,
+ *          which its routine corrects for full-format EA words)
+ *   inc    incomplete: the length (or the selection) depends on bytes outside
+ *          the line, or the instruction is millicode with an indexed EA
+ *          (its routine may find full-format words the predecoder does not
+ *          resolve); len then means nothing
+ *   cls    the branch class (PD_*)
+ *   route  where decode sends it (PDR_*): a PLA flow of one ICQ
+ *          instruction, a long flow (MOVEM's sequencer, the chunked flows of
+ *          S5), a millicode routine, or neither (out of the slice, or an
+ *          exception decode raises)
+ * What uses each field: decode (len, inc, route: the second decode slot of a
+ * cycle, decode_one's slot rule) and fetch (cls: predictions on a BTB miss,
+ * fetch_block).  Every decision taken from predecode is checked against the
+ * full decode, and a disagreement is a re-decode, never trusted. */
+enum { PD_NONE = 0, PD_BCC, PD_BRA, PD_BSR, PD_JMP, PD_JSR, PD_RTS, PD_RTE, PD_DBCC, PD_TRAP, PD_TRAPCC, PD_NUM };
+static const char *const PD_NAMES[PD_NUM] = {"none", "bcc", "bra", "bsr", "jmp", "jsr", "rts", "rte", "dbcc", "trap",
+					     "trapcc"};
+enum { PDR_PLA = 0, PDR_LONG, PDR_MC, PDR_OUT, PDR_NUM };
+static const char *const PDR_NAMES[PDR_NUM] = {"pla", "long", "millicode", "out"};
+struct pd_t {
+  uint8_t len = 0;
+  bool inc = true;
+  uint8_t cls = PD_NONE;
+  uint8_t route = PDR_OUT;
+};
+
+struct fblock {
+  uint32_t line = 0, start = 0, end = 0;   /* bytes [start, end) of line */
+  bool taken = false;                      /* it ends in a predicted-taken branch ... */
+  uint32_t target = 0;                     /* ... to here */
+  std::vector<pred_rec> recs;
+  hist_t before;                           /* the history before recs */
+  bool filled = false;
+  uint8_t b[16] = {0};
+  pd_t pd[8];                              /* S6: the line's predecode, with its bytes */
+};
+
+/* ---- S6: the L1I ----
+ * 4 KB, 4-way set associative, 16-byte lines (the 68040's organisation),
+ * LRU; physically indexed and tagged (translation is off).  A line holds
+ * its bytes and their predecode.  Filled over the fetch port (fe_cxx.sv,
+ * FETCH_LAT cycles) on a miss; a hit gives the line to fetch the cycle it is
+ * looked up (decode sees it the next cycle).  Not coherent with stores (the
+ * 68040's contract): CPUSH / CINV of the I-cache (the invalidate port)
+ * drops lines and their predecode. */
+const int L1I_SETS = 64, L1I_WAYS = 4;
+struct l1i_line {
+  bool v = false;
+  uint32_t line = 0;                       /* the line's address (its tag and index) */
+  uint32_t lru = 0;
+  uint8_t b[16] = {0};
+  pd_t pd[8];
+};
+
+struct btb_e {
+  bool v = false;
+  bool mc = false;   /* a millicode branch's (decision 5: the spaces overlap) */
+  uint32_t end = 0, target = 0;
+  int cls = BC_NONE;
+  uint32_t lru = 0;
+};
+
+struct bpu_e {
+  bool v = false;
+  bool mc = false;       /* a millicode branch */
+  uint32_t pc = 0, npc = 0;
+  int cls = BC_NONE;
+  int pht = -1;          /* the PHT index fetch used (-1: no fetch prediction) */
+  bool shifted = false;  /* fetch shifted the ghr for it */
+  bool btb = false;      /* fetch predicted it (a BTB hit) */
+  /* S6, a gexit's: the exception vector its routine entered (-1: none; the
+   * vector-target cache learns the handler from it), the interrupt level it
+   * took (the acknowledge at its retirement), and the exception return stack
+   * (ERS) operation its decode made: push the return pc (an exception or
+   * interrupt), or pop (RTE) */
+  int vec = -1;
+  int irq = 0;
+  int ers = 0;           /* +1 push ers_val, -1 pop */
+  uint32_t ers_val = 0;
+};
+
+/* S6: the exception return stack -- the pc an exception or interrupt stacks,
+ * for RTE's prediction (an RAS for exceptions) */
+const int ERS_DEPTH = 8;
+struct ers_t {
+  uint32_t v[ERS_DEPTH] = {0};
+  int tos = 0;
+  void push(uint32_t x) {
+    tos = (tos + 1) % ERS_DEPTH;
+    v[tos] = x;
+  }
+  uint32_t pop() {
+    const uint32_t x = v[tos];
+    tos = (tos + ERS_DEPTH - 1) % ERS_DEPTH;
+    return x;
+  }
+};
+
+/* the predecoder's view of a line: its 16 bytes; a read outside them gives
+ * zeros and is noted (the length or the selection then depends on bytes the
+ * predecoder does not have: incomplete) */
+struct line_mem : uisa_model::Mem {
+  uint32_t line = 0;
+  const uint8_t *b = nullptr;
+  bool beyond = false;
+  bool ifetch(uint32_t addr, int n, uint32_t &v) override {
+    v = 0;
+    for(int i = 0; i < n; i++) {
+      const uint32_t off = addr + static_cast<uint32_t>(i) - line;
+      uint8_t x = 0;
+      if(off < 16) {
+	x = b[off];
+      }
+      else {
+	beyond = true;
+      }
+      v = (v << 8) | x;
+    }
+    return true;
+  }
+  bool load(int, uint32_t, int, uint32_t &v) override {
+    v = 0;
+    return false;
+  }
+  void store(int, uint32_t, int, uint32_t) override {}
+  uint32_t probe(int, uint32_t, bool) override { return 0; }
+};
+
+/* the predecode class of a decoded instruction: its lowered branch class
+ * (BC_*) or its routine, and the opword */
+static uint8_t pd_class(uint16_t op, int route, int32_t mc_entry, int cls) {
+  if(route == PDR_MC) {
+    const uint32_t e = static_cast<uint32_t>(mc_entry);
+    if(e == MC_SYM_rte) return PD_RTE;
+    if(e == MC_SYM_trap or e == MC_SYM_illegal_insn or e == MC_SYM_line_a) return PD_TRAP;
+    if(e == MC_SYM_trapv or e == MC_SYM_trapcc) return PD_TRAPCC;
+    return PD_NONE;
+  }
+  switch(cls) {
+  case BC_COND: return ((op & 0xf0f8) == 0x50c8) ? PD_DBCC : PD_BCC;
+  case BC_UNCOND: return ((op & 0xff00) == 0x6000) ? PD_BRA : PD_JMP;
+  case BC_CALL: return ((op & 0xff00) == 0x6100) ? PD_BSR : PD_JSR;
+  case BC_RET: return PD_RTS;
+  case BC_IND: return PD_JMP;
+  default: return PD_NONE;
+  }
+}
+
+/* the predecode of the instruction that would start at parcel k of the line
+ * at addr (bytes b): the same selection, length decoder and scope as decode
+ * (select_flow, scope_at, decode_exc_vector), on the line's bytes alone */
+static pd_t predecode_one(uint32_t addr, const uint8_t b[16], int k) {
+  using namespace uisa_model;
+  pd_t p;
+  const uint32_t pc = addr + 2 * static_cast<uint32_t>(k);
+  const uint16_t op = static_cast<uint16_t>((b[2 * k] << 8) | b[2 * k + 1]);
+  if(op == HALT_OPWORD) {
+    p.len = 2;
+    p.inc = false;
+    return p;
+  }
+  line_mem lm;
+  lm.line = addr;
+  lm.b = b;
+  const Flow fs = select_flow(op, 0x2700, pc, lm), fu = select_flow(op, 0x0000, pc, lm);
+  const Flow &f = eff_flow(fs, fu);
+  int n_core = 0, cls = BC_NONE, ilen = fs.ilen, chunks = 1, ev = 0;
+  const std::string why = scope_at(fs, fu, true, lm, pc, &n_core, &cls, &ilen, true, &chunks, true, &ev);
+  /* decode's length: the run flow's ilen and the full-format words */
+  const int len = (ev != 0) ? 2 : f.ilen + (ilen - fs.ilen);
+  p.len = static_cast<uint8_t>(len);
+  p.inc = lm.beyond or (2 * k + len > 16) or len <= 0;
+  if(not why.empty() or ev != 0) {
+    p.route = PDR_OUT;
+    p.cls = (ev != 0) ? PD_TRAP : PD_NONE;
+  }
+  else {
+    p.route = (f.kind == K_MILLICODE) ? PDR_MC : (f.kind == K_SEQUENCER or chunks > 1) ? PDR_LONG : PDR_PLA;
+    p.cls = pd_class(op, p.route, f.mc_entry, cls);
+  }
+  return p;
+}
+
+struct model;
+
+/* a millicode instruction the front end entered and whose gexit has not
+ * retired (the gexit's retire report pops it): what a restart inside its
+ * routine recovers (S4).  pc / npc: the 68k instruction's address and
+ * fall-through (gexit's predicted target), entry: the routine */
+struct mc_rec {
+  uint32_t pc = 0, npc = 0;
+  int32_t entry = 0;
+  /* the registers whose value decode knows (S4: the entry registers x1-x4,
+   * the constants the entry sequence wrote; S6: gpc, and whatever the
+   * routine's words compute from known values with an immediate or x0):
+   * a bx through one is resolved at decode (the dispatch tables on the
+   * opword), and a gfaultr's vector and the pc an exception stacks are
+   * predicted from them.  Prediction only: a restart into the routine may
+   * leave a stale value, which costs a mispredict */
+  uint32_t x[64] = {0};
+  bool xk[64] = {false};
+  /* S6: an exception or interrupt routine runs for this instruction (an
+   * entry at decode, or a gfault lowered): its vector (-1: none), the
+   * interrupt level (0: not an interrupt), and the pc it stacks if decode
+   * knows it (the ERS push) */
+  int vec = -1;
+  int irq = 0;
+  bool ret_known = false;
+  uint32_t ret_pc = 0;
+  bool rte = false;      /* the routine is RTE's (its gexit pops the ERS) */
+  bool exc = false;      /* an exception or interrupt routine runs (its gexit pushes the ERS) */
+};
+
+/* the decoder's view of instruction bytes: the run of block bytes from the
+ * decode pc (to a predicted-taken end, or to what has arrived).  A read past
+ * it gives zeros and is noted. */
+struct queue_mem : uisa_model::Mem {
+  model *m = nullptr;
+  bool ifetch(uint32_t addr, int n, uint32_t &v) override;
+  bool load(int, uint32_t, int, uint32_t &) override { return false; }
+  void store(int, uint32_t, int, uint32_t) override {}
+  uint32_t probe(int, uint32_t, bool) override { return 0; }
+};
+
+struct model {
+  /* fetch */
+  uint32_t tag = 0;
+  uint32_t fpc = 0;                 /* the next block's start */
+  int outstanding = 0;              /* requests in flight with the current tag */
+  std::deque<fblock> blocks;        /* requested, in order; the head is decode's */
+  hist_t spec;                      /* the speculative history (after the last block) */
+  hist_t ret;                       /* the retired history */
+  /* the predictor tables */
+  btb_e btb[1 << LG_BTB_SETS][BTB_WAYS];
+  uint8_t pht[1 << LG_PHT];
+  bpu_e bpu[BPU_TBL];
+  int bpu_next = 0;
+  uint32_t lru_clock = 0;
+  /* decode */
+  uint32_t dpc = 0;
+  bool running = false;             /* a restart gave a pc */
+  bool stopped = false;             /* an out-of-slice instruction or the end opword went out */
+  /* millicode (S4): decode is in the routine at mpc (the ROM, fe68k_mc.hh)
+   * instead of the 68k stream at dpc (where gexit is predicted to resume) */
+  bool in_mc = false;
+  uint32_t mpc = 0;
+  std::deque<mc_rec> recs;          /* oldest first: entered, gexit not retired */
+  hist_t mspec, mret;               /* millicode branch history and return stack (speculative, retired) */
+  bool need_reset = true;           /* the reset sequence goes out at the first restart */
+  bool restart_held = false;        /* restart_valid is still the one already taken */
+  /* the decode run: bytes from dpc */
+  std::vector<uint8_t> run;
+  size_t run_blocks = 0;            /* blocks the run spans */
+  bool run_taken_end = false;       /* it stops at a predicted-taken end (else at bytes not here yet) */
+  bool beyond = false;              /* a read past the run */
+  /* deliver */
+  std::deque<fuop> q;               /* not yet accepted */
+  /* S5: the long-flow sequencer: the uops of a flow of more than one ICQ
+   * instruction not yet in q (it fills q as q drains; decode waits behind
+   * it).  Its state is the flow's position, as a hardware sequencer's
+   * (MOVEM's: the mask bits left) */
+  std::deque<fuop> seqq;
+  std::deque<fuop> open;            /* accepted uops of an instruction whose last is not */
+  /* S6: exceptions and interrupts.  assist: the back end took a trap on the
+   * 68k instruction at assist_pc (be_exc_req: a guest divide's zero divisor,
+   * the PLA's trap) and restarts there: decode runs that instruction through
+   * its millicode routine instead (divw / divl), which raises the exception
+   * with the 68040's side effects.  irq_level: be_irq_level, the pending
+   * interrupt level above the committed SR mask (0: none), taken at the next
+   * 68k instruction boundary decode reaches.  The vector-target cache (the
+   * last handler each vector's gexit went to) and the exception return stack
+   * (speculative, retired) predict the routines' exits */
+  bool assist = false;
+  uint32_t assist_pc = 0;
+  int irq_level = 0;
+  /* a restart to a 68k pc: the instruction there goes before any interrupt.
+   * A restart can land inside a long flow after part of it retired (an
+   * xflush between its ICQ instructions; the assist on a chunked DIVU.L):
+   * the front end sees the instruction's pc, but the committed state is
+   * half of it.  It runs again from its first uop, which is correct (S5's
+   * point-of-no-return rule) -- unless an interrupt is taken first, when the
+   * handler would see that half (found by the xflush + interrupt campaign:
+   * MOVEM's moved registers at the interrupt's boundary) */
+  bool irq_hold = false;
+  uint32_t vtgt[256] = {0};
+  bool vtgt_v[256] = {false};
+  ers_t ers_spec, ers_ret;
+  /* outputs */
+  bool restart_ack = false;
+  bool irq_ack = false;             /* the interrupt acknowledge (its gexit retired) */
+  int irq_ack_level = 0;
+  bool req_valid = false;
+  uint32_t req_tag = 0, req_addr = 0;
+  queue_mem qm;
+  bool trace = getenv("FE68K_TRACE") != nullptr;   /* decode and prediction, to stderr */
+  /* S6: the L1I (l1i_line above), the fills in the fetch port (in request
+   * order: the port returns them in order), the invalidate epoch (a fill
+   * requested before an invalidate is not installed: its bytes may be older
+   * than the invalidate), fetch held from an invalidate to the restart that
+   * follows it (the cache op serializes), and fetch's knowledge of where an
+   * instruction starts in the next block (for the predecode's predictions):
+   * a redirect's or a predicted target's pc, or the end of the last
+   * instruction the predecode chained through */
+  l1i_line l1i[L1I_SETS][L1I_WAYS];
+  uint32_t l1i_clock = 0;
+  uint32_t inv_epoch = 0;
+  struct fill_rec {
+    uint32_t line, tag, epoch;
+  };
+  std::deque<fill_rec> fills;
+  bool fetch_hold = false;
+  bool fstart_known = false;
+  uint32_t fstart = 0;
+  /* decode: the instruction just decoded ends this cycle's decode (S6: the
+   * second slot needs the first's length and route from its predecode) */
+  bool slot_end = false;
+
+  model() {
+    qm.m = this;
+    for(auto &c : pht) {
+      c = 1;   /* weakly not taken */
+    }
+  }
+
+  static int btb_set(uint32_t end) { return static_cast<int>(((end - 1) >> 4) & ((1u << LG_BTB_SETS) - 1)); }
+  static uint32_t line_of_end(uint32_t end) { return (end - 1) & ~15u; }
+  static int pht_idx(uint32_t end, uint32_t ghr) {
+    return static_cast<int>(((end >> 1) ^ ghr) & ((1u << LG_PHT) - 1));
+  }
+
+  void flush_fetch(uint32_t pc) {
+    ++tag;
+    outstanding = 0;
+    fpc = pc;
+    fstart_known = true;
+    fstart = pc;
+  }
+
+  /* ---- S6: the L1I ---- */
+  static int l1i_set(uint32_t line) { return static_cast<int>((line >> 4) & (L1I_SETS - 1)); }
+  l1i_line *l1i_find(uint32_t line) {
+    for(l1i_line &e : l1i[l1i_set(line)]) {
+      if(e.v and e.line == line) {
+	return &e;
+      }
+    }
+    return nullptr;
+  }
+  /* a fill: the line's bytes and their predecode (computed now, from the
+   * line alone), into the LRU way */
+  l1i_line &l1i_install(uint32_t line, const uint8_t b[16]) {
+    l1i_line *w = l1i_find(line);
+    if(w == nullptr) {
+      l1i_line *set = l1i[l1i_set(line)];
+      w = &set[0];
+      for(int i = 0; i < L1I_WAYS; i++) {
+	if(not set[i].v) {
+	  w = &set[i];
+	  break;
+	}
+	if(set[i].lru < w->lru) {
+	  w = &set[i];
+	}
+      }
+      g_stats.l1i_evictions += w->v ? 1 : 0;
+    }
+    w->v = true;
+    w->line = line;
+    w->lru = ++l1i_clock;
+    for(int k = 0; k < 16; k++) {
+      w->b[k] = b[k];
+    }
+    for(int k = 0; k < 8; k++) {
+      w->pd[k] = predecode_one(line, b, k);
+      g_stats.pd_inc += w->pd[k].inc ? 1 : 0;
+    }
+    ++g_stats.l1i_fills;
+    return *w;
+  }
+  /* CPUSH / CINV of the I-cache (the invalidate port): op 0 the line at
+   * addr, 1 its page, 2 everything.  The lines go with their predecode;
+   * fills in flight are not installed (inv_epoch); the blocks fetched so far
+   * go, and fetch waits for the restart the serializing cache op makes (the
+   * uops already decoded from them are younger than the cache op: the
+   * restart drops them too) */
+  void l1i_invalidate(int op, uint32_t addr) {
+    for(int st = 0; st < L1I_SETS; st++) {
+      for(l1i_line &e : l1i[st]) {
+	const bool hit = (op == 2) or (op == 1 and (e.line >> 12) == (addr >> 12)) or
+			 (op == 0 and e.line == (addr & ~15u));
+	if(e.v and hit) {
+	  e.v = false;
+	  ++g_stats.l1i_inv_lines;
+	}
+      }
+    }
+    ++inv_epoch;
+    blocks.clear();
+    fetch_hold = true;
+    ++g_stats.ic_invals;
+    if(trace) {
+      fprintf(stderr, "[fe68k] I-cache invalidate op %d at %08x\n", op, addr);
+    }
+  }
+
+  /* a restart: to a 68k pc, or (mc) into the routine of the oldest
+   * millicode instruction not yet retired -- the restarting uop's: every
+   * older instruction has retired, every younger one is flushed */
+  void redirect(uint32_t pc, bool mc) {
+    blocks.clear();
+    q.clear();
+    seqq.clear();
+    open.clear();
+    spec = ret;
+    mspec = mret;
+    ers_spec = ers_ret;
+    fetch_hold = false;
+    running = true;
+    stopped = false;
+    ++g_stats.restarts;
+    if(mc) {
+      if(recs.empty()) {
+	std::cerr << "fe68k: a restart into millicode at " << std::hex << pc << std::dec
+		  << " with no millicode instruction in flight\n";
+	abort();
+      }
+      recs.erase(recs.begin() + 1, recs.end());
+      in_mc = true;
+      mpc = pc;
+      dpc = recs.front().npc;
+      flush_fetch(dpc);
+      ++g_stats.mc_restarts;
+    }
+    else {
+      recs.clear();
+      in_mc = false;
+      dpc = pc;
+      flush_fetch(pc);
+      irq_hold = true;
+    }
+  }
+
+  void deliver_stop(uint16_t opword, uint16_t op, uint32_t npc, bool halt, const std::string &why) {
+    q.push_back(fuop{op, 0, 0, 0, 0, dpc, npc, true, false, npc, 0, false});
+    g_stop.valid = true;
+    g_stop.halt = halt;
+    g_stop.pc = dpc;
+    g_stop.mc = false;
+    g_stop.insn_pc = dpc;
+    g_stop.opword = opword;
+    g_stop.why = why;
+    stopped = true;
+  }
+  /* a stop in a millicode routine: an illegal uop at the millicode pc */
+  void deliver_mc_stop(const std::string &why) {
+    fuop u{uisa::UISA_ILLEGAL, 0, 0, 0, 0, mpc, mpc + 4, true, false, mpc + 4, 0, false};
+    u.mc = true;
+    q.push_back(u);
+    g_stop.valid = true;
+    g_stop.halt = false;
+    g_stop.pc = mpc;
+    g_stop.mc = true;
+    g_stop.insn_pc = recs.empty() ? 0 : recs.back().pc;
+    g_stop.opword = 0;
+    g_stop.why = why;
+    stopped = true;
+  }
+
+  /* ---- S6: exception and interrupt entry ---- */
+  /* the speculative history at the decode point (the head block's
+   * predictions that end at or before dpc applied) */
+  hist_t hist_at_dpc() const {
+    return blocks.empty() ? spec : hist_at(blocks.front(), dpc, true);
+  }
+  /* the predicted handler of vector vec (the vector-target cache), else
+   * fallback */
+  uint32_t handler_pred(int vec, uint32_t fallback) const {
+    return (vec >= 0 and vec < 256 and vtgt_v[vec]) ? vtgt[vec] : fallback;
+  }
+  /* decode is in a routine whose gexit leaves to target (a handler, or RTE's
+   * return): the 68k stream resumes there, so fetch goes there now (the
+   * blocks fetched past the instruction are not that path) */
+  void steer_exit(mc_rec &r, uint32_t target) {
+    if(r.npc == target and dpc == target) {
+      return;
+    }
+    spec = hist_at_dpc();
+    blocks.clear();
+    r.npc = target;
+    dpc = target;
+    flush_fetch(target);
+  }
+  /* an exception (vec, irq 0) or an interrupt (irq = its level) entered at
+   * decode, at the 68k instruction boundary dpc: an entry sequence (one ICQ
+   * instruction at dpc, not an instruction end: the routine's gexit is) and
+   * the routine.  Exception (uisa `exception` entry): x1 = vector, x2 = the
+   * pc to stack, x3 = the instruction's address (both dpc: the instruction
+   * did not run), gpc = dpc.  Interrupt (`interrupt` entry): x1 = level,
+   * x2 = the vector (autovectored: 24 + level), gpc = dpc, the pc it
+   * stacks */
+  bool enter_exc(int vec, int irq) {
+    const int n = irq ? 3 : EXC_ENTRY_UOPS;
+    if(q.size() + static_cast<size_t>(n) > UOPQ_MAX) {
+      return false;
+    }
+    const uint32_t ivals[3] = {static_cast<uint32_t>(irq), static_cast<uint32_t>(24 + irq), dpc};
+    const uint8_t iregs[3] = {1, 2, MC_GPC};
+    const uint32_t evals[4] = {static_cast<uint32_t>(vec), dpc, dpc, dpc};
+    const uint8_t eregs[4] = {1, 2, 3, MC_GPC};
+    mc_rec r;
+    r.pc = dpc;
+    r.npc = dpc;
+    r.entry = static_cast<int32_t>(irq ? MC_EP_INTERRUPT : MC_EP_EXCEPTION);
+    r.vec = irq ? 24 + irq : vec;
+    r.irq = irq;
+    r.exc = true;
+    r.ret_known = true;
+    r.ret_pc = dpc;
+    for(int k = 0; k < n; k++) {
+      const uint8_t rg = irq ? iregs[k] : eregs[k];
+      const uint32_t v = irq ? ivals[k] : evals[k];
+      q.push_back(fuop{uisa::UISA_ADDI, rg, 0, 0, v, dpc, dpc, k + 1 == n, false, dpc, 0, false});
+      r.x[rg] = v;
+      r.xk[rg] = true;
+    }
+    if(trace) {
+      fprintf(stderr, "[fe68k] %08x: %s %d at decode\n", dpc, irq ? "interrupt level" : "exception vector",
+	      irq ? irq : vec);
+    }
+    recs.push_back(r);
+    in_mc = true;
+    mpc = MC_BASE + static_cast<uint32_t>(recs.back().entry);
+    g_stats.fuops += static_cast<uint64_t>(n);
+    ++g_stats.insns;
+    if(irq) {
+      ++g_stats.irqs;
+    }
+    else {
+      ++g_stats.exc_decode;
+    }
+    steer_exit(recs.back(), handler_pred(recs.back().vec, dpc));
+    return true;
+  }
+
+  /* ---- fetch ---- */
+  /* S6: the predecode's predictions for a block fetch has the line of (an
+   * L1I hit): from the first instruction start fetch knows (fstart), along
+   * the complete lengths, the branches whose target the line's bytes give
+   * -- Bcc / DBcc (taken by the PHT), BRA, BSR -- and RTS (the RAS's top),
+   * each at its end.  Where a length is incomplete fetch no longer knows the
+   * boundaries (fstart unknown until the next redirect or predicted target).
+   * Returns the candidates; fstart moves past the line's last instruction */
+  std::vector<pred_rec> pd_scan(const fblock &bl) {
+    std::vector<pred_rec> out;
+    if(not fstart_known or fstart < bl.start or (fstart & 1) != 0) {
+      fstart_known = false;
+      return out;
+    }
+    uint32_t a = fstart;
+    while(a < bl.line + 16) {
+      const pd_t &p = bl.pd[(a - bl.line) / 2];
+      if(p.inc or p.len == 0) {
+	fstart_known = false;
+	return out;
+      }
+      const uint32_t end = a + p.len;
+      const uint32_t o = a - bl.line;
+      const uint16_t op = static_cast<uint16_t>((bl.b[o] << 8) | bl.b[o + 1]);
+      const auto w16 = [&](uint32_t off) {
+	return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>((bl.b[off] << 8) | bl.b[off + 1])));
+      };
+      bool have = false;
+      uint32_t tgt = 0;
+      if(p.cls == PD_BCC or p.cls == PD_BRA or p.cls == PD_BSR) {
+	const uint8_t d8 = static_cast<uint8_t>(op);
+	if(d8 != 0 and d8 != 0xff) {
+	  tgt = a + 2 + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(d8)));
+	  have = true;
+	}
+	else if(d8 == 0 and p.len == 4) {
+	  tgt = a + 2 + w16(o + 2);
+	  have = true;
+	}
+      }
+      else if(p.cls == PD_DBCC and p.len == 4) {
+	tgt = a + 2 + w16(o + 2);
+	have = true;
+      }
+      if(p.cls == PD_RTS) {
+	out.push_back(pred_rec{end, BC_RET, true, 0, -1, true});
+      }
+      else if(have) {
+	const int cls = (p.cls == PD_BRA) ? BC_UNCOND : (p.cls == PD_BSR) ? BC_CALL : BC_COND;
+	out.push_back(pred_rec{end, cls, true, tgt, -1, true});
+      }
+      a = end;
+    }
+    fstart = a;
+    return out;
+  }
+
+  /* one fetch block at fpc: an L1I hit gives its line now (decode sees it
+   * next cycle); a miss requests the line over the fetch port unless a fill
+   * of it is already in flight.  False: a miss with the port's requests all
+   * in flight (nothing done) */
+  bool fetch_block() {
+    fblock bl;
+    bl.line = fpc & ~15u;
+    bl.start = fpc;
+    bl.end = bl.line + 16;
+    bl.before = spec;
+    l1i_line *h = l1i_find(bl.line);
+    bool pending = false;
+    for(const fill_rec &fr : fills) {
+      pending |= (fr.line == bl.line and fr.epoch == inv_epoch);
+    }
+    if(h == nullptr and not pending and outstanding >= FETCH_OUTSTANDING) {
+      return false;
+    }
+    if(h != nullptr) {
+      for(int k = 0; k < 16; k++) {
+	bl.b[k] = h->b[k];
+      }
+      for(int k = 0; k < 8; k++) {
+	bl.pd[k] = h->pd[k];
+      }
+      bl.filled = true;
+      h->lru = ++l1i_clock;
+      ++g_stats.l1i_hits;
+    }
+    /* the BTB entries of this line ending after the start, and on a hit
+     * the predecode's candidates where the BTB has none, in order */
+    std::vector<pred_rec> cand;
+    for(btb_e &e : btb[btb_set(bl.line + 1)]) {
+      if(e.v and not e.mc and line_of_end(e.end) == bl.line and e.end > bl.start) {
+	cand.push_back(pred_rec{e.end, e.cls, true, e.target, -1, false});
+	e.lru = ++lru_clock;
+      }
+    }
+    const size_t n_btb = cand.size();
+    if(h != nullptr) {
+      for(const pred_rec &r : pd_scan(bl)) {
+	bool dup = false;
+	for(size_t i = 0; i < n_btb; i++) {
+	  dup |= (cand[i].end == r.end);
+	}
+	if(not dup) {
+	  cand.push_back(r);
+	}
+      }
+    }
+    else {
+      fstart_known = false;   /* (the line is not here to scan) */
+    }
+    std::sort(cand.begin(), cand.end(), [](const pred_rec &x, const pred_rec &y) { return x.end < y.end; });
+    for(pred_rec r : cand) {
+      if(r.cls == BC_COND) {
+	r.pht = pht_idx(r.end, spec.ghr);
+	r.taken = pht[r.pht] >= 2;
+      }
+      else if(r.cls == BC_RET) {
+	r.target = spec.ras[spec.tos];
+      }
+      apply(spec, r);
+      bl.recs.push_back(r);
+      g_stats.pd_fetch_preds += r.from_pd ? 1 : 0;
+      if(r.taken) {
+	bl.end = r.end;
+	bl.taken = true;
+	bl.target = r.target;
+	fstart_known = true;
+	fstart = r.target;
+	break;
+      }
+    }
+    fpc = bl.taken ? bl.target : bl.line + 16;
+    blocks.push_back(bl);
+    if(h == nullptr) {
+      ++g_stats.l1i_misses;
+      if(not pending) {
+	req_valid = true;
+	req_tag = tag & 15;
+	req_addr = bl.line;
+	fills.push_back(fill_rec{bl.line, tag, inv_epoch});
+	++outstanding;
+	++g_stats.fetches;
+      }
+    }
+    return true;
+  }
+
+  /* the history after block bl's predictions that end before end (and, with
+   * incl, at end too) */
+  static hist_t hist_at(const fblock &bl, uint32_t end, bool incl) {
+    hist_t h = bl.before;
+    for(const pred_rec &r : bl.recs) {
+      if(r.end < end or (incl and r.end == end)) {
+	apply(h, r);
+      }
+    }
+    return h;
+  }
+
+  /* decode redirects fetch: block bi ends at end, taken to target (taken), or
+   * runs on to its line's end (not taken); the blocks after it go, and the
+   * speculative history is h */
+  void resteer(size_t bi, uint32_t end, bool taken, uint32_t target, const hist_t &h) {
+    fblock &bl = blocks[bi];
+    std::vector<pred_rec> keep;
+    for(const pred_rec &r : bl.recs) {
+      if(r.end < end or (taken and r.end == end)) {
+	keep.push_back(r);
+      }
+    }
+    bl.recs = keep;
+    bl.taken = taken;
+    bl.target = target;
+    bl.end = taken ? end : bl.line + 16;
+    blocks.erase(blocks.begin() + static_cast<long>(bi) + 1, blocks.end());
+    spec = h;
+    flush_fetch(taken ? target : bl.line + 16);
+  }
+
+  /* ---- decode ---- */
+  /* the run of bytes from dpc */
+  void make_run() {
+    run.clear();
+    run_blocks = 0;
+    run_taken_end = false;
+    uint32_t a = dpc;
+    for(size_t i = 0; i < blocks.size() and run.size() < 32; i++) {
+      const fblock &bl = blocks[i];
+      if(i == 0 and not(bl.start <= a and a < bl.end)) {
+	std::cerr << "fe68k: decode pc " << std::hex << dpc << " is not in the head block [" << bl.start << ", "
+		  << bl.end << ")" << std::dec << "\n";
+	abort();
+      }
+      if(i > 0 and bl.start != a) {
+	std::cerr << "fe68k: blocks not contiguous at " << std::hex << a << std::dec << "\n";
+	abort();
+      }
+      if(not bl.filled) {
+	break;
+      }
+      ++run_blocks;
+      for(; a < bl.end; a++) {
+	run.push_back(bl.b[a - bl.line]);
+      }
+      if(bl.taken) {
+	run_taken_end = true;
+	break;
+      }
+    }
+  }
+  uint16_t run16(uint32_t off) const {
+    return static_cast<uint16_t>((run[off] << 8) | run[off + 1]);
+  }
+
+  /* the block of the run holding byte a */
+  size_t block_of(uint32_t a) const {
+    uint32_t s = dpc;
+    for(size_t i = 0; i < run_blocks; i++) {
+      if(s <= a and a < blocks[i].end) {
+	return i;
+      }
+      s = blocks[i].end;
+    }
+    std::cerr << "fe68k: byte " << std::hex << a << std::dec << " not in the decode run\n";
+    abort();
+  }
+
+  int alloc_bpu(const bpu_e &e) {
+    const int i = bpu_next;
+    bpu_next = (bpu_next + 1) % BPU_TBL;
+    bpu[i] = e;
+    bpu[i].v = true;
+    return i;
+  }
+
+  void drain_seq() {
+    while(not seqq.empty() and q.size() < UOPQ_MAX) {
+      q.push_back(seqq.front());
+      seqq.pop_front();
+    }
+  }
+
+  /* S6: decode's use of the predecode.  Decode takes up to two 68k
+   * instructions a cycle; the second slot's start is the first's end, which
+   * the hardware takes from the first's predecode (len) before its full
+   * decode, and the second instruction is decoded alongside only if the
+   * first is a PLA flow of one ICQ instruction (route: a long flow occupies
+   * decode with its sequencer, a millicode instruction switches decode to the
+   * ROM, an exception or stop leaves the stream).  The full decode checks
+   * the predecode (len, route, class): incomplete, or any disagreement (a
+   * re-decode), and the second slot waits for the next cycle.  pd0: the
+   * predecode at the instruction's start; len / route / cls: the full
+   * decode's */
+  pd_t pd0;
+  bool pd0_valid = false;
+  void pd_check(uint32_t len, int route, uint8_t cls) {
+    slot_end = true;
+    if(not pd0_valid) {
+      return;
+    }
+    if(pd0.inc) {
+      ++g_stats.pd_dec_inc;
+      return;
+    }
+    /* (an out-of-slice instruction's length is the decode's business only:
+     * decode stops there) */
+    const bool len_ok = (pd0.len == len) or (pd0.route == PDR_OUT and route == PDR_OUT);
+    if(not len_ok or pd0.route != route or pd0.cls != cls) {
+      ++g_stats.pd_mismatch;
+      if(trace or g_stats.pd_mismatch <= 4) {
+	fprintf(stderr, "[fe68k] %08x: predecode len %u route %s class %s, decode len %u route %s class %s: re-decode\n",
+		dpc, pd0.len, PDR_NAMES[pd0.route], PD_NAMES[pd0.cls], len, PDR_NAMES[route], PD_NAMES[cls]);
+      }
+      return;
+    }
+    ++g_stats.pd_dec_ok;
+    slot_end = (route != PDR_PLA);
+  }
+
+  /* decode one instruction at dpc; false if it cannot yet */
+  bool decode_one() {
+    using namespace uisa_model;
+    if(stopped or not seqq.empty()) {
+      return false;
+    }
+    if(in_mc) {
+      return decode_mc();
+    }
+    /* S6: a pending interrupt is taken here, at a 68k instruction boundary:
+     * never inside a millicode routine (in_mc), between a long flow's ICQ
+     * instructions (seqq) or after a stop */
+    if(irq_level > 0 and not irq_hold) {
+      slot_end = true;
+      return enter_exc(0, irq_level);
+    }
+    if(blocks.empty()) {
+      return false;
+    }
+    make_run();
+    if(run.size() < 2 or (run.size() < 4 and not run_taken_end)) {
+      return false;
+    }
+    const uint32_t rlen = static_cast<uint32_t>(run.size());
+    const uint16_t opword = run16(0);
+    /* (an odd decode pc -- only a wrong path decodes one -- has no parcel) */
+    pd0_valid = not blocks.empty() and blocks.front().start <= dpc and dpc < blocks.front().end and
+		blocks.front().filled and (dpc & 1) == 0;
+    if(pd0_valid) {
+      pd0 = blocks.front().pd[(dpc - blocks.front().line) / 2];
+    }
+    if(opword == HALT_OPWORD) {
+      if(q.size() + 1 > UOPQ_MAX) {
+	return false;
+      }
+      pd_check(2, PDR_OUT, PD_NONE);
+      deliver_stop(opword, uisa::UISA_HALT, dpc + 2, true, "end opword");
+      return true;
+    }
+    beyond = false;
+    const Flow f_sup = select_flow(opword, 0x2700, dpc, qm);
+    const Flow f_user = select_flow(opword, 0x0000, dpc, qm);
+    /* the flow the front end runs (fe68k_scope.hh eff_flow: an SR-dependent
+     * selection runs its millicode routine) */
+    const Flow f = eff_flow(f_sup, f_user);
+    /* S6: an exception decode raises (an illegal opword, an unimplemented
+     * line-F opword, MOVEM with an illegal mode: fe68k_scope.hh
+     * decode_exc_vector) needs no more than the opword */
+    const int dvec = decode_exc_vector(opword, f);
+    if(dvec != 0 and beyond and not run_taken_end) {
+      return false;   /* the selection read words not here yet */
+    }
+    if(dvec != 0) {
+      if(q.size() + EXC_ENTRY_UOPS > UOPQ_MAX) {
+	return false;
+      }
+      pd_check(2, PDR_OUT, PD_TRAP);
+      return enter_exc(dvec, 0);
+    }
+    /* the length decoder: a full-format index word adds its bd / od words
+     * (Machine::scan_full), and the index words are read for the expansion
+     * (fe68k_scope.hh read_idx).  The same Machine resolves the immediates
+     * below (Machine::imm, after scan_full: the extension words move) */
+    Machine mach;
+    mach.mem = &qm;
+    mach.gpc_insn = dpc;
+    mach.full_n = 0;
+    mach.full_extra = 0;
+    mach.fail = R_MATCH;
+    std::vector<idx_word> iw;
+    /* MOVEM (S5): its mask and EA words (an indexed mode's index word read
+     * and scanned as a flow's) */
+    seq_words sw;
+    const bool idx_ok = (f.kind == K_SEQUENCER) ? movem_words(mach, opword, dpc, f, sw, iw)
+						: ((f.kind != K_PLA) or read_idx(mach, f, iw));
+    const uint32_t ilen = static_cast<uint32_t>(f.ilen + mach.full_extra);
+    if(ilen > rlen or (beyond and not run_taken_end)) {
+      if(not run_taken_end) {
+	return false;   /* the rest is on its way */
+      }
+      /* fetch predicted a taken branch ending inside this instruction: drop
+       * that prediction, the block runs on to its line's end */
+      const size_t bi = run_blocks - 1;
+      const uint32_t e = blocks[bi].end;
+      ++g_stats.bogus;
+      if(trace) {
+	fprintf(stderr, "[fe68k] %08x: fetch predicted a branch ending at %08x, mid-instruction\n", dpc, e);
+      }
+      resteer(bi, e, false, 0, hist_at(blocks[bi], e, false));
+      return false;
+    }
+    int n_core = 0;
+    const std::string why = idx_ok ? scope(f_sup, f_user, true, &n_core, nullptr, iw.data(),
+					   (f.kind == K_SEQUENCER) ? &sw : nullptr)
+				   : "reserved full-format index word";
+    if(not why.empty()) {
+      if(q.size() + 1 > UOPQ_MAX) {
+	return false;
+      }
+      pd_check(ilen, PDR_OUT, PD_NONE);
+      deliver_stop(opword, uisa::UISA_ILLEGAL, dpc + ilen, false, why);
+      return true;
+    }
+    if(assist and dpc == assist_pc) {
+      /* S6, the zero-divide assist: the back end trapped this instruction
+       * (a PLA flow's guest divide with a zero divisor) and restarted here.
+       * It runs again as its millicode routine (DIVU.W / DIVS.W: divw;
+       * DIVx.L: divl), which commits the 68040's side effects ((An)+ / -(An),
+       * C cleared) and raises the zero-divide exception (gfault 5) */
+      int32_t entry = -1;
+      if((opword & 0xf0c0) == 0x80c0) {
+	entry = static_cast<int32_t>(MC_SYM_divw);
+      }
+      else if((opword & 0xffc0) == 0x4c40) {
+	entry = MC_ENTRY[opword];
+      }
+      if(entry < 0 or not mc_scope(entry).why.empty()) {
+	std::cerr << "fe68k: a trap assist at " << std::hex << dpc << " for opword " << opword << std::dec
+		  << ", which has no routine in the slice\n";
+	abort();
+      }
+      Flow fm = f;
+      fm.kind = K_MILLICODE;
+      fm.mc_entry = entry;
+      slot_end = true;   /* (not a predecode decision: the back end's trap) */
+      /* x4 is the brief-format fall-through (the routine adds full-format
+       * words itself) */
+      if(not enter_mc(opword, fm, static_cast<uint32_t>(f.ilen))) {
+	return false;   /* (its entry needs bytes not here yet: the assist stays pending) */
+      }
+      assist = false;
+      ++g_stats.assists;
+      return true;
+    }
+    if(f.kind == K_MILLICODE) {
+      if(rlen < 10 or q.size() + MC_ENTRY_UOPS > UOPQ_MAX) {
+	return enter_mc(opword, f, ilen);   /* (it waits, or drops a fetch prediction: no decode yet) */
+      }
+      pd_check(ilen, PDR_MC, pd_class(opword, PDR_MC, f.mc_entry, BC_NONE));
+      return enter_mc(opword, f, ilen);
+    }
+    /* the immediates: Machine::imm against the extension words */
+    const uint32_t npc = dpc + ilen;
+    std::vector<uisa_fuop> us;
+    std::vector<uint32_t> imms;
+    for(int k = 0; k < f.len and f.kind == K_PLA; k++) {
+      uisa_fuop u = f.uops[k];
+      if(u.rd == G_XREG) u.rd = static_cast<uint8_t>(f.xreg);
+      if(u.rs1 == G_XREG) u.rs1 = static_cast<uint8_t>(f.xreg);
+      if(u.rs2 == G_XREG) u.rs2 = static_cast<uint8_t>(f.xreg);
+      if(u.rd == G_XREG2) u.rd = static_cast<uint8_t>(f.xreg2);
+      if(u.rs1 == G_XREG2) u.rs1 = static_cast<uint8_t>(f.xreg2);
+      if(u.rs2 == G_XREG2) u.rs2 = static_cast<uint8_t>(f.xreg2);
+      const uint32_t imm = (u.op == UISA_PSEUDO_IDX) ? 0 : mach.imm(u);
+      if(mach.fail != R_MATCH) {
+	std::cerr << "fe68k: immediate of uop " << k << " at pc " << std::hex << dpc << std::dec
+		  << " not resolvable: " << mach.why << "\n";
+	abort();
+      }
+      us.push_back(u);
+      imms.push_back(imm);
+    }
+    lowered L = (f.kind == K_SEQUENCER) ? lower_movem(sw, iw.data())
+					: lower(us.data(), imms.data(), f.len, dpc, iw.data());
+    if(not L.why.empty() or not L.chunk_why.empty() or L.ends.empty() or L.ends.back() + 1 != L.u.size()) {
+      std::cerr << "fe68k: lowering at pc " << std::hex << dpc << std::dec << ": " << L.why << L.chunk_why << "\n";
+      abort();
+    }
+    /* S7: fold the (An)+ / -(An) base updates into their accesses, inside
+     * each ICQ instruction */
+    if(g_fold and L.why.empty() and L.chunk_why.empty() and not L.ends.empty()) {
+      int np = 0, nq = 0;
+      fold_bwb(L, &np, &nq);
+      g_stats.fold_post += static_cast<uint64_t>(np);
+      g_stats.fold_pre += static_cast<uint64_t>(nq);
+    }
+    /* a long flow (S5: more than one ICQ instruction) goes to the sequencer
+     * queue whole, which feeds the uop queue as it drains; anything else
+     * waits for room in the uop queue */
+    const bool longf = L.ends.size() > 1;
+    if(not longf and q.size() + L.u.size() > UOPQ_MAX) {
+      return false;
+    }
+    pd_check(ilen, (longf or f.kind == K_SEQUENCER) ? PDR_LONG : PDR_PLA,
+	     pd_class(opword, PDR_PLA, -1, L.cls));
+
+    /* what fetch predicted for a branch ending at npc */
+    const size_t bi = block_of(npc - 1);
+    pred_rec rec{0, BC_NONE, false, 0, -1};
+    bool have_rec = false;
+    for(const pred_rec &r : blocks[bi].recs) {
+      if(r.end == npc) {
+	rec = r;
+	have_rec = true;
+      }
+    }
+    if(have_rec and rec.cls != L.cls) {
+      /* not the branch fetch took it for */
+      ++g_stats.bogus;
+      if(trace) {
+	fprintf(stderr, "[fe68k] %08x: fetch predicted a %s, decode found a %s\n", dpc, BC_NAMES[rec.cls],
+		BC_NAMES[L.cls]);
+      }
+      if(blocks[bi].taken and blocks[bi].end == npc) {
+	resteer(bi, npc, false, 0, hist_at(blocks[bi], npc, false));
+      }
+      have_rec = false;
+    }
+    bool pred = false;
+    uint32_t ptgt = npc;
+    bpu_e be;
+    be.pc = dpc;
+    be.npc = npc;
+    be.cls = L.cls;
+    const uint32_t dtgt = dpc + (L.u.empty() ? 0 : L.u.back().imm);   /* a direct branch's target */
+    if(L.cls != BC_NONE and have_rec) {
+      pred = rec.taken;
+      ptgt = rec.taken ? rec.target : npc;
+      be.pht = rec.pht;
+      be.shifted = (rec.cls == BC_COND);
+      be.btb = true;
+      if(pred and L.direct and ptgt != dtgt) {
+	/* a stale target: decode has the right one */
+	ptgt = dtgt;
+	++g_stats.resteers;
+	resteer(bi, npc, true, dtgt, hist_at(blocks[bi], npc, true));
+      }
+    }
+    else if(L.cls == BC_UNCOND or (L.cls == BC_CALL and L.direct) or L.cls == BC_RET) {
+      /* decode predicts it taken: a direct jump or call to its target, a
+       * return to the RAS's top */
+      hist_t h = hist_at(blocks[bi], npc, false);
+      pred = true;
+      if(L.cls == BC_RET) {
+	ptgt = h.pop();
+      }
+      else {
+	ptgt = dtgt;
+	if(L.cls == BC_CALL) {
+	  h.push(npc);
+	}
+      }
+      ++g_stats.resteers;
+      resteer(bi, npc, true, ptgt, h);
+    }
+    const bool taken_end = blocks[bi].taken and blocks[bi].end == npc;
+    if(pred != taken_end) {
+      std::cerr << "fe68k: internal: prediction " << pred << " at " << std::hex << dpc
+		<< " but the block's taken end is " << blocks[bi].end << std::dec << "\n";
+      abort();
+    }
+    const int bidx = (L.cls != BC_NONE) ? alloc_bpu(be) : 0;
+    size_t chunk = 0;
+    for(size_t k = 0; k < L.u.size(); k++) {
+      const low_uop &u = L.u[k];
+      const bool last = (k + 1 == L.u.size());
+      /* eoi ends each ICQ instruction (chunk); the last ends the 68k
+       * instruction (insn_end) and carries the prediction */
+      const bool eoi = (k == L.ends[chunk]);
+      fuop x{u.op, u.rd, u.rs1, u.rs2, u.imm, dpc, npc, eoi, last and pred, last ? ptgt : npc,
+	     static_cast<uint8_t>(last ? bidx : 0), false};
+      x.end = last;   /* a PLA flow's last uop ends the 68k instruction */
+      x.bwb = u.bwb;
+      x.binc = u.binc;
+      (longf ? seqq : q).push_back(x);
+      chunk += eoi ? 1 : 0;
+    }
+    if(longf) {
+      ++g_stats.long_insns;
+      g_stats.long_chunks += L.ends.size();
+      g_icq[dpc] = static_cast<int>(L.ends.size());
+      drain_seq();
+    }
+    if(f.kind == K_SEQUENCER) {
+      ++g_stats.movem_insns;
+    }
+    if(trace) {
+      fprintf(stderr, "[fe68k] %08x %04x ilen %u:", dpc, opword, ilen);
+      for(size_t k = 0, c = 0; k < L.u.size(); k++) {
+	const low_uop &u = L.u[k];
+	fprintf(stderr, " %s r%d,r%d,r%d,%08x%s%s", uisa::OPS[u.op].mnem, u.rd, u.rs1, u.rs2, u.imm,
+		u.bwb ? (" [r" + std::to_string(u.rs1) + "+=" + std::to_string(u.binc) + "]").c_str() : "",
+		(L.ends.size() > 1 and k == L.ends[c] and k + 1 < L.u.size()) ? " |" : "");
+	c += (k == L.ends[c]) ? 1 : 0;
+      }
+      if(L.cls != BC_NONE) {
+	fprintf(stderr, " [%s%s pred %d -> %08x bpu %d]", BC_NAMES[L.cls], be.btb ? " btb" : "", pred, ptgt, bidx);
+      }
+      fprintf(stderr, "\n");
+    }
+    g_stats.fuops += L.u.size();
+    ++g_stats.insns;
+    /* the blocks decode is done with */
+    if(pred) {
+      blocks.erase(blocks.begin(), blocks.begin() + static_cast<long>(bi) + 1);
+    }
+    else {
+      while(not blocks.empty() and blocks.front().filled and not blocks.front().taken and
+	    blocks.front().end <= npc) {
+	blocks.pop_front();
+      }
+    }
+    dpc = pred ? ptgt : npc;
+    return true;
+  }
+
+  /* ---- millicode (S4) ----
+   * A millicode instruction goes out as its entry sequence, an ICQ flow of
+   * MC_ENTRY_UOPS uops at the instruction's pc (Machine::run_millicode's
+   * convention, fe68k_mc.hh): x1 = opword, x2 / x3 = the 8 bytes after the
+   * opword, x4 = pc + ilen, gpc = pc.  Then decode reads the routine from the
+   * ROM, a word at a time, until its gexit; the 68k stream resumes at gexit's
+   * predicted target, the fall-through (fetch has gone on there meanwhile).
+   * Each millicode uop is its own ICQ instruction (eoi), mc set; gexit
+   * carries insn_end. */
+  bool enter_mc(uint16_t opword, const uisa_model::Flow &f, uint32_t ilen) {
+    const uint32_t rlen = static_cast<uint32_t>(run.size());
+    /* x2 / x3 need the 8 bytes after the opword, which may run past a short
+     * instruction: bytes past a predicted-taken end are not this path's, so
+     * that prediction is dropped (a correct-path result must not depend on a
+     * prediction) */
+    if(rlen < 10) {
+      if(not run_taken_end) {
+	return false;
+      }
+      const size_t bi = run_blocks - 1;
+      const uint32_t e = blocks[bi].end;
+      ++g_stats.bogus;
+      if(trace) {
+	fprintf(stderr, "[fe68k] %08x: millicode entry needs the bytes past a predicted-taken end %08x\n", dpc, e);
+      }
+      resteer(bi, e, false, 0, hist_at(blocks[bi], e, false));
+      return false;
+    }
+    if(q.size() + MC_ENTRY_UOPS > UOPQ_MAX) {
+      return false;
+    }
+    const uint32_t npc = dpc + ilen;
+    const uint32_t vals[MC_ENTRY_UOPS] = {opword, (static_cast<uint32_t>(run16(2)) << 16) | run16(4),
+					  (static_cast<uint32_t>(run16(6)) << 16) | run16(8), npc, dpc};
+    const uint8_t regs[MC_ENTRY_UOPS] = {1, 2, 3, 4, MC_GPC};
+    for(int k = 0; k < MC_ENTRY_UOPS; k++) {
+      q.push_back(fuop{uisa::UISA_ADDI, regs[k], 0, 0, vals[k], dpc, npc, k + 1 == MC_ENTRY_UOPS, false, npc, 0,
+		       false});
+    }
+    mc_rec r;
+    r.pc = dpc;
+    r.npc = npc;
+    r.entry = f.mc_entry;
+    for(int k = 0; k < 4; k++) {
+      r.x[1 + k] = vals[k];
+      r.xk[1 + k] = true;
+    }
+    r.x[MC_GPC] = dpc;
+    r.xk[MC_GPC] = true;
+    r.rte = (static_cast<uint32_t>(f.mc_entry) == MC_SYM_rte);
+    recs.push_back(r);
+    in_mc = true;
+    mpc = MC_BASE + static_cast<uint32_t>(f.mc_entry);
+    if(trace) {
+      fprintf(stderr, "[fe68k] %08x %04x ilen %u: millicode entry %04x\n", dpc, opword, ilen, mpc);
+    }
+    g_stats.fuops += MC_ENTRY_UOPS;
+    ++g_stats.insns;
+    ++g_stats.mc_insns;
+    /* the blocks decode is done with, as after any non-branch */
+    while(not blocks.empty() and blocks.front().filled and not blocks.front().taken and blocks.front().end <= npc) {
+      blocks.pop_front();
+    }
+    dpc = npc;
+    if(recs.back().rte) {
+      /* S6: RTE returns to the pc the newest exception stacked (the ERS) */
+      steer_exit(recs.back(), ers_spec.pop());
+    }
+    return true;
+  }
+
+  /* S6: gfault k / gfaultr rs at mpc, the routine raising an exception: the
+   * uisa `exception` entry, lowered at decode to one ICQ instruction at mpc
+   * (mc; the entry registers, then a direct jump):
+   *     addi x1, x0, k   (gfaultr: add x1, rs, x0)   the vector
+   *     add  x2, gpc, x0                            the pc to stack (gpc as
+   *                                                 the routine left it)
+   *     addi x3, x0, <the instruction's pc>         the format 2 address
+   *     jal  x0, <exception> - mpc
+   * and decode goes on in the exception routine, for the same 68k
+   * instruction (its record): the routine's gexit ends it, at the handler.
+   * The entry wants an empty millicode return stack (uisa: "the call stack
+   * is empty on entry"); the core's is renamed registers that only call /
+   * ret move, so a gfault reached inside a call (mc_scope's fault_depth: only
+   * MOVEC's unknown-control-register path, ctl_read's `illegal`) stays a
+   * stop.  A restart at mpc (an xflush replacing this ICQ instruction)
+   * decodes the word again: the same lowering. */
+  bool lower_gfault(const uisa::dec_t &d) {
+    using namespace uisa;
+    mc_rec &r = recs.back();
+    const mc_scope_t &sc = mc_scope(r.entry);
+    const auto it = sc.fault_depth.find(mpc);
+    if(it == sc.fault_depth.end() or it->second != std::set<int>{0}) {
+      deliver_mc_stop(std::string("millicode raises an exception (") + OPS[d.op].mnem +
+		      (d.op == UISA_GFAULT ? " " + std::to_string(d.imm) : std::string()) +
+		      ") inside a call: the return stack is not empty");
+      return true;
+    }
+    if(q.size() + 4 > UOPQ_MAX) {
+      return false;
+    }
+    const uint32_t npc = mpc + 4, exc = MC_BASE + static_cast<uint32_t>(MC_EP_EXCEPTION);
+    int vec = -1;
+    if(d.op == UISA_GFAULT) {
+      vec = static_cast<int>(d.imm & 0xff);
+    }
+    else if(r.xk[d.rs1]) {
+      vec = static_cast<int>(r.x[d.rs1] & 0xff);
+    }
+    fuop us[4] = {
+      (d.op == UISA_GFAULT) ? fuop{UISA_ADDI, 1, 0, 0, d.imm & 0xff, mpc, npc, false, false, npc, 0, false}
+			    : fuop{UISA_ADD, 1, d.rs1, 0, 0, mpc, npc, false, false, npc, 0, false},
+      fuop{UISA_ADD, 2, MC_GPC, 0, 0, mpc, npc, false, false, npc, 0, false},
+      fuop{UISA_ADDI, 3, 0, 0, r.pc, mpc, npc, false, false, npc, 0, false},
+      fuop{UISA_JAL, 0, 0, 0, exc - mpc, mpc, npc, true, true, exc, 0, false}};
+    bpu_e be;
+    be.mc = true;
+    be.pc = mpc;
+    be.npc = npc;
+    be.cls = BC_UNCOND;
+    us[3].bpu = static_cast<uint8_t>(alloc_bpu(be));
+    for(fuop &u : us) {
+      u.mc = true;
+      q.push_back(u);
+    }
+    if(trace) {
+      fprintf(stderr, "[fe68k]   mc %04x %s %d: exception entry (vector %d) for %08x\n", mpc, OPS[d.op].mnem,
+	      (d.op == UISA_GFAULT) ? static_cast<int>(d.imm) : static_cast<int>(d.rs1), vec, r.pc);
+    }
+    /* the known values: the routine's own words from here on */
+    r.ret_known = r.xk[MC_GPC];
+    r.ret_pc = r.x[MC_GPC];
+    r.xk[1] = (vec >= 0);
+    r.x[1] = static_cast<uint32_t>(vec);
+    r.xk[2] = r.xk[MC_GPC];
+    r.x[2] = r.x[MC_GPC];
+    r.xk[3] = true;
+    r.x[3] = r.pc;
+    r.vec = vec;
+    r.exc = true;
+    mpc = exc;
+    g_stats.fuops += 4;
+    g_stats.mc_uops += 4;
+    ++g_stats.exc_gfault;
+    steer_exit(r, handler_pred(vec, r.npc));
+    return true;
+  }
+
+  static int mc_pht_idx(uint32_t npc, uint32_t ghr) {
+    /* the mode bit in the index: 68k and millicode branches do not alias */
+    return static_cast<int>(((npc >> 1) ^ ghr ^ (1u << (LG_PHT - 1))) & ((1u << LG_PHT) - 1));
+  }
+
+  /* one millicode word at mpc */
+  bool decode_mc() {
+    using namespace uisa;
+    if(q.size() + 1 > UOPQ_MAX) {
+      return false;
+    }
+    uint32_t w;
+    if(not mc_read(mpc, w)) {
+      deliver_mc_stop("millicode pc outside the ROM");
+      return true;
+    }
+    const dec_t d = decode(w);
+    const opinfo &o = OPS[d.op];
+    std::string bad;
+    if(d.op == UISA_GFAULT or d.op == UISA_GFAULTR) {
+      return lower_gfault(d);
+    }
+    if(d.op == UISA_BRK) {
+      deliver_mc_stop("millicode brk " + std::to_string(d.imm) + ": a form the routine does not handle");
+      return true;
+    }
+    if(not rtl_accepts(d, &bad) or d.op == UISA_JALR) {
+      deliver_mc_stop("millicode word not in the core: " + (bad.empty() ? std::string(o.mnem) : bad));
+      return true;
+    }
+    const uint32_t npc = mpc + 4;
+    fuop u{static_cast<uint16_t>(d.op), d.rd, d.rs1, d.rs2, d.imm, mpc, npc, true, false, npc, 0, false};
+    u.mc = true;
+    bpu_e be;
+    be.mc = true;
+    be.pc = mpc;
+    be.npc = npc;
+    be.cls = BC_NONE;
+    bool pred = false;
+    uint32_t ptgt = npc;
+    if(d.op == UISA_GEXIT) {
+      /* the indirect jump to gpc (decision 4), predicted to the
+       * instruction's fall-through (S6: an exception's or interrupt's
+       * handler, from the vector-target cache; RTE's return, from the ERS:
+       * the record's npc, where fetch went at its entry) */
+      mc_rec &r = recs.back();
+      u.op = UISA_GJR;
+      u.rd = 0;
+      u.rs1 = MC_GPC;
+      u.rs2 = 0;
+      u.imm = 0;
+      u.end = true;
+      u.irq = static_cast<uint8_t>(r.irq);
+      be.cls = BC_EXIT;
+      be.vec = r.vec;
+      be.irq = r.irq;
+      if(r.exc) {
+	/* the exception stacked a pc: RTE will return there */
+	be.ers = 1;
+	be.ers_val = r.ret_known ? r.ret_pc : 0;
+	ers_spec.push(be.ers_val);
+      }
+      else if(r.rte) {
+	be.ers = -1;   /* (popped at RTE's entry) */
+      }
+      pred = true;
+      ptgt = r.npc;
+    }
+    else if(d.op == UISA_JAL) {
+      be.cls = BC_UNCOND;
+      pred = true;
+      ptgt = mpc + d.imm;
+    }
+    else if(d.op == UISA_CALL) {
+      be.cls = BC_CALL;
+      pred = true;
+      ptgt = mpc + d.imm;
+      mspec.push(npc);
+    }
+    else if(d.op == UISA_RET) {
+      be.cls = BC_RET;
+      pred = true;
+      ptgt = mspec.pop();
+    }
+    else if(d.op == UISA_BX and recs.back().xk[d.rs1]) {
+      /* a jump table on an entry register the routine has not written (the
+       * dispatch on the opword, x1): decode knows the target (exec.sv
+       * w_bx_target) */
+      be.cls = BC_IND;
+      const uint32_t sh = d.imm & 31, wid = (d.imm >> 5) & 31;
+      const uint32_t mask = (wid == 0) ? 0xffffffffu : ~(0xffffffffu << wid);
+      ptgt = npc + (((recs.back().x[d.rs1] >> sh) & mask) << 2);
+      pred = (ptgt != npc);
+    }
+    else if(d.op == UISA_BX) {
+      /* a jump table: the BTB's last target for this word (mc), else the
+       * table's first entry (npc) */
+      be.cls = BC_IND;
+      for(btb_e &e : btb[btb_set(npc)]) {
+	if(e.v and e.mc and e.end == npc) {
+	  ptgt = e.target;
+	  pred = (ptgt != npc);
+	  be.btb = true;
+	  e.lru = ++lru_clock;
+	}
+      }
+    }
+    else if(o.cti == CTI_BRANCH) {
+      be.cls = BC_COND;
+      be.pht = mc_pht_idx(npc, mspec.ghr);
+      be.shifted = true;
+      pred = pht[be.pht] >= 2;
+      ptgt = pred ? mpc + d.imm : npc;
+      mspec.shift(pred);
+    }
+    if(be.cls != BC_NONE) {
+      u.bpu = static_cast<uint8_t>(alloc_bpu(be));
+    }
+    if(o.writes_rd and d.rd != 0) {
+      mc_rec &r = recs.back();
+      const bool k1 = (d.rs1 == 0) or r.xk[d.rs1], k2 = (d.rs2 == 0) or r.xk[d.rs2];
+      const uint32_t v1 = (d.rs1 == 0) ? 0 : r.x[d.rs1], v2 = (d.rs2 == 0) ? 0 : r.x[d.rs2];
+      bool k = false;
+      uint32_t v = 0;
+      switch(d.op) {
+      case UISA_ADDI: k = k1; v = v1 + d.imm; break;
+      case UISA_ANDI: k = k1; v = v1 & d.imm; break;
+      case UISA_ORI: k = k1; v = v1 | d.imm; break;
+      case UISA_XORI: k = k1; v = v1 ^ d.imm; break;
+      case UISA_SLLI: k = k1; v = v1 << (d.imm & 31); break;
+      case UISA_SRLI: k = k1; v = v1 >> (d.imm & 31); break;
+      case UISA_LUI: k = true; v = d.imm; break;
+      case UISA_ADD: k = k1 and k2; v = v1 + v2; break;
+      default: break;
+      }
+      r.xk[d.rd] = k;
+      r.x[d.rd] = v;
+    }
+    u.pred = pred;
+    u.ptgt = pred ? ptgt : npc;
+    q.push_back(u);
+    if(trace) {
+      fprintf(stderr, "[fe68k]   mc %04x %08x %s r%d,r%d,r%d,%08x", mpc, w, o.mnem, d.rd, d.rs1, d.rs2, d.imm);
+      if(be.cls != BC_NONE) {
+	fprintf(stderr, " [%s pred %d -> %08x bpu %d]", BC_NAMES[be.cls], pred, u.ptgt, u.bpu);
+      }
+      fprintf(stderr, "\n");
+    }
+    ++g_stats.fuops;
+    ++g_stats.mc_uops;
+    if(d.op == UISA_GEXIT) {
+      in_mc = false;   /* the 68k stream resumes at dpc, the predicted target */
+    }
+    else {
+      mpc = pred ? ptgt : npc;
+    }
+    return true;
+  }
+
+  /* ---- training, from the core's retire-time branch report ---- */
+  void retire_branch(uint32_t pc, uint32_t target, bool took, bool fault, int idx) {
+    bpu_e &e = bpu[idx & (BPU_TBL - 1)];
+    if(not e.v or e.pc != pc) {
+      std::cerr << "fe68k: a branch retired at pc " << std::hex << pc << " with bpu index " << std::dec << idx
+		<< ", which the front end gave " << (e.v ? "pc " : "nothing ") << std::hex << (e.v ? e.pc : 0)
+		<< std::dec << "\n";
+      abort();
+    }
+    if(e.mc) {
+      ++g_stats.mc_br[e.cls];
+      g_stats.mc_br_mis[e.cls] += fault ? 1 : 0;
+    }
+    else {
+      ++g_stats.br[e.cls];
+      g_stats.br_mis[e.cls] += fault ? 1 : 0;
+      g_stats.br_fetch_pred[e.cls] += e.btb ? 1 : 0;
+    }
+    if(e.cls == BC_EXIT) {
+      /* the millicode instruction has ended */
+      if(recs.empty()) {
+	std::cerr << "fe68k: a gexit retired at " << std::hex << pc << std::dec << " with no millicode instruction in flight\n";
+	abort();
+      }
+      recs.pop_front();
+      /* S6: an exception's or interrupt's handler (the vector-target
+       * cache), the exception return stack, and the interrupt acknowledge:
+       * the interrupt is taken once its gexit retires */
+      if(e.vec >= 0 and e.vec < 256) {
+	vtgt[e.vec] = target;
+	vtgt_v[e.vec] = true;
+      }
+      if(e.ers > 0) {
+	ers_ret.push(e.ers_val);
+      }
+      else if(e.ers < 0) {
+	ers_ret.pop();
+      }
+      if(e.irq > 0) {
+	irq_ack = true;
+	irq_ack_level = e.irq;
+	++g_stats.irq_acks;
+      }
+    }
+    /* the PHT */
+    if(e.cls == BC_COND) {
+      const int i = (e.pht >= 0) ? e.pht : pht_idx(e.npc, ret.ghr);
+      if(took and pht[i] < 3) {
+	++pht[i];
+      }
+      if(not took and pht[i] > 0) {
+	--pht[i];
+      }
+    }
+    /* the BTB: a taken branch's line (millicode: only the jump tables, which
+     * decode cannot resolve; mc entries are tagged apart) */
+    if(took and (not e.mc or e.cls == BC_IND)) {
+      btb_e *set = btb[btb_set(e.npc)];
+      btb_e *w = nullptr;
+      for(int i = 0; i < BTB_WAYS; i++) {
+	if(set[i].v and set[i].mc == e.mc and set[i].end == e.npc) {
+	  w = &set[i];
+	}
+      }
+      if(w == nullptr) {
+	w = &set[0];
+	for(int i = 0; i < BTB_WAYS; i++) {
+	  if(not set[i].v) {
+	    w = &set[i];
+	    break;
+	  }
+	  if(set[i].lru < w->lru) {
+	    w = &set[i];
+	  }
+	}
+      }
+      w->v = true;
+      w->mc = e.mc;
+      w->end = e.npc;
+      w->target = target;
+      w->cls = e.cls;
+      w->lru = ++lru_clock;
+    }
+    /* the retired history */
+    hist_t &h = e.mc ? mret : ret;
+    if(e.shifted) {
+      h.shift(took);
+    }
+    if(e.cls == BC_CALL) {
+      h.push(e.npc);
+    }
+    else if(e.cls == BC_RET) {
+      h.pop();
+    }
+    e.v = false;
+  }
+
+  /* ---- the I-cache invalidate port (S6: CPUSH / CINV of the I-cache) ----
+   * inv_valid / inv_op (0 line, 1 page, 2 all) / inv_addr: the core's
+   * request, a level held until it sees inv_ack (a pulse) */
+  bool inv_ack = false;
+  bool inv_busy = false;           /* the request now being worked on was taken */
+  void inv_in(bool valid, int op, uint32_t addr) {
+    inv_ack = false;
+    if(not valid) {
+      inv_busy = false;
+      return;
+    }
+    if(inv_busy) {
+      return;   /* acked: the core drops it next cycle */
+    }
+    l1i_invalidate(op, addr);
+    inv_busy = true;
+    inv_ack = true;
+  }
+
+  void tick(bool rst, bool ack0, bool ack1, bool dq_clear, bool restart_valid, uint32_t restart_pc,
+	    bool restart_mc, bool exc_req, uint32_t exc_pc, int irq_lvl, bool rsp_valid, uint32_t rsp_tag,
+	    uint32_t rsp_addr, const uint32_t w[4],
+	    bool br_valid, uint32_t br_pc, uint32_t br_target, bool br_took, bool br_fault, int br_idx) {
+    restart_ack = false;
+    irq_ack = false;
+    req_valid = false;
+    if(rst) {
+      const bool tr = trace;
+      *this = model();
+      qm.m = this;
+      trace = tr;
+      return;
+    }
+    /* S6: the back end trapped the 68k instruction at exc_pc (in m68k mode
+     * only the PLA's trap: a guest divide's zero divisor) and restarts at it:
+     * decode runs it through its routine (the assist, decode_one) */
+    if(exc_req) {
+      assist = true;
+      assist_pc = exc_pc;
+      if(trace) {
+	fprintf(stderr, "[fe68k] trap at %08x: the next decode of it is the millicode assist\n", exc_pc);
+      }
+    }
+    irq_level = irq_lvl & 7;
+    /* the lanes offered this cycle: the queue's head */
+    for(int i = 0; i < 2; i++) {
+      if(not((i == 0) ? ack0 : ack1)) {
+	continue;
+      }
+      if(q.empty()) {
+	std::cerr << "fe68k: an ack with no uop offered\n";
+	abort();
+      }
+      const fuop u = q.front();
+      q.pop_front();
+      g_stats.rewound_acked += u.rewound ? 1 : 0;
+      if(u.eoi) {
+	open.clear();
+      }
+      else {
+	open.push_back(u);
+      }
+    }
+    if(dq_clear and not open.empty()) {
+      /* the cleared queue dropped the open instruction's first uops */
+      while(not open.empty()) {
+	q.push_front(open.back());
+	q.front().rewound = true;
+	open.pop_back();
+      }
+      ++g_stats.rewinds;
+    }
+    /* a retired branch (the core reports it with, or before, the restart a
+     * mispredict makes), then the restart */
+    if(br_valid) {
+      if(trace) {
+	fprintf(stderr, "[fe68k] retired branch %08x -> %08x took %d fault %d bpu %d\n", br_pc, br_target, br_took,
+		br_fault, br_idx);
+      }
+      retire_branch(br_pc, br_target, br_took, br_fault, br_idx);
+    }
+    /* the core holds restart_valid until it sees the (registered) ack, and
+     * for a cycle after: one restart, taken once.  A new restart cannot
+     * follow without a gap (the ROB is empty after a restart) */
+    const bool new_restart = restart_valid and not restart_held;
+    restart_held = restart_valid and (restart_held or new_restart);
+    if(new_restart) {
+      if(trace) {
+	fprintf(stderr, "[fe68k] restart at %s %08x\n", restart_mc ? "millicode" : "68k", restart_pc);
+      }
+      redirect(restart_pc, restart_mc);
+      restart_ack = true;
+      if(need_reset) {
+	/* the reset sequence (S4): gsr = 0x2700, the 68040's reset SR system
+	 * byte (supervisor, interrupts masked), which millicode reads.  A
+	 * write of gsr serializes (uisa_uop.sv), so it restarts at its npc,
+	 * the entry; it is no 68k instruction (no insn_end) */
+	q.push_back(fuop{uisa::UISA_ADDI, MC_GSR, 0, 0, 0x2700, restart_pc, restart_pc, true, false, restart_pc, 0,
+			 false});
+	need_reset = false;
+      }
+    }
+    /* a fill (S6): the fetch port answers in request order.  A fill
+     * requested since the last invalidate goes into the L1I (with its
+     * predecode) and to every block waiting for its line, whatever fetch
+     * redirect it was requested under (the bytes are the line's) */
+    if(rsp_valid) {
+      if(fills.empty() or fills.front().line != rsp_addr) {
+	std::cerr << "fe68k: a fetch response for line " << std::hex << rsp_addr << " with "
+		  << (fills.empty() ? 0 : fills.front().line) << " requested first" << std::dec << "\n";
+	abort();
+      }
+      const fill_rec fr = fills.front();
+      fills.pop_front();
+      if(fr.tag == tag and (rsp_tag & 15) == (tag & 15)) {
+	--outstanding;
+      }
+      if(fr.epoch == inv_epoch) {
+	uint8_t b[16];
+	for(int k = 0; k < 16; k++) {
+	  b[k] = static_cast<uint8_t>(w[k / 4] >> (24 - 8 * (k % 4)));
+	}
+	const l1i_line &ln = l1i_install(fr.line, b);
+	for(fblock &bl : blocks) {
+	  if(not bl.filled and bl.line == fr.line) {
+	    for(int k = 0; k < 16; k++) {
+	      bl.b[k] = ln.b[k];
+	    }
+	    for(int k = 0; k < 8; k++) {
+	      bl.pd[k] = ln.pd[k];
+	    }
+	    bl.filled = true;
+	  }
+	}
+      }
+    }
+    /* decode (behind the long-flow sequencer) */
+    if(running) {
+      drain_seq();
+      if(irq_level > 0 and (in_mc or not seqq.empty())) {
+	++g_stats.irq_waits;
+      }
+      for(int i = 0; i < DECODE_WIDTH; i++) {
+	const bool was_mc = in_mc;
+	slot_end = false;
+	if(not decode_one()) {
+	  break;
+	}
+	if(not was_mc) {
+	  irq_hold = false;   /* (the restart pc's instruction has gone) */
+	}
+	/* S6: a 68k instruction's second slot follows its predecode (pd_check) */
+	if(slot_end and not was_mc) {
+	  break;
+	}
+      }
+      /* fetch ahead */
+      uint32_t ahead = 0;
+      for(const fblock &bl : blocks) {
+	ahead += bl.end - bl.start;
+      }
+      /* The top 16-byte line (0xfffffff0) is never fetched: its block end would
+       * wrap to 0, and the block bounds here are plain 32-bit compares.  Only a
+       * wrong path gets there in practice; fetch stalls until the restart.  A
+       * correct-path pc there would hang the run (visible, not silent). */
+      if(not stopped and not fetch_hold and ahead < FETCH_AHEAD and (fpc & ~15u) != 0xfffffff0u) {
+	fetch_block();
+      }
+    }
+  }
+};
+
+bool queue_mem::ifetch(uint32_t addr, int n, uint32_t &v) {
+  v = 0;
+  for(int i = 0; i < n; i++) {
+    const uint32_t off = addr + static_cast<uint32_t>(i) - m->dpc;
+    uint8_t b = 0;
+    if(off < m->run.size()) {
+      b = m->run[off];
+    }
+    else {
+      m->beyond = true;
+    }
+    v = (v << 8) | b;
+  }
+  return true;
+}
+
+model g_model;
+
+}  // namespace
+
+const stop_info &last_stop() { return g_stop; }
+const stats_t &stats() { return g_stats; }
+std::string uop_text(uint32_t tag) {
+  const fuop &u = g_tag_tab[tag % TAG_TAB];
+  if(tag == 0 or u.tag != tag) {
+    return "?";
+  }
+  std::string t = uisa_iss::disasm_fields(u.op, u.rd, u.rs1, u.rs2, u.imm);
+  /* S7: a folded base update (the model's, or a writeback store the core
+   * folds: uisa_uop.sv fold) */
+  if(u.bwb) {
+    t += "  ; " + uisa_iss::reg_name(u.rs1) + " += " + std::to_string(u.binc);
+  }
+  else if(g_fold and uisa::OPS[u.op].wb != 0 and u.rd != 0) {
+    t += "  ; " + uisa_iss::reg_name(u.rd) + " += " + std::to_string(static_cast<int32_t>(u.imm));
+  }
+  /* a routine's gexit is delivered as gjr gpc (S4) */
+  return (u.mc and u.end and u.op == uisa::UISA_GJR) ? t + "  (gexit)" : t;
+}
+
+void set_fold(bool on) { g_fold = on; }
+bool fold_on() { return g_fold; }
+
+int uop_irq(uint32_t tag) {
+  const fuop &u = g_tag_tab[tag % TAG_TAB];
+  return (tag == 0 or u.tag != tag) ? 0 : u.irq;
+}
+
+std::string uop_wb_text(uint32_t tag) {
+  const fuop &u = g_tag_tab[tag % TAG_TAB];
+  if(tag == 0 or u.tag != tag) {
+    return "?";
+  }
+  /* the writeback half of st.N.pre / st.N.post: rd = rs1 + imm */
+  return uisa_iss::disasm_fields(uisa::UISA_ADDI, u.rd, u.rs1, 0, u.imm) + "  (wb)";
+}
+
+int icq_count(uint32_t pc) {
+  const auto it = g_icq.find(pc);
+  return (it == g_icq.end()) ? 1 : it->second;
+}
+
+std::string bp_summary() {
+  std::ostringstream o;
+  uint64_t n = 0, m = 0;
+  for(int c = 1; c < BC_NUM; c++) {
+    n += g_stats.br[c];
+    m += g_stats.br_mis[c];
+  }
+  o << n << " branches retired, " << m << " mispredicted";
+  if(n) {
+    char b[32];
+    snprintf(b, sizeof b, " (%.2f%% right)", 100.0 * static_cast<double>(n - m) / static_cast<double>(n));
+    o << b;
+  }
+  o << ":";
+  for(int c = 1; c < BC_NUM; c++) {
+    o << " " << BC_NAMES[c] << " " << g_stats.br_mis[c] << "/" << g_stats.br[c] << " (btb " << g_stats.br_fetch_pred[c]
+      << ")";
+  }
+  o << "; " << g_stats.resteers << " decode redirects, " << g_stats.bogus << " fetch predictions dropped, "
+    << g_stats.rewound_acked << " re-delivered uops";
+  /* millicode (S4), after the 68k counts */
+  uint64_t mn = 0, mm = 0;
+  for(int c = 1; c < BC_NUM; c++) {
+    mn += g_stats.mc_br[c];
+    mm += g_stats.mc_br_mis[c];
+  }
+  o << "; millicode: " << g_stats.mc_insns << " instructions entered, " << g_stats.mc_uops << " uops, "
+    << g_stats.mc_restarts << " restarts into a routine, " << mn << " branches retired, " << mm << " mispredicted:";
+  for(int c = 1; c < BC_NUM; c++) {
+    o << " mc_" << BC_NAMES[c] << " " << g_stats.mc_br_mis[c] << "/" << g_stats.mc_br[c];
+  }
+  /* S5 */
+  o << "; long flows: " << g_stats.long_insns << " instructions as " << g_stats.long_chunks << " ICQ instructions, "
+    << g_stats.movem_insns << " movem";
+  /* S6 */
+  o << "; exceptions: " << g_stats.exc_decode << " at decode, " << g_stats.exc_gfault << " gfault, "
+    << g_stats.assists << " assists, " << g_stats.irqs << " interrupts entered, " << g_stats.irq_acks
+    << " acknowledged, " << g_stats.ic_invals << " I-cache invalidates, " << g_stats.irq_waits
+    << " cycles an interrupt waited for an instruction's end";
+  o << "; folded base updates: " << g_stats.fold_post << " post, " << g_stats.fold_pre << " pre";
+  o << "; l1i: " << g_stats.l1i_hits << " hits, " << g_stats.l1i_misses << " misses, " << g_stats.l1i_fills
+    << " fills, " << g_stats.l1i_evictions << " evictions, " << g_stats.l1i_inv_lines
+    << " lines invalidated; predecode: " << g_stats.pd_dec_ok << " agreed, " << g_stats.pd_dec_inc
+    << " incomplete, " << g_stats.pd_mismatch << " mismatched, " << g_stats.pd_fetch_preds << " fetch predictions";
+  return o.str();
+}
+
+}  // namespace fe68k
+
+/* fe68k_out indices (fe_cxx.sv FO_*) */
+enum { FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5, FO_PC = 6, FO_NPC = 7,
+       FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14, FO_BWB = 15, FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34,
+       FO_REQ_TAG = 35, FO_REQ_ADDR = 36, FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39 };
+
+extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_active, int dec_hold,
+			   int restart_valid, int restart_pc, int restart_mc, int exc_req, int exc_pc, int irq_level,
+			   int inv_valid, int inv_op, int inv_addr,
+			   int rsp_valid, int rsp_tag, int rsp_addr, int rsp_w0, int rsp_w1, int rsp_w2, int rsp_w3,
+			   int br_valid, int br_pc, int br_target, int br_took, int br_type, int br_fault,
+			   int br_bpu_idx) {
+  (void)dec_active;
+  (void)dec_hold;
+  (void)br_type;   /* the front end keeps each branch's class in its bpu table */
+  const uint32_t w[4] = {static_cast<uint32_t>(rsp_w0), static_cast<uint32_t>(rsp_w1),
+			 static_cast<uint32_t>(rsp_w2), static_cast<uint32_t>(rsp_w3)};
+  fe68k::g_model.inv_in(inv_valid != 0, inv_op, static_cast<uint32_t>(inv_addr));
+  fe68k::g_model.tick(rst != 0, ack0 != 0, ack1 != 0, dq_clear != 0, restart_valid != 0,
+		      static_cast<uint32_t>(restart_pc), restart_mc != 0, exc_req != 0, static_cast<uint32_t>(exc_pc),
+		      irq_level, rsp_valid != 0, static_cast<uint32_t>(rsp_tag), static_cast<uint32_t>(rsp_addr), w,
+		      br_valid != 0, static_cast<uint32_t>(br_pc), static_cast<uint32_t>(br_target), br_took != 0,
+		      br_fault != 0, br_bpu_idx);
+}
+
+extern "C" int fe68k_out(int idx) {
+  using fe68k::g_model;
+  if(idx < 32) {
+    const size_t l = static_cast<size_t>(idx / 16);
+    if(l >= g_model.q.size()) {
+      return (idx % 16 == FO_EOI) ? 1 : 0;
+    }
+    auto &u = g_model.q[l];
+    switch(idx % 16) {
+    case FO_VALID: return 1;
+    case FO_OP: return u.op;
+    case FO_RD: return u.rd;
+    case FO_RS1: return u.rs1;
+    case FO_RS2: return u.rs2;
+    case FO_IMM: return static_cast<int>(u.imm);
+    case FO_PC: return static_cast<int>(u.pc);
+    case FO_NPC: return static_cast<int>(u.npc);
+    case FO_EOI: return u.eoi;
+    case FO_PRED: return u.pred;
+    case FO_PTGT: return static_cast<int>(u.ptgt);
+    case FO_BPU: return u.bpu;
+    case FO_MC: return u.mc;
+    case FO_END: return u.end;
+    case FO_BWB: return u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0;
+    case FO_TAG:
+      if(u.tag == 0) {
+	u.tag = fe68k::g_next_tag;
+	fe68k::g_next_tag = (fe68k::g_next_tag == 0xffffffffu) ? 1 : fe68k::g_next_tag + 1;
+	fe68k::g_tag_tab[u.tag % fe68k::TAG_TAB] = u;
+      }
+      return static_cast<int>(u.tag);
+    default: return 0;
+    }
+  }
+  switch(idx) {
+  case FO_PAIR: return g_model.q.size() >= 2 and not g_model.q[0].eoi;
+  case FO_RESTART_ACK: return g_model.restart_ack;
+  case FO_REQ_VALID: return g_model.req_valid;
+  case FO_REQ_TAG: return static_cast<int>(g_model.req_tag);
+  case FO_REQ_ADDR: return static_cast<int>(g_model.req_addr);
+  case FO_IRQ_ACK: return g_model.irq_ack;
+  case FO_IRQ_ACK_LEVEL: return g_model.irq_ack_level;
+  case FO_INV_ACK: return g_model.inv_ack;
+  default: return 0;
+  }
+}

@@ -219,6 +219,12 @@
  * 16 versions of one bit.  An op that leaves X alone never waits for X. */
 `define LG_X_PRF_ENTRIES 4
 
+/* uisa: the millicode predicate u (spec flags: u) is a third renamed flag
+ * resource, the same way again (core.sv / exec.sv r_u_prf): 8 versions of one
+ * bit.  Probes .us/.ua write it, probe .ua, ld.c, st.c and b.u/b.nu read it.
+ * Never guest-visible (not in the CCR); version 0 is the reset u, clear. */
+`define LG_U_PRF_ENTRIES 3
+
 /* SPARC Y rides the MIPS HILO rename (its own register file, wakeup and
  * forwarding): every umul/smul writes it, so 16 versions, not MIPS's 4 */
 `define LG_HILO_PRF_ENTRIES 4
@@ -253,17 +259,24 @@
  `define ROB_ENTRIES (1<<`LG_ROB_ENTRIES)
 `endif
 
-/* FLOW_MAX: the most uops one instruction may decode into (uop.vh flow_cont,
- * decode_uisa.sv).  The instruction completion queue is implicit in the ROB
- * (core.sv ICQ): commit looks at a window of FLOW_MAX + 1 ROB entries from the
- * head, enough for the head instruction and, when the head is a one-uop
- * instruction (the only time the second retire slot takes a flow's uop), the
- * whole next one.  This is a decode rule, not a sizing knob: a longer sequence
- * must be millicode (a point of no return; decode_uisa.sv).  Today's flows are
- * at most 3 uops (the test-only CRACK_WB3); core.sv stops a simulation that
- * allocates a longer one. */
+/* FLOW_MAX: the most uops one instruction may decode into (uop.vh eoi,
+ * decode_uisa.sv, the 68k front end's flows: docs/FE68K.md).  The instruction
+ * completion queue is implicit in the ROB (core.sv ICQ): commit looks at a
+ * window of FLOW_MAX + 1 ROB entries from the head, enough for the head
+ * instruction and, when the head is a one-uop instruction (the only time the
+ * second retire slot takes a flow's uop), the whole next one.  This is a
+ * decode rule, not a sizing knob: a longer sequence must be millicode (a point
+ * of no return; decode_uisa.sv).  core.sv stops a simulation that allocates a
+ * longer flow (FLOW LENGTH).  Constraints (checked in core.sv):
+ *   - FLOW_MAX + 1 <= ROB_ENTRIES (the window must fit in the ROB; FORMAL's
+ *     4-entry ROB needs +define+FLOW_MAX=3);
+ *   - a SERIALIZED flow (a cas flow: allocated whole into an empty ROB by
+ *     ALLOC_FOR_SERIALIZE, with nothing pushed meanwhile) must fit in the
+ *     decode queue: at most 2^LG_DQ_ENTRIES uops, whatever FLOW_MAX says.
+ * uisa flows are at most 3 uops (the test-only CRACK_WB3) plus the test-only
+ * pads (top.cc --crack-pre / --crack-post); 68k flows up to 8 (slice S3). */
 `ifndef FLOW_MAX
- `define FLOW_MAX 4
+ `define FLOW_MAX 8
 `endif
 
 `define LG_RET_STACK_ENTRIES 2

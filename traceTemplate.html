@@ -1,7 +1,7 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><title>superdupersparc pipeline trace</title>
+<html><head><meta charset="utf-8"><title>m68k pipeline trace</title>
 <style>
- :root{--bg:#12141a;--fg:#e6e8ee;--dim:#8b93a7;--grid:#232734;
+ :root{--bg:#12141a;--fg:#e6e8ee;--dim:#8b93a7;--grid:#232734;--macro:#ff7b72;--mc:#7fb4ff;
        --F:#4c8dff;--A:#c678dd;--C:#e5c07b;--R:#57c98a;--M:#7f8aa3;--accent:#57c98a}
  *{box-sizing:border-box}
  body{margin:0;background:var(--bg);color:var(--fg);
@@ -9,33 +9,48 @@
  header{padding:14px 18px;border-bottom:1px solid var(--grid);
         display:flex;gap:22px;align-items:baseline;flex-wrap:wrap}
  h1{font-size:15px;margin:0;letter-spacing:.02em}
- .legend{color:var(--dim);display:flex;gap:14px;flex-wrap:wrap}
+ .legend{color:var(--dim);display:flex;gap:14px;flex-wrap:wrap;align-items:baseline}
  .k{display:inline-flex;gap:5px;align-items:center}
  .sw{width:11px;height:11px;border-radius:2px;display:inline-block}
+ button{font:inherit;background:var(--grid);color:var(--fg);border:1px solid #333a4a;
+        border-radius:4px;padding:1px 8px;cursor:pointer}
  #wrap{overflow:auto;max-height:calc(100vh - 62px)}
  table{border-collapse:collapse;white-space:nowrap}
- th{position:sticky;top:0;background:var(--bg);color:var(--dim);
+ th{position:sticky;top:0;background:var(--bg);color:var(--dim);z-index:2;
     font-weight:500;text-align:left;padding:4px 6px;border-bottom:1px solid var(--grid)}
  td{padding:0 2px;height:19px}
- td.insn{position:sticky;left:0;background:var(--bg);padding-right:14px;
+ td.insn{position:sticky;left:0;background:var(--bg);padding-right:14px;z-index:1;
          border-right:1px solid var(--grid);color:var(--fg)}
  td.insn .pc{color:var(--dim);margin-right:8px}
+ /* the macro-instruction row (red, as the P4 pipetrace's x86 rows), then its uops */
+ tr.mac td.insn{color:var(--macro);cursor:pointer}
+ tr.mac td.insn .tw{display:inline-block;width:12px;color:var(--dim)}
+ tr.mac td{border-top:1px solid var(--grid)}
+ tr.uop td.insn{padding-left:26px}
+ tr.uop.mc td.insn{color:var(--mc)}
+ tr.uop.mc td.insn .pc{color:var(--mc);opacity:.7}
+ tr.hide{display:none}
  .cell{display:block;width:13px;text-align:center;border-radius:2px;
        font-size:11px;font-weight:600;color:#12141a;background:var(--M)}
  .Fc{background:var(--F)} .Ac{background:var(--A)}
  .Cc{background:var(--C)} .Rc{background:var(--R)}
  .span{background:var(--grid);display:block;height:3px;margin-top:8px}
- tr.flt td.insn{color:#ff7b72}
+ .mspan{background:var(--macro);opacity:.45;display:block;height:5px;margin-top:7px}
+ tr.flt td.insn{text-decoration:underline wavy #ff7b72}
 </style></head><body>
 <header>
-  <h1>superdupersparc &mdash; pipeline trace</h1>
+  <h1>m68k &mdash; pipeline trace</h1>
   <div class="legend">
+    <span class="k" style="color:var(--macro)">macro-instruction</span>
+    <span class="k">&nbsp;&nbsp;its uops</span>
+    <span class="k" style="color:var(--mc)">millicode uops</span>
     <span class="k"><i class="sw" style="background:var(--F)"></i>Fetch</span>
     <span class="k"><i class="sw" style="background:var(--A)"></i>Alloc</span>
     <span class="k"><i class="sw" style="background:var(--C)"></i>Complete</span>
     <span class="k"><i class="sw" style="background:var(--R)"></i>Retire</span>
     <span class="k"><i class="sw" style="background:var(--M)"></i>Memory pipe (Q LSU entry, S issue, H hit, Z store data, K wake, ...)</span>
-    <span class="k" style="color:#ff7b72">red = faulted (mispredict, DCTI couple, trap)</span>
+    <span class="k">wavy = faulted (mispredict, trap)</span>
+    <button id="all">collapse all</button>
     <span id="stats"></span>
   </div>
 </header>
@@ -43,33 +58,60 @@
 <script>
 var tableData = []
 ;(function(){
-  var rows=[],minC=Infinity,maxC=-Infinity;
-  tableData.forEach(function(rec){
-    var u=rec.uops[0], ev=u.events, o={str:rec.str,uuid:u.uuid,flt:!!rec.faulted,ev:{}};
-    for(var c in ev){var n=+c; o.ev[n]=ev[c]; if(n<minC)minC=n; if(n>maxC)maxC=n;}
-    rows.push(o);
+  var minC=Infinity,maxC=-Infinity,nu=0;
+  function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+  tableData.forEach(function(m){
+    m.uops.forEach(function(u){
+      nu++;
+      for(var c in u.events){var n=+c; if(n<minC)minC=n; if(n>maxC)maxC=n;}
+    });
   });
-  if(!rows.length){document.getElementById('wrap').textContent='no records';return;}
+  if(!tableData.length){document.getElementById('wrap').textContent='no records';return;}
   var span=maxC-minC+1;
-  if(span>4000){maxC=minC+4000;span=4001;}   /* keep the DOM sane */
+  /* keep the DOM sane: at most ~600k timeline cells (rows x cycles) */
+  var nrows=tableData.length+nu, cap=Math.max(200,Math.floor(600000/nrows));
+  if(span>cap){maxC=minC+cap-1;span=cap;}
   document.getElementById('stats').textContent=
-     rows.length+' insns · cycles '+minC+'–'+maxC+' ('+span+')';
-  var h='<table><thead><tr><th>instruction</th>';
+     tableData.length+' instructions · '+nu+' uops · cycles '+minC+'–'+maxC+' ('+span+')';
+  var h='<table><thead><tr><th>instruction / uop</th>';
   for(var c=minC;c<=maxC;c++) h+='<th>'+((c-minC)%10===0?(c-minC):'')+'</th>';
   h+='</tr></thead><tbody>';
-  rows.forEach(function(r){
-    var parts=r.str.split(' '), pc=parts.shift();
-    h+='<tr'+(r.flt?' class="flt"':'')+'><td class="insn"><span class="pc">'+pc.slice(-8)+'</span>'+parts.join(' ')+'</td>';
-    var f=null,l=null;
-    for(var c in r.ev){var n=+c; if(f===null||n<f)f=n; if(l===null||n>l)l=n;}
-    for(var c=minC;c<=maxC;c++){
-      var e=r.ev[c];
-      if(e) h+='<td><span class="cell '+e+'c">'+e+'</span></td>';
-      else if(c>f&&c<l) h+='<td><span class="span"></span></td>';
-      else h+='<td></td>';
-    }
+  tableData.forEach(function(m,i){
+    /* the macro row: a bar over its uops' lifetime (first fetch to last retire) */
+    var f=Infinity,l=-Infinity;
+    m.uops.forEach(function(u){for(var c in u.events){var n=+c; if(n<f)f=n; if(n>l)l=n;}});
+    h+='<tr class="mac'+(m.faulted?' flt':'')+'" data-i="'+i+'"><td class="insn"><span class="tw">▾</span>'+
+       '<span class="pc">'+esc(m.pc.slice(-8))+'</span>'+esc(m.str)+'</td>';
+    for(var c=minC;c<=maxC;c++) h+=(c>=f&&c<=l)?'<td><span class="mspan"></span></td>':'<td></td>';
     h+='</tr>';
+    m.uops.forEach(function(u){
+      var uf=null,ul=null;
+      for(var c in u.events){var n=+c; if(uf===null||n<uf)uf=n; if(ul===null||n>ul)ul=n;}
+      h+='<tr class="uop g'+i+(u.mc?' mc':'')+(u.faulted?' flt':'')+'"><td class="insn">'+
+         (u.mc?'<span class="pc">'+esc(u.pc.slice(-8))+'</span>':'')+esc(u.str)+'</td>';
+      for(var c=minC;c<=maxC;c++){
+        var e=u.events[c];
+        if(e) h+='<td><span class="cell '+e+'c">'+e+'</span></td>';
+        else if(c>uf&&c<ul) h+='<td><span class="span"></span></td>';
+        else h+='<td></td>';
+      }
+      h+='</tr>';
+    });
   });
-  document.getElementById('wrap').innerHTML=h+'</tbody></table>';
+  var wrap=document.getElementById('wrap');
+  wrap.innerHTML=h+'</tbody></table>';
+  function setGroup(tr,open){
+    tr.querySelector('.tw').textContent=open?'▾':'▸';
+    wrap.querySelectorAll('tr.g'+tr.dataset.i).forEach(function(r){r.classList.toggle('hide',!open);});
+  }
+  wrap.addEventListener('click',function(ev){
+    var tr=ev.target.closest('tr.mac'); if(!tr) return;
+    setGroup(tr,tr.querySelector('.tw').textContent!=='▾');
+  });
+  var all=document.getElementById('all'),open=true;
+  all.addEventListener('click',function(){
+    open=!open; all.textContent=open?'collapse all':'expand all';
+    wrap.querySelectorAll('tr.mac').forEach(function(tr){setGroup(tr,open);});
+  });
 })();
 </script></body></html>

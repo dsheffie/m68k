@@ -1,0 +1,91 @@
+/* The C++ 68k front end (fe_cxx.sv's model): the harness side of it.  The
+ * DPI entry points (fe68k_tick, fe68k_out) are in fe68k.cc. */
+#ifndef __fe68k_hh__
+#define __fe68k_hh__
+
+#include <cstdint>
+#include <string>
+
+namespace fe68k {
+
+/* where the front end stopped delivering: an instruction outside the slice
+ * (delivered as an illegal uop at its pc, so the core stops there), or the
+ * end opword (a halt uop).  The last one delivered: a stop on a wrong path is
+ * replaced by the right path's. */
+struct stop_info {
+  bool valid = false;
+  bool halt = false;      /* the end opword */
+  uint32_t pc = 0;
+  bool mc = false;        /* pc is a millicode address (a stop in a routine: gfault, brk) */
+  uint32_t insn_pc = 0;   /* the 68k instruction (pc, or the routine's instruction) */
+  uint16_t opword = 0;
+  std::string why;
+};
+const stop_info &last_stop();
+
+struct stats_t {
+  uint64_t insns = 0;        /* 68k instructions delivered (whole) */
+  uint64_t fuops = 0;        /* field uops delivered */
+  uint64_t restarts = 0;
+  uint64_t fetches = 0;      /* fetch-port lines requested */
+  uint64_t rewinds = 0;      /* partial instructions put back after a queue clear */
+  uint64_t rewound_acked = 0;   /* uops of a put-back instruction the queue then took again */
+  uint64_t resteers = 0;     /* decode redirected fetch (a branch fetch did not predict taken) */
+  uint64_t bogus = 0;        /* fetch predictions decode found wrong (not a branch, mid-instruction) */
+  /* retired branches by class (fe68k_scope.hh BC_*), and those the back end
+   * found mispredicted (branch_fault) */
+  uint64_t br[8] = {0};
+  uint64_t br_mis[8] = {0};
+  uint64_t br_fetch_pred[8] = {0};   /* retired with a fetch-time prediction (a BTB hit) */
+  /* millicode (S4): instructions entered, uops delivered, restarts into a
+   * routine, and its retired branches by class */
+  uint64_t mc_insns = 0, mc_uops = 0, mc_restarts = 0;
+  uint64_t mc_br[8] = {0};
+  uint64_t mc_br_mis[8] = {0};
+  /* S5: 68k instructions delivered as more than one ICQ instruction (a long
+   * flow), those ICQ instructions, and MOVEMs decoded */
+  uint64_t long_insns = 0, long_chunks = 0, movem_insns = 0;
+  /* S6: exceptions raised at decode (an illegal opword, unimplemented line
+   * F, MOVEM with an illegal mode), gfault / gfaultr lowered to the
+   * exception entry, interrupts taken (entered at decode) and acknowledged
+   * (their gexit retired), zero-divide assists (the back end's trap: the
+   * instruction re-run through its routine), I-cache invalidates */
+  uint64_t exc_decode = 0, exc_gfault = 0, irqs = 0, irq_acks = 0, assists = 0, ic_invals = 0;
+  /* cycles an interrupt was pending while decode was inside a 68k
+   * instruction (a millicode routine, or a long flow's sequencer), so it
+   * waited for the boundary */
+  uint64_t irq_waits = 0;
+  /* S6, the L1I: block lookups that hit / missed, lines filled (requests:
+   * fetches above), evicted, invalidated; predecode: incomplete parcels
+   * computed at fill, 68k instructions decode found with complete predecode
+   * that agreed, with incomplete predecode, and disagreeing (a re-decode),
+   * and fetch predictions made from the predecode (a BTB miss) */
+  uint64_t l1i_hits = 0, l1i_misses = 0, l1i_fills = 0, l1i_evictions = 0, l1i_inv_lines = 0;
+  uint64_t pd_inc = 0, pd_dec_ok = 0, pd_dec_inc = 0, pd_mismatch = 0, pd_fetch_preds = 0;
+  /* S7: base updates folded into their accesses at decode (fold_bwb) */
+  uint64_t fold_post = 0, fold_pre = 0;
+};
+const stats_t &stats();
+/* the ICQ instructions the front end delivers the 68k instruction at pc as
+ * (S5: more than one for a long flow it decoded; 1 otherwise; the harness's
+ * count, not an interface signal) */
+int icq_count(uint32_t pc);
+/* S6, for the checker: the interrupt level the uop given tag took if it is
+ * an interrupt routine's gexit (the reference takes that interrupt at the
+ * step the gexit ends), else 0 */
+int uop_irq(uint32_t tag);
+/* the pipetrace text of the uop given tag (fe68k_out FO_TAG; the uop.raw_insn
+ * top.cc reads back at retire): "?" for a tag no longer in the table */
+std::string uop_text(uint32_t tag);
+/* S7: base-update folding on / off (top.cc --no-fold) */
+void set_fold(bool on);
+bool fold_on();
+/* the same uop's second core uop when it is a writeback store: its address
+ * register update, as an addi */
+std::string uop_wb_text(uint32_t tag);
+/* a one-line summary of the predictor's counts */
+std::string bp_summary();
+
+}  // namespace fe68k
+
+#endif

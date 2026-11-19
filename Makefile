@@ -5,7 +5,21 @@ DEV_OBJ = sun4m.o esp.o scsi.o lance.o tcx.o cg14.o
 
 OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o $(DEV_OBJ) disassemble.o helper.o sparse_mem.o ckpt.o
 
-SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv free_fifo.sv mmu.sv tlb.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
+# ooo_core --m68k (docs/FE68K.md): the C++ 68k front end (fe68k.cc, behind
+# fe_cxx.sv) takes its flows from the uisa tree's model (uisa_machine.cc and the
+# generated tables in $(UISA_DIR)/build: run `make` there first), and the
+# checker is q800sim's 68040 interpreter, built from that tree with its
+# state_t / bus_t / ctx_t / ea_t renamed (they collide with this tree's names)
+UISA_DIR ?= ../uisa
+Q800SIM ?= ../q800sim
+FLOW_MAX := $(shell grep -m1 'define FLOW_MAX' machine.vh | awk '{print $$3}')
+Q8_FLAGS = -std=c++17 -O2 -g -I$(Q800SIM) -Dstate_t=q8_state_t -Dbus_t=q8_bus_t -Dctx_t=q8_ctx_t -Dea_t=q8_ea_t
+Q8_OBJ = q8_cpu.o q8_ops.o q8_fpu.o q8_disasm.o m68k_ref.o
+UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DFE68K_FLOW_MAX=$(FLOW_MAX)
+FE68K_OBJ = fe68k.o uisa_machine.o
+OBJ += $(Q8_OBJ) $(FE68K_OBJ)
+
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv uisa_uop.sv free_fifo.sv mmu.sv tlb.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -85,6 +99,37 @@ verilated_vcd_c.o: $(VERILATOR_VCD)
 %.o: %.cc
 	$(CXX) -MMD $(CXXFLAGS) -c $< 
 
+q8_%.o: $(Q800SIM)/%.cc
+	$(CXX) $(Q8_FLAGS) -w -c $< -o $@
+
+m68k_ref.o: m68k_ref.cc m68k_ref.hh
+	$(CXX) -MMD $(Q8_FLAGS) -c $<
+
+uisa_machine.o: $(UISA_DIR)/model/uisa_machine.cc $(UISA_DIR)/build/uisa_flows.inc $(UISA_DIR)/build/uisa_millicode.inc
+	$(CXX) $(UISA_MODEL_FLAGS) -w -c $< -o $@
+
+# the millicode ROM's labels as constants (MC_SYM_<label>, from the uisa tree's
+# map): the routines the front end enters by name rather than through the
+# opword table (S6: the exception and interrupt entries' code bounds, the
+# zero-divide assist's divw)
+fe68k_mcsym.inc: $(UISA_DIR)/build/uisa_millicode.map
+	awk 'BEGIN { print "// generated from $(UISA_DIR)/build/uisa_millicode.map by the Makefile: do not edit" } \
+	     { if (!($$2 in s)) { s[$$2] = 1; printf "static const uint32_t MC_SYM_%s = 0x%s;\n", $$2, $$1 } }' $< > $@
+
+fe68k.o: fe68k.cc fe68k.hh fe68k_scope.hh fe68k_mc.hh fe68k_mcsym.inc machine.vh $(UISA_DIR)/build/uisa_millicode.inc
+	$(CXX) -MMD $(UISA_MODEL_FLAGS) -c $<
+
+# the random straight-line 68k program generator (m68k_tests/run_m68k.py)
+m68k_gen.o: m68k_gen.cc fe68k_scope.hh fe68k_mc.hh fe68k_mcsym.inc m68k_ref.hh machine.vh $(UISA_DIR)/build/uisa_millicode.inc
+	$(CXX) -MMD $(UISA_MODEL_FLAGS) -c $<
+
+m68k_gen: m68k_gen.o $(Q8_OBJ) uisa_machine.o
+	$(CXX) $(UISA_MODEL_FLAGS) m68k_gen.o $(Q8_OBJ) uisa_machine.o $(LIBS) -o $@
+
+# the C++ 68k front end alone, through its DPI entry points (m68k_tests/run_m68k.py)
+m68k_tests/fe68k_unit: m68k_tests/fe68k_unit.cc fe68k.o uisa_machine.o fe68k_mc.hh fe68k_mcsym.inc
+	$(CXX) $(UISA_MODEL_FLAGS) -I. m68k_tests/fe68k_unit.cc fe68k.o uisa_machine.o -o $@
+
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
@@ -94,7 +139,6 @@ obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 # semantics (uisa_sem.inc) are copies of the uisa tree's build/ outputs (from
 # spec/uisa.yaml), checked in so the core builds on its own; uisa_csr.vh is
 # derived from uisa.h.  `make uisa-gen` refreshes them all.
-UISA_DIR ?= ../uisa
 .PHONY : uisa-gen
 uisa-gen :
 	$(MAKE) -C $(UISA_DIR) gen gen-sv
@@ -109,7 +153,7 @@ gen_html : gen_html.cc pipeline_record.hh
 
 
 clean:
-	rm -rf $(EXE) $(OBJ) $(DEP) obj_dir obj_dec decode_test tb_decode_sparc.o tb_decode_sparc.d
+	rm -rf $(EXE) $(OBJ) $(DEP) fe68k_mcsym.inc m68k_gen m68k_gen.o m68k_tests/fe68k_unit obj_dir obj_dec decode_test tb_decode_sparc.o tb_decode_sparc.d
 
 # standalone SPARC V8 ISS (no verilator)
 ISS_OBJ = iss_main.o interpret.o $(DEV_OBJ) disassemble.o loadelf.o helper.o sparse_mem.o

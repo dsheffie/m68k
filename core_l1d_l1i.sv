@@ -8,6 +8,10 @@ module core_l1d_l1i(clk,
 		    retire_allowed,
 		    single_step,
 		    crack_mode,
+		    m68k_mode,
+		    m68k_ipl,
+		    m68k_irq_ack,
+		    m68k_irq_ack_level,
 		    bp_enable,
 		    fault_clear,
 		    bp_pc,
@@ -56,12 +60,22 @@ module core_l1d_l1i(clk,
 		    retire_reg_two_ptr,
 		    retire_reg_two_data,
 		    retire_reg_two_valid,
+		    retire_breg_ptr,
+		    retire_breg_data,
+		    retire_breg_valid,
+		    retire_breg_two_ptr,
+		    retire_breg_two_data,
+		    retire_breg_two_valid,
 		    retire_y_valid,
 		    retire_y_data,
 		    retire_valid,
 		    retire_two_valid,
 		    retire_pc,
 		    retire_two_pc,
+		    retire_insn_end,
+		    retire_two_insn_end,
+		    retire_mc,
+		    retire_two_mc,
 `ifdef VERILATOR
 		    retire_insn,
 		    retire_two_insn,
@@ -138,7 +152,17 @@ module core_l1d_l1i(clk,
    
    input logic single_step;
    /* test-only uop cracking (decode_uisa.sv crack, uop.vh CRACK_*); 0 in use */
-   input logic [3:0] crack_mode;
+   input logic [15:0] crack_mode;   /* [13:6]: fe_uisa.sv's long-flow pads; [15:14] S7 fold (uop.vh) */
+   /* ooo_core --m68k: the C++ 68k front end (fe_cxx.sv) feeds the core instead
+    * of the l1i and fe_uisa (which then never restart: the l1i stays idle).
+    * Held for the whole run; 0 leaves the uisa machine exactly as it was. */
+   input logic m68k_mode;
+   /* m68k mode (FE68K.md S6): the interrupt priority level pins (top.cc's
+    * test source), and the interrupt acknowledge (the front end's, when the
+    * interrupt's routine has retired: the source drops the request) */
+   input logic [2:0] m68k_ipl;
+   output logic m68k_irq_ack;
+   output logic [2:0] m68k_irq_ack_level;
    input logic bp_enable;
    input logic fault_clear;
    input logic [31:0] bp_pc;
@@ -156,7 +180,9 @@ module core_l1d_l1i(clk,
 
    logic [(`M_WIDTH-1):0] 	restart_pc;
    logic 			restart_valid;
+   logic 			restart_mc;   /* core.sv: the restart pc is a millicode address (fe_cxx only) */
    logic 			restart_ack;
+   wire 			w_l1i_restart_ack, w_cxx_restart_ack;   /* the front ends' (m68k_mode mux) */
    logic [`LG_BPU_TBL_SZ-1:0] 	branch_bpu_idx;
    logic 			took_branch;
 
@@ -248,6 +274,12 @@ module core_l1d_l1i(clk,
    output logic [`LG_PRF_ENTRIES-1:0] 	  retire_reg_two_ptr;
    output logic [`M_WIDTH-1:0]		  retire_reg_two_data;
    output logic 			  retire_reg_two_valid;
+   output logic [`LG_PRF_ENTRIES-1:0] 	  retire_breg_ptr;
+   output logic [`M_WIDTH-1:0]		  retire_breg_data;
+   output logic 			  retire_breg_valid;
+   output logic [`LG_PRF_ENTRIES-1:0] 	  retire_breg_two_ptr;
+   output logic [`M_WIDTH-1:0]		  retire_breg_two_data;
+   output logic 			  retire_breg_two_valid;
    /* SPARC Y (the HILO rename), for the co-sim: ROB data[63:32] of a Y writer */
    output logic 			  retire_y_valid;
    output logic [31:0]			  retire_y_data;
@@ -256,6 +288,12 @@ module core_l1d_l1i(clk,
    output logic 			  retire_two_valid;
    output logic [(`M_WIDTH-1):0] 	  retire_pc;
    output logic [(`M_WIDTH-1):0] 	  retire_two_pc;
+   /* the 68k front end's per-uop bits of the retiring uops (uop.vh insn_end, mc):
+    * the checker steps the 68040 at insn_end (top.cc) */
+   output logic 			  retire_insn_end;
+   output logic 			  retire_two_insn_end;
+   output logic 			  retire_mc;
+   output logic 			  retire_two_mc;
 `ifdef VERILATOR
    output logic [31:0] 			  retire_insn;
    output logic [31:0] 			  retire_two_insn;
@@ -366,6 +404,7 @@ module core_l1d_l1i(clk,
 
    logic 				  head_of_rob_ptr_valid;
    logic [`LG_ROB_ENTRIES-1:0] 		  head_of_rob_ptr;
+   logic 				  rob_one_insn;   /* core.sv: the ROB is one serialized instruction */
    
 
    wire 				  flush_req_l1i, flush_req_l1d;
@@ -378,6 +417,33 @@ module core_l1d_l1i(clk,
    wire 				  l1i_flush_complete;
    /* per-line L1I invalidate (I-side CACHE ops), core <-> l1i only */
    wire 				  w_flush_line_req_l1i, w_l1i_flush_line_complete;
+   /* the l1i's own flush completions.  In m68k mode the l1i is not the
+    * instruction source (fe_cxx's fetch port is; it holds no lines and is not
+    * coherent, FE68K.md S6) and stays IDLE, where it takes no flush: a
+    * whole-L1I or per-line flush (cpush / cinv of the I-cache, millicode S4)
+    * completes a cycle after its request (r_m68k_l1i_fl / _fline, always 0 in
+    * uisa mode) */
+   wire 				  w_l1i_flush_complete_raw, w_l1i_flush_line_complete_raw;
+   /* S6: in m68k mode the I-side of a cpush / cinv goes to the 68k front
+    * end's L1I (fe_cxx.sv's invalidate port: op = the scope, address =
+    * flush_cl_addr), and its ack completes the core's request: a line's as
+    * the per-line completion, a page's or the whole cache's as the whole-L1I
+    * one (the core asks for those with flush_req_l1i) */
+   logic 				  r_m68k_inv_line;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_m68k_inv_line <= 1'b0;
+	  end
+	else if(m68k_mode & (flush_req_l1i | w_flush_line_req_l1i))
+	  begin
+	     r_m68k_inv_line <= w_flush_line_req_l1i;
+	  end
+     end
+   /* (the l1i's own completions still pass: its reset-time flush) */
+   assign l1i_flush_complete = w_l1i_flush_complete_raw | (m68k_mode & w_cxx_inv_ack & !r_m68k_inv_line);
+   assign w_l1i_flush_line_complete = w_l1i_flush_line_complete_raw | (m68k_mode & w_cxx_inv_ack & r_m68k_inv_line);
    wire [`LG_L1I_NUM_SETS-1:0] 		  w_flush_line_idx_l1i;
 
    
@@ -722,6 +788,22 @@ module core_l1d_l1i(clk,
    logic 				  insn_valid,insn_valid2;
    logic 				  insn_ack, insn_ack2;
    insn_fetch_t insn, insn2;
+   /* front end (fe_uisa.sv) <-> core: the decoded-uop lanes into the core's
+    * decode queue, and the back end's decode control (core.sv port comment) */
+   uop_t w_fe_uop0, w_fe_uop1;
+   logic w_fe_uop0_valid, w_fe_uop1_valid, w_fe_uop_pair, w_fe_exc_pending;
+   logic w_be_dq_ack0, w_be_dq_ack1, w_be_dq_clear, w_be_dec_active, w_be_dec_hold;
+   logic [2:0] w_be_arch_csp;
+   logic w_be_gidx_valid;
+   logic [4:0] w_be_gidx;
+   logic [`M_WIDTH-1:0] w_be_gidx_pc;
+   logic w_be_xflush_req;
+   opcode_t w_be_xflush_op;
+   logic w_be_exc_req, w_be_exc_nf;
+   logic [`M_WIDTH-1:0] w_be_exc_pc;
+   logic [2:0] w_be_irq_level;
+   logic [1:0] w_flush_l1i_scope;
+   wire w_cxx_inv_ack;
 
 
    logic [`PA_WIDTH-1:0]			  t_l2_req_addr;
@@ -1067,6 +1149,7 @@ module core_l1d_l1i(clk,
 	       .state(l1d_state),
 	       .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	       .head_of_rob_ptr(head_of_rob_ptr),
+	       .rob_one_insn(rob_one_insn),
 	       .retired_rob_ptr_valid(retired_rob_ptr_valid),
 	       .retired_rob_ptr_two_valid(retired_rob_ptr_two_valid),
 	       .retired_rob_ptr(retired_rob_ptr),
@@ -1172,18 +1255,18 @@ module core_l1d_l1i(clk,
 	      .flush_req(flush_req_l1i ),
 	      .flush_line_req(w_flush_line_req_l1i),
 	      .flush_line_idx(w_flush_line_idx_l1i),
-	      .flush_line_complete(w_l1i_flush_line_complete),
+	      .flush_line_complete(w_l1i_flush_line_complete_raw),
 	      .blk_inv_req(w_l1i_blk_inv_req),
 	      .blk_inv_addr(w_l1i_blk_inv_addr),
 	      .blk_inv_line(w_l1i_blk_inv_line),
 	      .blk_inv_done(w_l1i_blk_inv_done),
-	      .flush_complete(l1i_flush_complete),
+	      .flush_complete(w_l1i_flush_complete_raw),
 	      .restart_pc(restart_pc),
 	      .dbg_arch_hist(w_dbg_arch_hist),
 	      .dbg_spec_hist(w_dbg_spec_hist),
-	      .restart_valid(restart_valid),
-	      .restart_ack(restart_ack),
-	      .branch_pc_valid(t_branch_pc_valid),
+	      .restart_valid(restart_valid & !m68k_mode),
+	      .restart_ack(w_l1i_restart_ack),
+	      .branch_pc_valid(t_branch_pc_valid & !m68k_mode),
 	      .branch_pc(t_branch_pc),
 	      .branch_target(t_branch_target),
 	      .branch_is_indirect(t_branch_is_indirect),
@@ -1218,11 +1301,108 @@ module core_l1d_l1i(clk,
 	      .page_walk_rsp(w_page_walk_rsp)
 	      );
 
+   /* the front ends: fe_uisa (uisa: l1i instructions -> uops), or with
+    * m68k_mode fe_cxx (68k: the C++ front end through DPI).  The lanes and the
+    * restart handshake are muxed; fe_uisa sees decode inactive and no
+    * exceptions in m68k mode, so it never acks the (idle) l1i.  The core's
+    * retired-branch report trains the l1i's predictor, or in m68k mode
+    * fe_cxx's (the l1i then sees none). */
+   assign restart_ack = m68k_mode ? w_cxx_restart_ack : w_l1i_restart_ack;
+   uop_t w_uisa_uop0, w_uisa_uop1, w_cxx_uop0, w_cxx_uop1;
+   logic w_uisa_uop0_valid, w_uisa_uop1_valid, w_uisa_uop_pair, w_uisa_exc_pending;
+   logic w_cxx_uop0_valid, w_cxx_uop1_valid, w_cxx_uop_pair, w_cxx_exc_pending;
+   always_comb
+     begin
+	w_fe_uop0 = m68k_mode ? w_cxx_uop0 : w_uisa_uop0;
+	w_fe_uop1 = m68k_mode ? w_cxx_uop1 : w_uisa_uop1;
+	w_fe_uop0_valid = m68k_mode ? w_cxx_uop0_valid : w_uisa_uop0_valid;
+	w_fe_uop1_valid = m68k_mode ? w_cxx_uop1_valid : w_uisa_uop1_valid;
+	w_fe_uop_pair = m68k_mode ? w_cxx_uop_pair : w_uisa_uop_pair;
+	w_fe_exc_pending = m68k_mode ? w_cxx_exc_pending : w_uisa_exc_pending;
+     end
+
+   fe_cxx fe68 (
+	       .clk(clk),
+	       .reset(w_reset),
+	       .m68k_mode(m68k_mode),
+	       .no_fold(crack_mode[`CRACK_NOFOLD_M68K]),
+	       .fe_uop0(w_cxx_uop0),
+	       .fe_uop0_valid(w_cxx_uop0_valid),
+	       .fe_uop1(w_cxx_uop1),
+	       .fe_uop1_valid(w_cxx_uop1_valid),
+	       .fe_uop_pair(w_cxx_uop_pair),
+	       .fe_exc_pending(w_cxx_exc_pending),
+	       .be_dq_ack0(w_be_dq_ack0),
+	       .be_dq_ack1(w_be_dq_ack1),
+	       .be_dq_clear(w_be_dq_clear),
+	       .be_dec_active(w_be_dec_active),
+	       .be_dec_hold(w_be_dec_hold),
+	       .be_arch_csp(w_be_arch_csp),
+	       .be_gidx_valid(w_be_gidx_valid),
+	       .be_gidx(w_be_gidx),
+	       .be_gidx_pc(w_be_gidx_pc),
+	       .be_xflush_req(w_be_xflush_req),
+	       .be_xflush_op(w_be_xflush_op),
+	       .be_exc_req(w_be_exc_req),
+	       .be_exc_nf(w_be_exc_nf),
+	       .be_exc_pc(w_be_exc_pc),
+	       .be_irq_level(w_be_irq_level),
+	       .irq_ack(m68k_irq_ack),
+	       .irq_ack_level(m68k_irq_ack_level),
+	       .ic_inv_req(m68k_mode & (flush_req_l1i | w_flush_line_req_l1i)),
+	       .ic_inv_op(w_flush_line_req_l1i ? 2'd0 : w_flush_l1i_scope),
+	       .ic_inv_addr(32'(flush_cl_addr)),
+	       .ic_inv_ack(w_cxx_inv_ack),
+	       .branch_pc_valid(t_branch_pc_valid),
+	       .branch_pc(t_branch_pc),
+	       .branch_target(t_branch_target),
+	       .took_branch(took_branch),
+	       .branch_type(t_branch_type),
+	       .branch_fault(t_branch_fault),
+	       .branch_bpu_idx(branch_bpu_idx),
+	       .restart_pc(restart_pc),
+	       .restart_mc(restart_mc),
+	       .restart_valid(restart_valid),
+	       .restart_ack(w_cxx_restart_ack)
+	       );
+
+   /* the uisa decode front end: l1i instructions -> uops for the core */
+   fe_uisa fe (
+	       .clk(clk),
+	       .reset(w_reset),
+	       .crack_mode(crack_mode),
+	       .insn(insn),
+	       .insn_valid(insn_valid),
+	       .insn_ack(insn_ack),
+	       .insn_two(insn2),
+	       .insn_valid_two(insn_valid2),
+	       .insn_ack_two(insn_ack2),
+	       .fe_uop0(w_uisa_uop0),
+	       .fe_uop0_valid(w_uisa_uop0_valid),
+	       .fe_uop1(w_uisa_uop1),
+	       .fe_uop1_valid(w_uisa_uop1_valid),
+	       .fe_uop_pair(w_uisa_uop_pair),
+	       .fe_exc_pending(w_uisa_exc_pending),
+	       .be_dq_ack0(w_be_dq_ack0),
+	       .be_dq_ack1(w_be_dq_ack1),
+	       .be_dq_clear(w_be_dq_clear),
+	       .be_dec_active(w_be_dec_active & !m68k_mode),
+	       .be_dec_hold(w_be_dec_hold),
+	       .be_arch_csp(w_be_arch_csp),
+	       .be_gidx_valid(w_be_gidx_valid),
+	       .be_gidx(w_be_gidx),
+	       .be_gidx_pc(w_be_gidx_pc),
+	       .be_xflush_req(w_be_xflush_req),
+	       .be_xflush_op(w_be_xflush_op),
+	       .be_exc_req(w_be_exc_req & !m68k_mode),
+	       .be_exc_nf(w_be_exc_nf),
+	       .be_exc_pc(w_be_exc_pc)
+	       );
+
    core cpu (
 	     .clk(clk),
 	     .reset(w_reset),
 	     .single_step(single_step),
-	     .crack_mode(crack_mode),
 	     .bp_enable(bp_enable),
 	     .fault_clear(fault_clear),
 	     .bp_pc(bp_pc),
@@ -1237,12 +1417,14 @@ module core_l1d_l1i(clk,
 	     .dead_rob_mask(dead_rob_mask),	     
 	     .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	     .head_of_rob_ptr(head_of_rob_ptr),
+	     .rob_one_insn(rob_one_insn),
 	     .resume_pc(resume_pc),
 	     .ready_for_resume(ready_for_resume),  
 	     .flush_req_l1d(flush_req_l1d),
 	     .flush_req_l1i(flush_req_l1i),
 	     .flush_line_req_l1i(w_flush_line_req_l1i),
 	     .flush_line_idx_l1i(w_flush_line_idx_l1i),
+	     .flush_l1i_scope(w_flush_l1i_scope),
 	     .l1i_flush_line_complete(w_l1i_flush_line_complete),	     
 	     .flush_cl_req(flush_cl_req),
 	     .flush_cl_addr(flush_cl_addr),
@@ -1257,12 +1439,29 @@ module core_l1d_l1i(clk,
 	     .ext_flush_whole(ext_flush_whole),
 	     .ext_flush_drop(ext_flush_drop),
 	     .ext_flush_done(w_core_ext_done),
-	     .insn(insn),
-	     .insn_valid(insn_valid),
-	     .insn_ack(insn_ack),
-	     .insn_two(insn2),
-	     .insn_valid_two(insn_valid2),
-	     .insn_ack_two(insn_ack2),
+	     .fe_uop0(w_fe_uop0),
+	     .fe_uop0_valid(w_fe_uop0_valid),
+	     .fe_uop1(w_fe_uop1),
+	     .fe_uop1_valid(w_fe_uop1_valid),
+	     .fe_uop_pair(w_fe_uop_pair),
+	     .fe_exc_pending(w_fe_exc_pending),
+	     .be_dq_ack0(w_be_dq_ack0),
+	     .be_dq_ack1(w_be_dq_ack1),
+	     .be_dq_clear(w_be_dq_clear),
+	     .be_dec_active(w_be_dec_active),
+	     .be_dec_hold(w_be_dec_hold),
+	     .be_arch_csp(w_be_arch_csp),
+	     .be_gidx_valid(w_be_gidx_valid),
+	     .be_gidx(w_be_gidx),
+	     .be_gidx_pc(w_be_gidx_pc),
+	     .be_xflush_req(w_be_xflush_req),
+	     .be_xflush_op(w_be_xflush_op),
+	     .be_exc_req(w_be_exc_req),
+	     .be_exc_nf(w_be_exc_nf),
+	     .be_exc_pc(w_be_exc_pc),
+	     .m68k_mode(m68k_mode),
+	     .m68k_ipl(m68k_ipl),
+	     .be_irq_level(w_be_irq_level),
 	     .branch_pc(t_branch_pc),
 	     .branch_target(t_branch_target),
 	     .branch_is_indirect(t_branch_is_indirect),
@@ -1272,6 +1471,7 @@ module core_l1d_l1i(clk,
 	     .branch_bpu_idx(branch_bpu_idx),
 	     .branch_type(t_branch_type),
 	     .restart_pc(restart_pc),
+	     .restart_mc(restart_mc),
 	     .restart_src_pc(),
 	     .restart_src_is_indirect(),
 	     .restart_valid(restart_valid),
@@ -1299,6 +1499,12 @@ module core_l1d_l1i(clk,
 	     .retire_reg_two_ptr(retire_reg_two_ptr),
 	     .retire_reg_two_data(retire_reg_two_data),
 	     .retire_reg_two_valid(retire_reg_two_valid),
+	     .retire_breg_ptr(retire_breg_ptr),
+	     .retire_breg_data(retire_breg_data),
+	     .retire_breg_valid(retire_breg_valid),
+	     .retire_breg_two_ptr(retire_breg_two_ptr),
+	     .retire_breg_two_data(retire_breg_two_data),
+	     .retire_breg_two_valid(retire_breg_two_valid),
 	     .retire_y_valid(retire_y_valid),
 	     .retire_y_data(retire_y_data),
 	     .retire_fp_reg_ptr(retire_fp_reg_ptr),
@@ -1317,6 +1523,10 @@ module core_l1d_l1i(clk,
 	     .retire_two_valid(retire_two_valid),
 	     .retire_pc(retire_pc),
 	     .retire_two_pc(retire_two_pc),
+	     .retire_insn_end(retire_insn_end),
+	     .retire_two_insn_end(retire_two_insn_end),
+	     .retire_mc(retire_mc),
+	     .retire_two_mc(retire_two_mc),
 `ifdef VERILATOR
 	     .retire_insn(retire_insn),
 	     .retire_two_insn(retire_two_insn),

@@ -1,7 +1,9 @@
 ; expect: misaligned access
-; args: --crack 2 --mmu-ctrl 0x8800
-; icq_uncached.s's uncached loads as second uops, then one that misaligns:
-; its first uop's write to rd must not commit.
+; args: --crack 2 --mmu-ctrl 0x8800 --cacr 0
+; icq_uncached.s's uncached hidden loads as flows, then a guest load that is
+; both uncached (CACR.DE off: an uncached access in a flow, uop.vh in_flow)
+; and misaligned: the misalignment is its fault (l1d.sv checks it first, as
+; the ISS), and its first uop's write to rd (rd = rs1 + imm) must not commit.
 _start:
         li x9, 0x40000
         addi x3, x0, 0

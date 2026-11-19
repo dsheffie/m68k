@@ -304,11 +304,15 @@ typedef enum logic [8:0]
    U_GIDX,       /* rdg/wrg first pass (serializing, not architectural): the guest register
 		  * index rs1 & 31 to the ROB; the core then replays the instruction at its
 		  * pc and decode renames it as a plain move (core.sv r_gidx) */
-   U_GOP         /* a guest op in the ALU (the 68k-semantic ops, uisa_gop.sv; uop.gfn /
+   U_GOP,        /* a guest op in the ALU (the 68k-semantic ops, uisa_gop.sv; uop.gfn /
 		  * gsz / gform), or a base flag op: rdccr wrccr sel.<c> s.<c>.  Guest
 		  * multiplies and divides are U_MUL / U_DIV with uop.gform set.  The
 		  * flags: NZVC on the icc rename (flags_src_valid / flags_dst_valid,
 		  * icc_src / icc_dst), X on its own (x_src_valid / x_dst_valid) */
+   U_PROBE       /* probe.r / probe.w, all um forms (decode_uisa.sv): the 68040 MMUSR
+		  * of rs1 + imm from the TTRs, in the ALU (exec.sv w_pr_*), no memory
+		  * access; .us / .ua write u (u_dst_valid), .ua reads it.  cond[0]
+		  * is probe.w, usp the space */
    } opcode_t;
 
 /* uisa stop codes: a uisa run ends at a fault at the ROB head (core.sv ARCH_FAULT;
@@ -323,6 +327,19 @@ typedef enum logic [8:0]
 `define UISA_TT_RS_UNF    8'he3   /* mfault: ret with the return stack empty */
 `define UISA_TT_GREG      8'he4   /* mfault: rdg/wrg index 18-31 (not a guest register) */
 `define UISA_TT_GTRAP     8'he5   /* a guest op's trap (gop_eval T: the divides' zero divisor) */
+/* guest-space translation (exec.sv mem pipe, w_g_*): the 68040 MMU's transparent
+ * translation registers and TC.E.  The L1D reports them as an mmu fault with
+ * ft FT_GUEST (rob.vh), level = GFAULT_*; core.sv w_trap_tt names them */
+`define UISA_TT_GACCESS   8'he6   /* guest access fault: a write to a write-protected (TTR W) region */
+`define UISA_TT_GWALK     8'he7   /* guest MMU: TC.E set and no TTR matches -- the table walker is not built */
+/* a uop of a multi-uop instruction made a guest access that translates uncached
+ * (CM 10 / 11, or CACR.DE clear): no access is made and the instruction traps,
+ * to be re-run by probe-guarded millicode -- not built: a stop (uop.vh eoi) */
+`define UISA_TT_GFLOW     8'he8
+/* the guest SR (system byte in 15:8, S in bit 13) is arch register 49: every uop
+ * that writes it serializes (decode_uisa.sv), so core.sv's committed copy of S
+ * (r_gsr_s) is the privilege of every guest access in flight */
+`define UISA_GSR_REG      49
 /* the millicode return stack's 4 entries are arch registers 50..53 (reserved
  * specifiers; decode_uisa.sv) */
 `define UISA_RSTK_REG     50
@@ -335,6 +352,24 @@ typedef enum logic [8:0]
 `define CRACK_LD    1   /* load: rd = rs1 + imm; rd = load (rd) */
 `define CRACK_ST    2   /* store: tmp = rs1 + imm; store (tmp) */
 `define CRACK_ALU   3   /* base ALU op: tmp = op; rd = tmp */
+`define CRACK_CASRD 4   /* cas: tmp = rs1 + imm; tmp = ld.32 (tmp); cas -- NOT exact (the
+			 * extra read is not architectural): a read ahead of a uop
+			 * that can fault (uisa_tests icq_dev_replay.s); serialized */
+`define CRACK_CASEA 5   /* cas: tmp = rs1 + imm; [tmp = tmp + 0;] cas (tmp) -- the PLA's
+			 * cas flow shape, cas at uop 3 when imm[2] is clear, else
+			 * uop 2; serialized (the cas) */
+/* crack_mode bits [9:6] / [13:10] (fe_uisa.sv, top.cc --crack-pre / --crack-post):
+ * long flows (FLOW_MAX, slice S3).  An instruction that decodes into one plain
+ * ALU uop or one guest load (not serializing, not a branch) becomes
+ * PRE pads, the uop, POST pads, each pad tmp = tmp + 0 (UISA_CRACK_TMP): a
+ * flow of PRE + 1 + POST uops, pushed one a cycle */
+`define CRACK_PRE_LO   6
+`define CRACK_POST_LO 10
+/* crack_mode bits 14 / 15 (S7, top.cc --fold-uisa / --no-fold): base-update
+ * folding (uop.vh bdst) is on in m68k mode (fe_cxx.sv) unless bit 15, and off
+ * in uisa mode (decode_uisa.sv) unless bit 14 */
+`define CRACK_FOLD_UISA   14
+`define CRACK_NOFOLD_M68K 15
 
 function logic is_mult(opcode_t op);
    logic     x;
@@ -471,6 +506,16 @@ typedef struct packed {
    logic 		       dst_valid;
    logic [`LG_PRF_ENTRIES-1:0] dst2;        /* ldd: rd+1 */
    logic 		       dst2_valid;
+   /* S7 (docs/FE68K.md): a memory uop's base update, folded in (68k (An)+ /
+    * -(An), uisa st.N.pre / .post).  bdst = srcA's register (arch at decode,
+    * physical after rename) gets srcA + sext(binc), written at address
+    * generation (exec.sv w_bwb_*) into the ALU bank of the PRF, apart from
+    * the access's own result (dst): its own arch name, its own PRF register
+    * (core.sv: the ALU pool of the uop's lane parity), its own retire-RAT
+    * port.  A uop that faults commits neither.  Never x0, never a uop's dst. */
+   logic [`LG_PRF_ENTRIES-1:0] bdst;
+   logic 		       bdst_valid;
+   logic [15:0] 	       binc;
    logic 		       fp_dst_valid;
    logic 		       fcr_dst_valid;
 
@@ -490,6 +535,13 @@ typedef struct packed {
    logic [`LG_X_PRF_ENTRIES-1:0]   x_dst;
    logic 			    x_src_valid;
    logic 			    x_dst_valid;
+   /* uisa u, the millicode predicate (machine.vh LG_U_PRF_ENTRIES): written by
+    * the probes .us/.ua (U_PROBE, in the ALU), read by probe .ua, b.u/b.nu (the
+    * ALU) and ld.c/st.c (the LSU: a false one makes no access, exec.sv) */
+   logic [`LG_U_PRF_ENTRIES-1:0]   u_src;
+   logic [`LG_U_PRF_ENTRIES-1:0]   u_dst;
+   logic 			    u_src_valid;
+   logic 			    u_dst_valid;
    /* uisa guest ops: the family, the size code (0 8, 1 16, 2 32) and the form
     * (uisa_pkg gform: 1 merge, 2 zero-fill, 3 full32, 4 compare, 5 full,
     * 6 tiedfull; 0 not a guest op) */
@@ -504,20 +556,27 @@ typedef struct packed {
    logic [15:0] 	       imm;
    logic [`M_WIDTH-17:0]       jmp_imm;
    logic [`M_WIDTH-1:0]        pc;
+   /* the fall-through: the next instruction's pc (a uisa instruction's pc + 4,
+    * a 68k one's pc + its length; every uop of a flow carries its
+    * instruction's).  Not-taken targets, links and the restart after a
+    * serializing op are npc, never pc + 4 */
+   logic [`M_WIDTH-1:0]        npc;
    logic [`M_WIDTH-1:0]        pred_target;
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic 		       serializing_op;
    logic 		       must_restart;
    logic 		       oldest_first;
-   /* instruction boundaries (flows): 1 = more uops of this instruction follow
-    * this one (decode_uisa.sv cracks a writeback store into store + add, and
-    * its test-only crack modes make flows of up to three uops; TRAP_L1 is
-    * followed by TRAP_L2).  The uop with flow_cont = 0 ends its instruction:
+   /* instruction boundaries (flows): eoi (end of instruction) = 1 on an
+    * instruction's last uop, 0 when more uops of it follow (decode_uisa.sv cracks a writeback store into store + add, and
+    * its test-only crack modes make flows of up to three uops, plus pads (fe_uisa.sv
+    * --crack-pre / --crack-post); the 68k front end's flows are up to FLOW_MAX; TRAP_L1 is
+    * followed by TRAP_L2).  The uop with eoi = 1 ends its instruction:
     * it is the architectural retirement (the checker step, the PMU count, the
     * retire trace), and an instruction's uops are contiguous in program order
     * (decode pushes a flow whole; nothing, an interrupt included, is inserted
-    * between its uops).  0 (the default of every '0-initialized uop) is a
-    * one-uop instruction.
+    * between its uops).  A one-uop instruction has eoi = 1, and every uop
+    * producer sets it explicitly: a '0-initialized uop has eoi = 0, which
+    * would read as an unfinished flow.
     *
     * An instruction has at most `FLOW_MAX uops (machine.vh).  That is a decode
     * rule: a longer sequence must be millicode, with the point-of-no-return
@@ -527,9 +586,9 @@ typedef struct packed {
     * Instructions commit atomically through the instruction completion queue
     * (core.sv ICQ), which is implicit in the ROB: no per-instruction storage.
     * Because a flow is contiguous and bounded, the head instruction lies in a
-    * window of FLOW_MAX + 1 ROB entries from the head; each entry's flow_cont,
+    * window of FLOW_MAX + 1 ROB entries from the head; each entry's eoi,
     * complete and architectural-fault bits, rotated so bit 0 is the head,
-    * give the instruction's end (the first flow_cont = 0: none yet means not
+    * give the instruction's end (the first eoi = 1: none yet means not
     * fully allocated), whether all its uops up to the end have completed,
     * whether any faulted (the first such is the oldest faulting uop), and the
     * same for the next instruction (the second retire slot).  No uop of an
@@ -542,10 +601,50 @@ typedef struct packed {
     * uop's: every uop of a flow carries it) with that uop's cause; recovery
     * restores the retired state.  A uop that restarts as it retires (a
     * mispredicted branch, a serializing op) must be its instruction's last
-    * (checked in core.sv); the non-speculative point that uncached loads wait
-    * for (head_of_rob_ptr) moves past the head instruction's complete,
-    * unfaulted earlier uops, from the same window. */
-   logic 		       flow_cont;
+    * (checked in core.sv).
+    *
+    * The non-speculative point (core.sv head_of_rob_ptr) is the plain ROB
+    * head, so an op that must wait for it (an uncached load, an atomic, a
+    * fenced or cache-hit op, oldest_first) can be a flow's FIRST uop and
+    * nothing later -- the head instruction's first uop does not retire before
+    * its later uops complete, so a later uop waiting for the head would wait
+    * forever.  Two rules keep that so (checked in l1d.sv, FLOW SPLIT):
+    *   - a uop of a multi-uop instruction (in_flow) whose GUEST-space access
+    *     translates uncached makes no access: it completes with a guest fault
+    *     (GFAULT_FLOW, exec.sv w_g_fault) and the instruction traps at its pc
+    *     (UISA_TT_GFLOW: millicode re-runs it with probe-guarded accesses).
+    *     Hidden-space accesses never trap; decode never puts a hidden-space
+    *     load past a flow's first uop unless the flow is serialized.
+    *   - a flow with an op that is always non-speculative (cas) is serialized
+    *     whole: decode sets serializing_op on its FIRST uop, core.sv allocates
+    *     the entire flow into an empty ROB (ALLOC_FOR_SERIALIZE) and nothing
+    *     else, and while it is the only instruction in the ROB
+    *     (WAIT_FOR_SERIALIZE_AND_RESTART, core.sv rob_one_insn) every one of
+    *     its uops counts as non-speculative. */
+   logic 		       eoi;
+   /* this uop belongs to an instruction of more than one uop (any of its uops:
+    * the uncached-guest-access trap above) */
+   logic 		       in_flow;
+   /* a non-first uop of a flow that is NOT serialized: it can never be at the
+    * non-speculative point while its instruction is uncommitted (l1d.sv's
+    * FLOW SPLIT check; debug only in effect) */
+   logic 		       flow_nf;
+   /* the 68k front end (fe_cxx.sv; docs/FE68K.md S4).  Both are 0 from the
+    * uisa front end.
+    *   mc        this uop's pc and npc are millicode-ROM addresses (decision 5:
+    *             the 68k and millicode address spaces overlap).  A restart
+    *             from the uop goes to a millicode address (restart_mc) unless
+    *             the uop is the instruction's insn_end (gexit, the only
+    *             millicode uop whose target is a 68k pc).
+    *   insn_end  this uop ends its 68k instruction: the checker steps the
+    *             68040 reference when it retires (top.cc).  A PLA flow's last
+    *             uop (with eoi), or a millicode routine's gexit.  Distinct from
+    *             eoi: millicode uops are each their own ICQ instruction (eoi =
+    *             1, committed one by one and restartable under the
+    *             point-of-no-return rule), and the millicode entry sequence is
+    *             an ICQ flow whose last uop has eoi but not insn_end. */
+   logic 		       mc;
+   logic 		       insn_end;
    logic 		       br_pred;
    logic 		       is_int;
    logic 		       is_br;
@@ -557,6 +656,7 @@ typedef struct packed {
    logic 		       is_fp;   /* compute FP op (routes to the FP issue queue) */
    logic [`LG_BPU_TBL_SZ-1:0]      bpu_idx;
    logic [7:0] 	       asi;        /* SPARC memory ops: the address space identifier */
+   logic [1:0] 	       usp;        /* uisa memory ops: the address space (uisa_pkg space: 0 h, 1 gd, 2 gp, 3 ga) */
    mmu_fault_t 	       mmu;        /* instruction_access_exception: the FSR fields */
 `ifdef VERILATOR
    logic [31:0] 	       clear_id;

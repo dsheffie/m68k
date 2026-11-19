@@ -320,6 +320,7 @@ module decode_sparc(
 	uop.cache_act = CA_NONE;
 	uop.asi = s ? 8'h0b : 8'h0a;
 	uop.mmu = '0;
+	uop.eoi = 1'b1;   /* uop.vh: every SPARC instruction is one uop */
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	uop.fetch_cycle = fetch_cycle;
 `endif

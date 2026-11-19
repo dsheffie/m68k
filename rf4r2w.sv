@@ -4,6 +4,7 @@ module rf4r2w(clk, reset,
 	      rdptr0,rdptr1,rdptr2,rdptr3,rdptr4,
 	      wrptr0,wrptr1,wen0,wen1,
 	      wr0, wr1,
+	      wrptr2, wen2, wr2,
 	      rd0, rd1, rd2, rd3, rd4);
 
    parameter WIDTH = 1;
@@ -23,6 +24,11 @@ module rf4r2w(clk, reset,
    input logic 		      wen1;
    input logic [WIDTH-1:0]    wr0;
    input logic [WIDTH-1:0]    wr1;
+   /* S7: a second ALU-bank write port, the AGU's folded base update
+    * (exec.sv w_bwb_*): the ALU bank is 2W, the MEM bank stays 1W */
+   input logic [LG_DEPTH-1:0] wrptr2;
+   input logic 		      wen2;
+   input logic [WIDTH-1:0]    wr2;
 
    output logic [WIDTH-1:0]   rd0;
    output logic [WIDTH-1:0]   rd1;
@@ -95,6 +101,10 @@ module rf4r2w(clk, reset,
 	       begin
 		  r_ram_mem[wrptr1[LG_DEPTH-2:0]] <= wr1;
 	       end
+	     if(wen2 & (wrptr2 != 'd0))
+	       begin
+		  r_ram_alu[wrptr2[LG_DEPTH-2:0]] <= wr2;
+	       end
 	  end
 `ifdef VERILATOR
 	/* BANK INVARIANT.  Writes choose the bank by PORT (port0->alu, port1->mem) and
@@ -112,6 +122,14 @@ module rf4r2w(clk, reset,
 	if(wen1 & (wrptr1[LG_DEPTH-1] != 1'b1))
 	  begin
 	     $display("[RF-BANK] MEM-port write to ALU-bank pdst: wrptr1=%d", wrptr1);
+	  end
+	if(wen2 & (wrptr2[LG_DEPTH-1] != 1'b0))
+	  begin
+	     $display("[RF-BANK] AGU base-update write to MEM-bank pdst: wrptr2=%d", wrptr2);
+	  end
+	if(wen0 & wen2 & (wrptr0 != 'd0) & (wrptr0 == wrptr2))
+	  begin
+	     $display("[RF-BANK] ALU and AGU ports write p%0d in one cycle", wrptr0);
 	  end
 `endif
      end // always_ff@ (posedge clk)
