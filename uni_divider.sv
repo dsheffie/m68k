@@ -652,7 +652,7 @@ module uni_divider(clk,
    /* FP1: tiny (before rounding): r_sig holds a denormal, rounded in place */
    wire        w_rtiny = r_ebase[EW+2] | ~(|r_ebase);
    wire        w_overflow  = w_arith & ~w_rtiny & (w_exp_real >= $signed({3'b0, INF_E}));
-   wire        w_underflow = w_arith & w_rtiny & w_inexact;
+   wire        w_underflow = w_arith & w_rtiny;   /* tiny, exact or not (the 68881's UNFL) */
    wire        w_ovf_inf =
 	       (r_rm == 2'd0) ? 1'b1 :
 	       (r_rm == 2'd1) ? 1'b0 :

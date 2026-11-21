@@ -1,10 +1,8 @@
 // FP1 unit test driver (tb_fpu.sv): random operands aimed at denormals,
 // the normal limits, NaNs and infinities, every rounding mode, single and
-// double; results and flags against the host (AArch64) arithmetic, with the
-// uisa FP NaN rules (AArch64's).
-#pragma STDC FENV_ACCESS ON
-#include <cfenv>
-#include <cmath>
+// double; results and flags against Berkeley SoftFloat-3 (q800sim's FPU: its
+// softfloat submodule), with the uisa FP rules: the 68881's NaN order and
+// default NaN, and UF for every tiny result (exact or not).
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,18 +10,21 @@
 #include <random>
 #include "Vtb_fpu.h"
 #include "verilated.h"
-
-static double u2d(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
-static uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
-static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
-static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-// the units' rm (0 RN 1 RZ 2 RP 3 RM) as the host's
-static const int HOSTRM[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
-static unsigned hflags() {
-  int fe = std::fetestexcept(FE_ALL_EXCEPT);
-  return ((fe & FE_INVALID) ? 16 : 0) | ((fe & FE_DIVBYZERO) ? 8 : 0) | ((fe & FE_OVERFLOW) ? 4 : 0) |
-         ((fe & FE_UNDERFLOW) ? 2 : 0) | ((fe & FE_INEXACT) ? 1 : 0);
+extern "C" {
+#include "softfloat.h"
 }
+
+// the units' rm (0 RN 1 RZ 2 RP 3 RM) as SoftFloat's
+static const uint_fast8_t SFRM[4] = {softfloat_round_near_even, softfloat_round_minMag, softfloat_round_max,
+                                     softfloat_round_min};
+static unsigned sflags() {
+  unsigned f = softfloat_exceptionFlags;
+  return ((f & softfloat_flag_invalid) ? 16 : 0) | ((f & softfloat_flag_infinite) ? 8 : 0) |
+         ((f & softfloat_flag_overflow) ? 4 : 0) | ((f & softfloat_flag_underflow) ? 2 : 0) |
+         ((f & softfloat_flag_inexact) ? 1 : 0);
+}
+static float64_t D(uint64_t x) { float64_t f; f.v = x; return f; }
+static float32_t S(uint32_t x) { float32_t f; f.v = x; return f; }
 static std::mt19937_64 rng(1);
 static uint64_t rnd_d() {
   uint64_t s = (rng() & 1) ? 0x8000000000000000ull : 0;
@@ -53,7 +54,6 @@ static uint32_t rnd_s() {
   default: return (uint32_t)rng();
   }
 }
-// the uisa NaN rules
 static bool nan64(uint64_t x) { return (x & 0x7fffffffffffffffull) > 0x7ff0000000000000ull; }
 static bool snan64(uint64_t x) { return nan64(x) && !(x & 0x0008000000000000ull); }
 static bool nan32(uint32_t x) { return (x & 0x7fffffffu) > 0x7f800000u; }
@@ -77,39 +77,38 @@ int main(int argc, char **argv) {
     else { a = rnd_s(); b = rnd_s(); }
     if (op == 6) a = rnd_s();
     if (rng() % 8 == 0 && op < 4) b = a ^ (rng() & 0x8000000000000000ull) ^ (rng() % 4);   // cancellation
-    // the host
-    std::feclearexcept(FE_ALL_EXCEPT);
-    std::fesetround(HOSTRM[rm]);
+    // SoftFloat
+    softfloat_exceptionFlags = 0;
+    softfloat_roundingMode = SFRM[rm];
+    softfloat_detectTininess = softfloat_tininess_beforeRounding;
     uint64_t want = 0;
+    uint32_t a32 = (uint32_t)a, b32 = (uint32_t)b;
     if (fmt && op <= 4) {
-      volatile double x = u2d(a), y = u2d(b), r;
-      switch (op) { case 0: r = x + y; break; case 1: r = x - y; break; case 2: r = x * y; break;
-                    case 3: r = x / y; break; default: r = std::sqrt((double)x); break; }
-      want = d2u(r);
+      switch (op) { case 0: want = f64_add(D(a), D(b)).v; break; case 1: want = f64_sub(D(a), D(b)).v; break;
+                    case 2: want = f64_mul(D(a), D(b)).v; break; case 3: want = f64_div(D(a), D(b)).v; break;
+                    default: want = f64_sqrt(D(a)).v; break; }
     } else if (op <= 4) {
-      volatile float x = u2f((uint32_t)a), y = u2f((uint32_t)b), r;
-      switch (op) { case 0: r = x + y; break; case 1: r = x - y; break; case 2: r = x * y; break;
-                    case 3: r = x / y; break; default: r = std::sqrt((float)x); break; }
-      want = f2u(r);
+      switch (op) { case 0: want = f32_add(S(a32), S(b32)).v; break; case 1: want = f32_sub(S(a32), S(b32)).v; break;
+                    case 2: want = f32_mul(S(a32), S(b32)).v; break; case 3: want = f32_div(S(a32), S(b32)).v; break;
+                    default: want = f32_sqrt(S(a32)).v; break; }
     } else if (op == 5) {
-      volatile float r = (float)u2d(a);
-      want = f2u(r);
+      want = f64_to_f32(D(a)).v;
     } else {
-      volatile double r = (double)u2f((uint32_t)a);
-      want = d2u(r);
+      want = f32_to_f64(S(a32)).v;
     }
-    unsigned wf = hflags();
-    std::fesetround(FE_TONEAREST);
-    // NaN rules
+    unsigned wf = sflags();
+    // UF for an exact tiny result too
+    if (op <= 4 && fmt) { if (((want >> 52) & 0x7ff) == 0 && (want & 0xfffffffffffffull)) wf |= 2; }
+    else if (op <= 5) { if (((want >> 23) & 0xff) == 0 && (want & 0x7fffff)) wf |= 2; }
+    // NaN rules: a's NaN, else b's, quieted; the default NaN all ones
     if (op <= 4 && fmt) {
       bool an = nan64(a), bn = op != 4 && nan64(b);
-      if (an || bn) want = snan64(a) ? (a | 0x0008000000000000ull) : (op != 4 && snan64(b)) ? (b | 0x0008000000000000ull) : an ? (a | 0x0008000000000000ull) : (b | 0x0008000000000000ull);
-      else if (nan64(want)) want = 0x7ff8000000000000ull;
+      if (an || bn) want = (an ? a : b) | 0x0008000000000000ull;
+      else if (nan64(want)) want = 0x7fffffffffffffffull;
     } else if (op <= 4) {
-      uint32_t a32 = (uint32_t)a, b32 = (uint32_t)b;
       bool an = nan32(a32), bn = op != 4 && nan32(b32);
-      if (an || bn) want = snan32(a32) ? (a32 | 0x00400000u) : (op != 4 && snan32(b32)) ? (b32 | 0x00400000u) : an ? (a32 | 0x00400000u) : (b32 | 0x00400000u);
-      else if (nan32((uint32_t)want)) want = 0x7fc00000u;
+      if (an || bn) want = (an ? a32 : b32) | 0x00400000u;
+      else if (nan32((uint32_t)want)) want = 0x7fffffffu;
     }
     // the RTL
     t->op = op; t->fmt = fmt; t->rm = rm; t->a = a; t->b = b;

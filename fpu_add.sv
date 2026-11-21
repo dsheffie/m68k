@@ -288,8 +288,12 @@ module fpu_add(/*AUTOARG*/
    /* a tiny result's exponent has wrapped negative: w_overflow is meaningless there */
    wire 	w_f_overflow = ~r3_early_valid & ~w_is_zero & w_overflow & ~w_ftz;
    /* underflow: tiny before rounding (the leading bit clear at the smallest
-    * normal's exponent) and inexact.  (A sum that small is always exact.) */
-   wire 	w_f_underflow = (~r3_early_valid & ~w_is_zero & ~r3_mant[FW] & w_inexact) | w_ftz;
+    * normal's exponent), exact or not: the 68881's UNFL.  (A sum that small is
+    * always exact.) */
+   /* (an early result -- x + 0 -- that is a denormal is tiny too) */
+   wire 	w_early_den = r3_fmt ? ((r3_early_y[62:52] == 11'd0) & (|r3_early_y[51:0]))
+		              : ((r3_early_y[30:23] == 8'd0) & (|r3_early_y[22:0]));
+   wire 	w_f_underflow = (~r3_early_valid & ~w_is_zero & ~r3_mant[FW]) | (r3_early_valid & w_early_den) | w_ftz;
    wire [4:0] 	w_fflags = {r3_inv, 1'b0, w_f_overflow, w_f_underflow, w_f_inexact};
 
    logic [63:0] r4_y;

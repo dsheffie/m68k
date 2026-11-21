@@ -98,7 +98,7 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
    wire 	 n_carry = n_frac_rnd[24];
    wire signed [12:0] n_e_f = n_e + {12'd0, n_carry};
    wire 	 n_overflow  = ~n_tiny & (n_e_f >= 13'sd255);
-   wire 	 n_underflow = n_tiny & n_inexact;
+   wire 	 n_underflow = n_tiny;   /* tiny, exact or not (the 68881's UNFL) */
    wire 	 n_ovf_inf =
 		 (rm == 2'd0) ? 1'b1 :
 		 (rm == 2'd1) ? 1'b0 :

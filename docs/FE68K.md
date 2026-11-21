@@ -4127,7 +4127,10 @@ Linux 30M / 60M windows and the mutant table's first fifteen rows) ran on
 binaries built against the raw-copy q800sim (ooo_core 8748f594); their FPU
 use never reached an FMOVEM.X load.
 
-**The reference, precisely.** q800sim's FPU (`fpu.cc`) holds 80-bit
+**The reference, precisely.** *(Superseded by the SoftFloat-3 / 68881
+rework at the end of this section: q800sim now computes with SoftFloat and
+the 68881's rules, and the quirks below are gone from q800sim, the millicode
+and the RTL.)* q800sim's FPU (`fpu.cc`) holds 80-bit
 registers but computes in host doubles on AArch64; what the core must match
 is its compiled code (the checker's `q8_fpu.o` under LTO and q800sim's own
 binary were checked: the same instructions):
@@ -4340,7 +4343,8 @@ at decode instead of a `switch`.
   and the quotient byte from `trunc` / `nearbyint` of `dst / src` (whose
   flags count): the divider gives the division, but the exact remainder and
   libm's flags are software, as the transcendentals.
-- FSSQRT / FDSQRT compute FINT, as q800sim does (its 0x3b mask).
+- ~~FSSQRT / FDSQRT compute FINT, as q800sim does (its 0x3b mask).~~ Fixed
+  by the SoftFloat rework below; so are the compiler-dependent quirks above.
 - The uisa-mode ISS (`uisa_iss.hh`, the uisa tests' checker) has no FP ops:
   the RTL takes them in uisa mode too, no uisa test uses them.
   `uisa_tests/tests/illegal_word.s` used major 48 as its unassigned word: now
@@ -4351,3 +4355,148 @@ at decode instead of a `switch`.
   ISS (`sparc_iss`), not the core.
 - An F-line / illegal form with side effects, a full-format index word in
   an FP operand and packed decimal stop cleanly (NOT IN SLICE).
+
+### Status: FP1 rework, SoftFloat-3 and the 68881's rules (2026-11-21)
+
+The reference no longer depends on the host's compiler or FPU. q800sim
+(local branch `softfloat-68881`) computes with Berkeley SoftFloat-3, an
+unmodified submodule (`softfloat/`, upstream 07ebd29), and applies the
+68881's rules in its wrapper (`fpu.cc`). The millicode (`fpd.c`,
+`fpd_num.h`), the uisa model, the RTL units, the checker, the generator and
+the tests were all brought to the same rules. Extended precision is still
+double everywhere: registers hold doubles, and an extended image is
+converted with `to_d` / `from_d`.
+
+**The rules (the 68881/68882 manual).**
+- A NaN operand: the destination's NaN wins if it is one, otherwise the
+  source's. It is quieted, with its sign and payload kept. A signalling NaN
+  sets SNAN (not OPERR). Operations with a NaN operand are handled in
+  software (q800sim's wrapper, the millicode) before any FP op or SoftFloat
+  call. FSINCOS writes both registers. FCMP clears I.
+- The default NaN (an invalid operation) is all ones: 0x7fffffffffffffff as
+  a double, 0x7fffffff as a single (RTL `fp_nan.vh`, uisa model). Its
+  extended image is `7fff:fffffffffffff800`, because a register is a double
+  (see below).
+- UNFL for every tiny result, exact or not, with tininess before rounding.
+  AUNFL = UNFL & INEX2. The RTL units (`fpu_add`, `fpu_mul`,
+  `uni_divider`, `fpu_f2f`) raise UF when the result is tiny, inexact or
+  not. That includes `fpu_add`'s early result, so x + 0 of a subnormal sets
+  UF.
+- Single precision (an FS* form or FPCR precision single) rounds, and sets
+  flags, only when the precision really is single. A NaN is never rounded
+  to single. (The old `(double)(float)r` was computed unconditionally.)
+- FSSQRT / FDSQRT compute a square root (the old 0x3b mask made them FINT).
+- FCMP and FTST set only SNAN. FCMP never sets I, and its condition codes
+  do not depend on the rounding precision. FINT sets INEX2. FGETEXP /
+  FGETMAN of an infinity: OPERR and the default NaN.
+- FSCALE chops its source to an integer (no flags; |src| >= 2^14 gives
+  +-16384). An infinite source is OPERR. The result is one exact rounding
+  (`d_round_pack` in the millicode; SoftFloat `f64_mul` steps in q800sim).
+- FSGLMUL / FSGLDIV truncate their operands to 24 bits and round the result
+  to 24 bits, with the double exponent range. Overflow gives the largest
+  24-bit double.
+- A NaN to an integer (FMOVE.B/W/L out) writes the top bits of the
+  significand. A quiet NaN sets OPERR; a signalling NaN sets SNAN only.
+- FMOVE.X and an X operand load to nearest. FMOVEM.X loads in the FPCR's
+  mode, now sign-aware (the old magnitude-rounding quirk is gone).
+- The transcendentals, FMOD / FREM and packed decimal stay host libm
+  (unchanged; FP2).
+
+**Shared integer rounding.** `d_round_pack(neg, e, sig, sticky, nbits,
+mode, &flags)` in `fpd_num.h` does every rounding that is not an FPU op:
+FSGL, FSCALE's scalbn, and `ext_to_d` (an extended image to a double, in
+any mode). It gives OF, UF (e < -1022, tiny before rounding) and NX.
+
+**Verification.**
+- `test_fpd_num` (uisa): the millicode's numeric helpers against SoftFloat
+  (extF80 for the extended conversions, `roundingPrecision` 32 for FSGL).
+  100,000 cases, 0 failures.
+- `tb_fpu` (m68k `make fp-unit`): the four RTL units against SoftFloat in
+  every mode, with the 68881 NaN and UF rules. 400,000 operations, 0
+  failures.
+- A new directed test, `fp_nan`: NaN operand order, payloads and signs,
+  SNAN, NaN to integer, NaN stores, FCMP / FTST of NaNs, the default NaN.
+  4,559 instructions checked.
+
+Regression (seeds from 340000, one campaign at a time, -j 8):
+
+| Campaign | Result | Checked |
+|---|---|---|
+| uisa plain / `--crack 15` / `--crack 47` | 162/162 each | |
+| directed (with `fp_nan`) | 117/117 | |
+| `--fp` | 128/128 | 950,026 |
+| `--fp --cf` | 128/128 | 644,835 |
+| `--fp --mmu` | 128/128 | 950,446 |
+| `--fp --afault` | 128/128 | 1,270,714 |
+| `--fp --unc --mmu` | 128/128 | 951,148 |
+| `--fp --misalign` | 128/128 | 912,205 |
+| `--fp` + irq | 64/64 | 714,056 |
+| `--fp` + xflush 97 | 64/64 | 472,558 |
+| `--fp --misalign --afault` | 64/64 | 629,767 |
+| `--cf`; `--mmu --cf` | 64/64; 64/64 | 322,479; 322,448 |
+| `--afault`; `--misalign` | 64/64; 64/64 | 730,541; 533,931 |
+
+**Mutants** (`~/m68k_work/mutants_sf.py`, each in fresh APFS clones; the FP
+directed tests, `--fp` seeds 1-6, and `tb_fpu` for the RTL ones). All 16
+are caught:
+
+| Mutant | Caught by | `--fp` 1-6 |
+|---|---|---|
+| RTL default NaN 0x7ff8... | tb_fpu, fp_nan, fp_basic, fp_formats, fp_movem_round | 6 |
+| `fpu_mul` UF only when inexact | tb_fpu, fp_nan, fp_denorm | 0 |
+| `fpu_f2f` UF only when inexact | tb_fpu, fp_nan, fp_basic, fp_formats, fp_denorm | 6 |
+| `fpu_add` no UF for x + 0 | tb_fpu, fp_nan, fp_formats, fp_denorm | 2 |
+| `fp_nan.vh` AArch64 order (sNaN first) | tb_fpu only | 0 |
+| mc: two NaNs, the source wins | uisa `make test`, fp_nan, fp_basic | 0 |
+| mc: a signalling NaN also sets OPERR | uisa, fp_nan, fp_basic, fp_formats | 0 |
+| mc: single rounding's flags always (old quirk) | uisa, 8 directed tests | 0 |
+| mc: FSSQRT / FDSQRT as FINT (old mask) | uisa, fp_nan, fp_basic | 0 |
+| mc: `d_to_ext` canonical NaN (old `from_d`) | uisa, fp_nan, fp_formats, fp_movem, fp_movem_round | 0 |
+| mc: FCMP keeps the subtraction's flags | uisa, fp_nan, fp_basic, fp_denorm | 0 |
+| mc: FSGL operands rounded, not truncated | uisa, fp_nan, fp_basic, fp_denorm | 0 |
+| mc: FINT without INEX2 | uisa, fp_nan, fp_basic, fp_denorm | 0 |
+| mc: a NaN result rounded to single | uisa, fp_nan, fp_basic | 0 |
+| mc: FMOVE.L of a NaN gives the largest integer | uisa, fp_nan, fp_formats | 0 |
+| mc: FGETEXP of an infinity without OPERR | uisa, fp_nan, fp_basic | 0 |
+
+Only `tb_fpu` sees the RTL NaN order: the millicode handles every NaN
+operand before it issues an FP op, so the hardware's choice between two
+NaNs is not visible architecturally on the 68k path (it still matters for
+uisa code that uses the FP ops directly). The random `--fp` programs rarely
+make NaNs, signalling operands or exact-tiny results, so the directed tests
+and the unit benches catch these mutants and the random seeds do not; a
+generator that biases its operands toward specials would close that gap.
+
+**Linux.** The checkpoints were regenerated with the new q800sim
+(`~/m68k_work/ckpt2`). The old ones differ only in the FP registers: the
+kernel's FRESTORE of a null frame left every register at the old all-ones
+NaN (`7fff:ffffffffffffffff`), which is not a double, so the new checker
+cannot restore it. The new default NaN is `7fff:fffffffffffff800`. Memory
+and all other state are identical, and the new q800sim boots Debian to the
+login prompt. On the RTL (ooo_core 8dbbb78a), results are identical to
+FP1's to the cycle:
+
+| Checkpoint | Clean instructions | Reached | Cycles | IPC | Stop |
+|---|---|---|---|---|---|
+| 2M | 15,446,287 | 17,446,263 | 35,982,278 | 0.429 | bus error, NuBus probe (pa f9ffffff) |
+| 4.02M | 13,426,287 | 17,446,263 | 32,939,123 | 0.408 | the same |
+| 10M | 7,446,287 | 17,446,263 | 20,942,788 | 0.356 | the same |
+
+**Decisions the rework made (open to review).**
+- SoftFloat is unmodified; the 68881's NaN rules live in q800sim's wrapper
+  and in the millicode, not in SoftFloat's `specialize` layer.
+- The default NaN's extended image is `7fff:fffffffffffff800`, not all
+  ones: a register is a double, so the low 11 significand bits cannot be
+  held.
+- A signalling NaN converted to an integer sets SNAN only, not OPERR (the
+  manual is ambiguous here).
+- No INEX2 on NaN conversions. The default NaN's sign is 0.
+- Tininess is judged against the double range, not the extended one. (The
+  same goes for single precision: the single range.)
+- UNFL comes only from rounding operations. A move of a subnormal sets
+  none, but x + 0 does.
+- An extended NaN whose payload sits only below the top 52 bits gets
+  fraction 1. It stays a NaN and keeps whether it is signalling.
+- FMOVECR constants are doubles: no INEX2.
+- Dhrystone was not run: the Mac mini has no `dhry.hex` and no m68k cross
+  gcc. It runs no FPU instruction, so its cycle count should not change.

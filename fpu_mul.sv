@@ -182,8 +182,8 @@ module fpu_mul(/*AUTOARG*/
    wire [EW-1:0] INF_E = r3_fmt ? 11'd2047 : 11'd255;
    wire 	w_arith = ~r3_evalid;
    wire 	w_overflow  = w_arith & ~r3_tiny & (w_exp_real >= $signed({3'b0, INF_E}));
-   /* FP1: underflow is tiny before rounding and inexact */
-   wire 	w_underflow = w_arith & r3_tiny & w_inexact;
+   /* underflow: tiny before rounding, exact or not (the 68881's UNFL) */
+   wire 	w_underflow = w_arith & r3_tiny;
    wire 	w_ovf_inf =
 		(r3_rm == 2'd0) ? 1'b1 :
 		(r3_rm == 2'd1) ? 1'b0 :

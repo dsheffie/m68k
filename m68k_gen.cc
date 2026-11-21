@@ -535,9 +535,11 @@ bool fp_x2d(uint16_t se, uint64_t m, uint64_t &d) {
   const uint64_t sign = (se & 0x8000) ? (1ull << 63) : 0;
   const uint32_t e = se & 0x7fff;
   if(e == 0x7fff) {
-    if(m == ~0ull and se == 0x7fff) { d = 0x7ff8000000000000ull; return true; }
     if(m == 0) { d = sign | 0x7ff0000000000000ull; return true; }
-    return false;
+    /* a NaN as from_d stores it: the integer bit set, its payload's upper 52
+     * bits, zeros below */
+    d = sign | 0x7ff0000000000000ull | ((m >> 11) & 0x000fffffffffffffull);
+    return (m >> 63) and !(m & 0x7ff) and (d & 0x000fffffffffffffull) != 0;
   }
   if(m == 0) { d = sign; return e == 0; }
   if(!(m >> 63)) return false;
@@ -574,7 +576,7 @@ void fp_state(const m68k_ref &ref, uisa_m68k_state &s) {
  * mostly forms the routine stops on).  The kinds:
  *   arith   FPm,FPn (opclass 000) or <ea>,FPn (010) for every opmode the
  *           routine computes (FS* / FD* forms included; FSSQRT / FDSQRT,
- *           which q800sim computes as FINT, too), every source format but
+ *           square roots since the 68881 rework), every source format but
  *           packed (L S W B from Dn), every memory mode, #imm;
  *   out     FMOVE FPn,<ea> in every format (L W B S to Dn too);
  *   cr      FMOVECR, any ROM offset;

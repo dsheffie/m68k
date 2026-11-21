@@ -2615,6 +2615,129 @@ def t_fp_basic():
     return c
 
 
+
+def d2x(d):
+    """a double's 80-bit image (q800sim from_d: a NaN keeps its payload)"""
+    sg = 0x8000 if d >> 63 else 0
+    e, f = (d >> 52) & 0x7ff, d & 0xfffffffffffff
+    if e == 0x7ff:
+        return sg | 0x7fff, ((1 << 63) | (f << 11)) if f else 0
+    if e == 0:
+        if f == 0:
+            return sg, 0
+        lz = 64 - f.bit_length()
+        return sg | (16383 - 1011 - lz), f << lz
+    return sg | (e - 1023 + 16383), (1 << 63) | (f << 11)
+
+
+def t_fp_nan():
+    """the 68881's rules (q800sim's SoftFloat FPU, FE68K.md FP1): NaN operands
+    (quiet and signalling, both signs, payloads; loaded raw with FMOVEM.X so a
+    signalling one stays signalling) through every opmode, two NaNs (the
+    destination's wins), SNAN without OPERR; the default NaN (all ones) from
+    every invalid operation; FMOVE out of NaNs to L W B S D X (an integer gets
+    the significand's top bits); NaNs under single precision (not rounded);
+    UNFL on exact tiny results (FMUL, FADD x + 0, FDIV, FSCALE, FSGLMUL, FMOVE
+    .S out, single precision); FINT / FINTRZ INEX2; no single-precision flags
+    unless rounding to single; FSSQRT / FDSQRT; FCMP's flags (none but SNAN,
+    never I); FSGLMUL / FSGLDIV truncating their operands; FMOVEM.X loads
+    rounded toward -inf of negative values; FRESTORE's reset NaNs"""
+    IMG = BUF + 0x600
+    QA, QB, SA, SB = 0x7ff8000000000123, 0xfff8000000000456, 0x7ff4000000000789, 0xfff0000000000abc
+    ONE, TWO, M1, INF, NINF, ZERO = 0x3ff0000000000000, 0x4000000000000000, 0xbff0000000000000, \
+        0x7ff0000000000000, 0xfff0000000000000, 0
+    imgs = []
+
+    def img(se_m):
+        if se_m not in imgs:
+            imgs.append(se_m)
+        return IMG + 12 * imgs.index(se_m)
+
+    def ld(k, d=None, x=None):
+        """FPk = the double d (or the 80-bit image x), raw"""
+        return fmovem_x(0x80 >> k, False, absl(img(x if x is not None else d2x(d))))
+    body = [movea("l", imm(BUF + 0x900, "l"), 5)]
+    nans = [QA, QB, SA, SB]
+    others = [ONE, ZERO, INF]
+    for fpcr in (0x00, 0x20, 0x40):
+        body += [fmovem_ctl(["cr"], False, imm(fpcr, "l"))]
+        # dyadic: NaN / NaN, NaN / number, number / NaN, register and memory sources
+        for dst in nans + [ONE]:
+            for src in nans + others:
+                if dst not in nans and src not in nans:
+                    continue
+                for opm in FP_ARITH + [0x62, 0x67]:
+                    body += [ld(1, dst), ld(2, src), fop_r(opm, 2, 1)]
+                body += [ld(1, dst), fop_ea(FP_ADD, "d", fpimm("d", src), 1),
+                         ld(1, dst), fop_ea(FP_MUL, "x", absl(img(d2x(src))), 1)]
+        # monadic, from a register, and the FS* / FD* forms
+        for src in nans:
+            for opm in FP_MONO:
+                body += [ld(3, src), fop_r(opm, 3, 4)]
+            body += [fop_ea(FP_MOVE, "x", absl(img(d2x(src))), 5), fop_ea(FP_MOVE, "d", fpimm("d", src), 6)]
+        # signalling NaNs from single and extended memory operands; extended
+        # payloads below the top 52 bits; a NaN with the integer bit clear
+        for x in ((0x7fff, 0xa000000000000000), (0xffff, 0x8000000000000400), (0x7fff, 0x4000000000001000),
+                  (0x7fff, 0xc000000000000801)):
+            body += [fop_ea(FP_ADD, "x", absl(img(x)), 0), ld(7, x=x), fop_r(FP_MOVE, 7, 6)]
+        body += [move("l", imm(0x7f800123, "l"), Dn(0)), fop_ea(FP_MOVE, "s", Dn(0), 0),
+                 move("l", imm(0xffc00456, "l"), Dn(0)), fop_ea(FP_SUB, "s", Dn(0), 1)]
+        # FMOVE out of NaNs and of the default NaN
+        for v in nans:
+            body += [ld(2, v)]
+            for f in ("l", "w", "b", "s"):
+                body += [fmove_out(f, 2, Dn(1)), fmove_out(f, 2, post(5))]
+            body += [fmove_out("d", 2, post(5)), fmove_out("x", 2, post(5))]
+        # invalid operations: the default NaN
+        for dst, src, opm in ((INF, INF, FP_SUB), (INF, NINF, FP_ADD), (ZERO, INF, FP_MUL), (ZERO, ZERO, FP_DIV),
+                              (INF, INF, FP_DIV), (ONE, M1, FP_SQRT), (ZERO, INF, FP_SGLMUL), (INF, ZERO, FP_SGLMUL),
+                              (ZERO, ZERO, FP_SGLDIV), (INF, NINF, FP_SGLDIV), (ONE, INF, FP_SCALE),
+                              (ONE, NINF, FP_SCALE), (ONE, INF, FP_GETEXP), (ONE, NINF, FP_GETMAN), (TWO, ZERO, FP_SGLDIV)):
+            body += [ld(1, dst), ld(2, src), fop_r(opm, 2, 1), fmove_out("x", 1, post(5)),
+                     fmove_out("s", 1, post(5)), fmove_out("l", 1, post(5))]
+    # UNFL on exact tiny results; FINT INEX2; single precision's flags
+    tiny = 0x0010000000000000            # 2^-1022
+    for fpcr in (0x00, 0x10, 0x20, 0x30):
+        body += [fmovem_ctl(["cr"], False, imm(fpcr, "l"))]
+        body += [ld(1, tiny), fop_ea(FP_MUL, "d", fpimm("d", 0x3fd0000000000000), 1),       # 2^-1024 exactly
+                 ld(1, 0x0000000000000003), fop_ea(FP_ADD, "d", fpimm("d", 0), 1),          # x + 0
+                 ld(1, 0x0000000000000006), fop_ea(FP_DIV, "d", fpimm("d", TWO), 1),
+                 ld(1, ONE), fop_ea(FP_SCALE, "l", imm(-1030, "l"), 1),
+                 ld(1, 0x3810000000000000), fop_ea(FP_SGLMUL, "d", fpimm("d", 0x3fe0000000000000), 1),
+                 ld(1, 0x36a0000000000000), fmove_out("s", 1, post(5)),                     # 2^-149: exact
+                 ld(1, 0x3f60000000000001), fop_ea(FP_SCALE, "l", imm(-1100, "l"), 1),      # inexact tiny
+                 ld(1, 0x4004000000000000), fop_r(FP_INT, 1, 2), fop_r(FP_INTRZ, 1, 3),
+                 ld(1, 0xbff8000000000000), fop_r(FP_INT, 1, 2), fop_r(FP_INTRZ, 1, 3),
+                 fop_ea(FP_MOVE, "d", fpimm("d", 0x3fb999999999999a), 4),                    # 0.1: no flag
+                 fop_ea(FP_ADD, "d", fpimm("d", 0x3d70000000000000), 4),
+                 fop_ea(0x40, "d", fpimm("d", 0x3fb999999999999a), 5),                       # FSMOVE 0.1: INEX2
+                 fop_ea(0x41, "d", fpimm("d", TWO), 6), fop_ea(0x45, "d", fpimm("d", 0x4008000000000000), 7),
+                 fop_ea(FP_SQRT, "d", fpimm("d", 0x0000000000000004), 6)]
+        # FCMP: like infinities, a huge difference, an infinity (never I)
+        body += [ld(1, INF), fop_ea(FP_CMP, "d", fpimm("d", INF), 1), ld(1, NINF),
+                 fop_ea(FP_CMP, "d", fpimm("d", NINF), 1), ld(1, 0x7fefffffffffffff),
+                 fop_ea(FP_CMP, "d", fpimm("d", 0xffefffffffffffff), 1), fop_ea(FP_CMP, "d", fpimm("d", NINF), 1),
+                 ld(1, 0x0000000000000001), fop_ea(FP_CMP, "d", fpimm("d", 0x0000000000000003), 1),
+                 fop_ea(FP_TST, "d", fpimm("d", 0x0000000000000001), 1)]
+        # FSGLMUL / FSGLDIV: the operands' low bits are truncated away
+        for a, b in ((0x3ff0000010000000, 0x4008000018000000), (0x3ff000001fffffff, 0x3ff000001fffffff),
+                     (0xbff7ffffe0000001, 0x3fe5555555555555), (0x7fe0000000000000, 0x4010000000000000),
+                     (0x0018000000000000, 0x3fd0000000000000)):
+            body += [ld(1, a), fop_ea(FP_SGLMUL, "d", fpimm("d", b), 1), ld(2, a), fop_ea(FP_SGLDIV, "d", fpimm("d", b), 2),
+                     fmove_out("x", 1, post(5)), fmove_out("x", 2, post(5))]
+        # FMOVEM.X loads rounded (toward -inf: of the signed value)
+        for x in ((0xbfff, 0x8000000000000401), (0xbfff, 0xc000000000000c00), (0xbc00, 0x8000000000000001)):
+            body += [ld(3, x=x), fmove_out("d", 3, post(5))]
+    # FRESTORE of a null frame: every register the default NaN
+    body += [move("l", imm(0, "l"), pre(7)), frestore(post(7)), fmovem_x(0xff, True, post(5)),
+             fop_r(FP_ADD, 0, 1), fmove_out("x", 1, post(5))]
+    c = setup_regs()
+    for k, (se, m) in enumerate(imgs):
+        a = IMG + 12 * k
+        c += [move("l", imm(se << 16, "l"), absl(a)), move("l", imm(m >> 32, "l"), absl(a + 4)),
+              move("l", imm(m & 0xffffffff, "l"), absl(a + 8))]
+    return c + body
+
 def t_fp_formats():
     """the source and destination formats: L S X W D B from Dn, memory and
     immediates, and FMOVE FPn,<ea> in every format (to_int's saturation and
@@ -2803,6 +2926,7 @@ TESTS = {
     "nop_moveq": ("halt", t_nop_moveq),
     "mis_basic": ("halt", t_mis_basic),
     # FP1: the FPU
+    "fp_nan": ("halt", t_fp_nan),
     "fp_basic": ("halt", t_fp_basic),
     "fp_formats": ("halt", t_fp_formats),
     "fp_movem": ("halt", t_fp_movem),

@@ -17,6 +17,10 @@ FLOW_MAX := $(shell grep -m1 'define FLOW_MAX' machine.vh | awk '{print $$3}')
 # scsi_req_t collide with the sun4m board's copies of ss10sim's)
 Q8_FLAGS = -std=c++17 -O2 -g -I$(Q800SIM) -Dstate_t=q8_state_t -Dbus_t=q8_bus_t -Dctx_t=q8_ctx_t -Dea_t=q8_ea_t \
 	-Desp_t=q8_esp_t -Descc_t=q8_escc_t -Dscsi_dev_t=q8_scsi_dev_t -Dscsi_req_t=q8_scsi_req_t
+# q800sim's FPU is Berkeley SoftFloat-3 (its softfloat submodule)
+Q8_SF_FLAGS = -I$(abspath $(Q800SIM))/softfloat/source/include -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN=1
+Q8_SF_LIB = $(Q800SIM)/softfloat/build/Linux-x86_64-GCC/softfloat.a
+Q8_FLAGS += $(Q8_SF_FLAGS)
 Q8_OBJ = q8_cpu.o q8_ops.o q8_fpu.o q8_disasm.o m68k_ref.o
 # ooo_core --m68k --q800 (docs/FE68K.md B1): q800sim's q800_t and its devices
 # behind m68k_board.hh, and a stand-in for its libslirp network (never enabled)
@@ -60,7 +64,7 @@ endif
 
 OPT = -O3 -g -std=c++14 #-fomit-frame-pointer
 CXXFLAGS = -std=c++11 -g  $(OPT) -I$(VERILATOR_INC) -I$(VERILATOR_DPI_INC) #-DLINUX_SYSCALL_EMULATION=1
-LIBS =  $(EXTRA_LD) -lpthread
+LIBS =  $(Q8_SF_LIB) $(EXTRA_LD) -lpthread
 
 # keep the C++ ISS/checker in step with machine.vh's CPU-model and MIPS IV knobs
 # (ENABLE_R10000 implies ENABLE_MIPS4; interpret.hh derives N_TLB_ENTRIES from it)
@@ -147,6 +151,9 @@ obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
 
+$(Q8_SF_LIB):
+	$(MAKE) -C $(Q800SIM)/softfloat/build/Linux-x86_64-GCC
+
 # uisa: the generated decoder (uisa_pkg.sv), guest-op semantics in
 # SystemVerilog (uisa_gop.sv, tools/gen_sv.py), ISS op table (uisa.h) and
 # semantics (uisa_sem.inc) are copies of the uisa tree's build/ outputs (from
@@ -162,7 +169,8 @@ uisa-gen :
 # host: q800sim's), fp_tests/tb_fpu.{sv,cc}: make fp-unit && obj_fpu/tb_fpu 400000
 obj_fpu/tb_fpu : fp_tests/tb_fpu.sv fp_tests/tb_fpu.cc fpu_add.sv fpu_mul.sv fpu_f2f.sv uni_divider.sv fp_nan.vh uop.vh machine.vh
 	$(VERILATOR) -cc -Wno-fatal -Wno-lint -I. uisa_pkg.sv fp_tests/tb_fpu.sv fpu_add.sv fpu_mul.sv fpu_f2f.sv uni_divider.sv \
-		count_leading_zeros.sv --top-module tb_fpu --Mdir obj_fpu --exe fp_tests/tb_fpu.cc -CFLAGS "-O1 -std=c++17" -o tb_fpu
+		count_leading_zeros.sv --top-module tb_fpu --Mdir obj_fpu --exe fp_tests/tb_fpu.cc \
+		-CFLAGS "-O1 -std=c++17 $(Q8_SF_FLAGS)" -LDFLAGS "$(abspath $(Q8_SF_LIB))" -o tb_fpu
 	$(MAKE) -C obj_fpu -f Vtb_fpu.mk
 
 .PHONY : fp-unit

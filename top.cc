@@ -1195,12 +1195,13 @@ static uint64_t rtl_fp_pair(uint32_t k) {
 /* FP1: the 68k FP registers are FP arch registers 0, 2, .., 14 (uisa f0-f7:
  * uisa_uop.sv fp_reg) and hold doubles.  The checker compares q800sim's 80-bit
  * images with the core's doubles as q800sim's from_d would store them (exact;
- * a NaN is se 0x7fff, m all ones) -- in integers: no host FP in the checker */
+ * a NaN keeps its sign and payload, zeros below) -- in integers: no host FP
+ * in the checker */
 static void m68k_d_to_ext(uint64_t d, uint16_t &se, uint64_t &m) {
   const uint16_t sg = (d >> 63) ? 0x8000 : 0;
   const uint32_t e = static_cast<uint32_t>(d >> 52) & 0x7ff;
   const uint64_t f = d & 0x000fffffffffffffull;
-  if(e == 0x7ff and f != 0) { se = 0x7fff; m = ~0ull; return; }
+  if(e == 0x7ff and f != 0) { se = sg | 0x7fff; m = (1ull << 63) | (f << 11); return; }   /* sign and payload kept */
   if(e == 0x7ff) { se = sg | 0x7fff; m = 0; return; }
   if(e == 0 and f == 0) { se = sg; m = 0; return; }
   if(e != 0) { se = static_cast<uint16_t>(sg | (e - 1023 + 16383)); m = (1ull << 63) | (f << 11); return; }
@@ -1214,9 +1215,12 @@ static bool m68k_ext_to_d(uint16_t se, uint64_t m, uint64_t &d) {
   const uint64_t sign = (se & 0x8000) ? (1ull << 63) : 0;
   const uint32_t e = se & 0x7fff;
   if(e == 0x7fff) {
-    if(m == ~0ull and se == 0x7fff) { d = 0x7ff8000000000000ull; return true; }
     if(m == 0) { d = sign | 0x7ff0000000000000ull; return true; }
-    return false;
+    d = sign | 0x7ff0000000000000ull | ((m >> 11) & 0x000fffffffffffffull);   /* a NaN: its upper payload */
+    uint16_t se2;
+    uint64_t m2;
+    m68k_d_to_ext(d, se2, m2);
+    return (d & 0x000fffffffffffffull) != 0 and se2 == se and m2 == m;
   }
   if(m == 0) { d = sign; return e == 0; }
   if(!(m >> 63)) return false;

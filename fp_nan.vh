@@ -1,17 +1,18 @@
 `ifndef __fp_nan_hdr__
 `define __fp_nan_hdr__
 
-/* NaN semantics.  FP1 (docs/FE68K.md): the uisa FP ops' rules, an AArch64
- * host's (q800sim's double arithmetic runs on one): a NaN is SIGNALING when its
- * quiet bit (the fraction MSB) is CLEAR.  An op with a NaN operand returns one
- * of them, quieted: an sNaN in rs1 (a), else an sNaN in rs2 (b), else a qNaN in
- * a, else b.  An invalid op on non-NaN operands returns the default NaN,
- * 0x7ff8000000000000 / 0x7fc00000.  fmt: 0 = single (low 32 bits), 1 = double.
- * (SPARC V8's rules, before FP1, preferred rs2 and had the default NaN
- * 0x7fffffff / 0x7fffffffffffffff; the names stay.) */
+/* NaN semantics: the uisa FP ops' rules, the 68881's (docs/FE68K.md FP1,
+ * q800sim's SoftFloat-3 FPU): a NaN is SIGNALING when its quiet bit (the
+ * fraction MSB) is CLEAR.  An op with a NaN operand returns rs1's (a) NaN if
+ * it is one, else rs2's (b), quieted (sign and payload kept); a signalling
+ * operand raises invalid.  An invalid op on non-NaN operands returns the
+ * default NaN, all ones: 0x7fffffffffffffff / 0x7fffffff.  fmt: 0 = single
+ * (low 32 bits), 1 = double.  (The millicode handles NaN operands in
+ * software before any FP op, as q800sim does before SoftFloat, so the units'
+ * choice matters only to uisa programs.  The SPARC_ names are historical.) */
 
-localparam [63:0] SPARC_DNAN_D = 64'h7ff8000000000000;
-localparam [63:0] SPARC_DNAN_S = 64'h000000007fc00000;
+localparam [63:0] SPARC_DNAN_D = 64'h7fffffffffffffff;
+localparam [63:0] SPARC_DNAN_S = 64'h000000007fffffff;
 
 function automatic logic fp_is_nan(input logic [63:0] x, input logic fmt);
    begin
@@ -31,12 +32,11 @@ function automatic logic [63:0] fp_quiet(input logic [63:0] x, input logic fmt);
    end
 endfunction // fp_quiet
 
-/* the result of an op with a NaN operand (either a or b is a NaN) */
+/* the result of an op with a NaN operand (either a or b is a NaN): a's
+ * (rs1, the 68881's destination) if it is one, else b's, quieted */
 function automatic logic [63:0] sparc_nan(input logic [63:0] a, input logic [63:0] b, input logic fmt);
    begin
-      sparc_nan = fp_is_snan(a, fmt) ? fp_quiet(a, fmt) :
-		  fp_is_snan(b, fmt) ? fp_quiet(b, fmt) :
-		  fp_is_nan(a, fmt) ? fp_quiet(a, fmt) : fp_quiet(b, fmt);
+      sparc_nan = fp_is_nan(a, fmt) ? fp_quiet(a, fmt) : fp_quiet(b, fmt);
    end
 endfunction // sparc_nan
 
