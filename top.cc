@@ -112,6 +112,8 @@ struct m68k_dev_rec {
 static m68k_board *g_m68k_board = nullptr;
 static std::deque<m68k_dev_rec> g_m68k_dev_reads, g_m68k_dev_writes;
 static uint64_t g_m68k_dev_nreads = 0, g_m68k_dev_nwrites = 0, g_m68k_replay_skip = 0;
+/* device reads the board answered with a bus error (an access fault in the core) */
+static uint64_t g_m68k_dev_buserrs = 0;
 static bool g_m68k_dev_error = false;
 static int64_t g_m68k_dev_err_cycle = -1;
 static void m68k_dev_desync(const std::string &why) {
@@ -1081,10 +1083,14 @@ static bool testdev_access(bool store, bool uncached, uint64_t line, uint16_t ma
  * replay; a write is compared with the reference's (made on the board when
  * the reference stepped the instruction).  A cached access (a line fill or
  * write-back of device space: a TTR or page that maps it cachable), a mask the
- * board cannot take, and a bus error (not modelled in the core yet) are
- * FAILs.  data[] in perform_word_load's layout. */
+ * board cannot take, and a write bus error (not modelled: device writes go out
+ * after retirement) are FAILs.  A read bus error is answered as one (*bad, the
+ * memory port's mem_rsp_bad): the core takes it as an access fault and the
+ * reference, replaying the read, takes q800sim's.  data[] in
+ * perform_word_load's layout. */
 static bool m68k_dev_access(bool store, bool uncached, uint64_t line, uint16_t mask, const uint32_t sdata[4],
-			    uint32_t ldata[4]) {
+			    uint32_t ldata[4], bool *bad) {
+  *bad = false;
   for(int i = 0; i < 4; i++) {
     ldata[i] = 0;
   }
@@ -1149,8 +1155,9 @@ static bool m68k_dev_access(bool store, bool uncached, uint64_t line, uint16_t m
       g_m68k_dev_reads.push_back(m68k_dev_rec{a, n, v, ok});
     }
     if(not ok) {
-      std::cout << "FAIL: a device read bus error (pa " << std::hex << a << std::dec << "): not modelled in the core\n";
-      return false;
+      ++g_m68k_dev_buserrs;
+      *bad = true;
+      return true;
     }
     for(int b = lo; b < hi; b++) {
       ldata[b / 4] |= ((v >> (8 * (hi - 1 - b))) & 0xff) << (8 * (b % 4));
@@ -3139,7 +3146,8 @@ int main(int argc, char **argv) {
 	    std::cout << "M68K Q800 IRQ: " << m68k_irq_taken << " interrupts taken, " << m68k_irq_dropped
 		      << " with the board's level below theirs by then\n";
 	    std::cout << "M68K Q800: " << g_m68k_dev_nreads << " device reads replayed, " << g_m68k_dev_nwrites
-		      << " device writes compared, reference at instruction " << g_ref->icnt() << "\n";
+		      << " device writes compared, reference at instruction " << g_ref->icnt() << ", "
+		      << g_m68k_dev_buserrs << " read bus errors\n";
 	  }
 	  std::cout << "M68K UNCACHED: " << g_m68k_gflow_reruns << " serialized re-runs (" << g_m68k_gflow_mc
 		    << " in millicode), test device " << g_dev_reads << " bus reads / " << g_dev_writes
@@ -3313,12 +3321,13 @@ int main(int argc, char **argv) {
       if(g_m68k_board != nullptr and m68k_board::is_device(static_cast<uint32_t>(pa))) {
 	/* B2: the Quadra 800 board (no atomics: the core's cas is cached-only) */
 	uint32_t sd[4], ld[4];
+	bool bad = false;
 	for(int i = 0; i < 4; i++) {
 	  sd[i] = tb->mem_req_store_data[i];
 	}
 	const bool st = (tb->mem_req_opcode == 7);
 	if(atomic or not (st or tb->mem_req_opcode == 4) or
-	   not m68k_dev_access(st, tb->mem_req_uncached, pa & ~15ULL, m, sd, ld)) {
+	   not m68k_dev_access(st, tb->mem_req_uncached, pa & ~15ULL, m, sd, ld, &bad)) {
 	  if(atomic) {
 	    std::cout << "FAIL: an atomic access to the Quadra 800's device space\n";
 	  }
@@ -3329,6 +3338,7 @@ int main(int argc, char **argv) {
 	  for(int i = 0; i < 4; i++) {
 	    tb->mem_rsp_load_data[i] = ld[i];
 	  }
+	  tb->mem_rsp_bad = bad ? 1 : 0;
 	}
 	tb->mem_rsp_valid = 1;
       }
@@ -3421,7 +3431,7 @@ int main(int argc, char **argv) {
 	      << (globals::cycle ? static_cast<double>(n_checks) / globals::cycle : 0.0) << " per cycle), reference at instruction "
 	      << g_ref->icnt() << ", " << g_m68k_gflow_reruns << " serialized re-runs, " << g_m68k_misal_reruns
 	      << " misaligned re-runs, " << g_m68k_dev_nreads
-	      << " device reads, " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
+	      << " device reads (" << g_m68k_dev_buserrs << " bus errors), " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
 	      << g_m68k_fp_insns << " FPU instructions\n";
   }
 

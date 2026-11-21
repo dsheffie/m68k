@@ -302,6 +302,9 @@ typedef struct packed {
     * fault's mmu.at (l1d.sv), the SSW's TM (core.sv w_afault_ssw) */
    logic [2:0]	gfc;
    logic 	g_in_flow;
+   /* bus errors (FE68K.md): the guest VA's page, kept when addr becomes the
+    * PA (l1d.sv t_remapped_req2), for a bus error's fault address */
+   logic [19:0]	gva_hi;
    /* uop.vh flow_nf: a non-first uop of an unserialized flow, which must never
     * wait for the non-speculative point (l1d.sv FLOW SPLIT; debug) */
    logic 	flow_nf;

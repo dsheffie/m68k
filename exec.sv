@@ -4291,6 +4291,7 @@ module exec(clk,
 	t_mem_tail.gprog = w_g_prog;
 	t_mem_tail.gfc = w_g_fc;
 	t_mem_tail.g_in_flow = w_g_in_flow;
+	t_mem_tail.gva_hi = 20'd0;   /* l1d.sv t_remapped_req2 sets it */
 	t_mem_tail.flow_nf = mem_uq.flow_nf & !gflow_ser;
 	t_mem_tail.pc = mem_uq.pc;   /* un-guarded for synth: store-tracer PC watchpoint */
 	t_mem_tail.lsu_hold = r_mem_uq_lsu_hold;

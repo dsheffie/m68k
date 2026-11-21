@@ -100,8 +100,8 @@ MMU_RE = (r"^M68K MMU: (\d+) reference table-walk writes, (\d+) walker U/M mirro
 UNC_RE = (r"^M68K UNCACHED: (\d+) serialized re-runs \((\d+) in millicode\), test device (\d+) bus reads / (\d+) writes "
           r"\(reference (\d+) reads / (\d+) writes\)")
 # B2: the Quadra 800 board's device accesses (top.cc's M68K Q800 line)
-Q8_RE = r"^M68K Q800: (\d+) device reads replayed, (\d+) device writes compared"
-Q8_KEYS = ["q8_reads", "q8_writes"]
+Q8_RE = r"^M68K Q800: (\d+) device reads replayed, (\d+) device writes compared, reference at instruction \d+, (\d+) read bus errors"
+Q8_KEYS = ["q8_reads", "q8_writes", "q8_buserrs"]
 UNC_KEYS = ["reruns", "reruns_mc", "dev_reads", "dev_writes", "ref_dev_reads", "ref_dev_writes"]
 # MA: misaligned-access re-runs (top.cc's M68K MISALIGN line)
 MIS_RE = (r"^M68K MISALIGN: (\d+) misaligned re-runs \((\d+) in millicode, (\d+) across a line, (\d+) across a page\), "

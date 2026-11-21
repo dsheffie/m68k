@@ -4500,3 +4500,66 @@ FP1's to the cycle:
 - FMOVECR constants are doubles: no INEX2.
 - Dhrystone was not run: the Mac mini has no `dhry.hex` and no m68k cross
   gcc. It runs no FPU instruction, so its cycle count should not change.
+
+### Status: bus errors (2026-11-21)
+
+**What q800sim does.** A device read or write that `q800_t::read` /
+`write` refuses (an empty NuBus slot, an unmapped address) is
+`access1`'s `fault(va, write, size, fc, atc = false, ma)`: the same format 7
+frame as an ATC fault (`take_access_fault`), FA = EA = WB3A = the VA, the
+SSW with TM = the FC, SIZE, RW, MA as for any access, and ATC clear. The
+MMUSR is untouched. Linux's NuBus probe (`hwreg_present`, a byte read of pa
+f9ffffff and each empty slot) takes it and resumes at its recovery label.
+
+**The slice: device reads.** A device read the board answers with a bus
+error becomes the W5 access-fault assist.
+- `top.cc` `m68k_dev_access`: a read the board refuses is recorded with
+  `ok = false` (the reference's replay already returned it, so q800sim takes
+  its own bus error from the RTL's read) and answered with `mem_rsp_bad`, the
+  memory port's existing bus-error bit (the sun4m / MC path), instead of the
+  old FAIL stop. `M68K Q800:` and `M68K Q800 RUN` count them
+  (`run_m68k.py` key `q8_buserrs`).
+- `l1d.sv`: the bus-error response (`w_buserr_trap`) is taken for any guest
+  access (`r_req.guest`) as well as under the SRMMU's rules: `bus_err`,
+  no register write, data = the VA, `mmu.at` = the access's FC (the SSW's
+  TM, as a guest fault's). The VA's page is kept in `mem_req_t.gva_hi`
+  (rob.vh; set where the address becomes the PA, `t_remapped_req2`), since
+  an uncached load waits in INJECT_UNCACHE_LOAD with the PA only. The
+  SRMMU's fault record (`buserr_*`) is not made for a guest access.
+- `core.sv`: `w_m68k_afault` also takes `is_bus_err` at the ROB head in m68k
+  mode; the SSW's ATC bit is `!is_bus_err`; `r_rob_gaf` is set for a bus
+  error, so the stores before it in the instruction commit (W5's partial
+  commit; q800sim leaves them written). Everything else is W5's: the fault
+  CSRs, the emptied return stack, `exception` with vector 2 at the
+  instruction's pc (the last non-millicode pc for a routine's access).
+- A device read is made only at the ROB head (B0: a flow's uncached access
+  re-runs serialized), so the fault is always the head's.
+
+**Not in the slice.**
+- Device write bus errors: device writes go out after retirement (the store
+  buffer drains them), where no precise fault is possible. Still the FAIL
+  stop `a device write bus error`. Linux's probes are reads.
+- A misaligned access to unmapped space: its re-run's byte pieces are a
+  NOT IN SLICE stop already (`m68k_board::bytewise` is false there).
+- A bus error in a table walk (a descriptor in device space): q800sim sets
+  MMUSR.B on a PTEST and faults with ATC set; the walker reads RAM only.
+
+**Test.** `q8_buserr` (board mode, `directed.py`): DTT0 over 0xf8-0xff
+noncachable; PLA loads .B / .W / .L (the Linux probe's pa f9ffffff,
+absolute, (An), d16(An)), TST, a read-modify-write ADD, MOVEM.L (a long
+flow), MOVE to CCR (millicode), MOVES under SFC 1 and 5 (TM); then two loads
+through a 4K page mapping VA 0x40000000 to pa 0xfa000000 (FA is the VA, not
+the PA). The handler logs SSW, FA, EA, format / vector and the stacked pc,
+and resumes at the probe's recovery label: 13 bus errors, the log compared
+with q800sim's memory. Mutants: SSW.ATC set on a bus error (caught: memory
+at 0x3000, SSW 0x0505 vs 0x0105); FA = the PA (caught: the CCR after the
+handler's FA load).
+
+**Regression** (seeds 310000-310127; the Mac mini, Verilator 5.052):
+uisa_tests 162/162; directed 117/117; `--afault`, `--unc --afault`,
+`--misalign --afault`, `--fp`, `--mmu --cf` 128/128 each.
+
+**Linux** (4.02M checkpoint, 60M cycles): past the NuBus probe (17,446,263)
+with 24 bus errors taken; 20,276,835 instructions checked, clean to
+reference instruction 24,296,760, ending at the cycle limit (IPC 0.338,
+224,409 misaligned re-runs, 512 FPU instructions; 306 s).

@@ -1117,6 +1117,7 @@ endfunction
      begin
 	t_remapped_req2 = r_req2;
 	t_remapped_req2.addr = `REQ_ADDR_WIDTH'(w_mapped_addr);
+	t_remapped_req2.gva_hi = r_req2.addr[31:12];
 `ifdef L1D_PA_INDEX
 	t_req2_idx = w_mapped_addr[IDX_STOP-1:IDX_START];   /* (old behaviour) the PA set */
 `else
@@ -1523,8 +1524,11 @@ endfunction
 
 `endif
 
-   wire w_buserr_trap = mem_rsp_bad & mmu_ctrl_e & !mmu_ctrl_nf;
-   assign buserr_valid = (r_state == INJECT_UNCACHE_LOAD) & mem_rsp_valid & mem_rsp_bad;
+   /* a guest (uisa / 68k) access always takes its bus error: core.sv's
+    * access-fault assist in m68k mode (FE68K.md, bus errors); the SRMMU's
+    * record (buserr_*) is not made for it */
+   wire w_buserr_trap = mem_rsp_bad & ((mmu_ctrl_e & !mmu_ctrl_nf) | r_req.guest);
+   assign buserr_valid = (r_state == INJECT_UNCACHE_LOAD) & mem_rsp_valid & mem_rsp_bad & !r_req.guest;
    assign buserr_at = {r_req.is_store, 1'b0, (r_req.asi != 8'h0a)};
    assign buserr_asi = !((r_req.asi == 8'h0a) | (r_req.asi == 8'h0b));
    assign buserr_pa = r_req.addr[31:0];
@@ -4250,11 +4254,16 @@ endfunction
 		     * the MMU on and not no-fault (qemu sparc_cpu_do_transaction_failed);
 		     * otherwise the load completes reading 0.  Either way it is
 		     * recorded here (buserr_valid). */
-		    n_core_mem_rsp.data = w_buserr_trap ? `MEM_WIDTH'(r_req.addr[31:0]) :
+		    /* a guest bus error answers the VA (the frame's FA) and the
+		     * access's FC (mmu.at, the SSW's TM, as a guest fault's) */
+		    n_core_mem_rsp.data = (w_buserr_trap & r_req.guest) ? `MEM_WIDTH'({r_req.gva_hi, r_req.addr[11:0]}) :
+					  w_buserr_trap ? `MEM_WIDTH'(r_req.addr[31:0]) :
 					  mem_rsp_bad ? 'd0 : t_rsp_data[`MEM_WIDTH-1:0];
                     n_core_mem_rsp.dst_valid = r_req.dst_valid & !w_buserr_trap;
 		    n_core_mem_rsp.bad_addr = r_req.bad_addr;		    
 		    n_core_mem_rsp.bus_err = w_buserr_trap;
+		    if(w_buserr_trap & r_req.guest)
+		      n_core_mem_rsp.mmu.at = r_req.gfc;
                     n_core_mem_rsp_valid = 1'b1;
 		    n_state = ACTIVE;		    
 		 end

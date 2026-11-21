@@ -4720,9 +4720,10 @@ module core(clk,
 	if(core_mem_rsp_valid && (core_mem_rsp.bad_addr | core_mem_rsp.bus_err | core_mem_rsp.mmu.fault))
 	  begin
 	     r_rob_xflt[core_mem_rsp.rob_ptr] <= 1'b1;
-	     r_rob_gaf[core_mem_rsp.rob_ptr] <= !core_mem_rsp.bad_addr & !core_mem_rsp.bus_err &
-						(core_mem_rsp.mmu.ft == FT_GUEST) &
-						((core_mem_rsp.mmu.level == GFAULT_WALK) | (core_mem_rsp.mmu.level == GFAULT_WP));
+	     r_rob_gaf[core_mem_rsp.rob_ptr] <= !core_mem_rsp.bad_addr &
+						((core_mem_rsp.bus_err & m68k_mode) |
+						 (!core_mem_rsp.bus_err & (core_mem_rsp.mmu.ft == FT_GUEST) &
+						  ((core_mem_rsp.mmu.level == GFAULT_WALK) | (core_mem_rsp.mmu.level == GFAULT_WP))));
 	  end
 	if(t_alloc)
 	  begin
@@ -5800,9 +5801,13 @@ module core(clk,
     * last retired non-millicode uop's (r_last_gpc: the instruction's entry
     * sequence).  GFAULT_FLOW (an uncached access in a flow) is B0's
     * serialized re-run (w_m68k_gflow), not this assist. */
-   wire w_m68k_afault = (r_state == ARCH_FAULT) & m68k_mode & t_rob_head.mmu.fault &
-			(t_rob_head.mmu.ft == FT_GUEST) &
-			((t_rob_head.mmu.level == GFAULT_WALK) | (t_rob_head.mmu.level == GFAULT_WP));
+   /* Bus errors (FE68K.md): a device read the board answers with a bus
+    * error (l1d.sv: bus_err, data = the VA, mmu.at = the FC) takes the same
+    * assist and frame, with SSW.ATC clear (q800sim cpu.cc access1) */
+   wire w_m68k_afault = (r_state == ARCH_FAULT) & m68k_mode &
+			((t_rob_head.mmu.fault & (t_rob_head.mmu.ft == FT_GUEST) &
+			  ((t_rob_head.mmu.level == GFAULT_WALK) | (t_rob_head.mmu.level == GFAULT_WP))) |
+			 (t_rob_head.is_bus_err & !t_rob_head.is_bad_addr));
    logic [`M_WIDTH-1:0] r_last_gpc;
    always_ff@(posedge clk)
      begin
@@ -5816,7 +5821,7 @@ module core(clk,
    wire [`M_WIDTH-1:0] w_afault_pc = t_rob_head.mc ? r_last_gpc : t_rob_head.pc;
    /* the SSW (q800sim cpu.cc fault()): TM = the access's FC (l1d.sv puts it
     * in mmu.at for FT_GUEST), SIZE (byte 01, word 10, long 00: a cas is
-    * cas.32), RW = a read, ATC always (no bus-error walks); MA never (no
+    * cas.32), RW = a read, ATC unless a bus error (no bus-error walks); MA never (no
     * access crosses a page here: natural alignment) */
    /* MA: a byte piece of a split misaligned access (uop.vh mis) reports the
     * whole access's SIZE, and MA when it is not the access's first byte
@@ -5827,7 +5832,7 @@ module core(clk,
 			      ((t_rob_head.opcode == LH) | (t_rob_head.opcode == LHU) | (t_rob_head.opcode == SH)) ? 2'b10 :
 			      2'b00;
    wire w_afault_ma = t_rob_head.mis[3] & t_rob_head.mis[2];
-   wire [15:0] w_afault_ssw = {4'd0, w_afault_ma, 1'b1, 1'b0, !t_rob_head.is_store, 1'b0, w_afault_size, 2'b00, t_rob_head.mmu.at};
+   wire [15:0] w_afault_ssw = {4'd0, w_afault_ma, !t_rob_head.is_bus_err, 1'b0, !t_rob_head.is_store, 1'b0, w_afault_size, 2'b00, t_rob_head.mmu.at};
    g_fault_wr_t g_fault_wr;
    always_comb
      begin

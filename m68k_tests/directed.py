@@ -2298,6 +2298,50 @@ def t_q8_mis_devfirst(bi=0):
     return c
 
 
+
+BE_LOG, BE_CNT = 0x3000, 0x2ff0
+
+
+def t_q8_buserr(bi=0):
+    """Bus errors: device reads the board answers with a bus error (the
+    empty NuBus slot space, DTT0 over 0xf8-0xff noncachable; pa f9ffffff is
+    Linux's NuBus probe) become access faults: vector 2, a format 7 frame
+    with SSW.ATC clear (q800sim's access1).  h_be logs the SSW, FA, EA,
+    format / vector and stacked pc at BE_LOG, counts, and resumes at the
+    probe's recovery label (a5: as Linux's hwreg_present).  Probes: PLA
+    loads .B / .W / .L (absolute, (An), d16(An)), TST, a read-modify-write
+    ADD (the read faults), MOVEM.L (a long flow), MOVE to CCR (millicode),
+    MOVES under SFC 1 and 5 (the SSW's TM), each followed by a good VIA1 read
+    and a RAM store; then two loads through a 4K page mapping VA 0x40000000
+    to pa 0xfa000000 (FA is the VA).  The log is compared with the
+    reference's memory"""
+    h = {2: ["h_be", [move("w", d16(12, 7), post(4)), move("l", d16(20, 7), post(4)), move("l", d16(8, 7), post(4)),
+                      move("w", d16(6, 7), post(4)), move("l", d16(2, 7), post(4)), move("l", An(5), d16(2, 7)),
+                      addq("l", 1, absw(BE_CNT)), rte()]]}
+    c = [move("l", imm(0xf807c040, "l"), Dn(0)), movec_to("d0", "dtt0"), clr("l", absw(BE_CNT)),
+         movea("l", imm(BE_LOG, "l"), 4), movea("l", imm(VIA1, "l"), 2), movea("l", imm(0x3800, "l"), 3),
+         movea("l", imm(0xfa000000, "l"), 0), movea("l", imm(0xfc000100, "l"), 1)]
+    probes = [([], x) for x in (move("b", absl(0xf9ffffff), Dn(0)), move("w", absl(0xfa000000), Dn(1)),
+                                move("l", absl(0xfb000010), Dn(2)), move("b", ind(0), Dn(3)), move("l", d16(0x40, 1), Dn(4)),
+                                tst("b", absl(0xfe0000ff)), add_m("l", 1, absl(0xfd000020)),
+                                movem_ld("l", ind(1), "d0-d3"), move_to_ccr(absl(0xff000000)))]
+    probes += [([moveq(1, 6), movec_to("d6", "sfc")], moves("l", absl(0xfb000000), "d5", False)),
+               ([moveq(5, 6), movec_to("d6", "sfc")], moves("w", d16(2, 0), "d6", False))]
+    for k, (pre, last) in enumerate(probes):
+        c += pre + [lea_pc("be_r%d" % k, 5), last, Label("be_r%d" % k),
+                    move("b", d16(VR(2), 2), Dn(7)), move("l", imm(0x1000 + k, "l"), post(3))]
+    # through the MMU (VA != PA: FA is the VA): region 0 under ITT0 / DTT0
+    # (acc_mmu_on), VA 0x40000000's page -> PA 0xfa000000, noncachable (CM 10)
+    ROOT, PT, PG = 0xc0000, 0xc0a00, 0xc0c00
+    c += acc_mmu_on({ROOT + 4 * 0x20: PT | 2, PT: PG | 2, PG: 0xfa000000 | 0x41}, 0x8000)
+    mmu = [([], move("l", absl(0x40000010), Dn(0))), ([], move("b", absl(0x40000fff), Dn(1)))]
+    for k, (pre, last) in enumerate(mmu, len(probes)):
+        c += pre + [lea_pc("be_r%d" % k, 5), last, Label("be_r%d" % k),
+                    move("b", d16(VR(2), 2), Dn(7)), move("l", imm(0x1000 + k, "l"), post(3))]
+    c += [moveq(0, 0), movec_to("d0", "tc"), pflush("a"), movec_to("d0", "dtt0"), movec_to("d0", "itt0"),
+          cmpi("l", len(probes) + len(mmu), absw(BE_CNT)), bcc("eq", "be_ok"), [0x4ad0], Label("be_ok")]
+    return q8_prog(c, h)
+
 # ---- B3: the SCC console (the board's escc_t, channel A: Linux's ttyS0) ----
 SCC_A_CTL, SCC_A_DATA = 0x5000c022, 0x5000c026
 GETC_POLLS = 4000
@@ -3058,6 +3102,7 @@ TESTS = {
     "q8_via": ("halt", t_q8_via, {"_q800": "via", "q8_reads": (">=", 30), "q8_writes": (">=", 6)}),
     "q8_mis": ("halt", t_q8_mis, {"_q800": "mis", "mis_dev_split": (">=", 8), "mis_reruns": (">=", 8)}),
     "q8_mis_devfirst": ("not in slice", t_q8_mis_devfirst, {"_q800": "misdev"}),
+    "q8_buserr": ("halt", t_q8_buserr, {"_q800": "buserr", "q8_buserrs": (">=", 13), "acc_faults": (">=", 13)}),
     # (the checker must catch a device read the reference never replays)
     "q8_via_skip": ("desync", t_q8_via, {"_q800": "via", "_args": "--replay-skip 5"}),
     # B3: the console (_console: the --console-out text must match; _script:
