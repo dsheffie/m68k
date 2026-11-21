@@ -1472,6 +1472,9 @@ module core(clk,
    logic [7:0] 		r_alloc_n;
    wire [7:0] 		w_alloc_n0 = (r_alloc_open ? r_alloc_n : 8'd0) + 8'd1;
    wire [7:0] 		w_alloc_n1 = !t_uop.eoi ? (w_alloc_n0 + 8'd1) : 8'd1;
+   // FLOW LENGTH (below); the ICQ window check stands down on it, so the cause
+   // is reported, not its same-cycle effect, whatever the simulator's order
+   wire 		w_flow_len_err = (t_alloc && (w_alloc_n0 > `FLOW_MAX)) || (t_alloc_two && (w_alloc_n1 > `FLOW_MAX));
    /* and its stores (FLOW STORES, S5): the LSU holds a plain store in a slot
     * until it retires and is written, and an instruction retires whole, so
     * one with more stores than the LSU's MEM_SCHED_ENTRIES slots never
@@ -1508,7 +1511,7 @@ module core(clk,
      end
    always_ff@(negedge clk)
      begin
-	if(!reset && ((t_alloc && (w_alloc_n0 > `FLOW_MAX)) || (t_alloc_two && (w_alloc_n1 > `FLOW_MAX))))
+	if(!reset && w_flow_len_err)
 	  begin
 	     $display("FLOW LENGTH: the instruction at pc %x has more than FLOW_MAX = %0d uops, cycle %0d",
 		      t_uop.pc, `FLOW_MAX, r_cycle);
@@ -4760,7 +4763,7 @@ module core(clk,
 	     $display("ICQ: pc %x: the oldest faulting uop of a faulted instruction is a mispredict, cycle %0d", t_rob_head.pc, r_cycle);
 	     $stop;
 	  end
-	if(!reset && !t_clr_rob &&
+	if(!reset && !t_clr_rob && !w_flow_len_err &&
 	   ((w_icq_v[`FLOW_MAX-1] && !w_icq_h_closed) ||
 	    (w_icq_v[`FLOW_MAX] && w_icq_end[0] && !(|(w_icq_n_in & w_icq_end)))))
 	  begin

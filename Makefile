@@ -90,8 +90,9 @@ EXE = ooo_core
 
 all: $(EXE)
 
+# (Verilator 5 also leaves its own verilated.o in obj_dir: the top-level one is used)
 $(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a
-	$(CXX) $(CXXFLAGS) $(OBJ) obj_dir/*.o $(LIBS) -o $(EXE)
+	$(CXX) $(CXXFLAGS) $(OBJ) $(filter-out obj_dir/verilated.o,$(wildcard obj_dir/*.o)) $(LIBS) -o $(EXE)
 
 top.o: top.cc obj_dir/Vcore_l1d_l1i__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -Iobj_dir -c $< 

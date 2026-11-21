@@ -1932,6 +1932,10 @@ static bool attach_scsi(sun4m_t *m, const std::vector<std::string> &specs, scsi_
   return true;
 }
 
+// Verilator 5's runtime references the legacy time hook; time is kept in the
+// VerilatedContext (timeInc below), so this is only a link-time stub
+double sc_time_stamp() { return 0; }
+
 int main(int argc, char **argv) {
   namespace po = boost::program_options;
   bool enable_checker = true, user = false;

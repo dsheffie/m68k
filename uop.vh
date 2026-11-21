@@ -392,7 +392,7 @@ function logic is_mult(opcode_t op);
    return x;
 endfunction // is_mult
 
-function logic is_xflush(opcode_t op);
+function logic is_xflush(logic [8:0] op); // the ROB keeps opcodes as logic [8:0]
    logic     x;
    case(op)
      XFLUSH:
