@@ -3969,6 +3969,86 @@ The first `--misalign --cf` and `--misalign --cf` + xflush runs (before the
 generator fix) had 127/128 and 31/32: the two MOVEMs above, stopped cleanly
 as out of the slice.
 
+**A bug found late.** A NaN that an FMOVEM.X load rounds to must be written
+canonical (as `from_d` stores it), like every other register write: found
+by the generator's
+  model check (`flow vs 68040: fp [fmovem]`, 200 in the first `--fp`
+  campaign after the FMOVEM.X change), which the checker's register compare
+  cannot see (it compares q800sim's images, where every NaN is the same).
+
+**Regression** (fresh seeds from 260000, one campaign at a time, -j 8). The
+whole table ran on ooo_core 5d4bb663 / m68k_gen 87c4708b (after q800sim's
+FMOVEM.X change). The final binaries (ooo_core 7f604645, m68k_gen fd676ba3)
+differ only in the NaN canonicalization above, inside `fpd_gen` (the last
+routine in the ROM: no other routine moved), so the FP rows, the directed
+tests, uisa's `make test` and Dhrystone were run again on them (the "final"
+column); the non-FP programs contain no coprocessor-1 opword.
+
+| Campaign | Result | Checked | Notes |
+|---|---|---|---|
+| uisa plain / `--crack 15` / `--crack 47` | 162/162 each | | (`illegal_word` moved to major 49) |
+| uisa repo `make test` | pass | | selftest, ucc, fx80, fpu, `test_fpd_num`, check_millicode, shadow, engine, tb_decode |
+| directed (incl. `fe68k_unit`, 11 new FP tests) | 116/116 | | |
+| straight 260000-63 x 20000 | 64/64 | 2,250,727 | |
+| `--cf` | 128/128 | 646,241 | |
+| `--s5` | 16/16 | 94,450 | |
+| xflush 97; with `--cf` | 16/16; 32/32 | 565,623; 161,270 | |
+| irq 5; with `--cf` | 32/32; 32/32 | 1,529,951; 215,778 | |
+| xflush 97 + irq 11 | 16/16 | 685,664 | |
+| `--no-fold 1 --cf` | 32/32 | 160,999 | |
+| `--mmu`; with `--cf` | 256/256; 256/256 | 2,235,127; 1,297,758 | |
+| `--afault`; with `--cf` | 256/256; 256/256 | 2,913,489; 1,288,959 | |
+| `--afault` + irq 5; `--afault --cf` + xflush 97 | 32/32; 32/32 | 494,262; 160,651 | |
+| `--unc`; with `--cf` | 256/256; 256/256 | 2,233,068; 1,298,173 | |
+| `--unc --afault`; with `--cf` | 256/256; 128/128 | 2,920,848; 644,310 | |
+| `--unc` + irq 5; `--unc --cf` + xflush 97 | 32/32; 32/32 | 413,300; 161,393 | |
+| `--unc --crack 6` | 32/32 | 279,690 | |
+| `--misalign`; `--cf`; `--mmu` | 256/256; 128/128; 128/128 | 2,142,020; 646,742; 1,071,584 | |
+| `--misalign --afault`; with `--cf` | 256/256; 128/128 | 2,875,004; 644,694 | |
+| `--misalign --unc`; `--unc --afault` | 128/128; 128/128 | 1,072,743; 1,432,959 | |
+| `--misalign` + irq 5; `--misalign --afault` + irq 5 | 32/32; 32/32 | 380,302; 501,044 | |
+| `--misalign --cf` + xflush 97; `--misalign --unc --crack 6` | 32/32; 32/32 | 161,651; 269,148 | |
+| `--fp` (final) | 256/256 | 1,897,569 | 634,552 FPU instructions retired |
+| `--fp --cf` (final) | 128/128 | 647,733 | 120,744 FPU |
+| `--fp --mmu` (final) | 128/128 | 947,970 | 317,422 FPU |
+| `--fp --afault`; with `--cf` (final) | 256/256; 128/128 | 2,538,145; 646,824 | 24,725 / 5,624 access faults |
+| `--fp --unc` (final) | 128/128 | 951,531 | 135,426 B0 re-runs |
+| `--fp --misalign` (final) | 256/256 | 1,809,899 | 330,043 MA re-runs, 671,547 FPU |
+| `--fp --misalign --afault`; `--misalign --cf` (final) | 128/128; 128/128 | 1,253,285; 647,058 | 13,583 faults |
+| `--fp` + irq 5; `--fp --cf` + irq 5 (final) | 32/32; 32/32 | 357,143; 235,880 | 40,137 / 24,776 interrupts |
+| `--fp` + xflush 97; `--fp --cf` + xflush 97 (final) | 32/32; 32/32 | 238,569; 161,104 | |
+| `--fp --unc --crack 6` (final) | 32/32 | 237,418 | 53,961 re-runs |
+| directed, uisa `make test`, Dhrystone (final) | 116/116, pass, 778,899 | | |
+| Dhrystone 1100 | 778,899 cycles, unchanged | 534,904 | |
+
+0 bad ATC fills and 0 bad U / M checks in every MMU campaign. The only
+flow-vs-68040 disagreements the generators drop are the old ones (CPUSH /
+CINV opwords capstone cannot name, `unlk a7`, routines' `brk` forms).
+
+
+**Linux** (the B8 checkpoints of the Debian boot, `--q800-restore`, disks
+`cp -c` clones; logs in the scratch area's `ckpt/fp1b_*/log` and
+`ckpt/fp1_*/log`):
+
+| Checkpoint | Clean instructions | Reached | IPC | FPU instructions | MA / B0 re-runs | Stop |
+|---|---|---|---|---|---|---|
+| 2M | 15,446,287 | 17,446,263 | 0.429 | 146 | 103,510 / 5,476 | bus error, NuBus probe (pa f9ffffff) |
+| 4.02M | 13,426,287 | 17,446,263 | 0.408 | 146 | 100,562 / 5,476 | the same |
+| 10M | 7,446,287 | 17,446,263 | 0.356 | 146 | 89,832 / 5,476 | the same |
+| 30M | 44,002,721 | 74,002,468 | 0.293 | 134 | 1,087,154 / 5,592 | none: the 150M-cycle cap |
+| 60M | 43,912,274 | 103,912,098 | 0.293 | 42 | 1,305,776 / 1,858 | none: the 150M-cycle cap |
+
+The 2M / 4.02M / 10M rows are the final binary (7f604645); the 30M / 60M
+rows ran on 8748f594, before q800sim's FMOVEM.X change (their windows make
+no FMOVEM.X load, and 8748f594 matched the final binary's results on the
+three early windows). Every window now passes the FSAVE at 14.7M / 43.75M /
+64.45M that stopped MA. The FPU instructions are the context switch's
+FSAVE / FRESTORE of null frames (the kernel never touches the FPU before
+user space; FMOVEM.X is never reached), so the FMOVEM.X gap -- moot now --
+was never hit. Next stops: the NuBus probe's bus error (bus errors, the
+next slice) from the early windows; from 30M and 60M, per the B8 scan,
+user mode at 818.7M (W6), about 750M instructions on.
+
 **The cost.** A misaligned access costs a drain and a serialized re-run.
 `move.l (a1)+,(a3)+` in a 2000-iteration DBF loop: 53,388 cycles for the
 whole run aligned, 190,437 with the source or both sides 2 mod 4, 190,937
