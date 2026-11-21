@@ -7,6 +7,8 @@
 #include "ckpt.hh"
 #include "fe68k.hh"
 #include "m68k_ref.hh"
+#include "m68k_board.hh"
+#include "m68k_console.hh"
 #include <map>
 #include <sstream>
 
@@ -90,21 +92,193 @@ static uint64_t g_m68k_cur_icq = 0;
 static uint64_t g_m68k_long_insns = 0, g_m68k_long_restarts = 0, g_m68k_pnr_probes = 0;
 static bool g_m68k_pnr_pending = false;
 static uint64_t m68k_steps_total = 0;
+/* B1 / B2 (FE68K.md, Milestone 2): --q800, the Quadra 800 board
+ * (m68k_board.hh: q800sim's q800_t).  RAM and VRAM are the memory images
+ * (sm0, the RTL's; sm1, the reference's); every other address is the
+ * board's.  The RTL's device accesses are made on the board (the memory
+ * port, m68k_dev_access) and recorded; the reference's device reads replay
+ * them in order (sparse_bus::read: the same address and size, the value the
+ * RTL read), and its device writes are made on the board at once (the
+ * reference steps an instruction when the RTL retires it) and recorded, for
+ * the RTL's own write (after retirement, from its store buffer) to be
+ * compared with -- as the sun4m board's replay_dev did.  --replay-skip N
+ * (test-only) drops the Nth replayed read: the checker must catch it. */
+struct m68k_dev_rec {
+  uint32_t pa;
+  int size;
+  uint32_t v;
+  bool ok;
+};
+static m68k_board *g_m68k_board = nullptr;
+static std::deque<m68k_dev_rec> g_m68k_dev_reads, g_m68k_dev_writes;
+static uint64_t g_m68k_dev_nreads = 0, g_m68k_dev_nwrites = 0, g_m68k_replay_skip = 0;
+static bool g_m68k_dev_error = false;
+static int64_t g_m68k_dev_err_cycle = -1;
+static void m68k_dev_desync(const std::string &why) {
+  if(not g_m68k_dev_error) {
+    std::cout << "M68K DEVICE DESYNC: " << why << "\n";
+  }
+  g_m68k_dev_error = true;
+}
+static std::string hexs(uint32_t v) {
+  char b[16];
+  snprintf(b, sizeof b, "%x", v);
+  return b;
+}
+/* MA: a device access the RTL made as its byte pieces (a misaligned access's
+ * re-run splits every access of the instruction: fe68k_scope.hh split_mis).
+ * q800sim makes it as one access; the two agree where the board composes a
+ * wider access from its bytes (m68k_board::bytewise).  Elsewhere the core
+ * cannot do what q800sim does: out of the slice */
+static uint64_t g_m68k_dev_split = 0;
+/* MA: an out-of-slice condition the checker finds (the run stops there as
+ * "M68K NOT IN SLICE"): why, or "" */
+static std::string g_m68k_mis_oos;
+static void m68k_dev_split_check(uint32_t pa) {
+  ++g_m68k_dev_split;
+  if(not m68k_board::bytewise(pa) and g_m68k_mis_oos.empty()) {
+    g_m68k_mis_oos = "a device access at pa " + hexs(pa) + " made as byte pieces (a misaligned access's re-run) "
+      "where the board does not compose it from bytes (q800sim makes one access)";
+  }
+}
+/* MA: a misaligned access's re-run (core.sv w_m68k_misal) runs the
+ * instruction again.  Every older instruction has retired (and the reference
+ * has consumed its device reads), so an RTL device read still queued here was
+ * made by this instruction -- in a B0 re-run, ahead of the misaligned access
+ * in program order -- and the re-run reads the device again, where q800sim
+ * reads it once.  (Device writes go out after retirement: never twice.)
+ * Out of the slice */
+static void m68k_misal_devread_check() {
+  if(not g_m68k_dev_reads.empty() and g_m68k_mis_oos.empty()) {
+    g_m68k_mis_oos = "a device read (pa " + hexs(g_m68k_dev_reads.front().pa) + ") ahead of a misaligned access in "
+      "one instruction (the re-run reads the device again; q800sim reads it once)";
+  }
+}
+/* the reference's device read: the RTL's next one, replayed */
+static bool m68k_replay_read(uint32_t pa, int size, uint32_t &v) {
+  v = 0;
+  if(size > 1 and not g_m68k_dev_reads.empty() and g_m68k_dev_reads.front().pa == pa and
+     g_m68k_dev_reads.front().size == 1) {
+    /* MA: the RTL's byte pieces, ascending */
+    bool ok = true;
+    m68k_dev_split_check(pa);
+    for(int i = 0; i < size; i++) {
+      const uint32_t a = pa + static_cast<uint32_t>(i);
+      if(g_m68k_dev_reads.empty() or g_m68k_dev_reads.front().pa != a or g_m68k_dev_reads.front().size != 1) {
+	m68k_dev_desync("the reference reads " + std::to_string(size) + " bytes at pa " + hexs(pa) +
+			" but the RTL's byte pieces stop at pa " + hexs(a));
+	return true;
+      }
+      v = (v << 8) | (g_m68k_dev_reads.front().v & 0xffu);
+      ok = ok and g_m68k_dev_reads.front().ok;
+      g_m68k_dev_reads.pop_front();
+    }
+    return ok;
+  }
+  if(g_m68k_dev_reads.empty() or g_m68k_dev_reads.front().pa != pa or g_m68k_dev_reads.front().size != size) {
+    m68k_dev_desync("the reference reads " + std::to_string(size) + " bytes at pa " + hexs(pa) + " but the RTL read " +
+		    (g_m68k_dev_reads.empty() ? std::string("nothing") :
+		     std::to_string(g_m68k_dev_reads.front().size) + " bytes at pa " + hexs(g_m68k_dev_reads.front().pa)));
+    return true;
+  }
+  const m68k_dev_rec r = g_m68k_dev_reads.front();
+  g_m68k_dev_reads.pop_front();
+  v = r.v;
+  return r.ok;
+}
+/* the reference's device write: made on the board, kept for the RTL's */
+static bool m68k_ref_write(uint32_t pa, int size, uint32_t v) {
+  const bool ok = g_m68k_board->write(pa, size, v);
+  g_m68k_dev_writes.push_back(m68k_dev_rec{pa, size, v, ok});
+  return ok;
+}
+
+/* B3 / B4 (FE68K.md, Milestone 2): the board's per-step work, at one
+ * deterministic point: after each reference step (and once before the
+ * first), which is where q800sim does it, before its next step.
+ *  - the console script's poll (m68k_console.hh: q800sim main.cc's, every
+ *    1024 instructions of the reference's count), its keys queued for the
+ *    SCC's receiver;
+ *  - q800_t::irq_level(), which has side effects (via1 / via2 update,
+ *    scc.poll -- which hands the receiver the next console byte -- and
+ *    sonic.tick, at the board's time: the reference's instruction count), as
+ *    q800sim's service_interrupt calls it at the start of each step.  B4: its
+ *    value drives the core's IPL pins (m68k_ipl) until the next step. */
+static m68k_console g_m68k_con;
+static int g_m68k_board_ipl = 0;
+static bool g_m68k_con_quit = false;
+static void m68k_board_step() {
+  if(g_m68k_board == nullptr) {
+    return;
+  }
+  if(g_m68k_con.active() and
+     not g_m68k_con.poll(g_ref->icnt(), [](const std::string &keys) { g_m68k_board->console_in(keys); })) {
+    g_m68k_con_quit = true;
+  }
+  g_m68k_board_ipl = g_m68k_board->irq_level();
+}
+
+/* B0: the reference's side-effect test device (uisa_iss.hh testdev) in
+ * --m68k mode without a board: its reads and writes, against the RTL's
+ * (g_rtl_dev, below), at the end of the run */
+static uisa_iss::testdev g_ref_dev;
+static uint64_t g_ref_dev_reads = 0, g_ref_dev_writes = 0;
 class sparse_bus : public m68k_bus {
 public:
   sparse_mem *m = nullptr;
+  /* the device, when this bus is the reference's (g_ref_bus) */
+  uisa_iss::testdev *dev = nullptr;
+  /* B2: this is the reference's bus and a board is present (--q800) */
+  bool board = false;
   bool read(uint32_t pa, int size, uint32_t &v) override {
+    if(dev != nullptr and uisa_iss::testdev_hit(pa)) {
+      v = dev->read(pa, size);
+      ++g_ref_dev_reads;
+      return true;
+    }
+    if(board and m68k_board::is_device(pa)) {
+      return m68k_replay_read(pa, size, v);
+    }
     v = 0;
     for(int i = 0; i < size; i++) {
       v = (v << 8) | m->mem[static_cast<uint32_t>(pa + i)];
     }
+    if(watch_hit(pa, size)) {
+      std::cout << "[watch] reference read " << size << " bytes " << std::hex << v << " at " << pa << " (pc "
+		<< (g_ref ? g_ref->pc() : 0) << ")" << std::dec << "\n";
+    }
     return true;
   }
+  /* debug: M68K_WATCH=hexaddr prints the reference's accesses over it */
+  static bool watch_hit(uint32_t pa, int size) {
+    static const uint32_t watch = [] { const char *w = getenv("M68K_WATCH"); return w ? static_cast<uint32_t>(strtoul(w, nullptr, 16)) : 0xffffffffu; }();
+    return watch != 0xffffffffu and pa <= watch and watch < pa + static_cast<uint32_t>(size);
+  }
   bool write(uint32_t pa, int size, uint32_t v) override {
+    if(dev != nullptr and uisa_iss::testdev_hit(pa)) {
+      dev->write(pa, size, v);
+      ++g_ref_dev_writes;
+      return true;
+    }
+    if(board and m68k_board::is_device(pa)) {
+      return m68k_ref_write(pa, size, v);
+    }
+    if(watch_hit(pa, size)) {
+      std::cout << "[watch] reference write " << size << " bytes " << std::hex << v << " at " << pa << " (pc "
+		<< (g_ref ? g_ref->pc() : 0) << " a4 " << (g_ref ? g_ref->a(4) : 0) << " a7 " << (g_ref ? g_ref->a(7) : 0)
+		<< ")" << std::dec << "\n";
+    }
     for(int i = 0; i < size; i++) {
       m->mem[static_cast<uint32_t>(pa + i)] = static_cast<uint8_t>(v >> (8 * (size - 1 - i)));
     }
     return true;
+  }
+  /* W1: the reference's table-walk U / M updates land in its memory (sm1)
+   * like its stores; counted apart (M68K MMU line) */
+  uint64_t walk_writes = 0;
+  bool walk_write(uint32_t pa, int size, uint32_t v) override {
+    ++walk_writes;
+    return write(pa, size, v);
   }
 };
 static sparse_bus g_ref_bus;
@@ -114,7 +288,24 @@ class capture_bus : public m68k_bus {
 public:
   m68k_bus *under = nullptr;
   std::map<uint32_t, uint8_t> w;
+  /* B0: a copy of the reference's test device, so a probe's reads do not
+   * move the real one */
+  uisa_iss::testdev dev;
+  /* B2: and the board's device reads: the RTL's recorded ones, peeked in
+   * order (0 past the last: both copies alike), never consumed */
+  size_t dev_peek = 0;
   bool read(uint32_t pa, int size, uint32_t &v) override {
+    if(g_m68k_board != nullptr and m68k_board::is_device(pa)) {
+      v = 0;
+      if(dev_peek < g_m68k_dev_reads.size()) {
+	v = g_m68k_dev_reads[dev_peek++].v;
+      }
+      return true;
+    }
+    if(g_m68k_board == nullptr and uisa_iss::testdev_hit(pa)) {
+      v = dev.read(pa, size);
+      return true;
+    }
     v = 0;
     for(int i = 0; i < size; i++) {
       const uint32_t a = pa + static_cast<uint32_t>(i);
@@ -150,6 +341,7 @@ public:
 static std::string m68k_pnr_probe(const uint32_t *rtl_r, uint32_t rtl_ccr_v) {
   capture_bus gb, pb;
   gb.under = pb.under = &g_ref_bus;
+  gb.dev = pb.dev = g_ref_dev;
   m68k_ref gold(*g_ref), pr(*g_ref);
   gold.set_bus(&gb);
   pr.set_bus(&pb);
@@ -187,6 +379,182 @@ static bool g_rtl_csr_written[256] = {false};
 extern "C" void rtl_csr_wr(int idx, int v) {
   g_rtl_csr[idx & 255] = static_cast<uint32_t>(v);
   g_rtl_csr_written[idx & 255] = true;
+}
+/* W1 (FE68K.md "Milestone 2"), for the 68040 MMU slices W3 / W4; nothing in
+ * the RTL calls these yet.
+ *
+ * m68k_walk_set: the RTL's table walker ORed bits (U 0x8, M 0x10) into the
+ * descriptor word at pa in the RTL's memory, possibly for a wrong-path
+ * access the reference never makes.  Mirror it into the reference's memory
+ * (sm1) so the halt-time compare agrees (as mmu_set_ref, the SRMMU's R bit).
+ *
+ * m68k_atc_fill: the RTL filled an ATC entry for va (page) with pa (its
+ * physical page; the low 12 bits are ignored) and attrs, the entry in the
+ * 68040 MMUSR's low-bit layout: R (bit 0, resident), W (2, the accumulated
+ * write protect), CM (6:5), S (7), U1 U0 (9:8), G (10); M (4) is not
+ * compared (an entry filled by a read may predate a write's M).  fc_s:
+ * bit 0 supervisor, bit 1 the instruction ATC.  Checked against the
+ * reference's probe of the same function code and va in its memory (which
+ * holds every retired store, as the walker sees memory): a TTR hit or TC.E
+ * clear is a fill that should not have happened.  A difference is reported
+ * (the first 10) and counted, not fatal, as tlb_fill. */
+static uint64_t g_m68k_walk_sets = 0, g_m68k_atc_fills = 0, g_m68k_atc_fill_bad = 0;
+/* W2: exec.sv's atc_flush pulses (a tlbflush, or a write to TC, a TTR, URP
+ * or SRP): counted (M68K MMU line); how is the tlbflush imm (0 for a CSR
+ * write: all) */
+static uint64_t g_m68k_atc_flushes = 0;
+extern "C" void rtl_atc_flush(int how, int va) {
+  (void)how;
+  (void)va;
+  ++g_m68k_atc_flushes;
+}
+/* W3 (mmu040.sv): the checker's memory (sm1) in both modes, for the
+ * mirror.  --walk-um (sim only): every walked probe sets U / M as an access's
+ * walk would, in the RTL (the L2's pte_set) and in the checker -- the uisa
+ * ISS's probe (uisa_iss.hh, walk_probe) or, in --m68k mode, a walk of the
+ * reference's memory when the RTL's walk ends (m68k_walk_done).  The checker
+ * then makes its own writes, so the mirror only counts: the halt-time memory
+ * compare checks the L2's U / M writes against q800sim's.  W3 makes no other
+ * U / M writes (an access with TC.E set and no TTR still stops). */
+static sparse_mem *g_walk_mem = nullptr;
+static bool g_walk_um = false;
+static uint64_t g_m68k_walks = 0;
+static sparse_bus g_walk_bus;
+extern "C" int m68k_walk_um() {
+  return g_walk_um ? 1 : 0;
+}
+/* W4: the walker's U / M writes for the walk in flight, (pa, the bits it
+ * newly set), checked at its end (m68k_walk_done) against the writes
+ * q800sim's own walk makes for the same access on the memory before the
+ * walk: the mirror keeps the checker's memory in step with the RTL's (a
+ * speculative walk sets its bits long before the reference reaches the
+ * access, or for an access it never makes), which on its own would let any
+ * U / M write the RTL makes pass the memory compare */
+static std::vector<std::pair<uint32_t, uint32_t>> g_walk_pending;
+static uint64_t g_m68k_um_checked = 0, g_m68k_um_bad = 0, g_m68k_um_stale = 0;
+/* a bus over the checker's memory as it was before the walk in flight (its
+ * mirrored bits taken out), which records walk writes instead of making them */
+class prewalk_bus : public m68k_bus {
+public:
+  sparse_bus *under = nullptr;
+  std::map<uint32_t, uint32_t> writes;
+  bool read(uint32_t pa, int size, uint32_t &v) override {
+    under->read(pa, size, v);
+    if(size == 4) {
+      for(const auto &p : g_walk_pending) {
+	if(p.first == pa) {
+	  v &= ~p.second;
+	}
+      }
+    }
+    return true;
+  }
+  bool write(uint32_t pa, int size, uint32_t v) override {
+    (void)pa;
+    (void)size;
+    (void)v;
+    return true;
+  }
+  bool walk_write(uint32_t pa, int size, uint32_t v) override {
+    uint32_t old = 0;
+    read(pa, size, old);
+    writes[pa] |= v & ~old;
+    return true;
+  }
+};
+extern "C" void m68k_walk_set(int pa, int bits) {
+  ++g_m68k_walk_sets;
+  g_walk_pending.emplace_back(static_cast<uint32_t>(pa), static_cast<uint32_t>(bits));
+  if(g_walk_mem == nullptr or g_walk_um) {
+    return;
+  }
+  sparse_bus b;
+  b.m = g_walk_mem;
+  uint32_t v = 0;
+  b.read(static_cast<uint32_t>(pa), 4, v);
+  b.write(static_cast<uint32_t>(pa), 4, v | static_cast<uint32_t>(bits));
+}
+extern "C" void m68k_walk_done(int va, int fc_s, int write, int probe, int stale) {
+  ++g_m68k_walks;
+  /* W5: a walk outstanding across a pipeline restart is not checked: stores
+   * that retired after the restart may have changed the reference's tables
+   * since the walker read them (its U / M writes are mirrored all the same,
+   * and its fill is dropped) */
+  if(stale != 0 and probe == 0) {
+    ++g_m68k_um_stale;
+  }
+  if(probe == 0 and stale == 0 and not g_walk_um and g_ref != nullptr and g_walk_mem != nullptr) {
+    /* W4 (a D-ATC fill walk): its U / M writes must be q800sim's */
+    sparse_bus b;
+    b.m = g_walk_mem;
+    prewalk_bus pb;
+    pb.under = &b;
+    uint32_t mmusr = 0, pa = 0;
+    (void)m68k_ref::walk(&pb, g_ref->ctl(4), g_ref->ctl(10), g_ref->ctl(11), (fc_s & 1) ? 5 : 1,
+			 static_cast<uint32_t>(va), write != 0, false, mmusr, pa);
+    std::map<uint32_t, uint32_t> rtl;
+    for(const auto &p : g_walk_pending) {
+      rtl[p.first] |= p.second;
+    }
+    std::map<uint32_t, uint32_t> ref;
+    for(const auto &p : pb.writes) {
+      if(p.second != 0) {
+	ref[p.first] = p.second;
+      }
+    }
+    ++g_m68k_um_checked;
+    if(rtl != ref and ++g_m68k_um_bad <= 10) {
+      std::cout << "M68K WALK U/M MISMATCH cycle " << globals::cycle << std::hex << ": va " << static_cast<uint32_t>(va)
+		<< " s " << (fc_s & 1) << " write " << write << " | rtl";
+      for(const auto &p : rtl) {
+	std::cout << " " << p.first << ":" << p.second;
+      }
+      std::cout << " | reference";
+      for(const auto &p : ref) {
+	std::cout << " " << p.first << ":" << p.second;
+      }
+      std::cout << std::dec << "\n";
+    }
+  }
+  g_walk_pending.clear();
+  if(g_walk_um and g_ref != nullptr and probe == 0) {
+    /* the reference's own U / M writes for the walk (--walk-um, --m68k) */
+    uint32_t mmusr = 0, pa = 0;
+    (void)m68k_ref::walk(&g_ref_bus, g_ref->ctl(4), g_ref->ctl(10), g_ref->ctl(11), (fc_s & 1) ? 5 : 1,
+			 static_cast<uint32_t>(va), write != 0, false, mmusr, pa);
+  }
+}
+namespace uisa_iss {
+bool walk_probe(sparse_mem &m, uint32_t tc, uint32_t urp, uint32_t srp, uint32_t fc, uint32_t va, bool write,
+		bool commit, uint32_t &mmusr) {
+  g_walk_bus.m = &m;
+  uint32_t pa = 0;
+  return m68k_ref::walk(&g_walk_bus, tc, urp, srp, static_cast<int>(fc), va, write, not(commit and g_walk_um), mmusr,
+			pa);
+}
+}  // namespace uisa_iss
+extern "C" void m68k_atc_fill(int va, int fc_s, int pa, int attrs) {
+  ++g_m68k_atc_fills;
+  if(g_ref == nullptr) {
+    return;
+  }
+  const int fc = ((fc_s & 1) ? 4 : 0) | ((fc_s & 2) ? 2 : 1);
+  uint32_t mmusr = 0, rpa = 0;
+  g_ref->translate(fc, static_cast<uint32_t>(va), false, true, mmusr, rpa);
+  const uint32_t amask = 0x7e5u;
+  const bool untranslated = (mmusr & 0x2u) != 0 or (g_ref->ctl(4) & 0x8000u) == 0;
+  const bool resident = (mmusr & 0x1u) != 0;
+  const uint32_t want_pa = (mmusr & 0xfffff000u) | (static_cast<uint32_t>(va) & ((g_ref->ctl(4) & 0x4000u) ? 0x1000u : 0u));
+  bool bad = untranslated or ((static_cast<uint32_t>(attrs) & amask) != (mmusr & amask));
+  if(not bad and resident and ((static_cast<uint32_t>(pa) & 0xfffff000u) != want_pa)) {
+    bad = true;
+  }
+  if(bad and ++g_m68k_atc_fill_bad <= 10) {
+    std::cout << "M68K ATC FILL MISMATCH cycle " << globals::cycle << std::hex << ": va " << static_cast<uint32_t>(va)
+	      << " fc " << fc << " rtl pa " << static_cast<uint32_t>(pa) << " attrs " << (attrs & 0x7ff)
+	      << " | reference " << (untranslated ? "(untranslated) " : "") << "pa " << want_pa << " mmusr " << mmusr
+	      << std::dec << "\n";
+  }
 }
 /* fe_cxx.sv's fetch port: the big-endian word at a in the RTL's memory image */
 extern "C" int m68k_imem_word(int a) {
@@ -279,12 +647,30 @@ extern "C" void l2_chk_log(unsigned long long, int, int, int, int,
  * checker state.  The FQ and the MMU fault registers start at their reset
  * values on both sides. */
 static state_t *g_ckpt_state = nullptr;
+/* B1 (--q800): the guest registers the core starts with when they are not
+ * all 0 (q800sim's reset loads the SP from RAM 0, and a kernel's PT_LOAD may
+ * cover it): seeded through the checkpoint path (rf4r2w.sv loadprf at the
+ * reset rename map), the rest of the state at its reset values.  The B8
+ * checkpoint start will fill the whole array. */
+static bool g_m68k_preload_on = false;
+static uint32_t g_m68k_preload[64] = {0};
+/* B8 (--q800-restore): the checkpoint's CCR (X N Z V C), at the reset icc and
+ * X versions (ckpt_sreg 3 / 6) */
+static uint32_t g_m68k_preload_ccr = 0;
+/* FP1 (--q800-restore): the checkpoint's FP0-FP7 as doubles */
+static uint64_t g_m68k_fp_preload[8] = {0};
+/* FP1: FPU instructions retired (their routines' entries: fe68k::fp_entry) */
+static uint64_t g_m68k_fp_insns = 0, g_m68k_fp_uops = 0;
 extern "C" {
-  int       have_checkpoint(void)               { return g_ckpt_state != nullptr; }
+  int       have_checkpoint(void)               { return g_ckpt_state != nullptr or g_m68k_preload_on; }
   int       have_ckpt_t(void)                   { return 0; }
   /* fp_regfile's reset identity map holds the SPARC pairs at the even arch
    * entries (decode_sparc.sv fidx): f[2k] the high word, f[2k+1] the low */
   long long loadfpr(int regid) {
+    /* FP1 (--q800-restore): FPk is FP arch register 2k (uisa_uop.sv fp_reg) */
+    if(g_m68k_preload_on and g_ckpt_state == nullptr) {
+      return ((regid & 1) == 0 and regid < 16) ? static_cast<long long>(g_m68k_fp_preload[regid >> 1]) : 0;
+    }
     if(g_ckpt_state == nullptr or (regid & 1) or regid >= 32) {
       return 0;
     }
@@ -294,6 +680,9 @@ extern "C" {
    * registers are identity-mapped (arch r -> pr) */
   long long loadprf(int preg, int depth) {
     (void)depth;
+    if(g_m68k_preload_on and g_ckpt_state == nullptr) {
+      return (preg >= 1 and preg < 64) ? static_cast<long long>(g_m68k_preload[preg]) : 0;
+    }
     if(g_ckpt_state == nullptr or preg < 1 or preg >= N_ARCH_REGS) {
       return 0;
     }
@@ -301,7 +690,15 @@ extern "C" {
   }
   int ckpt_sreg(int id) {
     if(g_ckpt_state == nullptr) {
-      return 0;
+      /* (--q800's preload: the reset values, PSR S and EF: core.sv; B8: the
+       * checkpoint's NZVC (3) and X (6)) */
+      if(g_m68k_preload_on and id == 3) {
+	return static_cast<int>(g_m68k_preload_ccr & 15);
+      }
+      if(g_m68k_preload_on and id == 6) {
+	return static_cast<int>((g_m68k_preload_ccr >> 4) & 1);
+      }
+      return (g_m68k_preload_on and id == 0) ? ((1 << 12) | (1 << 7)) : 0;
     }
     switch(id)
       {
@@ -604,6 +1001,33 @@ extern "C" int uisa_csr_preload(int csr) {
  * it is a FAIL, never served */
 static uisa_iss::testdev g_rtl_dev;
 static uint64_t g_dev_reads = 0, g_dev_writes = 0;
+/* B0: core.sv's serialized re-runs (GFAULT_FLOW at the ROB head, m68k mode),
+ * and how many restarted at a millicode pc */
+static uint64_t g_m68k_gflow_reruns = 0, g_m68k_gflow_mc = 0;
+extern "C" void m68k_gflow_rerun(int pc, int mc) {
+  (void)pc;
+  ++g_m68k_gflow_reruns;
+  if(mc) {
+    ++g_m68k_gflow_mc;
+  }
+}
+/* MA: core.sv's misaligned-access re-runs (a misaligned guest access at the
+ * ROB head, m68k mode: the instruction re-run serialized with its accesses
+ * split into byte pieces by the front end), how many restarted at a millicode
+ * pc, and how many of the faulting accesses crossed a 16-byte line / a 4K
+ * page (by the faulting uop's address and the largest access, 4 bytes: an
+ * estimate for the line) */
+static uint64_t g_m68k_misal_reruns = 0, g_m68k_misal_mc = 0, g_m68k_misal_line = 0, g_m68k_misal_page = 0;
+static void m68k_misal_devread_check();
+extern "C" void m68k_misal_rerun(int pc, int mc, int va) {
+  (void)pc;
+  m68k_misal_devread_check();
+  ++g_m68k_misal_reruns;
+  g_m68k_misal_mc += mc ? 1 : 0;
+  const uint32_t a = static_cast<uint32_t>(va);
+  g_m68k_misal_line += ((a & 15u) > 12u) ? 1 : 0;
+  g_m68k_misal_page += ((a & 0xfffu) > 0xffcu) ? 1 : 0;
+}
 static bool testdev_line(uint64_t pa) {
   return (pa & ~15ULL) == uisa_iss::TESTDEV_BASE;
 }
@@ -651,6 +1075,90 @@ static bool testdev_access(bool store, bool uncached, uint64_t line, uint16_t ma
   return true;
 }
 
+/* B2: an RTL memory-port request to the Quadra 800 board's space (--q800):
+ * one uncached access per request (a byte mask of 1, 2 or 4 bytes in one
+ * longword), made on the board.  A read is recorded for the reference to
+ * replay; a write is compared with the reference's (made on the board when
+ * the reference stepped the instruction).  A cached access (a line fill or
+ * write-back of device space: a TTR or page that maps it cachable), a mask the
+ * board cannot take, and a bus error (not modelled in the core yet) are
+ * FAILs.  data[] in perform_word_load's layout. */
+static bool m68k_dev_access(bool store, bool uncached, uint64_t line, uint16_t mask, const uint32_t sdata[4],
+			    uint32_t ldata[4]) {
+  for(int i = 0; i < 4; i++) {
+    ldata[i] = 0;
+  }
+  if(not uncached) {
+    std::cout << "FAIL: a cached " << (store ? "write" : "read") << " of the Quadra 800's device space (pa "
+	      << std::hex << line << " mask " << mask << std::dec << "): it must be mapped noncachable\n";
+    return false;
+  }
+  int lo = 0;
+  while(lo < 16 and not ((mask >> lo) & 1)) {
+    ++lo;
+  }
+  int hi = lo;
+  while(hi < 16 and ((mask >> hi) & 1)) {
+    ++hi;
+  }
+  const int n = hi - lo;
+  if(lo == 16 or (mask >> hi) != 0 or (n != 1 and n != 2 and n != 4) or ((lo & 3) + n) > 4) {
+    std::cout << "FAIL: a device access the board does not take (pa " << std::hex << line << " mask " << mask
+	      << std::dec << ")\n";
+    return false;
+  }
+  const uint32_t a = static_cast<uint32_t>(line) + static_cast<uint32_t>(lo);
+  if(store) {
+    uint32_t v = 0;
+    for(int b = lo; b < hi; b++) {
+      v = (v << 8) | ((sdata[b / 4] >> (8 * (b % 4))) & 0xff);
+    }
+    ++g_m68k_dev_nwrites;
+    if(g_m68k_dev_writes.empty()) {
+      m68k_dev_desync("the RTL writes " + std::to_string(n) + " bytes = " + hexs(v) + " at pa " + hexs(a) +
+		      " that the reference never stored");
+      return true;
+    }
+    if(n == 1 and g_m68k_dev_writes.front().size > 1 and g_m68k_dev_writes.front().pa == a) {
+      /* MA: the RTL makes the reference's write as byte pieces, ascending */
+      const m68k_dev_rec w0 = g_m68k_dev_writes.front();
+      g_m68k_dev_writes.pop_front();
+      m68k_dev_split_check(a);
+      for(int i = w0.size - 1; i >= 0; i--) {
+	g_m68k_dev_writes.push_front(m68k_dev_rec{w0.pa + static_cast<uint32_t>(i), 1,
+						  (w0.v >> (8 * (w0.size - 1 - i))) & 0xffu, w0.ok});
+      }
+    }
+    const m68k_dev_rec w = g_m68k_dev_writes.front();
+    g_m68k_dev_writes.pop_front();
+    if(w.pa != a or w.size != n or w.v != v) {
+      m68k_dev_desync("the RTL writes " + std::to_string(n) + " bytes = " + hexs(v) + " at pa " + hexs(a) +
+		      ", the reference stored " + std::to_string(w.size) + " bytes = " + hexs(w.v) + " at pa " + hexs(w.pa));
+    }
+    if(not w.ok) {
+      std::cout << "FAIL: a device write bus error (pa " << std::hex << a << std::dec << "): not modelled in the core\n";
+      return false;
+    }
+  }
+  else {
+    uint32_t v = 0;
+    const bool ok = g_m68k_board->read(a, n, v);
+    ++g_m68k_dev_nreads;
+    /* --replay-skip: the reference never sees this one (the checker must notice) */
+    if(g_m68k_replay_skip == 0 or g_m68k_dev_nreads != g_m68k_replay_skip) {
+      g_m68k_dev_reads.push_back(m68k_dev_rec{a, n, v, ok});
+    }
+    if(not ok) {
+      std::cout << "FAIL: a device read bus error (pa " << std::hex << a << std::dec << "): not modelled in the core\n";
+      return false;
+    }
+    for(int b = lo; b < hi; b++) {
+      ldata[b / 4] |= ((v >> (8 * (hi - 1 - b))) & 0xff) << (8 * (b % 4));
+    }
+  }
+  return true;
+}
+
 /* SRMMU registers at reset (--mmu-ctrl/--mmu-ctpr/--mmu-ctx), until lda/sta to
  * ASI 0x4 reach the RTL's MMU: mmu.sv reads them at reset and the checker ISS
  * starts with the same values. */
@@ -683,6 +1191,49 @@ extern "C" void fp_rrat_wr(int arch, int preg) {
 }
 static uint64_t rtl_fp_pair(uint32_t k) {
   return g_rtl_fp_prf[g_rtl_fp_rrat[2 * k] & 1023];
+}
+/* FP1: the 68k FP registers are FP arch registers 0, 2, .., 14 (uisa f0-f7:
+ * uisa_uop.sv fp_reg) and hold doubles.  The checker compares q800sim's 80-bit
+ * images with the core's doubles as q800sim's from_d would store them (exact;
+ * a NaN is se 0x7fff, m all ones) -- in integers: no host FP in the checker */
+static void m68k_d_to_ext(uint64_t d, uint16_t &se, uint64_t &m) {
+  const uint16_t sg = (d >> 63) ? 0x8000 : 0;
+  const uint32_t e = static_cast<uint32_t>(d >> 52) & 0x7ff;
+  const uint64_t f = d & 0x000fffffffffffffull;
+  if(e == 0x7ff and f != 0) { se = 0x7fff; m = ~0ull; return; }
+  if(e == 0x7ff) { se = sg | 0x7fff; m = 0; return; }
+  if(e == 0 and f == 0) { se = sg; m = 0; return; }
+  if(e != 0) { se = static_cast<uint16_t>(sg | (e - 1023 + 16383)); m = (1ull << 63) | (f << 11); return; }
+  const int lz = __builtin_clzll(f);
+  m = f << lz;
+  se = static_cast<uint16_t>(sg | (16383 - 1011 - lz));
+}
+/* the double an 80-bit image is exactly (q800sim to_d of a value from_d made),
+ * or false: a register the core's doubles cannot hold */
+static bool m68k_ext_to_d(uint16_t se, uint64_t m, uint64_t &d) {
+  const uint64_t sign = (se & 0x8000) ? (1ull << 63) : 0;
+  const uint32_t e = se & 0x7fff;
+  if(e == 0x7fff) {
+    if(m == ~0ull and se == 0x7fff) { d = 0x7ff8000000000000ull; return true; }
+    if(m == 0) { d = sign | 0x7ff0000000000000ull; return true; }
+    return false;
+  }
+  if(m == 0) { d = sign; return e == 0; }
+  if(!(m >> 63)) return false;
+  const int x = static_cast<int>(e) - 16383;
+  if(x >= 1024) return false;
+  if(x >= -1022) {
+    if(m & 0x7ff) return false;
+    d = sign | (static_cast<uint64_t>(x + 1023) << 52) | ((m >> 11) & 0x000fffffffffffffull);
+    return true;
+  }
+  const int sh = -1022 - x + 11;   /* a double denormal */
+  if(sh >= 64 or (m & ((1ull << sh) - 1))) return false;
+  d = sign | (m >> sh);
+  uint16_t se2;
+  uint64_t m2;
+  m68k_d_to_ext(d, se2, m2);
+  return se2 == se and m2 == m;
 }
 
 /* uisa: the RTL's committed 68k flags.  NZVC (the icc rename) and X are
@@ -1426,6 +1977,13 @@ int main(int argc, char **argv) {
   uint64_t m68k_irq_every = 0;
   uint32_t m68k_irq_level_opt = 0;
   std::string xflush_page = "0";
+  /* B1: --q800, the Quadra 800 board with q800sim's direct Linux boot */
+  bool q800 = false, q800_buserr_log = false, cacr_given = false;
+  std::string q8_console_script, q8_console_out;
+  std::string q8_restore;
+  std::vector<std::string> q8_scsi_disks;
+  std::string q8_kernel, q8_initrd, q8_append;
+  uint32_t q8_ram_mb = 128, q8_rtc = 0xd8000000u;
   std::map<uint64_t, double> tip_map;          /* full per-cycle attribution (TIP, ported from rv64core) */
   int64_t mem_reply_cycle = -1L;
   try {
@@ -1459,14 +2017,43 @@ int main(int argc, char **argv) {
       ("crack", po::value<uint32_t>(&crack_mode)->default_value(0), "test-only uop cracking bits (uop.vh CRACK_*: 1 wb store in 3, 2 loads, 4 stores, 8 ALU ops, 16 cas with a read ahead (not exact), 32 cas as the PLA's serialized cas flow)")
       ("xflush-every", po::value<uint64_t>(&xflush_every)->default_value(0), "inject an external page writeback-invalidate every N cycles (0: never)")
       ("xflush-page", po::value<std::string>(&xflush_page), "the physical address of the page --xflush-every flushes")
+      ("walk-um", po::value<bool>(&g_walk_um)->default_value(false), "test-only (W3): a walked probe sets U / M as an access's table walk would, in the RTL and the checker (--walk-um 1)")
       ("m68k", po::bool_switch(&g_m68k), "run 68k code: the C++ 68k front end (fe_cxx.sv) feeds the core, q800sim's 68040 checks it")
       ("irq-every", po::value<uint64_t>(&m68k_irq_every)->default_value(0), "--m68k: raise an autovectored interrupt request once N 68k instructions have retired since the last was acknowledged (held until the core acknowledges it; 0: never)")
       ("irq-level", po::value<uint32_t>(&m68k_irq_level_opt)->default_value(4), "--m68k: the level of --irq-every's requests (1-7; 0: a different level 1-6 each time)")
+      ("q800", po::bool_switch(&q800), "--m68k: the Quadra 800 board (q800sim's q800_t, m68k_board.hh): RAM and VRAM in the memory image, every other address a device access; boots --kernel (no -f)")
+      ("kernel", po::value<std::string>(&q8_kernel), "--q800: a 68k ELF, loaded as q800sim's direct Linux boot (load_linux: bootinfo records past it, the reset PC at RAM 4)")
+      ("initrd", po::value<std::string>(&q8_initrd), "--q800: an initial ramdisk (at the top of RAM)")
+      ("append", po::value<std::string>(&q8_append), "--q800: the kernel command line (the bootinfo's BI_COMMAND_LINE)")
+      ("ram", po::value<uint32_t>(&q8_ram_mb)->default_value(128), "--q800: RAM in MB")
+      ("rtc", po::value<uint32_t>(&q8_rtc)->default_value(0xd8000000u), "--q800: the RTC's seconds since 1904 (q800sim: --rtc; fixed by default, for repeatable runs)")
+      ("q800-buserr-log", po::bool_switch(&q800_buserr_log), "--q800: q800sim's bus-error log on stderr")
+      ("q800-restore", po::value<std::string>(&q8_restore), "--m68k (B8): start the Quadra 800 board, the reference and the core from a q800sim checkpoint (its --checkpoint-at; same --ram; implies --q800, no --kernel)")
+      ("scsi-disk", po::value<std::vector<std::string>>(&q8_scsi_disks), "--q800: ID:FILE, a disk image at SCSI ID (q800sim's --scsi-disk; with --q800-restore an APFS clone of the checkpoint's F.scsiN: writes go straight to it)")
+      ("console-script", po::value<std::string>(&q8_console_script), "--q800 (B3): drive the console as q800sim's --console-script does (expect / send / wait / on TEXT => KEYS / ondelay / quit), keyed on the reference's instruction count")
+      ("console-out", po::value<std::string>(&q8_console_out), "--q800 (B3): also write the SCC's console output (channel A) to this file")
+      ("replay-skip", po::value<uint64_t>(&g_m68k_replay_skip)->default_value(0), "--q800, test-only (B2): the reference never sees the RTL's Nth device read (the checker must catch it)")
       ;
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
-    if(vm.count("help") or sparc_binary.empty()) {
+    cacr_given = vm.count("cacr") != 0 and not vm["cacr"].defaulted();
+    if(q800 and not g_m68k) {
+      std::cerr << "--q800 needs --m68k\n";
+      return -1;
+    }
+    if(not q8_restore.empty()) {
+      q800 = true;
+    }
+    if(q800 and m68k_irq_every != 0) {
+      std::cerr << "--q800: the board's interrupt glue drives the IPL (no --irq-every)\n";
+      return -1;
+    }
+    if(q800 and q8_kernel.empty() == q8_restore.empty()) {
+      std::cerr << "--q800 needs exactly one of --kernel and --q800-restore\n";
+      return -1;
+    }
+    if(vm.count("help") or (sparc_binary.empty() and not q800)) {
       std::cout << desc << "\n";
       return -1;
     }
@@ -1496,17 +2083,162 @@ int main(int argc, char **argv) {
   (void)cg14; (void)no_kbd; (void)ckpt_file; (void)tcx_rom; (void)scsi_disks; (void)scsi_cdroms;
   initCapstone();
   uint32_t entry = 0;
-  if(not load_uisa_image(sparc_binary, *sm0, *sm1, entry)) {
+  if(q800) {
+    /* B1: q800sim's direct boot into the board's RAM, copied into both
+     * images (its nonzero pages); the core and the reference start at the
+     * reset PC with every register 0 (the reset SP, RAM 0, is 0 as well) */
+    g_m68k_board = new m68k_board(q8_ram_mb, q8_rtc);
+    g_m68k_board->set_trace_unmapped(q800_buserr_log);
+    if(not q8_restore.empty()) {
+      /* B8: the checkpoint into the board (its stand-in CPU takes the CPU
+       * state; the reference gets it below) */
+      if(not g_m68k_board->restore(q8_restore)) {
+	return -1;
+      }
+    }
+    else if(not g_m68k_board->load_linux(q8_kernel, q8_initrd, q8_append)) {
+      return -1;
+    }
+    for(const std::string &spec : q8_scsi_disks) {
+      const size_t colon = spec.find(':');
+      const int id = (colon == std::string::npos) ? -1 : atoi(spec.substr(0, colon).c_str());
+      if(id < 0 or not g_m68k_board->attach_scsi(id, false, spec.substr(colon + 1))) {
+	std::cerr << "can't attach SCSI disk " << spec << "\n";
+	return -1;
+      }
+    }
+    /* the board's RAM (and with a checkpoint its VRAM), nonzero pages, into
+     * both images */
+    auto copy_in = [&](const uint8_t *src, uint32_t base, uint32_t size) {
+      uint64_t n = 0;
+      for(uint32_t off = 0; off < size; off += sparse_mem::pgsize) {
+	bool nz = false;
+	for(uint32_t i = 0; i < sparse_mem::pgsize and not nz; i++) {
+	  nz = src[off + i] != 0;
+	}
+	if(nz) {
+	  memcpy(sm0->mem + base + off, src + off, sparse_mem::pgsize);
+	  memcpy(sm1->mem + base + off, src + off, sparse_mem::pgsize);
+	  ++n;
+	}
+      }
+      return n;
+    };
+    uint64_t pages = copy_in(g_m68k_board->ram(), 0, g_m68k_board->ram_size());
+    if(not q8_restore.empty()) {
+      pages += copy_in(g_m68k_board->vram(), m68k_board::VRAM_BASE, m68k_board::VRAM_SIZE);
+    }
+    entry = g_m68k_board->reset_pc();
+    if(not q8_restore.empty()) {
+      /* (the pc and the registers come from the checkpoint, below) */
+    }
+    else if(g_m68k_board->reset_sp() != 0) {
+      /* q800sim's reset: a7 from RAM 0 (here the kernel's first longword) */
+      g_m68k_preload_on = true;
+      g_m68k_preload[47] = g_m68k_board->reset_sp();
+      g_rtl_r[47] = g_m68k_board->reset_sp();
+    }
+    std::cout << "M68K Q800: " << q8_ram_mb << " MB RAM, " << pages << " pages loaded, entry " << std::hex << entry
+	      << std::dec << "\n";
+  }
+  else if(not load_uisa_image(sparc_binary, *sm0, *sm1, entry)) {
     return -1;
   }
   s->pc = ss->pc = entry;
   if(g_m68k) {
     g_ref_bus.m = sm1;
+    if(g_m68k_board != nullptr) {
+      g_ref_bus.board = true;
+    }
+    else if(g_board == nullptr) {
+      g_ref_bus.dev = &g_ref_dev;
+    }
     g_ref = new m68k_ref(&g_ref_bus, entry);
+    if(g_m68k_board != nullptr and not q8_restore.empty()) {
+      /* B8: the checkpoint's CPU into the reference; its instruction count
+       * continues (the board's clock).  The core starts at its pc with its
+       * registers (the checkpoint seeding path: rf4r2w loadprf), CCR
+       * (exec.sv's reset icc / X versions), SR system byte (the front end's
+       * reset sequence writes gsr) and control registers (CSR preload,
+       * below) */
+      g_m68k_board->copy_cpu_to(g_ref);
+      if(g_ref->stopped()) {
+	std::cerr << "--q800-restore: the checkpoint was taken during STOP (B5: not yet)\n";
+	return -1;
+      }
+      entry = g_ref->pc();
+      s->pc = ss->pc = entry;
+      g_m68k_preload_on = true;
+      for(int i = 0; i < 16; i++) {
+	g_m68k_preload[32 + i] = (i < 8) ? g_ref->d(i) : g_ref->a(i - 8);
+	g_rtl_r[32 + i] = g_m68k_preload[32 + i];
+      }
+      g_m68k_preload[49] = g_ref->sr() & 0xff00u;
+      g_rtl_r[49] = g_m68k_preload[49];
+      g_m68k_preload_ccr = g_ref->sr() & 0x1fu;
+      g_rtl_icc_prf[0] = g_m68k_preload_ccr & 15;
+      g_rtl_x_prf[0] = (g_m68k_preload_ccr >> 4) & 1;
+      fe68k::set_reset_sr(g_ref->sr() & 0xff00u);
+      std::cout << "M68K Q800: restored " << q8_restore << " at instruction " << g_ref->icnt() << ", pc " << std::hex
+		<< entry << " sr " << g_ref->sr() << " tc " << g_ref->ctl(4) << " cacr " << g_ref->ctl(3) << std::dec
+		<< "\n";
+    }
+    if(g_m68k_board != nullptr) {
+      g_m68k_board->set_cpu(g_ref);
+      if(q8_restore.empty()) {
+	g_ref->set_a(7, g_m68k_board->reset_sp());
+      }
+      /* B3: the console */
+      if(not q8_console_script.empty() and not g_m68k_con.load(q8_console_script)) {
+	return -1;
+      }
+      if(not q8_console_out.empty()) {
+	g_m68k_con.out = fopen(q8_console_out.c_str(), "wb");
+	if(g_m68k_con.out == nullptr) {
+	  perror(q8_console_out.c_str());
+	  return -1;
+	}
+      }
+      g_m68k_board->set_on_tx([](uint8_t ch) { g_m68k_con.tx(ch); });
+      m68k_board_step();   /* (q800sim's poll before its first step) */
+    }
   }
   g_iss = new uisa_iss::machine(*sm1);
   g_iss->pc = entry;
+  g_walk_mem = sm1;
+  /* (--q800: q800sim's reset CACR, 0 -- the caches off until the kernel
+   * enables them -- unless --cacr is given) */
+  if(q800 and not cacr_given) {
+    cacr = "0";
+  }
   g_csr_preload[3] = static_cast<uint32_t>(std::stoul(cacr, nullptr, 0)) & 0x80008000u;
+  if(not q8_restore.empty()) {
+    /* B8: the checkpoint's control registers (uisa CSRs 0x00-0x0e: VBR SFC
+     * DFC CACR TC ITT0 ITT1 DTT0 DTT1 MMUSR URP SRP USP ISP MSP, the
+     * reference's ctl() order; the CACR as the uisa CSR keeps it: DE, IE) */
+    for(int i = 0; i <= 14; i++) {
+      g_csr_preload[i] = g_ref->ctl(i);
+    }
+    g_csr_preload[3] &= 0x80008000u;
+    /* FP1: the FPU (uisa CSRs fpcr fpsr fpiar fpused; the FP registers as
+     * doubles through loadfpr, and the checker's PRF mirror) */
+    g_csr_preload[0x20] = g_ref->fpcr();
+    g_csr_preload[0x21] = g_ref->fpsr();
+    g_csr_preload[0x22] = g_ref->fpiar();
+    g_csr_preload[0x24] = g_ref->fpu_null() ? 0 : 1;
+    for(int k = 0; k < 8; k++) {
+      uint16_t se;
+      uint64_t m, d = 0;
+      g_ref->fp(k, se, m);
+      if(not m68k_ext_to_d(se, m, d)) {
+	std::cout << "M68K NOT IN SLICE: the checkpoint's FP" << k << " (" << std::hex << se << ":" << m << std::dec
+		  << ") is not exactly a double (the core's FP registers hold doubles)\n";
+	return 3;
+      }
+      g_m68k_fp_preload[k] = d;
+      g_rtl_fp_prf[2 * k] = d;
+    }
+  }
   if(g_ref) {
     /* the 68040's CACR as the core's (MOVEC CACR,Rn reads it: S4) */
     g_ref->set_cacr(g_csr_preload[3]);
@@ -1545,6 +2277,7 @@ int main(int argc, char **argv) {
   tb->crack_mode = (crack_mode & 63) | ((crack_pre & 15) << 6) | ((crack_post & 15) << 10) |
     ((fold_uisa ? 1u : 0u) << 14) | ((no_fold ? 1u : 0u) << 15);
   fe68k::set_fold(not no_fold);
+  fe68k::set_mc_crack((crack_mode & 6) != 0);
   tb->m68k_mode = g_m68k ? 1 : 0;
   g_iss->crack = crack_mode & 63;
   g_iss->fold = fold_uisa;
@@ -1566,7 +2299,7 @@ int main(int argc, char **argv) {
    * cycle (rf4r2w.sv): hold reset past its depth */
   /* >= 128 cycles: exec.sv seeds its backing RF of the window registers one
    * entry per reset cycle (and rf4r2w a checkpoint's PRF, HALF per bank) */
-  const uint64_t reset_cycles = g_ckpt_state ? 2 * (1u << 10) : 256;
+  const uint64_t reset_cycles = (g_ckpt_state or g_m68k_preload_on) ? 2 * (1u << 10) : 256;
   for(globals::cycle = 0; (globals::cycle < reset_cycles) && !Verilated::gotFinish(); ++globals::cycle) {
     contextp->timeInc(1);
     tb->mem_rsp_valid = 0;
@@ -1609,6 +2342,9 @@ int main(int argc, char **argv) {
   bool irq_pending = false;
   uint32_t irq_pc = 0, irq_level = 0;
   uint32_t m68k_irq_pending = 0;
+  int m68k_board_ipl_last = 0;
+  uint64_t m68k_irq_dropped = 0;   /* B4: taken with the board's level below it by then */
+  uint32_t m68k_ipl_seen = 0;   /* B4: the levels the board presented since the last acknowledge */
   uint64_t m68k_irq_next = 0;
   uint64_t m68k_irq_raised = 0, m68k_irq_acked = 0, m68k_irq_taken = 0;
   while(!Verilated::gotFinish() && (globals::cycle < max_cycle) && (insns_retired < (max_icnt + warmup))) {
@@ -1647,6 +2383,19 @@ int main(int argc, char **argv) {
       m68k_irq_pending = (m68k_irq_level_opt != 0) ? (m68k_irq_level_opt & 7) : (1 + (m68k_irq_raised % 6));
       ++m68k_irq_raised;
     }
+    /* B4: with the board, its interrupt glue (q800_t::irq_level, computed
+     * after each reference step: m68k_board_step) drives the IPL pins.  It is
+     * a level-sensitive source: the level may drop or change before the core
+     * acknowledges, so the checks below accept any level the board presented
+     * since the last acknowledge (g_m68k_ipl_seen) */
+    if(g_m68k_board != nullptr) {
+      if(g_m68k_board_ipl != 0 and m68k_board_ipl_last == 0) {
+	++m68k_irq_raised;
+      }
+      m68k_board_ipl_last = g_m68k_board_ipl;
+      m68k_irq_pending = static_cast<uint32_t>(g_m68k_board_ipl);
+      m68k_ipl_seen |= 1u << (g_m68k_board_ipl & 7);
+    }
     tb->m68k_ipl = m68k_irq_pending;
     /* m68k: a flush restarts the 68k instruction it lands in from its first
      * uop (a long flow too: docs/FE68K.md S5).  Flushes on a fixed cycle
@@ -1671,7 +2420,18 @@ int main(int argc, char **argv) {
       xflush_busy = false;
       ++xflush_streak;
     }
-    if(tb->m68k_irq_ack) {
+    if(tb->m68k_irq_ack and g_m68k_board != nullptr) {
+      if(((m68k_ipl_seen >> (tb->m68k_irq_ack_level & 7)) & 1) == 0 or tb->m68k_irq_ack_level == 0) {
+	std::cout << "M68K IRQ: acknowledge of level " << static_cast<int>(tb->m68k_irq_ack_level)
+		  << ", which the board has not presented since the last acknowledge (levels seen mask "
+		  << std::hex << m68k_ipl_seen << std::dec << ")\n";
+	incorrect = true;
+	break;
+      }
+      m68k_ipl_seen = 1u << (g_m68k_board_ipl & 7);
+      ++m68k_irq_acked;
+    }
+    else if(tb->m68k_irq_ack) {
       if(tb->m68k_irq_ack_level != m68k_irq_pending) {
 	std::cout << "M68K IRQ: acknowledge of level " << static_cast<int>(tb->m68k_irq_ack_level)
 		  << " with level " << m68k_irq_pending << " pending\n";
@@ -1791,6 +2551,56 @@ int main(int argc, char **argv) {
 	  ++mismatches;
 	  std::cout << "M68K MISMATCH: VBR does not match : rtl " << std::hex << g_rtl_csr[0] << " reference "
 		    << g_ref->ctl(0) << std::dec << "\n";
+	  bad = true;
+	}
+	/* W1: the MMU registers, uisa CSRs 0x04-0x0b (TC ITT0 ITT1 DTT0 DTT1
+	 * MMUSR URP SRP: the reference's ctl() order, so the same index);
+	 * their reset values are the reference's (0) */
+	static const char *const mmu_names[8] = {"TC", "ITT0", "ITT1", "DTT0", "DTT1", "MMUSR", "URP", "SRP"};
+	for(int ci = 4; ci <= 11; ci++) {
+	  if(g_rtl_csr[ci] != g_ref->ctl(ci)) {
+	    ++mismatches;
+	    std::cout << "M68K MISMATCH: " << mmu_names[ci - 4] << " does not match : rtl " << std::hex << g_rtl_csr[ci]
+		      << " reference " << g_ref->ctl(ci) << " after " << last_match_pc << std::dec << " : "
+		      << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
+	    bad = true;
+	  }
+	}
+      }
+      /* FP1: the FPU: FP0-FP7 (the core's doubles as q800sim's 80-bit
+       * images), FPCR, FPSR, FPIAR (uisa CSRs 0x20-0x22) and q800sim's
+       * fpu_null (CSR 0x24 fpused, inverted) */
+      for(int k = 0; k < 8; k++) {
+	uint16_t rse, fse;
+	uint64_t rm, fm;
+	m68k_d_to_ext(rtl_fp_pair(static_cast<uint32_t>(k)), rse, rm);
+	g_ref->fp(k, fse, fm);
+	if(rse != fse or rm != fm) {
+	  ++mismatches;
+	  std::cout << "M68K MISMATCH: FP" << k << " does not match : rtl " << std::hex << rse << ":" << rm
+		    << " (double " << rtl_fp_pair(static_cast<uint32_t>(k)) << ") reference " << fse << ":" << fm
+		    << " after " << last_match_pc << std::dec << " : " << m68k_dis(static_cast<uint32_t>(last_match_pc))
+		    << "\n";
+	  bad = true;
+	}
+      }
+      {
+	static const char *const fpc_names[3] = {"FPCR", "FPSR", "FPIAR"};
+	const uint32_t want[3] = {g_ref->fpcr(), g_ref->fpsr(), g_ref->fpiar()};
+	for(int ci = 0; ci < 3; ci++) {
+	  if(g_rtl_csr[0x20 + ci] != want[ci]) {
+	    ++mismatches;
+	    std::cout << "M68K MISMATCH: " << fpc_names[ci] << " does not match : rtl " << std::hex << g_rtl_csr[0x20 + ci]
+		      << " reference " << want[ci] << " after " << last_match_pc << std::dec << " : "
+		      << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
+	    bad = true;
+	  }
+	}
+	if((g_rtl_csr[0x24] & 1) != (g_ref->fpu_null() ? 0u : 1u)) {
+	  ++mismatches;
+	  std::cout << "M68K MISMATCH: the FPU's used state (FSAVE frame: CSR fpused) does not match : rtl "
+		    << (g_rtl_csr[0x24] & 1) << " reference fpu_null " << g_ref->fpu_null() << " after " << std::hex
+		    << last_match_pc << std::dec << " : " << m68k_dis(static_cast<uint32_t>(last_match_pc)) << "\n";
 	  bad = true;
 	}
       }
@@ -1954,16 +2764,28 @@ int main(int argc, char **argv) {
 	   * and the core's interrupt shows as a desync) */
 	  const int irq_l = fe68k::uop_irq(static_cast<uint32_t>((i == 0) ? tb->retire_insn : tb->retire_two_insn));
 	  if(irq_l != 0) {
-	    if(irq_l != static_cast<int>(m68k_irq_pending) and m68k_irq_pending != 0) {
+	    if(g_m68k_board != nullptr and ((m68k_ipl_seen >> irq_l) & 1) == 0) {
+	      std::cout << "M68K IRQ: the core took level " << irq_l << ", which the board has not presented since the "
+			<< "last acknowledge (levels seen mask " << std::hex << m68k_ipl_seen << std::dec << ")\n";
+	      incorrect = true;
+	      break;
+	    }
+	    if(g_m68k_board == nullptr and irq_l != static_cast<int>(m68k_irq_pending) and m68k_irq_pending != 0) {
 	      std::cout << "M68K IRQ: the core took level " << irq_l << " with level " << m68k_irq_pending
 			<< " requested\n";
 	      incorrect = true;
 	      break;
 	    }
 	    const uint16_t sr0 = g_ref->sr();
+	    /* B4: the board's level when the reference takes it (it may have
+	     * dropped since the core decided: a level-sensitive source) */
+	    if(g_m68k_board != nullptr and g_m68k_board_ipl < irq_l) {
+	      ++m68k_irq_dropped;
+	    }
 	    g_ref->set_irq(irq_l);
 	    g_ref->step();
 	    g_ref->set_irq(0);
+	    m68k_board_step();
 	    ++m68k_irq_taken;
 	    if((g_ref->sr() & 0x2700) != (0x2000 | (irq_l << 8)) or (sr0 & 0x0700) >= (irq_l << 8)) {
 	      std::cout << "M68K IRQ: the reference did not take the level " << irq_l << " interrupt the core took at "
@@ -1974,6 +2796,7 @@ int main(int argc, char **argv) {
 	  }
 	  else {
 	    g_ref->step();
+	    m68k_board_step();
 	  }
 	  ++n_checks;
 	  last_check = 0;
@@ -1987,6 +2810,10 @@ int main(int argc, char **argv) {
 	  if(g_m68k_cur_mc_entry >= 0) {
 	    g_m68k_mc_stats[g_m68k_cur_mc_entry].first++;
 	    g_m68k_mc_stats[g_m68k_cur_mc_entry].second += g_m68k_cur_mc_uops;
+	    if(fe68k::fp_entry(static_cast<uint32_t>(g_m68k_cur_mc_entry))) {
+	      ++g_m68k_fp_insns;
+	      g_m68k_fp_uops += g_m68k_cur_mc_uops;
+	    }
 	  }
 	  g_m68k_cur_mc_entry = -1;
 	  g_m68k_cur_mc_uops = 0;
@@ -2067,8 +2894,15 @@ int main(int argc, char **argv) {
       last_check = 0;
       last_match_pc = rpc;
     }
-    if(g_dev_error) {
+    if(g_dev_error or g_m68k_dev_error) {
       incorrect = true;
+    }
+    if(not g_m68k_mis_oos.empty() and not incorrect) {
+      std::cout << "M68K NOT IN SLICE: pc " << std::hex << g_ref->pc() << std::dec << " (" << m68k_dis(g_ref->pc())
+		<< "): " << g_m68k_mis_oos << ", " << n_checks << " instructions checked\n";
+      clean_fault_stop = true;
+      program_ended = true;
+      break;
     }
 #ifdef STORE_CHECK
     drain_store_check();
@@ -2152,6 +2986,13 @@ int main(int argc, char **argv) {
       }
     }
 
+    /* B3: the console script's quit ends the run (a clean end) */
+    if(g_m68k_con_quit and not incorrect) {
+      program_ended = true;
+      std::cout << "M68K CONSOLE: the script quit at instruction " << g_m68k_con.quit_icnt << ", " << n_checks
+		<< " instructions checked\n";
+      break;
+    }
     ++last_retire;
     if(g_board and g_board->cpu_halted) {
       last_retire = 0;
@@ -2196,6 +3037,14 @@ int main(int argc, char **argv) {
 	      }
 	    }
 	    ++n_bad_pages;
+	    /* the differing bytes of the first few pages (where to look) */
+	    for(uint64_t a = pa, k = 0; a < pa + sparse_mem::pgsize and n_bad_pages <= 4 and k < 16; a++) {
+	      if(sm0->mem[a] != sm1->mem[a]) {
+		std::cout << "memory differs at " << std::hex << a << ": rtl " << static_cast<uint32_t>(sm0->mem[a])
+			  << " reference " << static_cast<uint32_t>(sm1->mem[a]) << std::dec << "\n";
+		++k;
+	      }
+	    }
 	  }
 	}
 	if(partial_insn) {
@@ -2220,6 +3069,28 @@ int main(int argc, char **argv) {
 		    << " reference " << (g_ref->sr() & 0x1fu) << std::dec << "\n";
 	  incorrect = true;
 	}
+	/* B2: every device access replayed / compared */
+	if(g_m68k_board != nullptr and (not g_m68k_dev_reads.empty() or not g_m68k_dev_writes.empty())) {
+	  std::cout << "FAIL: device accesses left over: " << g_m68k_dev_reads.size()
+		    << " RTL reads the reference never made, " << g_m68k_dev_writes.size()
+		    << " reference writes the RTL never made\n";
+	  for(size_t k = 0; k < g_m68k_dev_reads.size() and k < 8; k++) {
+	    std::cout << "  left over RTL read: " << g_m68k_dev_reads[k].size << " bytes at pa " << hexs(g_m68k_dev_reads[k].pa) << "\n";
+	  }
+	  for(size_t k = 0; k < g_m68k_dev_writes.size() and k < 8; k++) {
+	    std::cout << "  left over reference write: " << g_m68k_dev_writes[k].size << " bytes at pa " << hexs(g_m68k_dev_writes[k].pa) << "\n";
+	  }
+	  incorrect = true;
+	}
+	/* B0: the test device -- the RTL read it exactly as often as q800sim */
+	if(g_rtl_dev.ticks != g_ref_dev.ticks or g_rtl_dev.count != g_ref_dev.count or
+	   g_rtl_dev.fifo != g_ref_dev.fifo or g_dev_reads != g_ref_dev_reads or g_dev_writes != g_ref_dev_writes) {
+	  std::cout << "FAIL: the test device differs: rtl ticks " << g_rtl_dev.ticks << " count " << g_rtl_dev.count
+		    << " fifo " << g_rtl_dev.fifo << " reads " << g_dev_reads << " writes " << g_dev_writes
+		    << ", reference ticks " << g_ref_dev.ticks << " count " << g_ref_dev.count << " fifo "
+		    << g_ref_dev.fifo << " reads " << g_ref_dev_reads << " writes " << g_ref_dev_writes << "\n";
+	  incorrect = true;
+	}
 	if(incorrect) {
 	  /* reported above */
 	}
@@ -2228,6 +3099,16 @@ int main(int argc, char **argv) {
 		    << std::hex << first_bad << " : rtl " << static_cast<uint32_t>(sm0->mem[first_bad])
 		    << " reference " << static_cast<uint32_t>(sm1->mem[first_bad]) << std::dec << "\n";
 	  incorrect = true;
+	}
+	else if(rtl_stop == uisa_iss::STOP_MISALIGN and rtl_stop_pc == epc and g_ref->pc() == epc) {
+	  /* B8: a misaligned guest data access at a 68k pc (the 68040 makes it;
+	   * the core requires natural alignment: FE68K.md S1 open problems).
+	   * The reference has not run it: an out-of-slice stop, as the front
+	   * end's are */
+	  std::cout << "M68K NOT IN SLICE: pc " << std::hex << epc << std::dec << " (" << m68k_dis(epc)
+		    << "): a misaligned data access (the core requires natural alignment), " << n_checks
+		    << " instructions checked\n";
+	  clean_fault_stop = true;
 	}
 	else if(not st.valid or st.pc != epc or rtl_stop_pc != epc or g_ref->pc() != (st.mc ? st.insn_pc : epc)) {
 	  std::cout << "FAIL: the core stopped at pc " << std::hex << epc << " / " << rtl_stop_pc
@@ -2246,9 +3127,34 @@ int main(int argc, char **argv) {
 		    << " taken, " << m68k_irq_acked << " acknowledged, " << fe68k::stats().exc_decode
 		    << " exceptions raised at decode, " << fe68k::stats().exc_gfault << " by millicode, "
 		    << fe68k::stats().assists << " zero-divide assists\n";
+	  if(g_m68k_board != nullptr) {
+	    std::cout << "M68K Q800 IRQ: " << m68k_irq_taken << " interrupts taken, " << m68k_irq_dropped
+		      << " with the board's level below theirs by then\n";
+	    std::cout << "M68K Q800: " << g_m68k_dev_nreads << " device reads replayed, " << g_m68k_dev_nwrites
+		      << " device writes compared, reference at instruction " << g_ref->icnt() << "\n";
+	  }
+	  std::cout << "M68K UNCACHED: " << g_m68k_gflow_reruns << " serialized re-runs (" << g_m68k_gflow_mc
+		    << " in millicode), test device " << g_dev_reads << " bus reads / " << g_dev_writes
+		    << " writes (reference " << g_ref_dev_reads << " reads / " << g_ref_dev_writes << " writes), count "
+		    << g_rtl_dev.count << "\n";
+	  {
+	    const fe68k::stats_t &mfs = fe68k::stats();
+	    std::cout << "M68K MISALIGN: " << g_m68k_misal_reruns << " misaligned re-runs (" << g_m68k_misal_mc
+		      << " in millicode, " << g_m68k_misal_line << " across a line, " << g_m68k_misal_page
+		      << " across a page), " << mfs.mis_insns << " instructions split, " << mfs.mis_mc_words
+		      << " millicode words split, " << mfs.mis_pieces << " byte pieces, " << mfs.mis_stops
+		      << " stops, " << g_m68k_dev_split << " device accesses as byte pieces\n";
+	  }
+	  std::cout << "M68K FPU: " << g_m68k_fp_insns << " FPU instructions retired (" << g_m68k_fp_uops
+		    << " millicode uops)\n";
 	  std::cout << "M68K LONG: " << g_m68k_long_insns << " long-flow instructions retired, "
 		    << g_m68k_long_restarts << " restarted after part of one retired, " << g_m68k_pnr_probes
 		    << " point-of-no-return probes\n";
+	  std::cout << "M68K MMU: " << g_ref_bus.walk_writes << " reference table-walk writes, " << g_m68k_walk_sets
+		    << " walker U/M mirrors, " << g_m68k_atc_fills << " ATC fills checked, " << g_m68k_atc_fill_bad
+		    << " mismatched, " << g_m68k_atc_flushes << " ATC flushes, " << g_m68k_walks << " walks, "
+		    << g_walk_bus.walk_writes << " ISS walk writes, " << g_m68k_um_checked << " fill walks' U/M checked, "
+		    << g_m68k_um_bad << " mismatched, " << g_m68k_um_stale << " stale (not checked)\n";
 	  for(const auto &kv : g_m68k_mc_stats) {
 	    std::cout << "M68K MC: entry " << std::hex << kv.first << std::dec << " instructions " << kv.second.first
 		      << " uops " << kv.second.second << "\n";
@@ -2396,7 +3302,29 @@ int main(int argc, char **argv) {
        * the memory side's atomic read-modify-write -- answer the old line, write
        * the store data under the mask */
       const bool atomic = (tb->mem_req_opcode == 8) or (tb->mem_req_opcode == 9);
-      if(testdev_line(pa)) {
+      if(g_m68k_board != nullptr and m68k_board::is_device(static_cast<uint32_t>(pa))) {
+	/* B2: the Quadra 800 board (no atomics: the core's cas is cached-only) */
+	uint32_t sd[4], ld[4];
+	for(int i = 0; i < 4; i++) {
+	  sd[i] = tb->mem_req_store_data[i];
+	}
+	const bool st = (tb->mem_req_opcode == 7);
+	if(atomic or not (st or tb->mem_req_opcode == 4) or
+	   not m68k_dev_access(st, tb->mem_req_uncached, pa & ~15ULL, m, sd, ld)) {
+	  if(atomic) {
+	    std::cout << "FAIL: an atomic access to the Quadra 800's device space\n";
+	  }
+	  incorrect = true;
+	  break;
+	}
+	if(not st) {
+	  for(int i = 0; i < 4; i++) {
+	    tb->mem_rsp_load_data[i] = ld[i];
+	  }
+	}
+	tb->mem_rsp_valid = 1;
+      }
+      else if(g_m68k_board == nullptr and testdev_line(pa)) {
 	/* the side-effect test device (no atomics: the core's cas is cached-only
 	 * or an uncached ldstub/swap-style op the device does not take) */
 	uint32_t sd[4], ld[4];
@@ -2479,6 +3407,15 @@ int main(int argc, char **argv) {
 
   tb->final();
   t0 = timestamp() - t0;
+  if(g_m68k_board != nullptr) {
+    /* B3-B8: however the run ended */
+    std::cout << "M68K Q800 RUN: " << n_checks << " instructions checked in " << globals::cycle << " cycles ("
+	      << (globals::cycle ? static_cast<double>(n_checks) / globals::cycle : 0.0) << " per cycle), reference at instruction "
+	      << g_ref->icnt() << ", " << g_m68k_gflow_reruns << " serialized re-runs, " << g_m68k_misal_reruns
+	      << " misaligned re-runs, " << g_m68k_dev_nreads
+	      << " device reads, " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
+	      << g_m68k_fp_insns << " FPU instructions\n";
+  }
 
   if(!incorrect) {
     std::ofstream out(log_name);

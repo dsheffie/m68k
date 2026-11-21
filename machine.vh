@@ -143,6 +143,22 @@
  `define LG_INT_SCHED_ENTRIES 3
 `endif
 `endif
+/* ENABLE_ALU1 (S8, docs/FE68K.md "Status: S8"): a second integer ALU pipe for
+ * simple single-cycle ops only (exec.sv alu1_ok: the cheap uisa ALU ops and the
+ * 68k guest ops mov/cmp/add/sub/neg/and/or/eor/not/ext with no flag input and no
+ * X / u output).  It picks from the same scheduler (no size change): the oldest
+ * ready entry it can execute that ALU0 (the oldest ready entry) did not take.
+ * It writes the ALU bank through S7's second write port (rf4r2w wr2), shared
+ * with the AGU's folded base update, which wins; ALU1's result rides that
+ * port's wakeup / bypass tag, so the scheduler gains no register compare.  It
+ * writes NZVC through a second icc write port (one more 4-bit wakeup compare
+ * per entry) and completes on its own ROB port (complete_bundle_3).  With it
+ * off (+define+DISABLE_ALU1 or comment the line) the core is cycle-identical
+ * to the one-ALU core. */
+`ifndef DISABLE_ALU1
+`define ENABLE_ALU1 1
+`endif
+
 /* usable ALU scheduler entries, at most 1 << LG_INT_SCHED_ENTRIES (e.g. 12 of 16);
  * the top entries are never allocated and synthesis prunes them, as for the LSU.
  * 4 of 8 (2026-11): OOC ZU3EG -843 LUTs and +0.29 ns WNS vs 6 (with LSU 6), for
@@ -503,6 +519,48 @@ typedef struct packed {
    logic [2:0] at;   /* access type: {store, fetch, supervisor} */
 } mmu_fault_t;
 
+/* the 68040 MMU (FE68K.md "Milestone 2", W2): exec.sv's copies of the guest
+ * MMU CSRs (uisa CSRs 0x04-0x08, 0x0a, 0x0b; the write masks of uisa_csr.vh
+ * already applied), for the walker and the ATCs to come (W3, W4, W6) */
+typedef struct packed {
+   logic [31:0] tc;     /* E (15), P (14): 8K pages */
+   logic [31:0] urp;
+   logic [31:0] srp;
+   logic [31:0] itt0;
+   logic [31:0] itt1;
+   logic [31:0] dtt0;
+   logic [31:0] dtt1;
+} g_mmu_regs_t;
+
+/* an ATC flush: one cycle, the cycle after the tlbflush / CSR write executed
+ * (so g_mmu_regs_t already holds a written CSR's new value).  how: the
+ * tlbflush imm (bit 0 the page at va vs all, bit 1 non-global entries only,
+ * bit 2 user entries only), 0 (all) for a write of TC, a TTR, URP or SRP;
+ * fc the DFC at the tlbflush (PFLUSH (An)'s page is in DFC's space) */
+typedef struct packed {
+   logic        valid;
+   logic [2:0]  how;
+   logic [2:0]  fc;
+   logic [31:0] va;
+} atc_flush_t;
+
+/* W5: the access-fault assist's write of the uisa fault CSRs (core.sv ->
+ * exec.sv, the cycle the fault is taken at the ROB head): fault_addr (0x41)
+ * and fault_ea (0x48) = addr, fault_status (0x42) = ssw, fault_pc (0x43) =
+ * pc; the write-back and MOVE16 CSRs (0x49-0x50) are zeroed (q800sim's
+ * format 7 frame leaves those slots 0) */
+typedef struct packed {
+   logic        valid;
+   logic [31:0] addr;
+   logic [15:0] ssw;
+   logic [31:0] pc;
+} g_fault_wr_t;
+
+/* W4: the l1d's guest (68040) D-ATC entries (atc040.sv; q800sim's ATC has
+ * 1024, which is fine: both flush on every PFLUSH and TC / URP / SRP write) */
+`ifndef N_GATC_ENTRIES
+ `define N_GATC_ENTRIES 16
+`endif
 /* context number width: SuperSPARC implements 16 bits (the ISS masks to 0xffff) */
 `define SRMMU_CTX_BITS 16
 /* TLB entries (fully associative CAMs: the size is the FPGA timing knob) */

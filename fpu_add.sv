@@ -93,11 +93,14 @@ module fpu_add(/*AUTOARG*/
    wire 	s1_early_valid = special | a_is_zero | b_is_zero;
    wire 	s1_in_denorm = ((exp_a == 'd0) & (frac_a != 'd0)) | ((exp_b == 'd0) & (frac_b != 'd0));
 
-   // alignment
-   wire [FW+3:0] t_a_mant = {1'b1, frac_a, 3'b0};
-   wire [FW+3:0] t_b_mant = {1'b1, frac_b, 3'b0};
-   wire [EW-1:0] t_dist_a = exp_a - exp_b;
-   wire [EW-1:0] t_dist_b = exp_b - exp_a;
+   // alignment.  FP1: a denormal operand has no hidden bit and the exponent of
+   // the smallest normal (1): gradual underflow, in full (no punt).
+   wire [EW-1:0] eexp_a = (exp_a == 'd0) ? 'd1 : exp_a;
+   wire [EW-1:0] eexp_b = (exp_b == 'd0) ? 'd1 : exp_b;
+   wire [FW+3:0] t_a_mant = {(exp_a != 'd0), frac_a, 3'b0};
+   wire [FW+3:0] t_b_mant = {(exp_b != 'd0), frac_b, 3'b0};
+   wire [EW-1:0] t_dist_a = eexp_a - eexp_b;
+   wire [EW-1:0] t_dist_b = eexp_b - eexp_a;
    wire a_shifted = |(t_a_mant & ~({(FW+4){1'b1}} << t_dist_b));
    wire b_shifted = |(t_b_mant & ~({(FW+4){1'b1}} << t_dist_a));
    logic [FW+3:0] t_a_align, t_b_align;
@@ -106,13 +109,13 @@ module fpu_add(/*AUTOARG*/
      begin
 	t_a_align = t_a_mant;
 	t_b_align = t_b_mant;
-	t_align_exp = {1'b0, exp_a};
-	if(exp_a > exp_b)
+	t_align_exp = {1'b0, eexp_a};
+	if(eexp_a > eexp_b)
 	  t_b_align = (t_b_mant >> t_dist_a) | {{(FW+3){1'b0}}, b_shifted};
-	else if(exp_b > exp_a)
+	else if(eexp_b > eexp_a)
 	  begin
 	     t_a_align = (t_a_mant >> t_dist_b) | {{(FW+3){1'b0}}, a_shifted};
-	     t_align_exp = {1'b0, exp_b};
+	     t_align_exp = {1'b0, eexp_b};
 	  end
      end
 
@@ -193,30 +196,21 @@ module fpu_add(/*AUTOARG*/
    logic [FW:0] t_norm_mant;
    logic [EW:0] t_norm_exp;
    logic 	t_norm_g, t_norm_r, t_norm_s;
+   /* FP1: the left shift stops at the smallest normal's exponent (1): a result
+    * below it is a denormal (its leading bit stays clear; packed with exponent
+    * 0).  The guard and round bits shift in (an exact cancellation keeps
+    * them: the exponents were at most one apart). */
+   wire [EW:0] 	w_want = w_guard_only ? (FW + 1) : (r2_mant[FW] == 1'b0) ? w_shift : {(EW+1){1'b0}};
+   wire [EW:0] 	w_room = r2_exp - 'd1;
+   wire [EW:0] 	w_lsh = (w_want > w_room) ? w_room : w_want;
+   wire [FW+2:0] w_norm_wide = {r2_mant, r2_g, r2_r} << w_lsh;
    always_comb
      begin
-	t_norm_mant = r2_mant; t_norm_exp = r2_exp;
-	t_norm_g = r2_g; t_norm_r = r2_r; t_norm_s = r2_s;
-	if(w_guard_only && (r2_exp != 'd0))
-	  begin
-	     t_norm_exp = r2_exp - (FW + 1);
-	     t_norm_g = 1'b0; t_norm_r = 1'b0;
-	     t_norm_mant = {r2_g, r2_r, {(FW-1){1'b0}}};
-	  end
-	else if(r2_mant[FW] == 1'b0 && (r2_exp != 'd0))
-	  begin
-	     t_norm_exp = r2_exp - w_shift;
-	     if(w_shift == 'd1)
-	       begin
-		  t_norm_g = r2_r; t_norm_r = 1'b0;
-		  t_norm_mant = {r2_mant[FW-1:0], r2_g};
-	       end
-	     else
-	       begin
-		  t_norm_g = 1'b0; t_norm_r = 1'b0;
-		  t_norm_mant = {r2_mant[FW-2:0], r2_g, r2_r} << (w_shift - 'd2);
-	       end
-	  end
+	t_norm_mant = w_norm_wide[FW+2:2];
+	t_norm_g = w_norm_wide[1];
+	t_norm_r = w_norm_wide[0];
+	t_norm_s = r2_s;
+	t_norm_exp = r2_exp - w_lsh;
      end
    // result-underflow exponent test (<= 0), for the denorm punt
    wire [EW:0] 	w_lead = w_guard_only ? (FW + 1) : (r2_mant[FW] == 1'b0) ? w_shift : {(EW+1){1'b0}};
@@ -272,8 +266,11 @@ module fpu_add(/*AUTOARG*/
    wire [63:0] 	ovf_inf = r3_fmt ? {r3_sign, 11'h7ff, 52'd0} : {32'd0, r3_sign, 8'hff, 23'd0};
    wire [63:0] 	ovf_max = r3_fmt ? {r3_sign, 11'h7fe, 52'hfffffffffffff} : {32'd0, r3_sign, 8'hfe, 23'h7fffff};
    wire [63:0] 	ovf_y = w_ovf_inf ? ovf_inf : ovf_max;
-   wire [63:0] 	norm_y = r3_fmt ? {r3_sign, t_round_exp[10:0], t_round_mant[51:0]}
-		              : {32'd0, r3_sign, t_round_exp[7:0], t_round_mant[51:29]};
+   /* FP1: a result whose leading bit is clear after rounding is a denormal:
+    * exponent field 0 (r3_exp is then 1) */
+   wire [EW:0] 	w_pack_e = t_round_mant[FW] ? t_round_exp : {(EW+1){1'b0}};
+   wire [63:0] 	norm_y = r3_fmt ? {r3_sign, w_pack_e[10:0], t_round_mant[51:0]}
+		              : {32'd0, r3_sign, w_pack_e[7:0], t_round_mant[51:29]};
 
    wire 	w_res_denorm = ~r3_early_valid & r3_exp_le0 & (t_round_mant != 'd0);
    wire [63:0] 	w_y = r3_early_valid ? r3_early_y :
@@ -285,11 +282,14 @@ module fpu_add(/*AUTOARG*/
    /* FSR.NS: the operands arrive flushed (fpu.sv fp_ftz), and a tiny result is a
     * zero of its sign, inexact */
    wire 	w_ftz = r3_ns & ~r3_special & w_res_denorm;
-   wire 	w_denorm = r3_in_den | (~r3_special & w_res_denorm & ~r3_ns);
+   /* FP1: no punt: denormals are computed (r3_in_den / a tiny result) */
+   wire 	w_denorm = 1'b0;
    wire 	w_f_inexact  = (~r3_early_valid & ~w_is_zero & (w_inexact | w_overflow)) | w_ftz;
    /* a tiny result's exponent has wrapped negative: w_overflow is meaningless there */
    wire 	w_f_overflow = ~r3_early_valid & ~w_is_zero & w_overflow & ~w_ftz;
-   wire 	w_f_underflow = ~r3_early_valid & w_res_denorm;
+   /* underflow: tiny before rounding (the leading bit clear at the smallest
+    * normal's exponent) and inexact.  (A sum that small is always exact.) */
+   wire 	w_f_underflow = (~r3_early_valid & ~w_is_zero & ~r3_mant[FW] & w_inexact) | w_ftz;
    wire [4:0] 	w_fflags = {r3_inv, 1'b0, w_f_overflow, w_f_underflow, w_f_inexact};
 
    logic [63:0] r4_y;

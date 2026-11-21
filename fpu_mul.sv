@@ -65,18 +65,42 @@ module fpu_mul(/*AUTOARG*/
    wire 	s1_early_valid = special | a_is_zero | b_is_zero;
    wire [63:0] 	s1_early_y = special ? special_y : zero_y;
 
-   wire [FW:0] 	sig_a = {1'b1, frac_a};
-   wire [FW:0] 	sig_b = {1'b1, frac_b};
+   /* FP1: a denormal operand is normalized here (its leading one to the hidden
+    * bit, the exponent 1 - shift, which goes to -51), so the product is in
+    * [1,4) as for normal operands; S3 denormalizes a tiny product */
+   function automatic logic [5:0] lzc52(input logic [FW-1:0] f);
+      logic [5:0] n;
+      logic 	  found;
+      begin
+	 n = 6'd52;
+	 found = 1'b0;
+	 for(integer i = FW-1; i >= 0; i = i - 1)
+	   begin
+	      if(!found && f[i])
+		begin
+		   n = 6'(FW - 1 - i);
+		   found = 1'b1;
+		end
+	   end
+	 lzc52 = n;
+      end
+   endfunction // lzc52
+   wire [5:0] 	lz_a = lzc52(frac_a);
+   wire [5:0] 	lz_b = lzc52(frac_b);
+   wire [FW:0] 	sig_a = (exp_a == 'd0) ? ({1'b0, frac_a} << (lz_a + 6'd1)) : {1'b1, frac_a};
+   wire [FW:0] 	sig_b = (exp_b == 'd0) ? ({1'b0, frac_b} << (lz_b + 6'd1)) : {1'b1, frac_b};
+   wire signed [EW+1:0] sexp_a = (exp_a == 'd0) ? -$signed({{(EW-4){1'b0}}, lz_a}) : $signed({2'b0, exp_a});
+   wire signed [EW+1:0] sexp_b = (exp_b == 'd0) ? -$signed({{(EW-4){1'b0}}, lz_b}) : $signed({2'b0, exp_b});
 
    logic [FW:0] r1_siga, r1_sigb;
-   logic [EW-1:0] r1_expa, r1_expb;
+   logic signed [EW+1:0] r1_expa, r1_expb;
    logic 	r1_sign, r1_fmt, r1_evalid, r1_special, r1_inv, r1_inden;
    logic [1:0] 	r1_rm;
    logic 	r1_ns;
    logic [63:0] r1_early;
    always_ff @(posedge clk)
      begin
-	r1_siga <= sig_a; r1_sigb <= sig_b; r1_expa <= exp_a; r1_expb <= exp_b;
+	r1_siga <= sig_a; r1_sigb <= sig_b; r1_expa <= sexp_a; r1_expb <= sexp_b;
 	r1_sign <= w_sign; r1_fmt <= fmt; r1_rm <= rm; r1_ns <= ns;
 	r1_evalid <= s1_early_valid; r1_special <= special; r1_inv <= s1_invalid;
 	r1_inden <= s1_in_denorm; r1_early <= s1_early_y;
@@ -86,7 +110,7 @@ module fpu_mul(/*AUTOARG*/
    wire [2*FW+1:0] s2_prod = r1_siga * r1_sigb;     // 106-bit, value in [1,4)
 
    logic [2*FW+1:0] r2_prod;
-   logic [EW-1:0]   r2_expa, r2_expb;
+   logic signed [EW+1:0] r2_expa, r2_expb;
    logic 	    r2_sign, r2_fmt, r2_evalid, r2_special, r2_inv, r2_inden;
    logic [1:0] 	    r2_rm;
    logic 	    r2_ns;
@@ -101,16 +125,27 @@ module fpu_mul(/*AUTOARG*/
 
    // ================= S3 comb: normalize + base exponent =================
    wire 	s3_top = r2_prod[2*FW+1];
-   wire [FW:0] 	s3_sig = s3_top ? r2_prod[2*FW+1:FW+1] : r2_prod[2*FW:FW];
-   wire 	s3_gd = s3_top ? r2_prod[FW]   : r2_prod[FW-1];
-   wire 	s3_rd = s3_top ? r2_prod[FW-1] : r2_prod[FW-2];
-   wire 	s3_sd = s3_top ? (|r2_prod[FW-2:0]) : (|r2_prod[FW-3:0]);
    wire [EW-1:0] BIAS = r2_fmt ? 11'd1023 : 11'd127;
    // base exponent (signed) = exp_a + exp_b + prod_top - bias  (round-carry added in S4)
-   wire [EW+2:0] s3_esum = {3'b0, r2_expa} + {3'b0, r2_expb} + {{(EW+2){1'b0}}, s3_top};
-   wire signed [EW+2:0] s3_ebase = $signed(s3_esum) - $signed({3'b0, BIAS});
+   wire signed [EW+2:0] s3_esum = $signed({r2_expa[EW+1], r2_expa}) + $signed({r2_expb[EW+1], r2_expb}) +
+				  $signed({{(EW+2){1'b0}}, s3_top});
+   wire signed [EW+2:0] s3_ebase = s3_esum - $signed({3'b0, BIAS});
+   /* the product with its leading one at bit 2FW+1; FP1: a tiny one (base
+    * exponent <= 0) is shifted right to the smallest normal's exponent, its
+    * lost bits into sticky (a denormal: S4 rounds it at the same place) */
+   wire [2*FW+1:0] s3_norm = s3_top ? r2_prod : {r2_prod[2*FW:0], 1'b0};
+   wire 	s3_tiny = s3_ebase[EW+2] | ~(|s3_ebase);
+   wire signed [EW+2:0] s3_k = $signed({{(EW+2){1'b0}}, 1'b1}) - s3_ebase;   /* the right shift when tiny */
+   wire [7:0] 	s3_sh = !s3_tiny ? 8'd0 : (s3_k > $signed(14'd108)) ? 8'd108 : 8'(s3_k);
+   wire [2*FW+1:0] s3_den = s3_norm >> s3_sh;
+   wire 	s3_lost = |(s3_norm & ~({(2*FW+2){1'b1}} << s3_sh));
+   wire [FW:0] 	s3_sig = s3_den[2*FW+1:FW+1];
+   wire 	s3_gd = s3_den[FW];
+   wire 	s3_rd = s3_den[FW-1];
+   wire 	s3_sd = (|s3_den[FW-2:0]) | s3_lost;
 
    logic [FW:0] r3_sig;
+   logic 	r3_tiny;
    logic 	r3_gd, r3_rd, r3_sd, r3_sign, r3_fmt, r3_evalid, r3_special, r3_inv, r3_inden;
    logic [1:0] 	r3_rm;
    logic 	r3_ns;
@@ -118,7 +153,7 @@ module fpu_mul(/*AUTOARG*/
    logic [63:0] r3_early;
    always_ff @(posedge clk)
      begin
-	r3_sig <= s3_sig; r3_gd <= s3_gd; r3_rd <= s3_rd; r3_sd <= s3_sd;
+	r3_sig <= s3_sig; r3_gd <= s3_gd; r3_rd <= s3_rd; r3_sd <= s3_sd; r3_tiny <= s3_tiny;
 	r3_sign <= r2_sign; r3_fmt <= r2_fmt; r3_rm <= r2_rm; r3_ns <= r2_ns; r3_ebase <= s3_ebase;
 	r3_evalid <= r2_evalid; r3_special <= r2_special; r3_inv <= r2_inv;
 	r3_inden <= r2_inden; r3_early <= r2_early;
@@ -146,14 +181,17 @@ module fpu_mul(/*AUTOARG*/
    wire signed [EW+2:0] w_exp_real = r3_ebase + {{(EW+2){1'b0}}, w_round_carry};
    wire [EW-1:0] INF_E = r3_fmt ? 11'd2047 : 11'd255;
    wire 	w_arith = ~r3_evalid;
-   wire 	w_overflow  = w_arith & (w_exp_real >= $signed({3'b0, INF_E}));
-   wire 	w_underflow = w_arith & (w_exp_real[EW+2] | ~(|w_exp_real));
+   wire 	w_overflow  = w_arith & ~r3_tiny & (w_exp_real >= $signed({3'b0, INF_E}));
+   /* FP1: underflow is tiny before rounding and inexact */
+   wire 	w_underflow = w_arith & r3_tiny & w_inexact;
    wire 	w_ovf_inf =
 		(r3_rm == 2'd0) ? 1'b1 :
 		(r3_rm == 2'd1) ? 1'b0 :
 		(r3_rm == 2'd2) ? ~r3_sign :
 		                   r3_sign;
-   wire [EW-1:0] w_pack_exp = w_exp_real[EW-1:0];
+   /* a tiny result: exponent field 0, or 1 when rounding carried into the
+    * hidden bit (the smallest normal) */
+   wire [EW-1:0] w_pack_exp = r3_tiny ? {{(EW-1){1'b0}}, w_final_sig[FW]} : w_exp_real[EW-1:0];
    wire [63:0] 	ovf_inf = r3_fmt ? {r3_sign, 11'h7ff, 52'd0} : {32'd0, r3_sign, 8'hff, 23'd0};
    wire [63:0] 	ovf_max = r3_fmt ? {r3_sign, 11'h7fe, 52'hfffffffffffff} : {32'd0, r3_sign, 8'hfe, 23'h7fffff};
    wire [63:0] 	ovf_y = w_ovf_inf ? ovf_inf : ovf_max;
@@ -164,11 +202,12 @@ module fpu_mul(/*AUTOARG*/
    /* the unfinished_FPop punt (the same rule in interpret.cc fp_unfinished): any
     * denormal operand, or a nonzero exact result below the smallest normal
     * (tininess before rounding) */
-   wire 	w_tiny = w_arith & (r3_ebase[EW+2] | ~(|r3_ebase));
+   wire 	w_tiny = w_arith & r3_tiny;
    /* FSR.NS: the operands arrive flushed (fpu.sv fp_ftz), and a tiny result is a
     * zero of its sign, underflowed and inexact */
    wire 	w_ftz = r3_ns & ~r3_special & w_tiny;
-   wire 	w_denorm = r3_inden | (~r3_special & w_tiny & ~r3_ns);
+   /* FP1: no punt */
+   wire 	w_denorm = 1'b0;
    wire 	w_f_inexact  = (w_arith & (w_inexact | w_overflow)) | w_ftz;
    wire 	w_f_overflow = w_overflow;
    wire 	w_f_underflow = w_underflow | w_ftz;

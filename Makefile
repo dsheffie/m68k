@@ -13,13 +13,19 @@ OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o $(DEV_OBJ) disas
 UISA_DIR ?= ../uisa
 Q800SIM ?= ../q800sim
 FLOW_MAX := $(shell grep -m1 'define FLOW_MAX' machine.vh | awk '{print $$3}')
-Q8_FLAGS = -std=c++17 -O2 -g -I$(Q800SIM) -Dstate_t=q8_state_t -Dbus_t=q8_bus_t -Dctx_t=q8_ctx_t -Dea_t=q8_ea_t
+# (B1: and the Quadra 800 board's devices, whose esp_t / escc_t / scsi_dev_t /
+# scsi_req_t collide with the sun4m board's copies of ss10sim's)
+Q8_FLAGS = -std=c++17 -O2 -g -I$(Q800SIM) -Dstate_t=q8_state_t -Dbus_t=q8_bus_t -Dctx_t=q8_ctx_t -Dea_t=q8_ea_t \
+	-Desp_t=q8_esp_t -Descc_t=q8_escc_t -Dscsi_dev_t=q8_scsi_dev_t -Dscsi_req_t=q8_scsi_req_t
 Q8_OBJ = q8_cpu.o q8_ops.o q8_fpu.o q8_disasm.o m68k_ref.o
+# ooo_core --m68k --q800 (docs/FE68K.md B1): q800sim's q800_t and its devices
+# behind m68k_board.hh, and a stand-in for its libslirp network (never enabled)
+Q8_BOARD_OBJ = q8_q800.o q8_via.o q8_escc.o q8_esp.o q8_scsi.o q8_sonic.o m68k_board.o m68k_net_stub.o
 UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DFE68K_FLOW_MAX=$(FLOW_MAX)
 FE68K_OBJ = fe68k.o uisa_machine.o
-OBJ += $(Q8_OBJ) $(FE68K_OBJ)
+OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
 
-SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv uisa_uop.sv free_fifo.sv mmu.sv tlb.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv uisa_uop.sv free_fifo.sv mmu.sv mmu040.sv atc040.sv tlb.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -105,6 +111,12 @@ q8_%.o: $(Q800SIM)/%.cc
 m68k_ref.o: m68k_ref.cc m68k_ref.hh
 	$(CXX) -MMD $(Q8_FLAGS) -c $<
 
+m68k_board.o: m68k_board.cc m68k_board.hh m68k_ref.hh
+	$(CXX) -MMD $(Q8_FLAGS) -c $<
+
+m68k_net_stub.o: m68k_net_stub.cc
+	$(CXX) -MMD $(Q8_FLAGS) -c $<
+
 uisa_machine.o: $(UISA_DIR)/model/uisa_machine.cc $(UISA_DIR)/build/uisa_flows.inc $(UISA_DIR)/build/uisa_millicode.inc
 	$(CXX) $(UISA_MODEL_FLAGS) -w -c $< -o $@
 
@@ -145,6 +157,16 @@ uisa-gen :
 	cp $(UISA_DIR)/build/uisa_pkg.sv $(UISA_DIR)/build/uisa_gop.sv $(UISA_DIR)/build/uisa.h $(UISA_DIR)/build/uisa_sem.inc .
 	python3 gen_uisa_csr.py uisa.h uisa_csr.vh
 
+# FP1: the FP datapath units against the host's double arithmetic (an AArch64
+# host: q800sim's), fp_tests/tb_fpu.{sv,cc}: make fp-unit && obj_fpu/tb_fpu 400000
+obj_fpu/tb_fpu : fp_tests/tb_fpu.sv fp_tests/tb_fpu.cc fpu_add.sv fpu_mul.sv fpu_f2f.sv uni_divider.sv fp_nan.vh uop.vh machine.vh
+	$(VERILATOR) -cc -Wno-fatal -Wno-lint -I. uisa_pkg.sv fp_tests/tb_fpu.sv fpu_add.sv fpu_mul.sv fpu_f2f.sv uni_divider.sv \
+		count_leading_zeros.sv --top-module tb_fpu --Mdir obj_fpu --exe fp_tests/tb_fpu.cc -CFLAGS "-O1 -std=c++17" -o tb_fpu
+	$(MAKE) -C obj_fpu -f Vtb_fpu.mk
+
+.PHONY : fp-unit
+fp-unit : obj_fpu/tb_fpu
+
 gen_html : gen_html.cc pipeline_record.hh
 	$(CXX) -MMD $(CXXFLAGS) gen_html.cc $(LIBS) -o gen_html
 
@@ -153,7 +175,7 @@ gen_html : gen_html.cc pipeline_record.hh
 
 
 clean:
-	rm -rf $(EXE) $(OBJ) $(DEP) fe68k_mcsym.inc m68k_gen m68k_gen.o m68k_tests/fe68k_unit obj_dir obj_dec decode_test tb_decode_sparc.o tb_decode_sparc.d
+	rm -rf $(EXE) $(OBJ) $(DEP) fe68k_mcsym.inc m68k_gen m68k_gen.o m68k_tests/fe68k_unit obj_dir obj_dec obj_fpu decode_test tb_decode_sparc.o tb_decode_sparc.d
 
 # standalone SPARC V8 ISS (no verilator)
 ISS_OBJ = iss_main.o interpret.o $(DEV_OBJ) disassemble.o loadelf.o helper.o sparse_mem.o

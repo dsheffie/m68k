@@ -55,6 +55,8 @@ struct stats_t {
    * instruction (a millicode routine, or a long flow's sequencer), so it
    * waited for the boundary */
   uint64_t irq_waits = 0;
+  /* W5: access-fault assists entered (vector 2), of them faults in millicode; double faults stopped */
+  uint64_t acc_faults = 0, acc_faults_mc = 0, acc_double = 0, acc_bf = 0;
   /* S6, the L1I: block lookups that hit / missed, lines filled (requests:
    * fetches above), evicted, invalidated; predecode: incomplete parcels
    * computed at fill, 68k instructions decode found with complete predecode
@@ -64,6 +66,12 @@ struct stats_t {
   uint64_t pd_inc = 0, pd_dec_ok = 0, pd_dec_inc = 0, pd_mismatch = 0, pd_fetch_preds = 0;
   /* S7: base updates folded into their accesses at decode (fold_bwb) */
   uint64_t fold_post = 0, fold_pre = 0;
+  /* MA: misaligned-access re-runs the core asked for (exc_req 4 / 5; of
+   * them at a millicode pc), 68k instructions decoded with their accesses
+   * split, millicode words split, byte pieces made, and split flows that
+   * cannot run (a stop: a misaligned locked access, or the point-of-no-
+   * return rule) */
+  uint64_t mis_reruns = 0, mis_reruns_mc = 0, mis_insns = 0, mis_mc_words = 0, mis_pieces = 0, mis_stops = 0;
 };
 const stats_t &stats();
 /* the ICQ instructions the front end delivers the 68k instruction at pc as
@@ -78,7 +86,17 @@ int uop_irq(uint32_t tag);
  * top.cc reads back at retire): "?" for a tag no longer in the table */
 std::string uop_text(uint32_t tag);
 /* S7: base-update folding on / off (top.cc --no-fold) */
+/* B8 (--q800-restore): the SR system byte the reset sequence writes to gsr
+ * (default 0x2700, the 68040's reset SR) */
+void set_reset_sr(uint32_t sr);
+/* FP1: whether a millicode address is an FPU routine's entry (FPU-gen, FScc /
+ * FDBcc / FTRAPcc, FBcc, FSAVE, FRESTORE: millicode/fpd.c) */
+bool fp_entry(uint32_t mpc);
 void set_fold(bool on);
+/* MA: top.cc --crack 2 / 4 cracks millicode guest accesses (fe_cxx.sv
+ * mc_crack): the split pieces of a millicode word go four to an ICQ
+ * instruction */
+void set_mc_crack(bool on);
 bool fold_on();
 /* the same uop's second core uop when it is a writeback store: its address
  * register update, as an addi */

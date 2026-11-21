@@ -2,7 +2,7 @@
 <html><head><meta charset="utf-8"><title>m68k pipeline trace</title>
 <style>
  :root{--bg:#12141a;--fg:#e6e8ee;--dim:#8b93a7;--grid:#232734;--macro:#ff7b72;--mc:#7fb4ff;
-       --F:#4c8dff;--A:#c678dd;--C:#e5c07b;--R:#57c98a;--M:#7f8aa3;--accent:#57c98a}
+       --F:#4c8dff;--A:#c678dd;--C:#e5c07b;--R:#57c98a;--M:#7f8aa3;--T:#56b6c2;--accent:#57c98a}
  *{box-sizing:border-box}
  body{margin:0;background:var(--bg);color:var(--fg);
       font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
@@ -34,6 +34,7 @@
        font-size:11px;font-weight:600;color:#12141a;background:var(--M)}
  .Fc{background:var(--F)} .Ac{background:var(--A)}
  .Cc{background:var(--C)} .Rc{background:var(--R)}
+ .Tc{background:var(--T)}
  .span{background:var(--grid);display:block;height:3px;margin-top:8px}
  .mspan{background:var(--macro);opacity:.45;display:block;height:5px;margin-top:7px}
  tr.flt td.insn{text-decoration:underline wavy #ff7b72}
@@ -48,7 +49,8 @@
     <span class="k"><i class="sw" style="background:var(--A)"></i>Alloc</span>
     <span class="k"><i class="sw" style="background:var(--C)"></i>Complete</span>
     <span class="k"><i class="sw" style="background:var(--R)"></i>Retire</span>
-    <span class="k"><i class="sw" style="background:var(--M)"></i>Memory pipe (Q LSU entry, S issue, H hit, Z store data, K wake, ...)</span>
+    <span class="k"><i class="sw" style="background:var(--T)"></i>T issue on the second ALU</span>
+    <span class="k"><i class="sw" style="background:var(--M)"></i>Other events (S issue on ALU0 or the memory pipe, Q LSU entry, H hit, Z store data, K wake, ...)</span>
     <span class="k">wavy = faulted (mispredict, trap)</span>
     <button id="all">collapse all</button>
     <span id="stats"></span>

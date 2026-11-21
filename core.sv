@@ -63,6 +63,9 @@ module core(clk,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
 	    rob_one_insn,
+	    ser_order,
+	    ser_first_ptr,
+	    head_insn_mask,
 	    resume,
 	    memq_empty,
 	    drain_ds_complete,
@@ -108,6 +111,9 @@ module core(clk,
 	    be_exc_req,
 	    be_exc_nf,
 	    be_exc_pc,
+	    be_exc_acc,
+	    be_exc_upc,
+	    be_exc_mis,
 	    m68k_mode,
 	    m68k_ipl,
 	    be_irq_level,
@@ -221,7 +227,9 @@ module core(clk,
 	    mmu_fault,
 	    mmu_fault_va,
 	    tlb_busy,
-	    psr_s);
+	    psr_s,
+	    g_mmu_regs,
+	    atc_flush);
 
    input logic clk;
    input logic reset;
@@ -230,6 +238,13 @@ module core(clk,
    output logic head_of_rob_ptr_valid;
    output logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
    output logic rob_one_insn;
+   /* B0: the re-run's program order for uncached accesses (l1d.sv) */
+   output logic ser_order;
+   output logic [`LG_ROB_ENTRIES-1:0] ser_first_ptr;
+   /* W4: the ROB entries of the head instruction (the ICQ window's h_in, by
+    * ROB index): the l1d lets a non-first uop of a flow walk the 68040
+    * tables ahead of its own instruction's stores once it is there */
+   output logic [(1<<`LG_ROB_ENTRIES)-1:0] head_insn_mask;
    input logic resume;
    input logic single_step;
    input logic step;
@@ -343,6 +358,19 @@ module core(clk,
    output logic be_exc_req;
    output logic be_exc_nf;
    output logic [`M_WIDTH-1:0] be_exc_pc;
+   /* W5 (FE68K.md): the trap is the access-fault assist: [0] a guest access
+    * fault (be_exc_pc is the 68k instruction's pc), [1] its uop was
+    * millicode (the front end stops on a fault inside an exception or
+    * interrupt routine: q800sim's double fault) */
+   output logic [1:0] be_exc_acc;
+   output logic [`M_WIDTH-1:0] be_exc_upc;   /* W5: the faulting uop's own pc (a millicode address if [1]) */
+   /* MA (FE68K.md): a misaligned guest access reached the ROB head and the
+    * core re-runs its ICQ instruction serialized (as B0's); a pulse with the
+    * ARCH_FAULT, as be_exc_req's.  be_exc_pc is the restart pc (the
+    * faulting uop's: the 68k pc of a flow, the millicode pc of a routine's
+    * word), be_exc_acc[1] whether it is a millicode pc.  The front end splits
+    * the re-run's accesses into byte pieces (fe68k.cc mis_mode) */
+   output logic be_exc_mis;
    /* ooo_core --m68k (fe_cxx.sv, docs/FE68K.md S6).  m68k_mode: held for the
     * run; 0 leaves the uisa machine exactly as it was.  m68k_ipl: the 68k
     * interrupt priority level pins (0: none; top.cc's test source).
@@ -514,6 +542,10 @@ module core(clk,
    /* PSR.S, committed: the L1I's ASI (0x8/0x9) for the itlb's permission check
     * (it changes only at a trap or a serializing rett/wrpsr, both restart fetch) */
    output logic 			  psr_s;
+   /* W2: the guest MMU CSRs and the ATC flush pulse (exec.sv; machine.vh
+    * g_mmu_regs_t / atc_flush_t), for the 68040 walker and ATCs to come */
+   output g_mmu_regs_t 			  g_mmu_regs;
+   output atc_flush_t 			  atc_flush;
 
    /* the trapping instruction's pc (error-mode halt reports it as epc) */
    logic [`M_WIDTH-1:0]			  r_epc, n_epc;
@@ -678,6 +710,7 @@ module core(clk,
       r.eoi = e.eoi;
       r.mc = e.mc;
       r.insn_end = e.insn_end;
+      r.mis = e.mis;
       r.post_restart = e.post_restart;
 `ifdef ENABLE_CYCLE_ACCOUNTING
       r.fetch_cycle = e.fetch_cycle;
@@ -773,6 +806,7 @@ module core(clk,
       r.eoi = m.eoi;
       r.mc = m.mc;
       r.insn_end = m.insn_end;
+      r.mis = m.mis;
       r.exec_cycle = c.exec_cycle;
       r.fwd_sel = c.fwd_sel;
       r.fwd_selB = c.fwd_selB;
@@ -819,6 +853,11 @@ module core(clk,
 	$error("ICQ: FLOW_MAX + 1 = %0d exceeds the ROB's %0d entries (machine.vh FLOW_MAX)", ICQ_W, ROB_ENTRIES);
      end
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_eoi, r_rob_xflt;
+   /* W5: r_rob_gaf: the uop completed with a guest access fault the
+    * access-fault assist takes (FT_GUEST, GFAULT_WALK / GFAULT_WP) */
+   logic [N_ROB_ENTRIES-1:0] 		  r_rob_gaf;
+   logic [ICQ_W-1:0] 			  w_icq_gaf;
+   logic 				  w_icq_h_gaf;
    /* a committed instruction is part-way through retiring its uops */
    logic 				  r_icq_mid, n_icq_mid;
    /* the window, rotated so bit 0 is the ROB head (see the ICQ logic) */
@@ -828,6 +867,25 @@ module core(clk,
    logic 				  w_flow_wait, w_flow_disc, w_rob_only_open_flow, w_icq_n_ok;
    /* a serialized flow is being allocated / is the ROB's one instruction */
    logic 				  r_ser_flow;
+   /* B0 (FE68K.md): the serialized re-run of an instruction whose flow made an
+    * uncached guest access (GFAULT_FLOW at the ROB head, m68k mode).  Set by
+    * that fault (w_m68k_gflow), cleared when a uop with insn_end retires (the
+    * 68k instruction is done).  While it is set every ICQ instruction is
+    * allocated alone into an empty ROB (ALLOC_FOR_SERIALIZE), its uops'
+    * uncached accesses do not trap (gflow_ser, exec.sv) and the l1d lets them
+    * go in program order (ser_order / ser_first_ptr).  r_ser_own: the ICQ
+    * instruction being serialized serializes on its own (a cas flow, a csrw):
+    * its last uop restarts the front end as ever; a re-run-only one does not
+    * (the next ICQ instruction, a long flow's next chunk, is already in the
+    * decode queue). */
+   logic 				  r_gflow_ser, n_gflow_ser;
+   logic 				  gflow_ser;
+   logic 				  r_ser_own, n_ser_own;
+   logic 				  w_m68k_gflow;
+   /* MA (FE68K.md): a misaligned guest access at the ROB head in m68k mode:
+    * B0's serialized re-run, with the front end told to split the accesses
+    * (be_exc_mis) */
+   logic 				  w_m68k_misal;
    wire [1:0] 				  w_exec_color_pending;
    /* the color the next restart flips TO must have nothing left in flight (1-bit
     * color: a straggler from two restarts ago would otherwise alias as live) */
@@ -1052,6 +1110,7 @@ module core(clk,
    
    
    logic 		     t_bump_rob_head;
+   logic 		     t_disc_st_commit;   /* W5: a discarded store committed (ACTIVE) */
    
    logic [(`M_WIDTH-1):0]    n_restart_pc, r_restart_pc;
    logic 		     n_restart_mc, r_restart_mc;
@@ -1119,6 +1178,13 @@ module core(clk,
     * one port), so the banked rob writes below never collide. */
    complete_t t_complete_bundle_2;
    logic 		     t_complete_valid_2;
+`ifdef ENABLE_ALU1
+   /* 3rd completion port (S8): ALU1 (exec.sv complete_bundle_3).  Never a
+    * fault, a branch or a restart: it marks the entry complete and writes its
+    * result (the checker's copy) */
+   complete_t t_complete_bundle_3;
+   logic 		     t_complete_valid_3;
+`endif
    
    logic 		     t_any_complete;
    
@@ -2047,9 +2113,15 @@ module core(clk,
 
    /* back end -> front end (see the port comment) */
    assign be_dq_clear = t_clr_dq;
-   assign be_dec_active = (r_state == ACTIVE);
+   /* B0: a re-run ICQ instruction (not one that serializes on its own) may be
+    * longer than the decode queue (a 68k flow is up to FLOW_MAX uops, the
+    * queue 2^LG_DQ_ENTRIES): ALLOC_FOR_SERIALIZE starts with its first uops
+    * and decode goes on handing them over until its last (eoi) */
+   assign be_dec_active = (r_state == ACTIVE) | ((r_state == ALLOC_FOR_SERIALIZE) & r_gflow_ser & !r_ser_own);
    assign be_dec_hold = r_oldest_first_pending | w_dec_hold;
-   assign be_xflush_req = r_xflush_pend;
+   /* B0: no xflush lands inside a serialized re-run: it would restart a long
+    * flow at its first chunk, whose uncached accesses the re-run has made */
+   assign be_xflush_req = r_xflush_pend & !r_gflow_ser;
    assign be_xflush_op = w_xflush_op;
    
    assign restart_pc = r_restart_pc;
@@ -2433,7 +2505,7 @@ module core(clk,
 	     retire_op <= t_rob_head.opcode;
 	     retire_two_op <= t_rob_next_head.opcode;
 	     
-	     retired_rob_ptr_valid <= t_retire;
+	     retired_rob_ptr_valid <= t_retire | t_disc_st_commit;
 	     
 	     retired_rob_ptr_two_valid <= t_retire_two;
 	     retired_rob_ptr <= r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
@@ -2636,6 +2708,7 @@ module core(clk,
 	n_restart_head_ptr = r_restart_head_ptr;
 	n_restart_valid = 1'b0;
 	t_bump_rob_head = 1'b0;
+	t_disc_st_commit = 1'b0;
 
 	n_pending_fault = r_pending_fault;
 	n_epc = r_epc;
@@ -2705,6 +2778,7 @@ module core(clk,
 	n_l1d_flush_complete = r_l1d_flush_complete || l1d_flush_complete;
 	n_l2_flush_complete = r_l2_flush_complete || l2_flush_complete;
 	n_xflush_pend = r_xflush_pend | ext_flush_req;
+	n_ser_own = r_ser_own;
 	n_xflush_ppn = r_xflush_ppn;
 	n_xflush_whole = r_xflush_whole;
 	n_xflush_drop = r_xflush_drop;
@@ -2780,10 +2854,19 @@ module core(clk,
 		     *    instruction's (ARCH_FAULT, at the instruction's pc).  This does
 		     *    not wait for the rest of the instruction: uops behind the fault
 		     *    need never complete.  The recovery restores from the retired
-		     *    state. */
+		     *    state.
+		     *  - W5: when that oldest faulting uop is a guest access fault
+		     *    the assist takes (m68k mode, w_icq_h_gaf), the discarded
+		     *    plain stores before it are committed all the same
+		     *    (t_disc_st_commit: the LSU and the l1d see them retire, no
+		     *    other effect).  q800sim's 68040 writes access by access
+		     *    and keeps the writes before a fault; the restart re-runs
+		     *    the instruction from its first uop. */
 		    if(w_flow_disc)
 		      begin
 			 t_bump_rob_head = 1'b1;
+			 t_disc_st_commit = m68k_mode & w_icq_h_gaf & t_rob_head.is_store &
+					    (t_rob_head.opcode != S_CASA);
 		      end
 		    else if(t_rob_head.faulted)
 		      begin
@@ -2811,13 +2894,16 @@ module core(clk,
 		      end // if (t_rob_head.faulted)
 		    else if(!t_dq_empty)
 		      begin
-			 if(t_uop.serializing_op)
+			 if(t_uop.serializing_op | r_gflow_ser)
 			   begin
 			      /* or only its own instruction's earlier uops are in the ROB:
-			       * a cracked instruction's last uop (decode_uisa.sv) */
-			      if((/*r_inflight*/t_rob_empty | w_rob_only_open_flow) & w_dq_head_whole)
+			       * a cracked instruction's last uop (decode_uisa.sv).  B0: a
+			       * re-run ICQ instruction goes alone into an empty ROB */
+			      if((/*r_inflight*/t_rob_empty | (w_rob_only_open_flow & !r_gflow_ser)) &
+				 (w_dq_head_whole | (r_gflow_ser & !t_uop.serializing_op)))
 				begin
 				   n_state = ALLOC_FOR_SERIALIZE;
+				   n_ser_own = t_uop.serializing_op;
 				end
 			   end
 			 else
@@ -2926,11 +3012,13 @@ module core(clk,
 		 end // if (t_can_retire_rob_head)
 	       else if(!t_dq_empty)
 		 begin
-		    if(t_uop.serializing_op && (t_rob_empty | w_rob_only_open_flow) && w_dq_head_whole)
+		    if((t_uop.serializing_op | r_gflow_ser) && (t_rob_empty | (w_rob_only_open_flow & !r_gflow_ser)) &&
+		       (w_dq_head_whole | (r_gflow_ser & !t_uop.serializing_op)))
 		      begin
 			 n_state =  ALLOC_FOR_SERIALIZE;
+			 n_ser_own = t_uop.serializing_op;
 		      end // if (t_uop.serializing_op)
-		    else if(!t_uop.serializing_op)
+		    else if(!t_uop.serializing_op & !r_gflow_ser)
 		      begin
 			 t_possible_to_alloc = !t_rob_full
 					       && !t_uq_full
@@ -3049,12 +3137,29 @@ module core(clk,
 			 else if(w_icq_h_xcpt)
 			   begin
 			      t_bump_rob_head = 1'b1;
+			      /* MA: W5's partial-store commit (ACTIVE's w_flow_disc
+			       * case) here too: a re-run ICQ instruction (B0 /
+			       * MA, serialized) whose oldest fault is a guest
+			       * access fault commits the stores before it -- a
+			       * split store's bytes on the page before the one
+			       * that faults, as q800sim keeps them */
+			      t_disc_st_commit = m68k_mode & w_icq_h_gaf & t_rob_head.is_store &
+						 (t_rob_head.opcode != S_CASA);
 			   end
 			 else
 			   begin
 			      t_retire = 1'b1;
 			   end
 		      end
+		 end
+	       else if(t_rob_head_complete & r_gflow_ser & !r_ser_own)
+		 begin
+		    /* B0: the last uop of a re-run ICQ instruction that does not
+		     * serialize on its own: back to ACTIVE, which retires it (or
+		     * takes its fault, or its mispredict) as ever.  No restart: the
+		     * decode queue already holds what follows (a long flow's next
+		     * chunk, the routine's next word) */
+		    n_state = ACTIVE;
 		 end
 	       else if(t_rob_head_complete && !((t_rob_head.opcode == S_FLUSH) && w_lsu_st_pending))
 		 begin
@@ -3103,6 +3208,12 @@ module core(clk,
 			      if(!(t_rob_head.ucache.dcache && t_rob_head.ucache.scope[1]))
 				begin
 				   n_l2_flush_complete = 1'b1;
+				end
+			      else
+				begin
+				   /* (W5: wait for this flush's own L2 completion, not a
+				    * stale one; see FLUSH_FOR_HALT's entry) */
+				   n_l2_flush_complete = 1'b0;
 				end
 			      if(!t_rob_head.ucache.dcache)
 				begin
@@ -3289,7 +3400,7 @@ module core(clk,
 		* uop of a flow carries the instruction's pc) */
 	       n_epc = t_rob_head.pc;
 	       t_bump_rob_head = 1'b1;
-	       if(r_psr_et | w_nf_skip | w_m68k_assist)
+	       if(r_psr_et | w_nf_skip | w_m68k_assist | w_m68k_afault | w_m68k_gflow | w_m68k_misal)
 		 begin
 		    n_state = WRITE_EPC;
 		 end
@@ -3301,6 +3412,12 @@ module core(clk,
 		    n_pending_break = 1'b1;
 		    n_flush_req_l1d = 1'b1;
 		    n_l1i_flush_complete = 1'b1;
+		    /* (W5: drop a stale L2 completion: the L2 also answers an
+		     * L1I-only flush -- CINV / CPUSH of the I-cache, which does not
+		     * wait for it -- and the pulse latched in ACTIVE let a later
+		     * halt stop before its own L2 write-back, so the memory compare
+		     * saw old memory: afaultcf_99905) */
+		    n_l2_flush_complete = 1'b0;
 		    n_state = FLUSH_FOR_HALT;
 		 end
 	    end
@@ -3312,8 +3429,11 @@ module core(clk,
 	       /* a trap: TBR, tt just written; an NF skip: the insn after the
 		* skipped one; a 68k assist (m68k mode): the trapped instruction
 		* itself, which the front end then runs through millicode */
-	       n_restart_pc = r_exc_assist ? r_trap_pc : r_exc_nf ? r_trap_npc : {r_tbr_tba, r_tbr_tt, 4'd0};
-	       n_restart_mc = 1'b0;
+	       /* B0, an uncached access in a flow: the faulting ICQ instruction
+		* itself (its uop's pc: the 68k pc of a PLA flow or long flow, the
+		* millicode pc of a routine's word), serialized (r_gflow_ser) */
+	       n_restart_pc = r_exc_gflow ? r_trap_upc : r_exc_assist ? r_trap_pc : r_exc_nf ? r_trap_npc : {r_tbr_tba, r_tbr_tt, 4'd0};
+	       n_restart_mc = r_exc_gflow & r_trap_umc;
 	       n_restart_src_pc = 'd0;
 	       n_restart_why = RST_WHY_EXCEPTION;
 	       n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
@@ -4075,6 +4195,7 @@ module core(clk,
 	t_rob_tail.eoi = t_alloc_uop.eoi;
 	t_rob_tail.mc = t_alloc_uop.mc;
 	t_rob_tail.insn_end = t_alloc_uop.insn_end;
+	t_rob_tail.mis = t_alloc_uop.mis;
 	
 	t_rob_next_tail.faulted  = 1'b0;
 	t_rob_next_tail.valid_dst  = 1'b0;
@@ -4140,6 +4261,7 @@ module core(clk,
 	t_rob_next_tail.eoi = t_alloc_uop2.eoi;
 	t_rob_next_tail.mc = t_alloc_uop2.mc;
 	t_rob_next_tail.insn_end = t_alloc_uop2.insn_end;
+	t_rob_next_tail.mis = t_alloc_uop2.mis;
 
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	// unconditional defaults so the cycle fields never infer a latch (only assigned in if(t_alloc)/if(t_alloc_two) below)
@@ -4324,6 +4446,12 @@ module core(clk,
 	       begin
 		  r_rob_complete[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.complete;
 	       end
+`ifdef ENABLE_ALU1
+	     if(t_complete_valid_3)
+	       begin
+		  r_rob_complete[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_3.complete;
+	       end
+`endif
 
 	     if(core_mem_rsp_valid)
 	       begin
@@ -4416,6 +4544,7 @@ module core(clk,
 	     w_icq_v[k] = t_v;
 	     w_icq_done[k] = r_rob_complete[t_i] & r_rob_sd_complete[t_i] & !r_rob_xflt[t_i];
 	     w_icq_flt[k] = r_rob_xflt[t_i];
+	     w_icq_gaf[k] = r_rob_gaf[t_i];
 	     w_icq_end[k] = r_rob_eoi[t_i];
 	  end
      end // always_comb
@@ -4435,9 +4564,37 @@ module core(clk,
 	  end
      end // always_comb
 
+   always_comb
+     begin
+	logic [`LG_ROB_ENTRIES:0] t_p;
+	head_insn_mask = 'd0;
+	for(integer k = 0; k < ICQ_W; k = k + 1)
+	  begin
+	     t_p = rob_ptr_add(r_rob_head_ptr, `LG_ROB_ENTRIES'(k));
+	     if(w_icq_h_in[k])
+	       begin
+		  head_insn_mask[t_p[`LG_ROB_ENTRIES-1:0]] = 1'b1;
+	       end
+	  end
+     end
    assign w_icq_h_closed = |(w_icq_h_in & w_icq_end);
    assign w_icq_h_ready = w_icq_h_closed & (&(w_icq_done | ~w_icq_h_in));
    assign w_icq_h_xcpt = |(w_icq_h_in & w_icq_flt);
+   /* W5: the head instruction's oldest faulting uop is a guest access fault */
+   always_comb
+     begin
+	logic t_found;
+	t_found = 1'b0;
+	w_icq_h_gaf = 1'b0;
+	for(integer k = 0; k < ICQ_W; k = k + 1)
+	  begin
+	     if(!t_found & w_icq_h_in[k] & w_icq_flt[k])
+	       begin
+		  w_icq_h_gaf = w_icq_gaf[k];
+		  t_found = 1'b1;
+	       end
+	  end
+     end
    assign w_icq_n_ok = (|(w_icq_n_in & w_icq_end)) & (&(w_icq_done | ~w_icq_n_in));
    /* the head is a flow's uop and the flow is neither whole and complete nor
     * known to have faulted: it cannot retire yet */
@@ -4464,6 +4621,51 @@ module core(clk,
 	else if((r_state == ALLOC_FOR_SERIALIZE) && t_alloc && !t_uop.eoi)
 	  begin
 	     r_ser_flow <= 1'b1;
+	  end
+     end
+
+   /* B0: the serialized re-run (declared with the ICQ) */
+   always_comb
+     begin
+	n_gflow_ser = r_gflow_ser;
+	if((t_retire & t_rob_head.eoi & t_rob_head.insn_end) |
+	   (t_retire_two & t_rob_next_head.eoi & t_rob_next_head.insn_end))
+	  begin
+	     n_gflow_ser = 1'b0;
+	  end
+	if(w_m68k_gflow | w_m68k_misal)
+	  begin
+	     n_gflow_ser = 1'b1;
+	  end
+     end
+   always_ff@(posedge clk)
+     begin
+	r_gflow_ser <= reset ? 1'b0 : n_gflow_ser;
+	r_ser_own <= reset ? 1'b0 : n_ser_own;
+     end
+   /* exec.sv: the uops of a re-run ICQ instruction (the ROB holds nothing
+    * else from ALLOC_FOR_SERIALIZE on) make their uncached accesses */
+   assign gflow_ser = r_gflow_ser & ((r_state == ALLOC_FOR_SERIALIZE) | (r_state == WAIT_FOR_SERIALIZE_AND_RESTART));
+   /* the l1d: in the re-run, the non-speculative point is the oldest uop of
+    * the ICQ instruction that has not completed cleanly (an uncached access
+    * goes only when every older uop of its instruction has completed without
+    * a fault: program order, and no access past a fault the 68040 takes
+    * first) */
+   assign ser_order = r_gflow_ser & rob_one_insn;
+   always_comb
+     begin
+	logic [`LG_ROB_ENTRIES:0] t_p;
+	logic t_found;
+	t_found = 1'b0;
+	ser_first_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
+	for(integer k = 0; k < ICQ_W; k = k + 1)
+	  begin
+	     t_p = rob_ptr_add(r_rob_head_ptr, `LG_ROB_ENTRIES'(k));
+	     if(!t_found & w_icq_v[k] & !w_icq_done[k])
+	       begin
+		  ser_first_ptr = t_p[`LG_ROB_ENTRIES-1:0];
+		  t_found = 1'b1;
+	       end
 	  end
      end
 
@@ -4515,14 +4717,19 @@ module core(clk,
 	if(core_mem_rsp_valid && (core_mem_rsp.bad_addr | core_mem_rsp.bus_err | core_mem_rsp.mmu.fault))
 	  begin
 	     r_rob_xflt[core_mem_rsp.rob_ptr] <= 1'b1;
+	     r_rob_gaf[core_mem_rsp.rob_ptr] <= !core_mem_rsp.bad_addr & !core_mem_rsp.bus_err &
+						(core_mem_rsp.mmu.ft == FT_GUEST) &
+						((core_mem_rsp.mmu.level == GFAULT_WALK) | (core_mem_rsp.mmu.level == GFAULT_WP));
 	  end
 	if(t_alloc)
 	  begin
 	     r_rob_xflt[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= (t_uop.op == II) | (t_uop.op == IRQ);
+	     r_rob_gaf[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b0;
 	  end
 	if(t_alloc_two)
 	  begin
 	     r_rob_xflt[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= (t_uop2.op == II) | (t_uop2.op == IRQ);
+	     r_rob_gaf[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b0;
 	  end
      end // always_ff@ (posedge clk)
 
@@ -4584,6 +4791,19 @@ module core(clk,
 	  $display("[STALECOMPL] cyc=%0d port1 rob=%0d state=%0d", r_cycle, t_complete_bundle_1.rob_ptr, r_state);
 	if(!reset && !t_clr_rob && (r_state == ACTIVE) && t_complete_valid_2 && !r_rob_inflight[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]])
 	  $display("[STALECOMPL] cyc=%0d port2 rob=%0d state=%0d", r_cycle, t_complete_bundle_2.rob_ptr, r_state);
+`ifdef ENABLE_ALU1
+	if(!reset && !t_clr_rob && (r_state == ACTIVE) && t_complete_valid_3 && !r_rob_inflight[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:0]])
+	  $display("[STALECOMPL] cyc=%0d port3 rob=%0d state=%0d", r_cycle, t_complete_bundle_3.rob_ptr, r_state);
+	/* S8: an entry completes on exactly one port */
+	if(!reset && t_complete_valid_3 &&
+	   ((t_complete_valid_1 && (t_complete_bundle_1.rob_ptr == t_complete_bundle_3.rob_ptr)) ||
+	    (t_complete_valid_2 && (t_complete_bundle_2.rob_ptr == t_complete_bundle_3.rob_ptr)) ||
+	    (core_mem_rsp_valid && (core_mem_rsp.rob_ptr == t_complete_bundle_3.rob_ptr))))
+	  begin
+	     $display("[ALU1CMPL] cyc=%0d rob %0d completes on port 3 and another port", r_cycle, t_complete_bundle_3.rob_ptr);
+	     $stop;
+	  end
+`endif
 	if(!reset && !t_clr_rob && (r_state == ACTIVE) && core_mem_rsp_valid && !r_rob_inflight[core_mem_rsp.rob_ptr])
 	  $display("[STALECOMPL] cyc=%0d mem rob=%0d state=%0d", r_cycle, core_mem_rsp.rob_ptr, r_state);
      end
@@ -4719,6 +4939,50 @@ module core(clk,
 `endif
 		  end
 	       end
+`ifdef ENABLE_ALU1
+	     /* S8: ALU1's completion, as port 1's */
+	     if(t_complete_valid_3)
+	       begin
+		  if(t_complete_bundle_3.rob_ptr[0]) begin
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].faulted <= t_complete_bundle_3.faulted;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_3.restart_pc;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_3.is_ii;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_3.take_br;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].data <= t_complete_bundle_3.data[`ROB_DATA_WIDTH-1:0];
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].overflow <= t_complete_bundle_3.overflow;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].trap <= t_complete_bundle_3.trap;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].exec_cycle <= r_cycle[7:0];
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].fwd_selB <= t_complete_bundle_3.fwd_selB;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].srcB_val <= t_complete_bundle_3.srcB_val;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].hi_nzA <= t_complete_bundle_3.hi_nzA;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].hi_nzB <= t_complete_bundle_3.hi_nzB;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].wr_echo <= t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:0];
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].fwd_sel <= t_complete_bundle_3.fwd_sel;
+`ifdef ENABLE_CYCLE_ACCOUNTING
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].complete_cycle <= r_cycle;
+`endif
+		  end
+		  else begin
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].faulted <= t_complete_bundle_3.faulted;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_3.restart_pc;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_3.is_ii;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_3.take_br;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].data <= t_complete_bundle_3.data[`ROB_DATA_WIDTH-1:0];
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].overflow <= t_complete_bundle_3.overflow;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].trap <= t_complete_bundle_3.trap;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].exec_cycle <= r_cycle[7:0];
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].fwd_selB <= t_complete_bundle_3.fwd_selB;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].srcB_val <= t_complete_bundle_3.srcB_val;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].hi_nzA <= t_complete_bundle_3.hi_nzA;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].hi_nzB <= t_complete_bundle_3.hi_nzB;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].wr_echo <= t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:0];
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].fwd_sel <= t_complete_bundle_3.fwd_sel;
+`ifdef ENABLE_CYCLE_ACCOUNTING
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].complete_cycle <= r_cycle;
+`endif
+		  end
+	       end
+`endif
 	     if(t_complete_valid_2)
 	       begin
 		  if(t_complete_bundle_2.rob_ptr[0]) begin
@@ -4836,6 +5100,12 @@ module core(clk,
 	  begin
 	     t_clr_mask[t_complete_bundle_2.rob_ptr] = 1'b1;
 	  end
+`ifdef ENABLE_ALU1
+	if(t_complete_valid_3)
+	  begin
+	     t_clr_mask[t_complete_bundle_3.rob_ptr] = 1'b1;
+	  end
+`endif
 	if(core_mem_rsp_valid)
 	  begin
 	     t_clr_mask[core_mem_rsp.rob_ptr] = 1'b1;
@@ -4867,6 +5137,12 @@ module core(clk,
 		    begin
 		       r_rob_inflight[t_complete_bundle_2.rob_ptr] <= 1'b0;
 		    end
+`ifdef ENABLE_ALU1
+		  if(t_complete_valid_3)
+		    begin
+		       r_rob_inflight[t_complete_bundle_3.rob_ptr] <= 1'b0;
+		    end
+`endif
 		  if(core_mem_rsp_valid)
 		    begin
 		       //$display("cycle %d, M rob ptr %d complete\n", r_cycle, core_mem_rsp.rob_ptr);
@@ -5457,9 +5733,10 @@ module core(clk,
 	  end
 	if(!reset && (r_stall_dbg == 32'd5000))
 	  begin
-	     $display("[STALL] cyc %0d state %0d: dq head pc %x op %0d ser %b ii %b | rob_full %b uq_full %b iprf %b hlprf %b fprf %b fcrprf %b trap_inj %b dec_hold %b ds %b",
+	     $display("[STALL] cyc %0d state %0d: dq head pc %x op %0d ser %b ii %b | rob_full %b uq_full %b iprf %b hlprf %b fprf %b fcrprf %b trap_inj %b dec_hold %b ds %b | dq %0d whole %b gflow_ser %b",
 		      r_cycle, r_state, t_uop.pc, t_uop.op, t_uop.serializing_op, (t_uop.op == II), t_rob_full, t_uq_full,
-		      t_enough_iprfs, t_enough_hlprfs, t_enough_fprfs, t_enough_fcrprfs, fe_exc_pending, w_dec_hold, r_ds_done);
+		      t_enough_iprfs, t_enough_hlprfs, t_enough_fprfs, t_enough_fcrprfs, fe_exc_pending, w_dec_hold, r_ds_done,
+		      r_dq_cnt, w_dq_head_whole, r_gflow_ser);
 	  end
      end
 `endif
@@ -5508,7 +5785,89 @@ module core(clk,
     * (w_take_trap stays 0: ET is 0 in m68k mode). */
    wire w_m68k_assist = (r_state == ARCH_FAULT) & m68k_mode & !t_rob_head.mc &
 			(w_trap_tt == `UISA_TT_GTRAP) & !w_nf_skip;
-   wire w_take_trap = (r_state == ARCH_FAULT) & r_psr_et & !w_nf_skip & !w_m68k_assist;
+   /* W5 (FE68K.md): a guest access fault at the ROB head -- a fill walk's
+    * verdict (invalid, S-only from user, WP over the walk) or a TTR's W on
+    * a store -- in m68k mode is the access-fault assist: nothing of the
+    * instruction commits, the fault CSRs (0x41-0x50, uisa.yaml) are written
+    * as q800sim's format 7 frame wants them (w_afault_*), the millicode
+    * return stack is emptied (the fault may be inside a call), and the core
+    * restarts at the 68k instruction, where the front end enters the
+    * `exception` routine with vector 2 (be_exc_acc).  The frame's pc is the
+    * instruction's: a PLA flow's uops carry it; a millicode uop's is the
+    * last retired non-millicode uop's (r_last_gpc: the instruction's entry
+    * sequence).  GFAULT_FLOW (an uncached access in a flow) is B0's
+    * serialized re-run (w_m68k_gflow), not this assist. */
+   wire w_m68k_afault = (r_state == ARCH_FAULT) & m68k_mode & t_rob_head.mmu.fault &
+			(t_rob_head.mmu.ft == FT_GUEST) &
+			((t_rob_head.mmu.level == GFAULT_WALK) | (t_rob_head.mmu.level == GFAULT_WP));
+   logic [`M_WIDTH-1:0] r_last_gpc;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  r_last_gpc <= 'd0;
+	else if(t_retire_two & !t_rob_next_head.mc)
+	  r_last_gpc <= t_rob_next_head.pc;
+	else if(t_retire & !t_rob_head.mc)
+	  r_last_gpc <= t_rob_head.pc;
+     end
+   wire [`M_WIDTH-1:0] w_afault_pc = t_rob_head.mc ? r_last_gpc : t_rob_head.pc;
+   /* the SSW (q800sim cpu.cc fault()): TM = the access's FC (l1d.sv puts it
+    * in mmu.at for FT_GUEST), SIZE (byte 01, word 10, long 00: a cas is
+    * cas.32), RW = a read, ATC always (no bus-error walks); MA never (no
+    * access crosses a page here: natural alignment) */
+   /* MA: a byte piece of a split misaligned access (uop.vh mis) reports the
+    * whole access's SIZE, and MA when it is not the access's first byte
+    * (q800sim splits a page-crossing access into bytes; a fault on byte i > 0
+    * sets MA, cpu.cc mem_read / mem_write) */
+   wire [1:0] w_afault_size = t_rob_head.mis[3] ? t_rob_head.mis[1:0] :
+			      ((t_rob_head.opcode == LB) | (t_rob_head.opcode == LBU) | (t_rob_head.opcode == SB)) ? 2'b01 :
+			      ((t_rob_head.opcode == LH) | (t_rob_head.opcode == LHU) | (t_rob_head.opcode == SH)) ? 2'b10 :
+			      2'b00;
+   wire w_afault_ma = t_rob_head.mis[3] & t_rob_head.mis[2];
+   wire [15:0] w_afault_ssw = {4'd0, w_afault_ma, 1'b1, 1'b0, !t_rob_head.is_store, 1'b0, w_afault_size, 2'b00, t_rob_head.mmu.at};
+   g_fault_wr_t g_fault_wr;
+   always_comb
+     begin
+	g_fault_wr.valid = w_m68k_afault;
+	g_fault_wr.addr = t_rob_head.data[31:0];
+	g_fault_wr.ssw = w_afault_ssw;
+	g_fault_wr.pc = 32'(w_afault_pc);
+     end
+   /* B0 (FE68K.md): an uncached guest access by a uop of a flow at the ROB
+    * head (GFAULT_FLOW: exec.sv made no access) in m68k mode.  Nothing of the
+    * ICQ instruction commits (GFAULT_FLOW is not r_rob_gaf: no partial
+    * stores); the core restarts at it and re-runs it serialized
+    * (r_gflow_ser), where its uncached accesses are non-speculative and are
+    * made.  No front-end exception (be_exc_req stays 0). */
+   assign w_m68k_gflow = (r_state == ARCH_FAULT) & m68k_mode & t_rob_head.mmu.fault &
+			 (t_rob_head.mmu.ft == FT_GUEST) & (t_rob_head.mmu.level == GFAULT_FLOW) &
+			 !t_rob_head.is_bad_addr & !t_rob_head.is_bus_err;
+   /* MA (FE68K.md): a misaligned guest access (mem_address_not_aligned at
+    * the ROB head: exec.sv bad_addr; the l1d made no access) in m68k mode.
+    * As w_m68k_gflow: nothing of the ICQ instruction commits, the core
+    * restarts at the faulting uop's own pc and re-runs serialized
+    * (r_gflow_ser), and the front end splits every access of the re-run into
+    * naturally aligned byte pieces (be_exc_mis).  In uisa mode a misaligned
+    * access still halts (the uisa ISS's STOP_MISALIGN) */
+   assign w_m68k_misal = (r_state == ARCH_FAULT) & m68k_mode & t_rob_head.is_bad_addr & !t_rob_head.is_ii &
+			 !t_rob_head.trap;
+   wire w_take_trap = (r_state == ARCH_FAULT) & r_psr_et & !w_nf_skip & !w_m68k_assist & !w_m68k_afault & !w_m68k_gflow &
+		      !w_m68k_misal;
+`ifdef VERILATOR
+   import "DPI-C" function void m68k_gflow_rerun(input int pc, input int mc);
+   import "DPI-C" function void m68k_misal_rerun(input int pc, input int mc, input int va);
+   always_ff@(posedge clk)
+     begin
+	if(!reset && w_m68k_gflow)
+	  begin
+	     m68k_gflow_rerun(int'(t_rob_head.pc), t_rob_head.mc ? 1 : 0);
+	  end
+	if(!reset && w_m68k_misal)
+	  begin
+	     m68k_misal_rerun(int'(t_rob_head.pc), t_rob_head.mc ? 1 : 0, int'(t_rob_head.data[31:0]));
+	  end
+     end
+`endif
    /* an fp_exception's ftt: an FPop the FPU punted (a denormal operand or a tiny
     * result: unfinished_FPop) or one with an enabled IEEE exception (exec.sv
     * w_fp_fault), or an unimplemented FPop (decode: II with tt 8) */
@@ -5545,21 +5904,29 @@ module core(clk,
     * NF skip (WRITE_EPC restarts after the skipped instruction).  The front end
     * injects the trap's TRAP_L1/L2 pair (an NF skip: a NOP stand-in) into the
     * decode queue ahead of the handler (fe_uisa.sv). */
-   logic r_exc_nf, r_exc_assist;
-   logic [`M_WIDTH-1:0] r_trap_pc, r_trap_npc;
+   logic r_exc_nf, r_exc_assist, r_exc_gflow, r_trap_umc;
+   logic [1:0] r_exc_acc;
+   logic [`M_WIDTH-1:0] r_trap_pc, r_trap_npc, r_trap_upc;
    always_ff@(posedge clk)
      begin
-	if(w_take_trap | w_nf_skip | w_m68k_assist)
+	if(w_take_trap | w_nf_skip | w_m68k_assist | w_m68k_afault | w_m68k_gflow | w_m68k_misal)
 	  begin
-	     r_trap_pc <= t_rob_head.pc;
+	     r_exc_gflow <= w_m68k_gflow | w_m68k_misal;
+	     r_trap_umc <= t_rob_head.mc;
+	     r_trap_pc <= w_m68k_afault ? w_afault_pc : t_rob_head.pc;
 	     r_trap_npc <= t_rob_head.npc;   /* an NF skip resumes at the fall-through */
 	     r_exc_nf <= w_nf_skip;
-	     r_exc_assist <= w_m68k_assist;
+	     r_exc_assist <= w_m68k_assist | w_m68k_afault;
+	     r_exc_acc <= {(w_m68k_afault | w_m68k_misal) & t_rob_head.mc, w_m68k_afault};
+	     r_trap_upc <= t_rob_head.pc;
 	  end
      end
-   assign be_exc_req = w_take_trap | w_nf_skip | w_m68k_assist;
+   assign be_exc_req = w_take_trap | w_nf_skip | w_m68k_assist | w_m68k_afault;
    assign be_exc_nf = w_nf_skip;
    assign be_exc_pc = r_trap_pc;
+   assign be_exc_acc = r_exc_acc;
+   assign be_exc_upc = r_trap_upc;
+   assign be_exc_mis = w_m68k_misal;
 
 
 `ifdef VERILATOR
@@ -5733,6 +6100,12 @@ module core(clk,
 	  begin
 	     n_arch_csp = n_arch_csp + csp_delta(opcode_t'(t_rob_next_head.opcode), t_rob_next_head.br_type);
 	  end
+	/* W5: the access-fault assist enters `exception` with an empty
+	 * return stack (a routine may fault inside a call) */
+	if(w_m68k_afault)
+	  begin
+	     n_arch_csp = 3'd0;
+	  end
      end
    assign be_arch_csp = n_arch_csp;
    always_ff@(posedge clk)
@@ -5747,6 +6120,9 @@ module core(clk,
    always_comb
      begin
 	t_any_complete = t_complete_valid_1 | t_complete_valid_2 | core_mem_rsp_valid;
+`ifdef ENABLE_ALU1
+	t_any_complete = t_any_complete | t_complete_valid_3;
+`endif
 	t_push_1 = t_alloc && !t_fold_uop;
 	t_push_2 = t_alloc_two && !t_fold_uop2;
      end
@@ -5842,6 +6218,9 @@ module core(clk,
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),
 	   .rob_one_insn(rob_one_insn),
+	   .gflow_ser(gflow_ser),
+	   .ser_order(ser_order),
+	   .ser_first_ptr(ser_first_ptr),
 	   .mq_wait(mq_wait),
 	   .uq_wait(uq_wait),
 	   .fp_uq_wait(fp_uq_wait),
@@ -5858,6 +6237,10 @@ module core(clk,
 	   .complete_valid_1(t_complete_valid_1),
 	   .complete_bundle_2(t_complete_bundle_2),
 	   .complete_valid_2(t_complete_valid_2),
+`ifdef ENABLE_ALU1
+	   .complete_bundle_3(t_complete_bundle_3),
+	   .complete_valid_3(t_complete_valid_3),
+`endif
 
 	   .mem_req(t_mem_req),
 	   .mem_req_valid(t_mem_req_valid),
@@ -5892,7 +6275,10 @@ module core(clk,
 	   .retired_rob_ptr_valid(retired_rob_ptr_valid),
 	   .retired_rob_ptr_two_valid(retired_rob_ptr_two_valid),
 	   .retired_rob_ptr(retired_rob_ptr),
-	   .retired_rob_ptr_two(retired_rob_ptr_two)
+	   .retired_rob_ptr_two(retired_rob_ptr_two),
+	   .g_mmu_regs(g_mmu_regs),
+	   .atc_flush(atc_flush),
+	   .g_fault_wr(g_fault_wr)
 	   );
 
 
@@ -5948,6 +6334,21 @@ module core(clk,
 		
 	t_uop = r_dq[r_dq_head_ptr[`LG_DQ_ENTRIES-1:0]];
 	t_uop2 = r_dq[r_dq_next_head_ptr[`LG_DQ_ENTRIES-1:0]];
+	/* W3 (FE68K.md "Milestone 2"): with TC.E set a probe may walk the
+	 * 68040 tables, which only the l1d can (mmu040.sv): it goes to the LSU
+	 * (exec.sv w_mp_*), its rd from the mem PRF pool.  TC is final here: a
+	 * CSR write serializes, so nothing younger is allocated before it has
+	 * executed.  With TC.E clear a probe stays in the ALU (exec.sv w_pr_*) */
+	if((t_uop.op == U_PROBE) && g_mmu_regs.tc[15])
+	  begin
+	     t_uop.is_int = 1'b0;
+	     t_uop.is_mem = 1'b1;
+	  end
+	if((t_uop2.op == U_PROBE) && g_mmu_regs.tc[15])
+	  begin
+	     t_uop2.is_int = 1'b0;
+	     t_uop2.is_mem = 1'b1;
+	  end
 	
 	t_dq_push_uop = fe_uop0;
 	t_dq_push_uop2 = fe_uop1;

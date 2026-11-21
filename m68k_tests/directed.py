@@ -689,6 +689,292 @@ def t_mc_misc():
     return c
 
 
+def pflush(form, an=0):
+    """PFLUSHN (An), PFLUSH (An), PFLUSHAN, PFLUSHA (millicode pflush: tlbflush)"""
+    return [0xf500 | ({"n": 0, "page": 1, "an": 2, "a": 3}[form] << 3) | an]
+def ptest(an, write): return [(0xf548 if write else 0xf568) | an]
+
+
+def t_mc_mmu():
+    """W2 (FE68K.md "Milestone 2"): MOVEC to / from TC, ITT0/1, DTT0/1, URP
+    and SRP with TC.E = 0 (write masks: all-ones values, read back at once;
+    every write pulses exec.sv's atc_flush), every PFLUSH form under DFC 1
+    and 5 (millicode pflush: tlbflush, serializing), PTEST through enabled
+    TTRs (MMUSR compared).  The checker compares all eight MMU CSRs after
+    every instruction.  A TTR left enabled covers the program and its data
+    (region 0x00, CM 00 / 01: cached) or an unused region (0x7f, W: never
+    accessed), so no access faults or goes uncached"""
+    c = setup_regs()
+    # masks: a value with every bit set, read back before anything accesses memory
+    # (TC.E stays clear: 0xffff7fff -> 0x4000, 8K pages, no translation)
+    for ctl, v in (("tc", 0xffff7fff), ("urp", 0xffffffff), ("srp", 0xffffffff), ("itt0", 0xffff7fff),
+                   ("itt1", 0x12345678), ("dtt0", 0xffff7fff), ("dtt1", 0x00ff7fff)):
+        c += [move("l", imm(v, "l"), Dn(1)), movec_to("d1", ctl), movec_from(ctl, "d2"), movec_from(ctl, "a3")]
+    for ctl in ("tc", "urp", "srp", "itt0", "itt1", "dtt0", "dtt1", "mmusr"):
+        c += [movec_from(ctl, "d%d" % (len(c) % 8))]
+    # URP / SRP through address registers, TC back to 0
+    c += [movea("l", imm(0x12345e00, "l"), 4), movec_to("a4", "urp"), movea("l", imm(0x00ab0200, "l"), 5),
+          movec_to("a5", "srp"), movec_from("urp", "d3"), movec_from("srp", "a6"), moveq(0, 0), movec_to("d0", "tc"),
+          movec_from("tc", "d4")]
+    for ctl in ("itt0", "itt1", "dtt0", "dtt1"):
+        c += [movec_to("d0", ctl)]
+    # enabled TTRs: DTT0 region 0x00, both S, CM 01 (write-through: cached here),
+    # U 01; DTT1 region 0x7f, W; ITT0 region 0x00, CM 00 (pc-relative reads)
+    c += [move("l", imm(0x0000c120, "l"), Dn(1)), movec_to("d1", "dtt0"),
+          move("l", imm(0x7f00c204, "l"), Dn(1)), movec_to("d1", "dtt1"),
+          move("l", imm(0x0000c000, "l"), Dn(1)), movec_to("d1", "itt0")]
+    c += aregs()
+    c += [move("l", Dn(3), ind(0)), move("l", ind(0), Dn(5)), add("l", d16(8, 1), 5), move("l", Dn(5), post(2)),
+          move("w", pcd(4), Dn(6))]
+    # PTEST under DFC 5 (supervisor data) and 1 (user data: DTT0 matches both)
+    c += [moveq(5, 3), movec_to("d3", "dfc"), ptest(1, False), movec_from("mmusr", "d0"), ptest(2, True),
+          movec_from("mmusr", "d1"), movea("l", imm(0x7f001234, "l"), 6), ptest(6, True), movec_from("mmusr", "d2"),
+          ptest(6, False), movec_from("mmusr", "a3")]
+    # every PFLUSH form, under DFC 5 and 1, with accesses between
+    for dfc in (5, 1):
+        c += [moveq(dfc, 3), movec_to("d3", "dfc")] + aregs()
+        for an in (0, 3, 6):
+            for form in ("n", "page"):
+                c += [pflush(form, an), move("l", ind(an if an != 6 else 1), Dn(4)), add("l", Dn(4), 7)]
+        c += [pflush("an"), move("l", Dn(7), ind(2)), pflush("a"), move("l", ind(2), Dn(6)),
+              pflush("a"), pflush("an"), pflush("n", 7), pflush("page", 7)]
+    c += [ptest(1, False), movec_from("mmusr", "d5"), move("l", imm(0x12340000, "l"), Dn(1)), movec_to("d1", "mmusr")]
+    # MMU registers back to their reset values, a last flush
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("dtt0", "dtt1", "itt0", "itt1", "urp", "srp", "tc")]
+    c += [pflush("a"), ptest(1, False), movec_from("mmusr", "d6")] + aregs()
+    return c
+
+
+def _mmu_walk_tables():
+    """W3: the 68040 tables t_mc_mmu_walk probes (physical address -> word):
+    4K pages at 0xc0000 (URP) and 0xc4000 (SRP), 8K pages at 0xc8000 (URP and
+    SRP for the TC.P part), all in TTR region 0x00 (the walker reads them
+    physically).  The VAs probed are in regions 0x40-0x4b: no TTR"""
+    I = 0xc3000
+    w = {}
+    def at(a, vs):
+        for i, v in enumerate(vs):
+            w[a + 4 * i] = v
+    at(0xc0000 + 4 * 0x20, [0xc1003, 0xc1203, 0, 0xc1402, 0xc1401, 0xc1606])
+    at(0xc1000, [0xc2003, 0xc2303])
+    at(0xc1200, [0xc2107])
+    at(0xc1600, [0xc2202])
+    at(0xc2000, [0x345621, 0x346007, 0x347089, 0, I | 2, (I + 4) | 2, (I + 8) | 2, 0x34b0e5, (I + 0xc) | 2])
+    at(I, [0x348019, 0x349064, (I + 0xc) | 2, 0x34c003])
+    at(0xc2100, [0x34d001])
+    at(0xc2200, [0x34e001])
+    at(0xc2314, [0x34f001])
+    at(0xc4000 + 4 * 0x20, [0xc5003])
+    at(0xc5000, [0xc6003])
+    at(0xc6000, [0x350081, 0, 0x347089])
+    at(0xc8000 + 4 * 0x20, [0xc9003])
+    at(0xc9000, [0xca083])
+    at(0xca000, [0x359001])
+    at(0xca080, [0x355621, 0x356007, 0, 0xcb002])
+    at(0xcb000, [0x357001])
+    return w
+
+
+MMU_VAS_4K = ([0x40000000 + 0x1000 * k for k in range(9)] + [0x400001fc, 0x40045000, 0x42000000, 0x44000000,
+                                                             0x46000000, 0x48000000, 0x4a000000])
+MMU_VAS_8K = [0x40000000, 0x40001000, 0x40002000, 0x40004000, 0x40007ffc, 0x40020000]
+
+
+def _ptests(vas, dfcs):
+    """PTESTR and PTESTW of each va under each DFC, MMUSR read back"""
+    c = []
+    for dfc in dfcs:
+        c += [moveq(dfc, 3), movec_to("d3", "dfc")]
+        for i, va in enumerate(vas):
+            c += [movea("l", imm(va, "l"), 2), ptest(2, False), movec_from("mmusr", "d%d" % (i % 3)),
+                  ptest(2, True), movec_from("mmusr", "d%d" % (3 + i % 3))]
+    return c
+
+
+def t_mc_mmu_walk(readback=False):
+    """W3: PTEST (millicode probe.r.ga / probe.w.ga) with TC.E = 1 of
+    addresses no TTR matches, walked by the l1d's 68040 walker (mmu040.sv),
+    MMUSR compared with q800sim's after each instruction: 4K pages (valid
+    pages with CM / U1 / G / S / W, an invalid page, indirect descriptors to
+    a valid page, an invalid one and another indirect one, W on the pointer
+    and the root, invalid root / pointer descriptors) under DFC 1, 2, 5 and 6
+    (URP / SRP); descriptors rewritten by MOVE.L just before a PTEST; 8K
+    pages (TC.P), and 4K pages again on the 8K tables.  Code, stack and data
+    stay in TTR region 0x00 (ITT0 / DTT0): accesses with TC.E set and no TTR
+    still stop in W3.  readback (--walk-um): the descriptors read back after
+    the probes set U / M, and the memory compare at the end"""
+    tbl = _mmu_walk_tables()
+    c = setup_regs()
+    c += [move("l", imm(0x0000c000, "l"), Dn(1)), movec_to("d1", "dtt0"), movec_to("d1", "itt0")]
+    for a, v in sorted(tbl.items()):
+        c += [move("l", imm(v, "l"), absl(a))]
+    c += [movea("l", imm(0xc0000, "l"), 4), movec_to("a4", "urp"), movea("l", imm(0xc4000, "l"), 5),
+          movec_to("a5", "srp"), move("l", imm(0x8000, "l"), Dn(1)), movec_to("d1", "tc")]
+    c += _ptests(MMU_VAS_4K, (1, 5, 2, 6))
+    # a page descriptor rewritten just before each PTEST (the walk must see the store)
+    c += [moveq(1, 3), movec_to("d3", "dfc"), movea("l", imm(0x40000000, "l"), 2), movea("l", imm(0xc2000, "l"), 3)]
+    for k in range(8):
+        c += [move("l", imm(0x00600001 + 0x1020 * k, "l"), ind(3)), ptest(2, k & 1), movec_from("mmusr", "d%d" % (k % 8))]
+    c += [move("l", imm(0x345621, "l"), ind(3))]
+    if readback:
+        c += [move("l", absl(a), Dn(i % 8)) for i, a in enumerate(sorted(tbl))]
+    # 8K pages
+    c += [movea("l", imm(0xc8000, "l"), 4), movec_to("a4", "urp"), movec_to("a4", "srp"),
+          move("l", imm(0xc000, "l"), Dn(1)), movec_to("d1", "tc")]
+    c += _ptests(MMU_VAS_8K, (1, 5))
+    c += [move("l", imm(0x8000, "l"), Dn(1)), movec_to("d1", "tc")]
+    c += _ptests(MMU_VAS_8K, (1,))
+    if readback:
+        c += [move("l", absl(a), Dn(i % 8)) for i, a in enumerate(sorted(tbl))]
+    # translation off, the TTRs and root pointers back to 0
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")]
+    c += [ptest(2, False), movec_from("mmusr", "d6")] + aregs()
+    return c
+
+
+def _ident_loop(table, n, step, attrs, lbl):
+    """n identity page descriptors from PA 0 in steps of step (attrs: PDT,
+    CM, W, S) into a table at table: a DBF loop"""
+    return [movea("l", imm(table, "l"), 0), move("l", imm(attrs, "l"), Dn(0)), move("w", imm(n - 1, "w"), Dn(1)),
+            Label(lbl), move("l", Dn(0), post(0)), add("l", imm(step, "l"), 0), dbcc("f", 1, lbl)]
+
+
+def _stores(words):
+    return [move("l", imm(v, "l"), absl(a)) for a, v in sorted(words.items())]
+
+
+def _rd(vas, base=0):
+    """a load from each va (move.l abs.L), into d0-d7 in turn"""
+    return [move("l", absl(va), Dn((base + i) % 8)) for i, va in enumerate(vas)]
+
+
+def t_mc_mmu_xlate(p8k=False):
+    """W4: data accesses with TC.E = 1 that no TTR matches, translated by the
+    l1d's guest D-ATC (atc040.sv) and filled by the 68040 walker (each fill
+    checked against q800sim's translation, m68k_atc_fill).  Code is fetched
+    through ITT0 (region 0x00; the I side is W6).  Region 0x00 (the program's
+    data, stack and these tables) is identity-mapped, except page 0x87000
+    (-> 0x80000): read with DTT0 on (the TTR wins: 0x87000) and off.  Region
+    0x40 is remapped (VA != PA): 4K pages (or TC.P 8K pages, p8k, with the
+    descriptor's bit 12 set where the VA's is 0: PA bit 12 is the VA's), an
+    indirect page descriptor, a write-protected page and a page under a
+    write-protecting pointer (read only), a supervisor-only page, two VAs
+    aliasing one PA, a store-first page and a
+    store after a load (M set by a second walk).  URP and SRP map
+    0x40000000 to different pages: MOVES under SFC / DFC 1 against MOVE.L
+    (the ATC is tagged by S).  MOVEM and add.l to memory straddle a page
+    boundary into a differently mapped page.  More pages than the ATC holds
+    are touched in a loop.  Page descriptors are rewritten, flushed (PFLUSH
+    (An), PFLUSHN (An), PFLUSHA, PFLUSHAN; DFC 5) and accessed through the
+    new mapping at once.  Every descriptor is read back (U / M), and the
+    halt-time memory compare checks them too.  Not here: a noncachable page
+    (CM 1x).  Every 68k load and store the PLA cracks is a flow (the flags),
+    whose uncached guest access traps (GFAULT_FLOW, the D-ATC's as the
+    TTRs'), and --m68k has no assist for that trap yet"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    R_S, R_U, PT0, PT40S, PT40U, PTW = 0xc0000, 0xc0200, 0xc0400, 0xc0a00, 0xc0e00, 0xc1400
+    IDP = 0xc0600 if not p8k else 0xc1600            # 4 tables (256 B 4K / 128 B 8K)
+    PG40S, PG40U, PGW, IND = 0xc0c00, 0xc1000, 0xc1200, 0xc1300
+    npg = 0x40000 // pg                               # page descriptors per pointer entry
+    tsz = npg * 4
+    CB = 0x21                                         # PDT 1, CM 01 (copyback)
+    V = 0x40000000
+    w = {}
+    for r in (R_S, R_U):
+        w[r] = PT0 | 2
+    w[R_S + 4 * 0x20] = PT40S | 2
+    w[R_U + 4 * 0x20] = PT40U | 2
+    for k in range(4):
+        w[PT0 + 4 * k] = (IDP + tsz * k) | 2
+    w[PT40S] = PG40S | 2
+    w[PT40S + 4] = PGW | 6                            # W on the pointer
+    w[PT40U] = PG40U | 2
+    j8 = 1 if p8k else 0
+    hi = 0x1000 if p8k else 0                         # 8K: a junk bit 12 in the descriptor
+    pgs = {0: 0x84000 | hi | CB,                      # remapped
+           1: (0x80000 if p8k else 0x83000) | CB,
+           2: 0x82000 | CB | 4,                       # W: read only
+           3: IND | 2,                                # indirect
+           4: 0x86000 | CB,                           # straddle: 4 -> 5
+           5: (0x84000 if p8k else 0x81000) | CB,
+           6: 0x80000 | 0x80 | CB,                    # S-only (a supervisor access)
+           7: 0x82000 | 0x61,                         # CM 11: never accessed (below)
+           8: 0x84000 | CB,                           # aliases page 0
+           9: 0x80000 | CB, 10: 0x82000 | CB, 11: 0x84000 | CB, 12: 0x80000 | CB}   # remapped before use
+    for k, v in pgs.items():
+        w[PG40S + 4 * k] = v
+    w[IND] = 0x86000 | CB if p8k else 0x85000 | CB
+    w[PG40U] = (0x80000 if p8k else 0x86000) | CB
+    w[PG40U + 4] = 0x84000 | CB
+    w[PGW] = 0x86000 | CB
+    c = setup_regs()
+    c += [move("l", imm(0x0000c020, "l"), Dn(1)), movec_to("d1", "dtt0"), move("l", imm(0x0000c000, "l"), Dn(1)),
+          movec_to("d1", "itt0")]
+    # identity map of region 0x00 (1 MB), but 0x87000 -> 0x80000
+    c += _ident_loop(IDP, 4 * npg, pg, CB, "id%d" % j8)
+    c += _stores(w)
+    if not p8k:
+        c += [move("l", imm(0x80000 | CB, "l"), absl(IDP + 4 * ((0x87000 >> 12) & 0xff)))]
+    c += [movea("l", imm(R_U, "l"), 4), movec_to("a4", "urp"), movea("l", imm(R_S, "l"), 5),
+          movec_to("a5", "srp"), move("l", imm(tcv, "l"), Dn(1)), movec_to("d1", "tc")]
+    va = lambda k, off=0: V + pg * k + off
+    # remapped / indirect / W (read) / W pointer / S-only / noncachable pages, DTT0 on
+    c += _rd([va(0), va(1, 0x10), va(2, 0x20), va(3, 0x30), va(6, 0x40), V + 0x40000, va(0, pg // 2),
+              0x87000, 0x87010])
+    # a store after a load (M), a store-first page, the alias read back
+    c += [move("l", Dn(3), absl(va(0, 4))), move("l", Dn(4), absl(va(4, 0x100))), move("l", Dn(5), absl(va(1, 8))),
+          move("l", absl(va(8, 4)), Dn(6)), move("l", Dn(7), absl(va(8, 0xc))), move("l", absl(va(0, 0xc)), Dn(0))]
+    # S vs user: MOVES with SFC / DFC 1 (URP), MOVE.L (SRP), both orders
+    c += [moveq(1, 3), movec_to("d3", "sfc"), movec_to("d3", "dfc"), movea("l", imm(V, "l"), 2),
+          movea("l", imm(V + pg, "l"), 6),
+          moves("l", ind(2), "d0", False), move("l", ind(2), Dn(1)), move("l", ind(6), Dn(2)),
+          moves("l", ind(6), "d3", False), moves("l", d16(0x18, 2), "d4", True), move("l", d16(0x18, 2), Dn(5)),
+          moves("l", d16(0x18, 2), "d6", False)]
+    # straddling a page boundary into a differently mapped page (4 -> 5)
+    b = va(5)
+    c += dpat() + [movea("l", imm(b - 8, "l"), 2), movem_st("l", "d0-d3", ind(2)), movem_ld("l", ind(2), "d4-d7"),
+                   movea("l", imm(b - 4, "l"), 3), add_m("l", 1, ind(3)), movem_ld("w", d16(-4, 3), "d0-d3"),
+                   move("w", Dn(2), absl(b - 2)), move("w", absl(b - 2), Dn(4)), movem_st("w", "d0-d7", pre(3)),
+                   movem_ld("l", ind(3), "d0-d3")]
+    # TTR off: the rest of the program runs translated (stack, data, tables)
+    c += [moveq(0, 1), movec_to("d1", "dtt0")] + _rd([0x87000, 0x87010, 0x80000])
+    c += aregs() + [bsr("sub%d" % j8, "w"), move("l", Dn(3), post(1)), move("l", ind(2), Dn(4))]
+    # more pages than the ATC holds, twice
+    c += [moveq(1, 5), Label("outer%d" % j8), movea("l", imm(0x80000, "l"), 0), moveq(23, 1), Label("pages%d" % j8),
+          add("l", ind(0), 6), move("l", Dn(6), d16(0x40, 0)), adda("l", imm(0x1000, "l"), 0), dbcc("f", 1, "pages%d" % j8),
+          dbcc("f", 5, "outer%d" % j8)]
+    c += _rd([va(0), va(1, 0x10), va(3, 0x30), va(4, 0x100)])
+    # rewrite, flush, use the new mapping at once (DFC 5 for the page forms)
+    c += [moveq(5, 3), movec_to("d3", "dfc"), movea("l", imm(V, "l"), 2), movea("l", imm(va(1), "l"), 6)]
+    for k, (form, an, newpa) in enumerate((("page", 2, 0x83000), ("n", 2, 0x80000), ("a", 0, 0x86000),
+                                            ("an", 0, 0x84000))):
+        c += [move("l", ind(2), Dn(k)), move("l", imm(newpa | CB, "l"), absl(PG40S)), pflush(form, an),
+              move("l", ind(2), Dn(4 + k)), move("l", Dn(k), d16(0x20 + 4 * k, 2))]
+    # remap page 1 to page 3's PA (both mapped at once) and the user page 0
+    c += [move("l", ind(6), Dn(0)), move("l", imm(w[IND], "l"), absl(PG40S + 4)), pflush("page", 6),
+          move("l", ind(6), Dn(1)), move("l", absl(va(3, 4)), Dn(2)), move("l", imm(0x85000 | CB, "l"), absl(PG40U)),
+          moveq(1, 3), movec_to("d3", "dfc"), pflush("page", 2), moves("l", ind(2), "d3", False),
+          moves("l", d16(4, 2), "d3", True), moves("l", d16(4, 2), "d4", False)]
+    # a page never accessed is remapped by a store and used at once, no PFLUSH
+    # (nothing to flush: no ATC holds it).  The load's address waits for a
+    # divide older than the store, so the load issues as the ROB head just
+    # after the store retired, while it still drains (its line is not in the
+    # L1D: the walker's L2 read took it out): the fill walk must wait for it
+    for k, newpa in ((9, 0x83000), (10, 0x85000), (11, 0x80000), (12, 0x86000)):
+        c += [movea("l", imm(va(k), "l"), 2), move("l", imm(newpa | CB, "l"), Dn(7)), moveq(0, 5),
+              divu(imm(7, "w"), 5), move("l", Dn(7), absl(PG40S + 4 * k)), move("l", idx(0x10, 2, "d5", True), Dn(k - 9))]
+    # U / M read back
+    c += [move("l", absl(a), Dn(i % 8)) for i, a in enumerate(sorted(w))]
+    c += [move("l", absl(IDP + 4 * k), Dn(k % 8)) for k in range(0, 4 * npg, 7)]
+    # translation off
+    c += [move("l", imm(0x0000c020, "l"), Dn(1)), movec_to("d1", "dtt0"), moveq(0, 0)]
+    c += [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    c += [bra_l("end%d" % j8, "w"), Label("sub%d" % j8), move("l", Dn(2), pre(7)), move("l", ind(7), Dn(3)),
+          addq("l", 4, An(7)), rts(), Label("end%d" % j8)]
+    return c
+
+
 def t_mc_full_ea():
     """millicode instructions whose EA is full-format (the EA helper's
     ea_full, get_ext past the entry's x2 / x3 from guest program space, x4
@@ -966,7 +1252,8 @@ def exc_env(body, vbr_reg=0, handlers=None):
                  branches mispredict while it runs)
       h_irq      an interrupt (autovectors 25-31): counts, RTE
     body: the test's code, run with VBR set and a7 on the supervisor stack"""
-    hs = dict(HANDLERS, **(handlers or {}))
+    hs = dict(HANDLERS)
+    hs.update(handlers or {})
     c = [bra_l("start", "w"), Align(4), Label("vtab")]
     for v in range(256):
         c.append(lw_label(hs.get(v, "h_rec")))
@@ -1204,8 +1491,1338 @@ def t_icache_thrash():
     return c
 
 
+
+# ---- W5: the access-fault assist ----
+
+ACC_V = 0x40000000   # region 0x40: translated (no TTR), page k -> PA ACC_PA + k * page
+ACC_PA = 0xa0000     # (data(): a pattern)
+FIXL = LOW + 0x400   # the handler's fix list (abs.W): n - 1, then (descriptor address, good value) pairs
+
+
+def acc_handler():
+    """h_acc (vector 2, a format 7 frame): records the frame in registers --
+    d5 = EA, d6 = format / vector << 16 | SSW, d7 = FA -- adds its 30 words
+    into CNT + 0x50 and counts in CNT + 0x4c (so every slot, the zero ones
+    included, reaches the checker's compares), rewrites every descriptor on
+    the fix list with its good value, PFLUSHA, RTE: the faulting instruction
+    restarts.  d0-d1 / a0-a1 are kept"""
+    return [Label("h_acc"), movem_st("l", "d0-d1/a0-a1", pre(7)),
+            move("l", d16(16 + 8, 7), Dn(5)), move("w", d16(16 + 6, 7), Dn(6)), swap(6), move("w", d16(16 + 12, 7), Dn(6)),
+            move("l", d16(16 + 20, 7), Dn(7)),
+            lea(d16(16, 7), 0), moveq(29, 0), moveq(0, 1), Label("ha_sum"), add("w", post(0), 1), dbcc("f", 0, "ha_sum"),
+            add_m("l", 1, absw(CNT + 0x50)), addq("l", 1, absw(CNT + 0x4c)),
+            movea("w", imm(FIXL + 4, "w"), 0), move("l", absw(FIXL), Dn(0)), Label("ha_fix"),
+            movea("l", post(0), 1), move("l", post(0), ind(1)), dbcc("f", 0, "ha_fix"),
+            pflush("a"), movem_ld("l", post(7), "d0-d1/a0-a1"), rte()]
+
+
+def exc_env_acc(body):
+    """exc_env with h_acc (acc_handler) at vector 2"""
+    env = exc_env([], handlers={2: "h_acc"})
+    for i, x in enumerate(env):
+        if isinstance(x, Label) and x.name == "start":
+            return env[:i] + acc_handler() + env[i:] + body
+    raise ValueError("no start label")
+
+
+def acc_mmu_on(good, tcv):
+    """ITT0 / DTT0 over region 0x00, the descriptors in good (and the fix
+    list from them), URP = SRP = 0xc0000, TC = tcv"""
+    c = [move("l", imm(0x0000c020, "l"), Dn(1)), movec_to("d1", "dtt0"), move("l", imm(0x0000c000, "l"), Dn(1)),
+         movec_to("d1", "itt0")]
+    c += _stores(good)
+    fl = sorted(good.items())
+    c += [move("l", imm(len(fl) - 1, "l"), absw(FIXL))]
+    for i, (a, v) in enumerate(fl):
+        c += [move("l", imm(a, "l"), absw(FIXL + 4 + 8 * i)), move("l", imm(v, "l"), absw(FIXL + 8 + 8 * i))]
+    return c + [movea("l", imm(0xc0000, "l"), 4), movec_to("a4", "urp"), movec_to("a4", "srp"),
+                move("l", imm(tcv, "l"), Dn(1)), movec_to("d1", "tc")]
+
+
+def t_acc_fault(p8k=False):
+    """W5: guest access faults at the ROB head become the access-fault
+    assist: the fault CSRs, then `exception` with vector 2 (format 7) at
+    the faulting instruction's pc.  h_acc (acc_handler) records the frame
+    (SSW, FA, EA, all 30 words), maps the page back (the fix list), PFLUSHA,
+    RTE: the instruction restarts and completes.  Code, stack, vectors and
+    the tables are under ITT0 / DTT0 (region 0x00); region 0x40 is
+    translated: 4K pages (or TC.P 8K, p8k) at ACC_PA.  Each case breaks a
+    descriptor (invalid, W on the page or the pointer, S on the page, an
+    invalid pointer or root), PFLUSHA, then the access:
+      - PLA flows: loads and stores .B / .W / .L, (An)+ / -(An), RMW (the
+        load faults, or the store on a W page)
+      - MOVEM: to memory faulting on its first page, on a later page in its
+        first ICQ instruction, in its second ICQ instruction (the first
+        retired), -(An); from memory on a later page (no register changes)
+      - millicode: MOVES under SFC / DFC 1, 2, 3, 5, 6 (the SSW's TM), MOVE
+        to CCR / SR from memory, a register-operand bitfield read across two
+        pages, DIVU.L 64-bit, a memory-indirect pointer's load (a fault
+        inside a call); immediate bitfields (byte-wise long flows) across two
+        pages, reads and writes (BFCHG: the stores before the fault commit)
+      - user state: an S-only page, a W page, an invalid page (TM 1)
+    and the areas are read back at the end"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    ROOT, PT40, PG40, PG40B = 0xc0000, 0xc0a00, 0xc0c00, 0xc0e00
+    CB = 0x21
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2, PT40 + 4: PG40B | 2}
+    for k in range(8):
+        good[PG40 + 4 * k] = (ACC_PA + k * pg) | CB
+    for k in range(2):
+        good[PG40B + 4 * k] = (ACC_PA + k * pg) | CB
+    va = lambda k, off=0: ACC_V + pg * k + off
+    vb = lambda k, off=0: ACC_V + 0x40000 + pg * k + off
+    def brk(addr, v):
+        return [move("l", imm(v, "l"), absl(addr)), pflush("a")]
+    def pgd(k): return PG40 + 4 * k
+    a2 = [movea("l", imm(va(1), "l"), 2)]
+    c = acc_mmu_on(good, tcv) + dpat()
+    c += [movea("l", imm(va(3), "l"), 3)]
+    # PLA loads from an invalid page
+    c += a2
+    for i, (sz, ea) in enumerate((("b", ind(2)), ("w", d16(2, 2)), ("l", d16(4, 2)), ("l", post(2)), ("w", pre(2)))):
+        c += brk(pgd(1), 0) + [move(sz, ea, Dn(i % 5))]
+    # PLA stores to an invalid page, then to a W page
+    for bad in (0, good[pgd(1)] | 4):
+        c += a2
+        for i, (sz, ea) in enumerate((("b", d16(1, 2)), ("w", d16(6, 2)), ("l", d16(8, 2)), ("l", post(2)), ("w", pre(2)))):
+            c += brk(pgd(1), bad) + [move(sz, Dn(i % 5), ea)]
+    # read-modify-write: the load faults (invalid) / the store faults (W)
+    c += a2
+    for bad in (0, good[pgd(1)] | 4):
+        c += brk(pgd(1), bad) + [add_m("l", 1, d16(0x10, 2))]
+        c += brk(pgd(1), bad) + [addq("w", 3, d16(0x16, 2))]
+        c += brk(pgd(1), bad) + [not_("b", d16(0x19, 2))]
+        c += brk(pgd(1), bad) + [move("l", d16(0x20, 3), d16(0x24, 2))]
+    # a W pointer (the page writable: the MMUSR's W would be 0), an invalid
+    # pointer, an invalid root
+    c += [movea("l", imm(vb(1), "l"), 4)]
+    c += brk(PT40 + 4, good[PT40 + 4] | 4) + [move("l", Dn(1), d16(0x30, 4))]
+    c += brk(PT40 + 4, 0) + [move("l", d16(0x30, 4), Dn(2))]
+    c += brk(ROOT + 4 * 0x20, 0) + [move("w", d16(0x40, 2), Dn(3))]
+    c += brk(ROOT + 4 * 0x20, 0) + [move("b", Dn(3), d16(0x41, 4))]
+    # the supervisor reads an S page without a fault
+    c += brk(pgd(1), good[pgd(1)] | 0x80) + [move("l", d16(0x50, 2), Dn(4))]
+    # MOVEM to memory: first page, a later page in its first ICQ instruction,
+    # in its second (6 stores an ICQ instruction), .W on a W page, -(An);
+    # from memory: a later page (.L and .W)
+    mv = "d0-d7/a4-a6"
+    c += [movea("l", imm(vb(0), "l"), 4)]
+    c += brk(pgd(3), 0) + [movea("l", imm(va(3), "l"), 3), movem_st("l", mv, ind(3))]
+    c += brk(pgd(3), 0) + [movea("l", imm(va(3, -8), "l"), 3), movem_st("l", mv, ind(3))]
+    c += brk(pgd(3), 0) + [movea("l", imm(va(3, -0x20), "l"), 3), movem_st("l", mv, ind(3))]
+    c += brk(pgd(3), good[pgd(3)] | 4) + [movea("l", imm(va(3, -0xc), "l"), 3), movem_st("w", mv, ind(3))]
+    c += brk(pgd(2), 0) + [movea("l", imm(va(3, 0xc), "l"), 3), movem_st("l", mv, pre(3))]
+    c += brk(pgd(3), 0) + [movea("l", imm(va(3, -8), "l"), 3), movem_ld("l", ind(3), "d0-d4/a4-a6")]
+    c += brk(pgd(3), 0) + [movea("l", imm(va(3, -6), "l"), 3), movem_ld("w", ind(3), "d0-d4/a4-a6")]
+    c += [movea("l", imm(va(3, -0x20), "l"), 3), movem_ld("l", ind(3), "d0-d4/a4-a6")]
+    # MOVES under SFC / DFC (the SSW's TM is the FC)
+    c += [movea("l", imm(va(4), "l"), 2)]
+    for i, fc in enumerate((1, 2, 3, 5, 6)):
+        r = "d%d" % (1 + i % 4)
+        c += [moveq(fc, 0), movec_to("d0", "sfc"), movec_to("d0", "dfc")]
+        c += brk(pgd(4), 0) + [moves("l", d16(4 * i, 2), r, False)]
+        c += brk(pgd(4), 0) + [moves("w", d16(0x40 + 2 * i, 2), r, True)]
+        c += brk(pgd(4), good[pgd(4)] | 4) + [moves("b", d16(0x60 + i, 2), r, True)]
+    # MOVE to CCR / SR from memory, DIVU.L 64-bit (millicode)
+    c += [move("l", imm(0x00002700, "l"), d16(0x80, 2)), move("l", imm(7, "l"), d16(0x84, 2))]
+    c += brk(pgd(4), 0) + [move_to_ccr(d16(0x80, 2))]
+    c += brk(pgd(4), 0) + [move_to_sr(d16(0x82, 2))]
+    c += [moveq(0, 1), move("l", imm(1000, "l"), Dn(2))]
+    c += brk(pgd(4), 0) + [divl(d16(0x84, 2), 2, 1, False, True)]
+    # a memory-indirect EA in millicode: the pointer's load is in a call
+    # (ea_addr's ea_full_mem), so the fault comes with a return-stack depth
+    # of 1, which the assist must empty (six in a row would overflow it);
+    # then the pointer good and its target's page invalid (depth 0)
+    c += [movea("l", imm(va(7), "l"), 5), move("l", imm(va(4), "l"), ind(5))]
+    for k in range(6):
+        c += brk(pgd(7), 0) + [move_to_ccr(fidx(5, None, 0, "pre", 0x80 + 2 * (k & 1)))]
+    c += brk(pgd(4), 0) + [moves("l", fidx(5, None, 0, "pre", 0x84), "d6", False)]
+    # (a bitfield whose memory-indirect pointer faults: a long read in
+    # q800sim too, so no SIZE patch; then its field's page)
+    c += brk(pgd(7), 0) + [bf("bfffo", fidx(5, None, 0, "pre", 0x40), 2, 24, 5)]
+    c += brk(pgd(4), 0) + [bf("bfffo", fidx(5, None, 0, "pre", 0x40), 2, 24, 5)]
+    # bitfields over two pages: a register offset / width read (millicode,
+    # the field's longwords aligned) and immediate byte-wise long flows (a
+    # field ending in its third byte: byte accesses), the field's last part
+    # on the faulting page.  BFCHG on a W page: q800sim writes the first page's
+    # bytes before the fault, and the restart toggles them back (so must the
+    # core: the stores before the faulting one commit)
+    c += [movea("l", imm(va(5, -4), "l"), 3), movea("l", imm(va(5, -2), "l"), 4), moveq(6, 1), moveq(30, 2)]
+    c += brk(pgd(5), 0) + [bf_r("bfextu", ind(3), 1, 2, 3)]
+    # (not a register-operand BFINS / BFCHG / ... on a faulting page: the
+    # uisa routine bfwrite writes the CCR, and byte 4, before its other
+    # stores, so a fault there leaves the flags changed where q800sim
+    # restores them: FE68K.md W5)
+    c += brk(pgd(5), 0) + [bf("bfextu", ind(4), 3, 18, 0)]
+    c += brk(pgd(5), good[pgd(5)] | 4) + [bf("bfset", ind(4), 1, 22)]
+    c += brk(pgd(5), good[pgd(5)] | 4) + [bf("bfins", ind(4), 4, 17, 4)]
+    c += brk(pgd(5), good[pgd(5)] | 4) + [bf("bfchg", ind(4), 2, 19)]
+    c += brk(pgd(5), 0) + [bf("bfchg", ind(4), 5, 15)]
+    # (bitfields whose flow or routine reads a word or a longword: q800sim
+    # reads bytes, so its SSW says SIZE byte; decode fixes the core's up)
+    c += [movea("l", imm(va(5), "l"), 4)]
+    c += brk(pgd(5), 0) + [bf("bfextu", ind(4), 0, 16, 0)]
+    c += brk(pgd(5), 0) + [bf("bftst", ind(4), 4, 28)]
+    c += brk(pgd(5), 0) + [bf("bfffo", ind(4), 2, 24, 5)]
+    c += brk(pgd(5), good[pgd(5)] | 4) + [bf("bfclr", ind(4), 0, 32)]
+    c += [move("l", ind(3), Dn(0)), move("l", d16(4, 3), Dn(1))]
+    # user state: an S page, a W page, an invalid page (TM 1); TRAP #15 back
+    c += [movea("l", imm(va(6), "l"), 2)]
+    c += brk(pgd(6), good[pgd(6)] | 0x80) + to_user(USTK) + [move("l", d16(0x10, 2), Dn(0)),
+                                                              move("w", Dn(1), d16(0x14, 2)), trap(15)]
+    c += brk(pgd(6), good[pgd(6)] | 0x04) + to_user(USTK - 0x40) + [move("l", Dn(2), d16(0x18, 2)),
+                                                                     move("l", d16(0x18, 2), Dn(3)), trap(15)]
+    c += brk(pgd(6), 0) + to_user(USTK - 0x80) + [add_m("w", 4, d16(0x1c, 2)), trap(15)]
+    # read the areas back
+    c += [move("l", absl(va(0, off)), Dn(i % 5)) for i, off in enumerate(range(0, 7 * pg, 0x2c0))]
+    c += [movea("l", imm(vb(1), "l"), 4), move("l", d16(0x30, 4), Dn(1)), move("l", absw(CNT + 0x4c), Dn(2)),
+          move("l", absw(CNT + 0x50), Dn(3))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
+def t_mis_fault(p8k=False):
+    """MA: misaligned accesses that fault (acc_fault's environment: h_acc
+    records EA, format / vector | SSW and FA, maps the page back, RTE).  The
+    re-run splits each access into bytes; q800sim splits a page-crossing
+    access into bytes too, so a fault on the second page has FA = the page
+    start and SSW.MA set, SIZE the whole access's; a fault on the first page
+    (or a misaligned access within a page) has FA = the address, MA clear.
+    A store faulting on its second page leaves its first page's bytes
+    written (q800sim's), and the restart writes them again (a read-modify-
+    write reads them back first).  Cases:
+      - PLA loads / stores .W / .L across a page, the second page invalid or
+        W; the first page invalid; within a page (invalid); -(An), (An)+,
+        d16(An), memory to memory
+      - read-modify-writes across a page (ADD, SUB, NOT, ADDQ), the second
+        page W: the restart reads the first page's new bytes
+      - a load of bytes a faulted-and-restarted RMW stored (forwarding)
+      - MOVEM .L / .W across a page from a misaligned base
+      - millicode: MOVES across a page (SFC / DFC 1 and 5), MOVE to CCR from
+        an odd address across a page, DIVU.L with a misaligned operand
+      - a misaligned supervisor stack (2 mod 4): the fault's format 7 frame
+        and TRAP's format 0 frame are stored as misaligned longwords (the
+        exception routine's words re-run split)
+      - user state: a W page across a page boundary (TM 1)"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    CB = 0x21
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    for k in range(8):
+        good[PG40 + 4 * k] = (ACC_PA + k * pg) | CB
+    va = lambda k, off=0: ACC_V + pg * k + off
+    def brk(addr, v):
+        return [move("l", imm(v, "l"), absl(addr)), pflush("a")]
+    def pgd(k): return PG40 + 4 * k
+    inv = lambda k: brk(pgd(k), 0)
+    wp = lambda k: brk(pgd(k), good[pgd(k)] | 4)
+    c = acc_mmu_on(good, tcv) + dpat()
+    # loads across pages 1 / 2: page 2 invalid (MA), page 1 invalid (no MA)
+    for off, sz in ((-1, "w"), (-1, "l"), (-2, "l"), (-3, "l")):
+        c += [movea("l", imm(va(2, off), "l"), 2)]
+        c += inv(2) + [move(sz, ind(2), Dn(1))]
+        c += inv(1) + [move(sz, ind(2), Dn(2))]
+        c += inv(2) + [move(sz, post(2), Dn(3))]
+        c += [movea("l", imm(va(2, off) + (2 if sz == "w" else 4), "l"), 2)] + inv(2) + [move(sz, pre(2), Dn(4))]
+    # stores across pages: page 2 invalid / W (the first page's bytes stay)
+    for off, sz in ((-1, "w"), (-1, "l"), (-2, "l"), (-3, "l")):
+        c += [movea("l", imm(va(2, off), "l"), 2)]
+        c += inv(2) + [move(sz, Dn(5), ind(2))]
+        c += wp(2) + [move(sz, Dn(6), ind(2))]
+        c += wp(1) + [move(sz, Dn(7), ind(2))]
+        c += [movea("l", imm(va(3, off - 0x40), "l"), 3)]
+        c += wp(2) + [move(sz, d16(0x41, 3), d16(0, 2))]
+    # a misaligned access inside one page that faults (FA = the address)
+    c += [movea("l", imm(va(2, 0x101), "l"), 2)] + inv(2) + [move("l", ind(2), Dn(1))]
+    c += wp(2) + [move("w", Dn(1), d16(2, 2))]
+    # read-modify-writes across pages 3 / 4, page 4 W; then a load of what
+    # the restarted RMW stored
+    for i, (off, op) in enumerate(((-1, "add"), (-2, "sub"), (-3, "not"), (-1, "addq"))):
+        a = va(4, off)
+        c += [movea("l", imm(a, "l"), 2), movea("l", imm(a, "l"), 3), movea("l", imm(a + 2, "l"), 4),
+              movea("l", imm(va(3, 0x81 + 8 * i), "l"), 5)]
+        body = {"add": add_m("l", 1, ind(2)), "sub": sub_m("l", 6, post(3)), "not": not_("l", ind(2)),
+                "addq": addq("l", 5, ind(2))}[op]
+        c += wp(4) + [body, move("w", post(4), d16(-0x37, 5)), move("l", ind(5), Dn(2))]
+    # MOVEM across a page, misaligned
+    c += [movea("l", imm(va(5, -9), "l"), 3)] + inv(5) + [movem_st("l", "d0-d4", ind(3))]
+    c += [movea("l", imm(va(5, -7), "l"), 3)] + wp(5) + [movem_st("w", "d0-d7", ind(3))]
+    c += [movea("l", imm(va(5, -0xb), "l"), 3)] + inv(5) + [movem_ld("l", ind(3), "d0-d4")]
+    # millicode: MOVES across a page, MOVE to CCR, DIVU.L
+    c += [movea("l", imm(va(6, -1), "l"), 2)]
+    for fc in (1, 5):
+        c += [moveq(fc, 0), movec_to("d0", "sfc"), movec_to("d0", "dfc")]
+        c += inv(6) + [moves("l", ind(2), "d1", False)]
+        c += wp(6) + [moves("w", ind(2), "d2", True)]
+    c += [move("l", imm(0x00000015, "l"), d16(0x101, 2)), move("l", imm(7, "l"), d16(0x105, 2))]
+    c += [movea("l", imm(va(6, -1) - 0x100, "l"), 2)]
+    c += inv(6) + [move_to_ccr(d16(0x100 - 1 + 1, 2))]
+    c += [moveq(0, 1), move("l", imm(1000, "l"), Dn(2)), movea("l", imm(va(6, -2), "l"), 3),
+          move("l", imm(9, "l"), ind(3))]
+    c += inv(6) + [divl(ind(3), 2, 1, False, True)]
+    # a supervisor stack at 2 mod 4: the faults' frames and a TRAP's
+    c += [lea(d16(-0x202, 7), 7)]
+    c += [movea("l", imm(va(7, -2), "l"), 2)] + inv(7) + [move("l", ind(2), Dn(1)), trap(1)]
+    c += [lea(d16(0x202, 7), 7)]
+    # user state: a W page across a boundary (TM 1)
+    c += [movea("l", imm(va(7, -3), "l"), 2)]
+    c += wp(7) + to_user(USTK) + [move("l", Dn(2), ind(2)), move("l", ind(2), Dn(3)), trap(15)]
+    # read the areas back
+    c += [move("l", absl(va(0, off)), Dn(i % 5)) for i, off in enumerate(range(0x7f9, 8 * pg, 0x3fd))]
+    c += [move("l", absw(CNT + 0x4c), Dn(2)), move("l", absw(CNT + 0x50), Dn(3))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
+def link(an, d): return [0x4e50 | an, d & 0xffff]
+def unlk(an): return [0x4e58 | an]
+def cas(size, dc, du, ea): return [{"w": 0x0cc0, "l": 0x0ec0}[size] | ea6(ea), (du << 6) | dc] + ea[2]
+
+
+def mis_mc_body():
+    """MA, millicode: MOVES under SFC / DFC 5 and 1 at odd and 2 mod 4
+    addresses; MOVE to CCR / SR and from SR at odd addresses; DIVU.L /
+    DIVS.L (64-bit: millicode) and DIVU.W (PLA) with a misaligned operand;
+    register-operand bitfields (the routine's longword reads and writes) and
+    BFFFO at odd bases; a supervisor stack at 2 mod 4: TRAP (format 0),
+    TRAPV and a zero divide (format 2: the address longword), RTE from them;
+    BSR / JSR / RTS, PEA, LINK / UNLK on it; MOVEM to and from it"""
+    c = setup_regs() + mis_regs(1)
+    for fc in (5, 1):
+        c += [moveq(fc, 3), movec_to("d3", "sfc"), movec_to("d3", "dfc")]
+        for sz in "wl":
+            c += [moves(sz, ind(0), "d4", True), moves(sz, ind(0), "d5", False), moves(sz, d16(5, 1), "a2", True),
+                  moves(sz, post(2), "d6", False), moves(sz, pre(3), "a5", False), moves(sz, d16(0xffd, 4), "d7", True)]
+    c += [moveq(5, 3), movec_to("d3", "sfc"), movec_to("d3", "dfc")] + mis_regs(3)
+    c += [move("w", imm(0x0013, "w"), ind(0)), move_to_ccr(ind(0)), move_from_sr(d16(9, 1)), move_from_ccr(post(2)),
+          move("w", imm(0x2700, "w"), d16(2, 3)), move_to_sr(d16(2, 3))]
+    c += [move("l", imm(0x12345, "l"), ind(4)), move("l", imm(77, "l"), d16(5, 4)), moveq(0, 1), moveq(9, 2),
+          divl(ind(4), 2, 1, False, True), divl(d16(5, 4), 2, 1, True, True), divu(d16(5, 4), 3), divs(ind(4), 5)]
+    c += mis_regs(1) + [moveq(5, 1), moveq(23, 2)]
+    for op in ("bfextu", "bfexts", "bfins", "bfchg", "bfset", "bfclr"):
+        c += [bf_r(op, ind(5), 1, 2, 3), bf_r(op, d16(0xffb, 6), 1, 2, 4)]
+    c += [bf("bfffo", ind(6), 3, 24, 5), bf("bfextu", d16(0x0fff, 5), 2, 30, 6)]
+    c += [lea(d16(-0x202, 7), 7), trap(1), move_to_ccr(imm(0x02, "w")), trapv(), moveq(0, 4), divu(Dn(4), 3),
+          divl(Dn(4), 2, 1, False, True), bsr("mis_sub", "w"), pea(ind(5)), move("l", post(7), Dn(6)),
+          link(6, -0x20), move("l", Dn(1), d16(-4, 6)), unlk(6),
+          movem_st("l", "d0-d7/a0-a6", pre(7)), movem_ld("l", post(7), "d0-d7/a0-a6"), lea(d16(0x202, 7), 7),
+          bra_l("mis_over", "w"), Label("mis_sub"), move("l", Dn(1), pre(7)), move("l", post(7), Dn(2)), rts(),
+          Label("mis_over")]
+    return c + aregs()
+
+
+def t_mis_mc():
+    return exc_env(mis_mc_body())
+
+
+def t_mis_divl():
+    """MA: DIVx.L / MULx.L with a misaligned memory operand (32- and 64-bit
+    forms: PLA flows and millicode), d16(An) / (An)+ / -(An) at odd and
+    2 mod 4 addresses"""
+    c = setup_regs() + mis_regs(2)
+    for i in range(8):
+        c += [move("l", imm(0x1000 * (i + 3) + 7, "l"), d16(0x2c, i % 6)), moveq(-77 + i, 0), moveq(9, 1)]
+        # (DIVxL.L <ea>,Dr:Dq, 32-bit with Dr != Dq: a 12-uop flow, in the
+        # slice since flags_repair; overflow and zero divisor below)
+        c += [divl(d16(0x2c, i % 6), 0, 1, i % 2 == 1, i % 4 >= 2)]
+    c += [move("l", imm(0x80000000, "l"), Dn(0)), move("l", imm(-1, "l"), d16(0x2c, 1)), divl(d16(0x2c, 1), 0, 2, True, False),
+          move("l", imm(0, "l"), d16(0x2c, 2)), divl(d16(0x2c, 2), 0, 3, True, False),
+          divl(d16(0x2c, 2), 4, 5, False, False)]
+    c += mis_regs(1)
+    for i in range(4):
+        c += [move("l", imm(13 + i, "l"), ind(i)), move("l", imm(0x12345 * (i + 1), "l"), Dn(0)),
+              divl(post(i), 0, 0, i % 2 == 0, False), divl(pre(i), 0, 2, i % 2 == 1, True)]
+    return exc_env(c + aregs())
+
+
+def t_mis_irq():
+    """mis_basic's and mis_mc's accesses with interrupts on (run with
+    --irq-every): none may land inside a re-run"""
+    c = mis_mc_body()
+    return exc_env([move_to_sr(imm(0x2000, "w"))] + t_mis_basic() + c[len(setup_regs()):] +
+                   [move_to_sr(imm(0x2700, "w"))])
+
+
+def t_mis_cas():
+    """a misaligned CAS: the core does not split a locked access (out of
+    the slice)"""
+    return mis_regs(2) + [cas("l", 0, 1, ind(0))]
+
+
+def t_mis_unc():
+    """MA under B0: misaligned accesses to noncachable RAM (DTT1 CM 10): the
+    byte pieces are uncached accesses in a flow, made in program order by
+    the serialized re-run"""
+    c = unc_ttr_on() + setup_regs()
+    for off in (1, 2, 3, 0xd, 0xe, 0xf):
+        c += [movea("l", imm(UNC_RAM + 0x400 * (i + 1) + off, "l"), i) for i in range(6)]
+        c += [move("l", Dn(0), ind(0)), move("l", ind(0), Dn(1)), move("w", Dn(2), post(1)), move("w", pre(1), Dn(3)),
+              add_m("l", 4, d16(0x11, 2)), move("l", post(3), post(4)), movem_st("l", "d0-d3", ind(5)),
+              movem_ld("w", ind(5), "d4-d7"), cmpm("l", 3, 4)]
+    c += [moveq(0, 0), movec_to("d0", "dtt1")] + aregs()
+    return exc_env(c)
+
+
+def t_acc_wrongpath():
+    """faults on the wrong path only: 48 distinct BNE.S, always taken, each
+    run once (a cold predictor guesses some not taken), each behind a
+    divide (it reaches the ROB head late); the fall-through is a store to a
+    DTT1 region with W (MOVEM: the store is its first uop; its fault
+    completes at address generation, and it is the ROB entry after the
+    mispredicted branch) and a
+    load from an invalid page (it waits for the store: no walk); 24 more
+    with only the load (it walks at once; the walk's fault is provisional,
+    so the load waits for the ROB head, which it never reaches).  No fault
+    may be taken; the cold predictor mispredicts most of the 72 branches"""
+    good = {0xc0000 + 4 * 0x20: 0xc0a00 | 2, 0xc0a00: 0xc0c00 | 2, 0xc0c00: 0}
+    c = acc_mmu_on(good, 0x8000)
+    c += [move("l", imm(0x7f00c204, "l"), Dn(1)), movec_to("d1", "dtt1"), movea("l", imm(0x7f001000, "l"), 6),
+          movea("l", imm(ACC_V + 0x40, "l"), 5), moveq(1, 3), moveq(9, 4)]
+    for k in range(48):
+        c += [divu(imm(1, "w"), 4), tst("l", Dn(3)), bcc("ne", "wp%d" % k), movem_st("l", "d0", ind(6)),
+              move("l", ind(5), Dn(1)), Label("wp%d" % k), addq("l", 1, Dn(2))]
+    # (and 24 with only the load: it walks at once, as no older store waits)
+    for k in range(24):
+        c += [divu(imm(1, "w"), 4), tst("l", Dn(3)), bcc("ne", "wl%d" % k), move("l", d16(4 * k, 5), Dn(1)),
+              Label("wl%d" % k), addq("l", 1, Dn(2))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "dtt1", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
+def t_acc_double():
+    """a fault in the exception routine itself (TRAP #0 with the supervisor
+    stack on an invalid page): q800sim halts (a double fault); the front
+    end stops there"""
+    c = acc_mmu_on({0xc0000 + 4 * 0x20: 0}, 0x8000) + [movea("l", imm(ACC_V + 0x100, "l"), 7), trap(0)]
+    return exc_env_acc(c)
+
+
+# ---- B0: uncached accesses inside flows (the serialized re-run) ----
+TDEV = 0x50f00000      # the side-effect test device (uisa_iss.hh testdev): TICK, COUNT, FIFO, ID
+UNC_RAM = 0x50001000   # noncachable RAM (region 0x50 under DTT1 CM 10)
+
+
+def unc_body(a_nc, a_dev, a_c):
+    """the B0 cases on noncachable RAM at a_nc, the test device at a_dev and
+    cachable RAM at a_c (the address registers set here: a0 = a_nc, a1 = a_c,
+    a2 = a_dev):
+      - PLA stores and loads .B / .W / .L through (An), (An)+, -(An), d16,
+        (d8,An,Xn), abs.L; read-modify-writes; memory to memory both ways
+      - MOVEM to and from noncachable RAM (.L long flows, .W), -(An)
+      - millicode: MOVES, MOVE to CCR / SR from memory, DIVU.L, a register-
+        operand BFEXTU / BFINS, an immediate (byte-wise) BFCHG
+      - the test device inside flows: TICK through PLA loads, tests and
+        compares, MOVEM.L of TICK / COUNT / FIFO (program order: COUNT is
+        read after the TICK in the same instruction), CMPM of TICK against
+        COUNT, ADD to a register, DIVU.L by TICK (millicode), MOVES, the
+        reset (a store to ID, in a flow and by MOVEM)
+    Every value read lands in a register or in cachable memory the checker
+    compares; the device's counts are compared at the end."""
+    c = [movea("l", imm(a_nc, "l"), 0), movea("l", imm(a_c, "l"), 1), movea("l", imm(a_dev, "l"), 2),
+         moveq(4, 5)]
+    # stores to noncachable RAM: a pattern
+    c += [move("l", Dn(i), post(0)) for i in range(8)]
+    c += [move("w", Dn(3), post(0)), move("b", Dn(4), post(0)), move("b", Dn(5), post(0)), move("l", Dn(6), absl(a_nc + 0x40))]
+    c += [movea("l", imm(a_nc + 0x60, "l"), 0), move("l", Dn(7), pre(0)), move("w", Dn(1), pre(0)),
+          movea("l", imm(a_nc + 0x60, "l"), 0), move("w", Dn(2), d16(0x22, 0)),
+          move("l", Dn(3), idx(0x10, 0, "d5", True)), move("b", Dn(6), idx(0x29, 0, "d5", True))]
+    # loads
+    c += [movea("l", imm(a_nc, "l"), 0)]
+    c += [move("l", post(0), Dn(i)) for i in range(4)]
+    c += [move("w", ind(0), Dn(4)), move("b", d16(3, 0), Dn(5)), move("l", d16(0x40, 0), Dn(6)),
+          moveq(4, 5), move("l", idx(0x8, 0, "d5", True), Dn(7)), move("l", absl(a_nc + 0x18), Dn(0)), movea("l", d16(4, 0), 3),
+          add("l", ind(0), 1), sub("w", d16(6, 0), 2), cmp("l", d16(8, 0), 3), tst("l", d16(0xc, 0)), tst("b", absl(a_nc + 1))]
+    # read-modify-writes on noncachable RAM
+    c += [add_m("l", 1, ind(0)), addq("w", 3, d16(6, 0)), not_("b", d16(9, 0)), eor("l", 2, d16(0x10, 0)),
+          addi("l", 0x1234567, d16(0x14, 0)), bit_i("bset", 3, d16(0x15, 0)), neg("l", d16(0x18, 0)), clr("w", d16(0x1c, 0))]
+    # memory to memory: noncachable to cachable and back
+    c += [movea("l", imm(a_nc, "l"), 3), movea("l", imm(a_c, "l"), 4)]
+    c += [move("l", post(3), post(4)) for _ in range(4)]
+    c += [move("w", post(4), post(3)), movea("l", imm(a_nc + 0x10, "l"), 3), movea("l", imm(a_c + 0x10, "l"), 4),
+          move("l", d16(0x20, 4), d16(0x30, 3)), move("l", d16(0x24, 3), d16(0x34, 4))]
+    c += [addx_m("l", 3, 4), subx_m("w", 4, 3), movea("l", imm(a_nc + 0x10, "l"), 3), movea("l", imm(a_c + 0x10, "l"), 4),
+          cmpm("l", 3, 4), cmpm("w", 4, 3)]
+    # MOVEM to and from noncachable RAM (long flows: 12 and 14 registers)
+    c += [movea("l", imm(a_nc + 0x100, "l"), 3), movem_st("l", "d0-d7/a4-a7", ind(3)),
+          movem_ld("l", ind(3), "d0-d7/a4-a6"), movem_st("w", "d0-d7/a4-a6", d16(0x40, 3)),
+          movem_ld("w", d16(0x40, 3), "d0-d4"), movea("l", imm(a_nc + 0x200, "l"), 5), movem_st("l", "d0-d7/a0-a4", pre(5)),
+          movea("l", imm(a_nc + 0x100, "l"), 3), movem_ld("l", post(3), "d0-d7/a4-a6"),
+          movem_ld("l", d16(-0x40, 3), "d0-d1")]
+    # millicode on noncachable RAM: MOVES (SFC / DFC 5), MOVE to CCR / SR,
+    # DIVU.L 64-bit, register-operand bitfields, a byte-wise BFCHG
+    c += [moveq(5, 0), movec_to("d0", "sfc"), movec_to("d0", "dfc"), movea("l", imm(a_nc, "l"), 0)]
+    c += [moves("l", d16(4, 0), "d3", False), moves("w", d16(8, 0), "d4", True), moves("b", d16(0xb, 0), "d4", False),
+          move("w", imm(0x2000, "w"), d16(0x50, 0)), move("w", imm(0x0015, "w"), d16(0x52, 0)),
+          move_to_sr(d16(0x50, 0)), move_to_ccr(d16(0x52, 0)),
+          move("l", imm(77, "l"), d16(0x54, 0)), moveq(0, 1), move("l", imm(100000, "l"), Dn(2)),
+          divl(d16(0x54, 0), 2, 1, False, True), moveq(6, 1), moveq(20, 2),
+          bf_r("bfextu", d16(0x20, 0), 1, 2, 3), bf_r("bfins", d16(0x28, 0), 1, 2, 3),
+          bf("bfchg", d16(0x32, 0), 2, 19), bf("bfextu", d16(0x32, 0), 3, 18, 4)]
+    # the test device in flows (a2 = TICK; COUNT at 4, FIFO at 8, ID at 12)
+    c += [move("l", imm(0, "l"), d16(12, 2))]                    # reset (a store in a flow)
+    c += [move("l", ind(2), Dn(0)), move("l", d16(8, 2), Dn(1)), move("l", absl(a_dev), Dn(2)),
+          move("w", d16(2, 2), Dn(3)), move("b", d16(11, 2), Dn(4)), tst("l", ind(2)), tst("l", d16(8, 2)),
+          add("l", ind(2), 0), cmp("l", d16(4, 2), 0), moveq(4, 5), move("l", idx(4, 2, "d5", True), Dn(6))]
+    c += [move("l", ind(2), ind(1)), move("l", d16(8, 2), d16(4, 1)), move("l", d16(4, 2), d16(8, 1))]
+    c += [movem_ld("l", ind(2), "d0-d2"), movem_ld("l", ind(2), "d3-d4"), movem_ld("w", d16(8, 2), "d5-d6"),
+          movem_ld("l", ind(2), "d0-d3/a4-a6"), movem_ld("l", ind(2), "d0-d7/a4-a6")]
+    c += [movea("l", imm(a_dev, "l"), 3), movea("l", imm(a_dev + 4, "l"), 4), cmpm("l", 3, 4),
+          movea("l", imm(a_dev + 8, "l"), 3), movea("l", imm(a_dev + 4, "l"), 4), cmpm("l", 3, 4)]
+    c += [moveq(0, 1), move("l", imm(1000000, "l"), Dn(2)), divl(ind(2), 2, 1, False, True),
+          moves("l", ind(2), "d6", False), moves("l", d16(8, 2), "d7", False), move_to_ccr(d16(2, 2))]
+    c += [move("l", d16(4, 2), Dn(0)), move("l", Dn(0), absl(a_c + 0x80)), moveq(9, 0),
+          movem_st("l", "d0-d1", d16(8, 2)), move("l", d16(4, 2), Dn(1))]  # FIFO and ID: a reset
+    c += [move("l", ind(2), Dn(2)), move("l", d16(8, 2), Dn(3)), move("l", d16(4, 2), Dn(4))]
+    # exceptions with the supervisor stack on noncachable memory: the
+    # exception routine's frame stores, RTE's frame loads (millicode), the
+    # handlers' frame reads (PLA), the zero-divide assist
+    c += [move("l", An(7), absl(a_c + 0xc0)), movea("l", imm(a_nc + 0x3f0, "l"), 7)]
+    c += [trap(1), trap(3), move_to_ccr(imm(0x02, "w")), trapv(), moveq(0, 4), divu(Dn(4), 3), divl(Dn(4), 2, 1, False, True),
+          pea(d16(0x10, 0)), move("l", post(7), Dn(4)), jsr_pc("unc_sub%x" % a_nc), bcc("t", "unc_skip%x" % a_nc),
+          Label("unc_sub%x" % a_nc), move("l", ind(7), Dn(5)), rts(), Label("unc_skip%x" % a_nc)]
+    c += [movea("l", absl(a_c + 0xc0), 7)]
+    # read the areas back (cachable copies) and leave the registers in the buffer
+    c += [movea("l", imm(a_nc, "l"), 0)] + [move("l", d16(4 * k, 0), d16(0x100 + 4 * k, 1)) for k in range(24)]
+    return c
+
+
+def unc_ttr_on():
+    """DTT1 over region 0x50 for data, noncachable (CM 10): RAM at 0x50000000
+    and the test device; everything else cachable (TC.E = 0)"""
+    return [move("l", imm(0x5000c040, "l"), Dn(0)), movec_to("d0", "dtt1")]
+
+
+def t_unc_ttr():
+    """B0: uncached accesses inside flows through a noncachable TTR
+    (unc_body); each flow traps (GFAULT_FLOW), then runs again alone in the
+    ROB, its uncached accesses in program order"""
+    c = unc_ttr_on() + unc_body(UNC_RAM, TDEV, BUF + 0x3000)
+    c += [moveq(0, 0), movec_to("d0", "dtt1")] + aregs()
+    return exc_env(c)
+
+
+def t_unc_irq():
+    """t_unc_ttr with interrupts enabled (run with --irq-every): an interrupt
+    may be taken at a re-run's restart, before the instruction is decoded
+    again; none lands inside one"""
+    c = [move_to_sr(imm(0x2000, "w"))] + unc_ttr_on() + unc_body(UNC_RAM, TDEV, BUF + 0x3000)
+    c += [move_to_sr(imm(0x2700, "w")), moveq(0, 0), movec_to("d0", "dtt1")] + aregs()
+    return exc_env(c)
+
+
+def t_unc_page(p8k=False):
+    """B0 under TC.E: noncachable pages (CM 10 and CM 11) in region 0x40, one
+    of them mapping the test device's page, the rest of memory under DTT0 /
+    ITT0 (cachable).  unc_body on them, then MOVEMs crossing from a cachable
+    page into a noncachable one (the first ICQ instruction's accesses
+    cached, a later one's uncached)"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    # page 0, 1: cachable; 2: CM 10 RAM; 3: CM 11 RAM; 4: the device (CM 10)
+    for k, d in enumerate([(ACC_PA) | 0x21, (ACC_PA + pg) | 0x21, (ACC_PA + 2 * pg) | 0x41, (ACC_PA + 3 * pg) | 0x61,
+                           (TDEV & ~(pg - 1)) | 0x41]):
+        good[PG40 + 4 * k] = d
+    va = lambda k, off=0: ACC_V + pg * k + off
+    c = acc_mmu_on(good, tcv)
+    c += unc_body(va(2, 0x100), va(4, TDEV & (pg - 1)), va(1, 0x100))
+    c += unc_body(va(3, 0x80), va(4, TDEV & (pg - 1)), va(0, 0x200))
+    # MOVEM over the boundary of a cachable page and a noncachable one
+    mv = "d0-d7/a4-a6"
+    for k, off in ((2, -8), (2, -0x24), (3, -0x20)):
+        c += [movea("l", imm(va(k, off), "l"), 3), movem_st("l", mv, ind(3)), movem_ld("l", ind(3), "d0-d7/a4-a6"),
+              movem_ld("w", ind(3), "d0-d4")]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
+def t_unc_fault():
+    """B0 with access faults: a re-run whose instruction faults after its
+    uncached access (q800sim reads the device, faults, and reads it again on
+    the restart: so must the core), and faults before it (the access is not
+    made).  Region 0x40 page 1 is broken and fixed by h_acc; the device and
+    noncachable RAM are under DTT1 (CM 10)"""
+    pg = 0x1000
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    for k in range(4):
+        good[PG40 + 4 * k] = (ACC_PA + k * pg) | (0x41 if k == 0 else 0x21)   # page 0 noncachable
+    va = lambda k, off=0: ACC_V + pg * k + off
+    def brk(addr, v):
+        return [move("l", imm(v, "l"), absl(addr)), pflush("a")]
+    pgd = PG40 + 4
+    c = acc_mmu_on(good, 0x8000) + unc_ttr_on()
+    c += [movea("l", imm(TDEV, "l"), 2), movea("l", imm(va(1, 0x10), "l"), 3), movea("l", imm(UNC_RAM, "l"), 0)]
+    for bad in (0, good[pgd] | 4):
+        # the device read, then the faulting store (a write fault: invalid or W)
+        c += brk(pgd, bad) + [move("l", ind(2), ind(3))]
+        c += brk(pgd, bad) + [move("l", d16(8, 2), d16(4, 3))]
+        c += brk(pgd, bad) + [move("l", ind(0), d16(8, 3))]
+        # MOVEM from the device into registers, then a store
+        c += [movem_ld("l", ind(2), "d0-d2")] + brk(pgd, bad) + [move("l", Dn(1), d16(12, 3))]
+    # the faulting load first, then the device (CMPM: (a3)+ first) -- the
+    # device must not be read before the fault
+    for k in range(3):
+        c += brk(pgd, 0) + [movea("l", imm(va(1, 0x40 + 8 * k), "l"), 3), movea("l", imm(TDEV + 4 * (k & 1), "l"), 4),
+                            cmpm("l", 3, 4)]
+        c += brk(pgd, 0) + [move("l", d16(0x60, 3), ind(2))]   # a load fault, then a device store (no reset: TICK)
+        c += brk(pgd, 0) + [movea("l", imm(va(1, 0x80), "l"), 3), add_m("l", 0, ind(3)), move("l", ind(2), Dn(5))]
+    # a MOVEM from a noncachable page over into the broken page (a later ICQ
+    # instruction faults after the uncached ones ran; the restart re-runs it all)
+    c += [movea("l", imm(va(1, -0x20), "l"), 4), movem_st("l", "d0-d7/a0-a3", ind(4))]
+    c += brk(pgd, 0) + [movem_ld("l", ind(4), "d0-d7/a0-a2")]
+    c += [move("l", d16(4, 2), Dn(6)), moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "dtt1", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
+def t_unc_irqfault():
+    """interrupts whose handler (h_brk, armed once per CMPM) breaks the page
+    the next CMPM.L (a3)+,(a4)+ reads first ((a3): region 0x40, page 1; (a4)
+    the test device's TICK): the CMPM faults on (a3) before any device read
+    (h_acc maps the page back, RTE), then traps on (a4) and re-runs.  (It was
+    meant to put the break between a GFAULT_FLOW and its re-run, where the
+    re-run's program order -- ser_order -- keeps the device read behind the
+    faulting (a3); but the front end takes no interrupt at a restart pc
+    (fe68k.cc irq_hold), so none lands there: FE68K.md B0)"""
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    for k in range(4):
+        good[PG40 + 4 * k] = (ACC_PA + k * 0x1000) | 0x21
+    pgd = PG40 + 4
+    env = exc_env([], handlers=dict([(2, "h_acc")] + [(v, "h_brk") for v in range(25, 32)]))
+    # (one break per armed CMPM: the body arms CNT + 0x44 before each, h_brk
+    # breaks the page only while armed and disarms; without that an
+    # interrupt at every restart would break the page forever)
+    brk = [Label("h_brk"), tst("l", absw(CNT + 0x44)), bcc("eq", "hb_out"), move("l", imm(0, "l"), absw(CNT + 0x44)),
+           move("l", imm(0, "l"), absl(pgd)), pflush("a"), addq("l", 1, absw(CNT + 0x48)), Label("hb_out"), rte()]
+    for i, x in enumerate(env):
+        if isinstance(x, Label) and x.name == "start":
+            env = env[:i] + acc_handler() + brk + env[i:]
+            break
+    c = acc_mmu_on(good, 0x8000) + unc_ttr_on() + [move_to_sr(imm(0x2000, "w")), moveq(0, 6)]
+    for k in range(64):
+        c += [move("l", imm(1, "l"), absw(CNT + 0x44)),
+              movea("l", imm(ACC_V + 0x1000 + 8 * (k & 15), "l"), 3), movea("l", imm(TDEV, "l"), 4), cmpm("l", 3, 4),
+              scc("eq", Dn(5)), add("b", Dn(5), 6)]
+    c += [move_to_sr(imm(0x2700, "w")), move("l", absl(TDEV + 4), Dn(7)), move("l", absw(CNT + 0x48), Dn(5)),
+          moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "dtt1", "itt0", "urp", "srp")] + aregs()
+    return env + c
+
+
+def t_unc_wrongpath():
+    """uncached accesses on the wrong path only: 48 cold BNE.S, always taken,
+    each behind a divide; the fall-through reads the test device inside a
+    flow (TICK into a register, a TST, a MOVEM) and through a one-uop load
+    (MOVEA: no flags), and stores to its ID (a reset).  No device access may
+    be made: the device's counts must stay 0"""
+    c = unc_ttr_on() + [movea("l", imm(TDEV, "l"), 5), moveq(1, 3), moveq(9, 4)]
+    for k in range(48):
+        wrong = [[move("l", ind(5), Dn(1))], [tst("l", d16(8, 5))], [movem_ld("l", ind(5), "d0-d1")],
+                 [movea("l", d16(8, 5), 6)], [move("l", Dn(3), d16(12, 5))], [moves("l", ind(5), "d6", False)]][k % 6]
+        c += [divu(imm(1, "w"), 4), tst("l", Dn(3)), bcc("ne", "uw%d" % k)] + wrong + [Label("uw%d" % k), addq("l", 1, Dn(2))]
+    c += [move("l", d16(4, 5), Dn(7)), moveq(0, 0), movec_to("d0", "dtt1")] + aregs()
+    return exc_env(c)
+
+
+# ---- B1 / B2: the Quadra 800 board (ooo_core --q800: an ELF through q800sim's
+# load_linux; directed.TESTS entries with "_q800": the ELF's code, the
+# options) ----
+Q8_RAM_MB = 128
+Q8_APPEND = "root=/dev/sda5 console=ttyS0 b1=bootinfo"
+Q8_INITRD = bytes((0x5a + 7 * i) & 0xff for i in range(0x1234))
+
+
+def _rol(v, n):
+    return ((v << n) | (v >> (32 - n))) & 0xffffffff
+
+
+def q8_bootinfo(ram_mb=Q8_RAM_MB, append=Q8_APPEND, initrd=Q8_INITRD):
+    """q800sim's load_linux records (q800.cc), in order: (tag, data bytes);
+    the RNG seed's data as None (its bytes come from std::mt19937)"""
+    def w(*xs):
+        return b"".join(x.to_bytes(4, "big") for x in xs)
+    ram = ram_mb << 20
+    recs = [(0x0001, w(3)), (0x0003, w(4)), (0x0004, w(4)), (0x0002, w(4)), (0x800a, w(2)), (0x8000, w(35)),
+            (0x8009, w(ram_mb)), (0x0005, w(0, ram)), (0x8001, w(0xf9000e00)), (0x8002, w(8)),
+            (0x8004, w((600 << 16) | 800)), (0x8003, w(0x340)), (0x8006, w(0x5000c020))]
+    if append:
+        sz = (4 + len(append) + 1 + 3) & ~3
+        recs.append((0x0007, append.encode() + b"\0" * (sz - 4 - len(append))))
+    recs.append((0x0008, None))
+    if initrd:
+        recs.append((0x0006, w((ram - len(initrd)) & ~0xfff, len(initrd))))
+    recs.append((0x0000, b""))
+    return recs
+
+
+def q8_bootinfo_sum(recs):
+    """the checksum t_q8_bootinfo computes: per record d7 = rol(d7, 5) ^ tag
+    ^ size << 16, then per data word (not the RNG seed's) d7 = rol(d7, 5) ^ word"""
+    d7 = 0
+    for tag, data in recs:
+        size = 4 + (36 if data is None else len(data))
+        d7 = _rol(d7, 5) ^ tag ^ (size << 16)
+        if data is not None:
+            for i in range(0, len(data), 2):
+                d7 = _rol(d7, 5) ^ int.from_bytes(data[i:i + 2], "big")
+    return d7
+
+
+def t_q8_bootinfo(bi=0):
+    """B1: a bare-metal "kernel" walks the bootinfo records q800sim's
+    load_linux put past its end (bi): each record's tag, size and data words
+    (the RNG seed's skipped) into a checksum, copied to RAM at 0x3000; the
+    command line copied to 0x2000; the initrd's first and last longwords
+    (RAMDISK's base and size); then the record count and the checksum against
+    the expected ones (else TAS: out of the slice, so the run fails).  The
+    checker compares every register and memory with the reference, which reads
+    the same records from its image."""
+    recs = q8_bootinfo()
+    c = [movea("l", imm(0x8000, "l"), 7), movea("l", imm(bi, "l"), 0), movea("l", imm(0x3000, "l"), 1),
+         moveq(0, 6), moveq(0, 7)]
+    c += [Label("bi_rec"), moveq(0, 0), moveq(0, 1), move("w", post(0), Dn(0)), move("w", post(0), Dn(1)),
+          addq("l", 1, Dn(6)), move("w", Dn(0), post(1)), move("w", Dn(1), post(1)),
+          move("l", Dn(1), Dn(2)), swap(2), clr("w", Dn(2)), shift_i("ro", True, "l", 5, 7), eor("l", 0, Dn(7)), eor("l", 2, Dn(7)),
+          move("l", Dn(1), Dn(2)), subq("l", 4, Dn(2)), shift_i("ls", False, "l", 1, 2),
+          cmpi("w", 0x0008, Dn(0)), bcc("ne", "bi_words"), adda("l", Dn(2), 0), adda("l", Dn(2), 0), bcc("t", "bi_next"),
+          Label("bi_words"), cmpi("w", 0x0007, Dn(0)), bcc("ne", "bi_w0"), move("l", An(0), absl(0x2ffc)),
+          Label("bi_w0"), bcc("t", "bi_wtst"),
+          Label("bi_wl"), move("w", post(0), Dn(3)), move("w", Dn(3), post(1)), shift_i("ro", True, "l", 5, 7), eor("l", 3, Dn(7)),
+          Label("bi_wtst"), dbcc("f", 2, "bi_wl"),
+          Label("bi_next"), cmpi("w", 0x0006, Dn(0)), bcc("ne", "bi_nrd"),
+          move("l", d16(-8, 0), Dn(4)), move("l", d16(-4, 0), Dn(5)), Label("bi_nrd"),
+          tst("w", Dn(0)), bcc("ne", "bi_rec", "w")]
+    # the initrd: its first and last longwords, from RAMDISK's base / size (d4, d5)
+    c += [movea("l", Dn(4), 2), move("l", ind(2), Dn(3)), adda("l", Dn(5), 2), move("l", d16(-4, 2), Dn(2))]
+    # the command line, from its record (its address at 0x2ffc), into 0x2000
+    c += [movea("l", absl(0x2ffc), 3), movea("l", imm(0x2000, "l"), 4), Label("bi_cl"), move("b", post(3), post(4)),
+          bcc("ne", "bi_cl")]
+    rd = Q8_INITRD
+    c += [cmpi("l", len(recs), Dn(6)), bcc("ne", "bi_fail", "w"), cmpi("l", q8_bootinfo_sum(recs), Dn(7)),
+          bcc("ne", "bi_fail", "w"), cmpi("l", int.from_bytes(rd[:4], "big"), Dn(3)), bcc("ne", "bi_fail", "w"),
+          cmpi("l", int.from_bytes(rd[-4:], "big"), Dn(2)), bcc("ne", "bi_fail", "w"), bcc("t", "bi_done", "w"), Label("bi_fail"), [0x4ad0], Label("bi_done")]
+    return c
+
+
+def q8_elf(fn):
+    """the ELF of a --q800 test whose code depends on where its bootinfo
+    starts: built twice (the code's size does not depend on the address)"""
+    bi = elf_end(fn(0))
+    return elf(fn(bi))
+
+
+VIA1, VIA2 = 0x50000000, 0x50002000
+
+
+def t_q8_via(bi=0):
+    """B2: bare-metal device accesses under a DTT (DTT1 over 0x50-0x5f,
+    noncachable; DTT0 over 0xf9, noncachable: VRAM and the DAFB): VIA1 and
+    VIA2 registers read and written (data direction, output, the interrupt
+    enable and flag registers, timer 1 loaded and its counter read as it
+    counts: values from the board's clock, the reference's instruction
+    count), byte reads through PLA flows (serialized re-runs) and MOVEM, the
+    I/O window's mirror, the SCC's status, the machine ID, a DAFB register,
+    VRAM (the image), 0x50f00000 (the I/O mirror: no test device in board
+    mode).  The reference replays every device read the RTL made and compares
+    every device write"""
+    c = [movea("l", imm(0x8000, "l"), 7), move("l", imm(0x500fc040, "l"), Dn(0)), movec_to("d0", "dtt1"),
+         move("l", imm(0xf900c040, "l"), Dn(0)), movec_to("d0", "dtt0"),
+         movea("l", imm(VIA1, "l"), 0), movea("l", imm(VIA2, "l"), 1), movea("l", imm(0x3000, "l"), 2)]
+    R = lambda n: n * 0x200      # VIA register n
+    # VIA1: DDRB (2) / ORB (0), DDRA (3) / ORA (15); IER (14), IFR (13)
+    c += [move("b", d16(R(2), 0), Dn(1)), move("b", d16(R(0), 0), Dn(2)), move("b", d16(R(14), 0), Dn(3)),
+          move("b", d16(R(13), 0), Dn(4)), move("b", Dn(1), post(2)), move("b", Dn(2), post(2)), move("b", Dn(3), post(2)),
+          move("b", Dn(4), post(2))]
+    c += [move("b", imm(0x7f, "b"), d16(R(14), 0)), move("b", imm(0x7f, "b"), d16(R(13), 0)),
+          move("b", d16(R(14), 0), Dn(5)), move("b", imm(0xf7, "b"), d16(R(2), 1)), move("b", d16(R(2), 1), Dn(6))]
+    # timer 1: latch 0x0400, start it (T1C-H), read the counter as it runs
+    c += [move("b", imm(0x00, "b"), d16(R(6), 0)), move("b", imm(0x04, "b"), d16(R(5), 0))]
+    for k in range(8):
+        c += [move("b", d16(R(4), 0), Dn(k % 8)), move("b", d16(R(5), 0), post(2))] + [nop()] * (k * 3)
+    c += [movem_ld("w", d16(R(4), 0), "d0-d1"), move("b", d16(R(13), 0), Dn(2)), tst("b", d16(R(13), 0)),
+          move("b", d16(R(4), 0), Dn(3)), move("b", d16(R(13), 0), Dn(4))]
+    # the I/O window's mirror (0x50040000 is VIA1 again), the SCC's RR0, the machine ID
+    c += [move("b", absl(0x50040000 + R(2)), Dn(5)), move("b", absl(0x5000c020), Dn(6)), move("l", absl(0x5ffffffc), Dn(7))]
+    # (0x50f00000, the side-effect test device's address without a board, is
+    # the I/O window's mirror here: VIA1's ORB, a word read is two byte reads)
+    c += [move("w", absl(0x50f00000), Dn(3)), move("l", Dn(3), post(2))]
+    c += [move("l", Dn(5), post(2)), move("l", Dn(6), post(2)), move("l", Dn(7), post(2))]
+    # the DAFB, VRAM
+    c += [move("l", imm(0x12345678, "l"), absl(0xf9800010)), move("l", absl(0xf9800010), Dn(1)),
+          move("l", imm(0xcafef00d, "l"), absl(0xf9000e00)), move("l", absl(0xf9000e00), Dn(2)),
+          move("l", Dn(1), post(2)), move("l", Dn(2), post(2))]
+    c += [moveq(0, 0), movec_to("d0", "dtt0"), movec_to("d0", "dtt1")]
+    return c
+
+
+def t_q8_mis(bi=0):
+    """MA on the board: misaligned device accesses (DTT1, noncachable) in
+    regions the board composes from bytes -- VIA1 / VIA2 registers (a word or
+    longword at an odd or 2 mod 4 address is the byte registers in turn),
+    the SCC's status -- each the re-run's byte pieces, which the reference's
+    one access (q800sim's) replays from; misaligned writes to VIA2's DDRB
+    pair; aligned device reads and writes inside an instruction whose other
+    access is misaligned (they are split too); VRAM (the image) across a
+    16-byte line and RAM across a page"""
+    c = [movea("l", imm(0x8000, "l"), 7), move("l", imm(0x500fc040, "l"), Dn(0)), movec_to("d0", "dtt1"),
+         move("l", imm(0xf900c040, "l"), Dn(0)), movec_to("d0", "dtt0"),
+         movea("l", imm(VIA1, "l"), 0), movea("l", imm(VIA2, "l"), 1), movea("l", imm(0x3001, "l"), 2)]
+    R = lambda n: n * 0x200
+    c += [move("w", d16(R(2) - 1, 0), Dn(1)), move("l", d16(R(13) - 3, 0), Dn(2)), move("w", d16(R(14) - 1, 0), Dn(3)),
+          move("l", d16(R(3) - 2, 0), Dn(4)), move("b", Dn(1), post(2)), move("l", Dn(2), post(2)),
+          move("l", Dn(3), post(2)), move("l", Dn(4), post(2))]
+    c += [move("w", imm(0xf7f7, "w"), d16(R(2) - 1, 1)), move("w", d16(R(2) - 1, 1), Dn(5)),
+          move("l", absl(0x5000c01f), Dn(6)), move("l", Dn(5), post(2)), move("l", Dn(6), post(2))]
+    # an aligned device write in an instruction whose read is misaligned
+    # (the re-run splits it too: VIA2's DDRB, then DDRA, as bytes)
+    c += [movea("l", imm(0x3101, "l"), 3), move("w", imm(0x3f5a, "w"), ind(3)), move("w", post(3), d16(R(2), 1)),
+          move("b", d16(R(2), 1), Dn(0)), move("l", Dn(0), post(2))]
+    # VRAM across a line, RAM across a page
+    c += [move("l", imm(0xcafef00d, "l"), absl(0xf9000e0e)), move("l", absl(0xf9000e0d), Dn(1)),
+          movea("l", imm(0x4ffe, "l"), 3), move("l", Dn(1), ind(3)), move("l", d16(1, 3), Dn(2)),
+          move("l", Dn(1), post(2)), move("l", Dn(2), post(2))]
+    c += [moveq(0, 0), movec_to("d0", "dtt0"), movec_to("d0", "dtt1")]
+    return c
+
+
+def t_q8_mis_devfirst(bi=0):
+    """MA: a device read ahead of a misaligned access in one instruction: the
+    first attempt (a B0 re-run) reads the device, the misaligned store then
+    re-runs the instruction split, which reads it again (q800sim reads it
+    once): out of the slice, and the checker stops there"""
+    c = [movea("l", imm(0x8000, "l"), 7), move("l", imm(0x500fc040, "l"), Dn(0)), movec_to("d0", "dtt1"),
+         movea("l", imm(VIA1, "l"), 0), movea("l", imm(0x3001, "l"), 2), move("l", d16(0, 0), d16(1, 2))]
+    return c
+
+
+# ---- B3: the SCC console (the board's escc_t, channel A: Linux's ttyS0) ----
+SCC_A_CTL, SCC_A_DATA = 0x5000c022, 0x5000c026
+GETC_POLLS = 4000
+
+
+def q8_io_on():
+    """DTT1 over 0x50-0x5f (the I/O window), noncachable"""
+    return [move("l", imm(0x500fc040, "l"), Dn(0)), movec_to("d0", "dtt1")]
+
+
+def scc_wr(reg, v):
+    """write SCC channel A register reg (a0: its control port): the pointer
+    in WR0, then the value"""
+    return [move("b", imm(reg, "b"), ind(0)), move("b", imm(v, "b"), ind(0))]
+
+
+def scc_init(rx_int=False):
+    """a0 / a1: channel A's control / data ports; a hard reset (WR9), 8 bits
+    x16 (WR4), the receiver on (WR3), the transmitter on (WR5), local loopback
+    off (WR14: the reset value has it on), interrupts on every received
+    character or none (WR1)"""
+    return ([movea("l", imm(SCC_A_CTL, "l"), 0), movea("l", imm(SCC_A_DATA, "l"), 1)] + scc_wr(9, 0xc0) +
+            scc_wr(4, 0x44) + scc_wr(3, 0xc1) + scc_wr(5, 0xe8) + scc_wr(14, 0x00) + scc_wr(1, 0x10 if rx_int else 0x00))
+
+
+def scc_subs():
+    """the console subroutines (a0 / a1 the SCC's ports): putc (d0, polled on
+    RR0's Tx empty), getc (into d0, polled on RR0's Rx available; after
+    GETC_POLLS polls with nothing, TAS: out of the slice, the run fails),
+    puthex
+    (d3: 8 hex digits, d0-d2 clobbered)"""
+    return [Label("putc"), bit_i("btst", 2, ind(0)), bcc("eq", "putc"), move("b", Dn(0), ind(1)), rts(),
+            Label("getc"), move("l", imm(GETC_POLLS, "l"), Dn(5)),
+            Label("gc_l"), bit_i("btst", 0, ind(0)), bcc("ne", "gc_got"), subq("l", 1, Dn(5)), bcc("ne", "gc_l"),
+            [0x4ad0],
+            Label("gc_got"), move("b", ind(1), Dn(0)), rts(),
+            Label("puthex"), moveq(7, 2),
+            Label("ph_l"), shift_i("ro", True, "l", 4, 3), move("l", Dn(3), Dn(0)), andi("l", 15, Dn(0)),
+            cmpi("l", 10, Dn(0)), bcc("lt", "ph_d"), addq("l", 7, Dn(0)), Label("ph_d"), addi("l", 0x30, Dn(0)),
+            bsr("putc", "w"), dbcc("f", 2, "ph_l"), rts()]
+
+
+def puts(text):
+    c = []
+    for ch in text:
+        c += [moveq(ord(ch), 0), bsr("putc", "w")]
+    return c
+
+
+def q8_prog(body, handlers=None):
+    """a --q800 program: the stack, the I/O window under DTT1, the console,
+    body, then DTT1 off (the end opword).  handlers ({vector: [label, code]}):
+    a vector table (VBR) whose other entries go to TAS (out of the slice:
+    an unexpected exception fails the run)"""
+    c = [bra_l("start", "w")] + scc_subs()
+    if handlers is not None:
+        c += [Align(4), Label("vtab")] + [lw_label(handlers[v][0] if v in handlers else "h_bad") for v in range(256)]
+        c += [Label("h_bad"), [0x4ad0]]
+        for v in sorted(handlers):
+            c += [Label(handlers[v][0])] + handlers[v][1]
+    c += [Label("start"), movea("l", imm(0x8000, "l"), 7)] + q8_io_on()
+    if handlers is not None:
+        c += [lea_pc("vtab", 3), movec_to("a3", "vbr")]
+    return c + body + [moveq(0, 0), movec_to("d0", "dtt1")]
+
+
+def t_q8_hello(bi=0):
+    """B3: polled console output: "hello, q800" on the SCC's channel A (the
+    board prints it; --console-out has it)"""
+    return q8_prog(scc_init() + puts("hello, q800\r\n"))
+
+
+def t_q8_echo(bi=0):
+    """B3: polled console input: the program prints a prompt and echoes what
+    it reads (RR0's Rx available, then the data port) until a CR, each
+    character also kept at 0x3000; the console script (q800sim's syntax)
+    waits for the prompt and types "abc\r".  The keys reach the RTL only
+    through device reads, which the reference replays"""
+    c = scc_init() + puts("ready> ") + [movea("l", imm(0x3000, "l"), 2), moveq(0, 4)]
+    c += [Label("e_l"), bsr("getc", "w"), move("b", Dn(0), post(2)), addq("l", 1, Dn(4)), bsr("putc", "w"),
+          cmpi("b", 13, Dn(0)), bcc("ne", "e_l")]
+    return q8_prog(c + puts("\r\nok\r\n"))
+
+
+# ---- B4: the board's interrupts (VIA1 level 6, the SCC level 4: the A/UX
+# table, VIA1 port B bit 6 low) ----
+VR = lambda n: n * 0x200      # VIA register n
+T1_CNT, RX_CNT, RX_FLAG, RX_BUF = 0x3000, 0x3004, 0x3008, 0x3100
+T1_LATCH, T1_LOOPS = 0x60, 50000
+
+
+def t_q8_via_t1(bi=0):
+    """B4: VIA1 timer 1 free-running (ACR 0x40, latch T1_LATCH: an interrupt
+    every T1_LATCH + 2 VIA cycles, ~3100 instructions at q800sim's 40 ns per
+    instruction), its interrupt enabled (IER), the SR mask 0, a loop of
+    2 * T1_LOOPS instructions; the level 6 handler counts and clears the flag
+    (a read of T1C-L).  Then the mask back to 7 and the count printed: it
+    must be q800sim's for the same ELF (run_m68k.py runs q800sim)"""
+    h = {30: ["h_t1", [move("b", d16(VR(4), 2), Dn(7)), addq("l", 1, absw(T1_CNT)), rte()]]}
+    c = scc_init() + [clr("l", absw(T1_CNT)), movea("l", imm(VIA1, "l"), 2),
+                      move("b", imm(0x7f, "b"), d16(VR(14), 2)), move("b", imm(0x7f, "b"), d16(VR(13), 2)),
+                      move("b", imm(0x40, "b"), d16(VR(11), 2)), move("b", imm(T1_LATCH & 0xff, "b"), d16(VR(6), 2)),
+                      move("b", imm(T1_LATCH >> 8, "b"), d16(VR(5), 2)), move("b", imm(0xc0, "b"), d16(VR(14), 2)),
+                      move_to_sr(imm(0x2000, "w")), move("l", imm(T1_LOOPS, "l"), Dn(1)),
+                      Label("t1_l"), subq("l", 1, Dn(1)), bcc("ne", "t1_l"),
+                      move_to_sr(imm(0x2700, "w")), move("b", imm(0x7f, "b"), d16(VR(14), 2))]
+    c += puts("T1 ticks=") + [move("l", absw(T1_CNT), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
+
+def t_q8_scc_rx(bi=0):
+    """B4: the SCC's receive interrupt (WR1: on every character; level 4):
+    the program prints a prompt and waits with the mask at 0; the console
+    script types "xyz\r"; the handler reads each character (which drops the
+    request), keeps it at RX_BUF, echoes it, counts, resets the highest IUS
+    (WR0 0x38) and sets RX_FLAG on the CR.  Then the count is printed: it and
+    the echo must be q800sim's"""
+    h = {28: ["h_rx", [move("b", ind(1), Dn(6)), move("b", Dn(6), post(4)), move("b", Dn(6), ind(1)),
+                       addq("l", 1, absw(RX_CNT)), move("b", imm(0x38, "b"), ind(0)), cmpi("b", 13, Dn(6)),
+                       bcc("ne", "h_rx_r"), move("l", imm(1, "l"), absw(RX_FLAG)), Label("h_rx_r"), rte()]]}
+    c = scc_init(rx_int=True) + [clr("l", absw(RX_CNT)), clr("l", absw(RX_FLAG)), movea("l", imm(RX_BUF, "l"), 4)]
+    c += puts("ready> ") + [move_to_sr(imm(0x2000, "w")), move("l", imm(20000, "l"), Dn(5)),
+                            Label("rx_w"), tst("l", absw(RX_FLAG)), bcc("ne", "rx_done"), subq("l", 1, Dn(5)),
+                            bcc("ne", "rx_w"), [0x4ad0], Label("rx_done"), move_to_sr(imm(0x2700, "w"))]
+    c += puts("\r\ngot ") + [move("l", absw(RX_CNT), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
+
+def t_q8_via_race(bi=0):
+    """B4: a level that drops before the core takes it.  VIA1 timer 1 as in
+    q8_via_t1 (a shorter latch), while the loop itself reads T1C-L (a one-uop
+    MOVEA word load, which clears the T1 flag when it reaches the ROB head)
+    with the mask at 0.  The front end decides to take level 6 ahead of
+    retirement; when an older read has dropped it by then, the core and the
+    reference still take it there (q800sim, which looks at every boundary,
+    would not).  The handler counts its entries and those that found no T1
+    flag in the IFR"""
+    h = {30: ["h_t1", [move("b", d16(VR(13), 2), Dn(7)), addq("l", 1, absw(T1_CNT)), bit_i("btst", 6, Dn(7)),
+                       bcc("ne", "h_t1_r"), addq("l", 1, absw(RX_CNT)), Label("h_t1_r"),
+                       move("b", d16(VR(4), 2), Dn(7)), rte()]]}
+    c = scc_init() + [clr("l", absw(T1_CNT)), clr("l", absw(RX_CNT)), movea("l", imm(VIA1, "l"), 2),
+                      move("b", imm(0x7f, "b"), d16(VR(14), 2)), move("b", imm(0x7f, "b"), d16(VR(13), 2)),
+                      move("b", imm(0x40, "b"), d16(VR(11), 2)), move("b", imm(0x18, "b"), d16(VR(6), 2)),
+                      move("b", imm(0x00, "b"), d16(VR(5), 2)), move("b", imm(0xc0, "b"), d16(VR(14), 2)),
+                      move_to_sr(imm(0x2000, "w")), move("l", imm(8000, "l"), Dn(1)),
+                      Label("tr_l"), movea("w", d16(VR(4), 2), 5), nop(), nop(), subq("l", 1, Dn(1)), bcc("ne", "tr_l"),
+                      move_to_sr(imm(0x2700, "w")), move("b", imm(0x7f, "b"), d16(VR(14), 2))]
+    c += puts("T1 entries=") + [move("l", absw(T1_CNT), Dn(3)), bsr("puthex", "w")]
+    c += puts(" without the flag=") + [move("l", absw(RX_CNT), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
+
+# ---- B8: --q800-restore (a q800sim checkpoint of the same ELF) ----
+RS_CKPT = 150000   # q800sim's instruction count at the checkpoint (in the loop)
+
+
+def t_q8_restore(bi=0):
+    """B8: state that must survive a checkpoint: the MMU on (TC.E with ITT0 /
+    DTT0 over RAM and DTT1 over the I/O window, so nothing is walked; URP /
+    SRP set), the USP, SFC / DFC, the VBR, the SCC set up, VIA1 T1 running
+    with its interrupt on, and the SR at 0x2010: the mask 0 and X set.  The
+    loop (EOR, ROL, EOR with the counter, DBF: none of them touches X) runs across q800sim's
+    checkpoint at RS_CKPT; ooo_core --q800-restore starts there.  Then ADDX
+    reads X, and the T1 ticks and X are printed: they must be q800sim's (its
+    run from the ELF, no checkpoint).  (The checker compares every register,
+    the CCR and the control registers after each instruction)"""
+    h = {30: ["h_t1", [move("b", d16(VR(4), 2), Dn(7)), addq("l", 1, absw(T1_CNT)), rte()]]}
+    c = scc_init() + [clr("l", absw(T1_CNT)),
+                      move("l", imm(0x000fc020, "l"), Dn(0)), movec_to("d0", "dtt0"),
+                      move("l", imm(0x000fc000, "l"), Dn(0)), movec_to("d0", "itt0"),
+                      movea("l", imm(0x80000, "l"), 4), movec_to("a4", "urp"), movec_to("a4", "srp"),
+                      move("l", imm(0x8000, "l"), Dn(0)), movec_to("d0", "tc"),
+                      movea("l", imm(0x7000, "l"), 4), move_to_usp(4), moveq(5, 0), movec_to("d0", "sfc"),
+                      moveq(1, 0), movec_to("d0", "dfc"),
+                      movea("l", imm(VIA1, "l"), 2),
+                      move("b", imm(0x7f, "b"), d16(VR(14), 2)), move("b", imm(0x7f, "b"), d16(VR(13), 2)),
+                      move("b", imm(0x40, "b"), d16(VR(11), 2)), move("b", imm(T1_LATCH & 0xff, "b"), d16(VR(6), 2)),
+                      move("b", imm(T1_LATCH >> 8, "b"), d16(VR(5), 2)), move("b", imm(0xc0, "b"), d16(VR(14), 2)),
+                      move("l", imm(0x9e3779b9, "l"), Dn(2)), move("l", imm(0x12345678, "l"), Dn(3)),
+                      moveq(0, 4), moveq(0, 5), move("l", imm(0x7fff, "l"), Dn(1)), moveq(3, 6),
+                      move_to_sr(imm(0x2010, "w")),
+                      Label("rs_l"), eor("l", 2, Dn(3)), shift_i("ro", True, "l", 1, 3), eor("l", 1, Dn(3)),
+                      dbcc("f", 1, "rs_l"),
+                      dbcc("f", 6, "rs_l"), addx("l", 4, 5), move_to_sr(imm(0x2700, "w")),
+                      move("b", imm(0x7f, "b"), d16(VR(14), 2)),
+                      moveq(0, 0), movec_to("d0", "tc"), movec_to("d0", "itt0"), movec_to("d0", "dtt0")]
+    c += puts("T1 ticks=") + [move("l", absw(T1_CNT), Dn(3)), bsr("puthex", "w")]
+    c += puts(" X=") + [move("l", Dn(5), Dn(3)), bsr("puthex", "w")]
+    c += puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
+
+def t_q8_fp_restore(bi=0):
+    """FP1: the FPU across q800sim's checkpoint (--q800-restore loads FP0-FP7,
+    FPCR, FPSR, FPIAR and the used state into the core): the registers set
+    to doubles (a denormal, a NaN, an infinity, -0, ...), FPCR toward -inf
+    with single precision, FPSR's accrued bits; a loop of integer
+    instructions runs across RS_CKPT; then FP arithmetic on every register,
+    FSAVE (an idle frame) and FMOVEM of everything to memory, printed"""
+    vals = [0x400921fb54442d18, 0x0000000000000003, 0x7ff8000000000000, 0xfff0000000000000,
+            0x8000000000000000, 0x47efffffe0000000, 0x3fb999999999999a, 0xc1dfffffffc00000]
+    c = scc_init()
+    c += [fop_ea(FP_MOVE, "d", fpimm("d", v), k) for k, v in enumerate(vals)]
+    c += [fop_ea(FP_DIV, "l", fpimm("l", 0), 6),                     # DZ: accrued bits
+          fmovem_ctl(["cr"], False, imm(0x0000a060, "l")),           # toward -inf, single, two enables
+          move("l", imm(0x9e3779b9, "l"), Dn(2)), move("l", imm(0x12345678, "l"), Dn(3)),
+          move("l", imm(0x7fff, "l"), Dn(1)), moveq(3, 6),
+          Label("fr_l"), eor("l", 2, Dn(3)), shift_i("ro", True, "l", 1, 3), eor("l", 1, Dn(3)),
+          dbcc("f", 1, "fr_l"), dbcc("f", 6, "fr_l")]
+    for k in range(8):
+        c += [fop_r(FP_ADD, k, (k + 1) % 8), fop_r(FP_MUL, (k + 3) % 8, k)]
+    # (a4: a0 / a1 are the console's SCC ports)
+    c += [movea("l", imm(0x7800, "l"), 4), fsave(pre(4)), fmovem_x(0xff, True, pre(4)),
+          fmovem_ctl(["cr", "sr", "iar"], True, pre(4))]
+    # (printed: a checksum of the 28 longwords, and FPSR / FPCR: the console is slow)
+    c += [moveq(0, 3)] + [add("l", d16(off, 4), 3) for off in range(0, 0x70, 4)]
+    c += puts(" ") + [bsr("puthex", "w"), move("l", ind(4), Dn(3))] + puts(" ") + [bsr("puthex", "w"),
+          move("l", d16(4, 4), Dn(3))] + puts(" ") + [bsr("puthex", "w")]
+    c += puts("\r\nDONE\r\n")
+    return q8_prog(c, {})
+
+
+# ---- MA: misaligned data accesses ----
+
+def mis_regs(off):
+    """a0-a7 into the buffer at 0x400 * (i + 1) + off (misaligned for off odd
+    or 2)"""
+    return [movea("l", imm(BUF + 0x400 * (i + 1) + off, "l"), i) for i in range(8)]
+
+
+def t_mis_basic():
+    """word and longword loads and stores at every misalignment: (An), (An)+,
+    -(An), d16(An), (d8,An,Xn), abs.W / abs.L; memory to memory (both sides
+    misaligned, one side); read-modify-writes; CMPM; MOVEA; accesses across a
+    16-byte line"""
+    c = setup_regs() + idx_regs()
+    for off in (1, 2, 3, 0xd, 0xe, 0xf):
+        c += mis_regs(off)
+        for sz in "wl":
+            if sz == "w" and off % 2 == 0:
+                continue
+            c += [move(sz, Dn(0), ind(0)), move(sz, ind(0), Dn(1)),
+                  move(sz, Dn(2), post(1)), move(sz, post(1), Dn(3)),
+                  move(sz, Dn(4), pre(2)), move(sz, pre(2), Dn(5)),
+                  move(sz, Dn(6), d16(0x41, 3)), move(sz, d16(-0x1f, 4), Dn(7)),
+                  move(sz, Dn(1), absw(LOW + 0x11 + off)), move(sz, absw(LOW + 0x11 + off), Dn(2)),
+                  move(sz, Dn(3), absl(BUF + 0x101 + off)), move(sz, absl(BUF + 0x101 + off), Dn(4)),
+                  move(sz, post(5), post(6)), move(sz, pre(6), pre(5)), move(sz, ind(7), d16(2, 0)),
+                  add(sz, ind(0), 1), add_m(sz, 2, post(1)), sub_m(sz, 3, pre(1)), or_m(sz, 4, d16(13, 2)),
+                  cmpm(sz, 3, 4), movea(sz, ind(5), 6), movea(sz, post(5), 7),
+                  move(sz, idx(5, 6, "d1", True, 1), Dn(5)), move(sz, Dn(5), idx(-3, 7, "d2", False, 2))]
+    return c
+
+
+def t_mis_fwd():
+    """a misaligned read-modify-write across a page (each re-run split into
+    bytes), then a misaligned word load of bytes it stored (forwarding from
+    the split stores of the instruction just before)"""
+    c = setup_regs()
+    for k in range(24):
+        base = BUF + 0x1000 * (1 + k % 4) - 1 - (k % 3)
+        c += [movea("l", imm(base, "l"), 7), movea("l", imm(base + 2, "l"), 4),
+              movea("l", imm(BUF + 0x200 + 0x10 * k + 1, "l"), 5),
+              sub_m("l", 7, post(7)), move("w", post(4), d16(-0x37, 5)),
+              add_m("l", 6, pre(7)), move("l", ind(7), Dn(1)), move("w", pre(4), Dn(2))]
+    c += aregs()
+    return c
+
+
+
+
+# ---------------------------------------------------------------------------
+# FP1: the FPU (millicode/fpd.c on the FP ops)
+
+FP_ADD, FP_SUB, FP_MUL, FP_DIV, FP_SQRT = 0x22, 0x28, 0x23, 0x20, 0x04
+FP_MOVE, FP_INT, FP_INTRZ, FP_ABS, FP_NEG = 0x00, 0x01, 0x03, 0x18, 0x1a
+FP_GETEXP, FP_GETMAN, FP_SCALE, FP_SGLDIV, FP_SGLMUL = 0x1e, 0x1f, 0x26, 0x24, 0x27
+FP_CMP, FP_TST = 0x38, 0x3a
+FP_ARITH = [FP_ADD, FP_SUB, FP_MUL, FP_DIV, FP_SGLDIV, FP_SGLMUL, FP_SCALE, FP_CMP]
+FP_MONO = [FP_MOVE, FP_INT, FP_INTRZ, FP_SQRT, FP_ABS, FP_NEG, FP_GETEXP, FP_GETMAN, FP_TST,
+           0x40, 0x44, 0x41, 0x45, 0x58, 0x5c, 0x5a, 0x5e]
+FP_ARITH_SD = [0x60, 0x64, 0x62, 0x66, 0x63, 0x67, 0x68, 0x6c]
+# doubles: ordinary, denormal, the limits, infinities, zeros, NaNs (quiet,
+# signaling, negative), integers and halves
+FP_VALS = [0x3ff0000000000000, 0x400921fb54442d18, 0xc00921fb54442d18, 0x0000000000000001, 0x000fffffffffffff,
+           0x8008000000000000, 0x0010000000000000, 0x7fefffffffffffff, 0xffefffffffffffff, 0x7ff0000000000000,
+           0xfff0000000000000, 0x0000000000000000, 0x8000000000000000, 0x7ff8000000000000, 0x7ff0000000000001,
+           0xfff8000000000123, 0x4004000000000000, 0xc00c000000000000, 0x3fe0000000000000, 0x41dfffffffc00000,
+           0x47efffffe0000000, 0x3810000000000000, 0x36a0000000000000, 0x3fb999999999999a, 0x4202a05f20000000]
+
+
+def fp_setup():
+    """the FPU used, FP0-FP7 from FP_VALS"""
+    c = []
+    for k in range(8):
+        c.append(fop_ea(FP_MOVE, "d", fpimm("d", FP_VALS[k * 3 % len(FP_VALS)]), k))
+    return c
+
+
+def t_fp_basic():
+    """every implemented opmode on registers and immediates, every rounding
+    mode and precision (FPCR), FS* / FD* forms, FMOVECR, FPSR / FPCR / FPIAR
+    moves"""
+    c = setup_regs() + fp_setup()
+    for fpcr in (0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80):
+        c += [fmovem_ctl(["cr"], False, imm(fpcr, "l"))]
+        for i, opm in enumerate(FP_ARITH + FP_MONO + FP_ARITH_SD):
+            src = FP_VALS[(i * 7 + fpcr) % len(FP_VALS)]
+            c += [fop_ea(opm, "d", fpimm("d", src), (i + 1) % 8)]
+            c += [fop_r(opm, i % 8, (i + 3) % 8)]
+        c += [fmovem_ctl(["sr"], True, Dn(0)), fmovem_ctl(["cr", "sr", "iar"], True, pre(7)),
+              fmovem_ctl(["sr"], False, imm(0x0f000ff8, "l"))]
+        for off in (0x00, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x30, 0x31, 0x32, 0x37, 0x38, 0x3b, 0x3c, 0x3f, 0x10):
+            c += [fmovecr(off, off % 8)]
+    return c
+
+
+def t_fp_formats():
+    """the source and destination formats: L S X W D B from Dn, memory and
+    immediates, and FMOVE FPn,<ea> in every format (to_int's saturation and
+    inexact, single overflow / underflow)"""
+    c = setup_regs() + fp_setup()
+    xs = [(0x3fff, 0x8000000000000000), (0xbffe, 0xc000000000000001), (0x0000, 0x0000000000000001),
+          (0x3c00, 0x8000000000000c00), (0x7fff, 0x0000000000000000), (0xffff, 0x4000000000000000),
+          (0x43fe, 0xffffffffffffffff), (0x3bcd, 0xfffffffffffffc00), (0x3c00, 0xfffffffffffff800)]
+    for fpcr in (0x00, 0x10, 0x20, 0x30, 0x40):
+        c += [fmovem_ctl(["cr"], False, imm(fpcr, "l"))]
+        for i, x in enumerate(xs):
+            c += [fop_ea(FP_MOVE, "x", fpimm("x", x), i % 8), fop_ea(FP_ADD, "x", fpimm("x", x), (i + 1) % 8)]
+        c += [fop_ea(FP_MOVE, "l", fpimm("l", 0x7fffffff), 0), fop_ea(FP_MUL, "w", fpimm("w", 0x8001), 0),
+              fop_ea(FP_ADD, "b", fpimm("b", 0x81), 1), fop_ea(FP_MOVE, "s", fpimm("s", 0x00000001), 2),
+              fop_ea(FP_MOVE, "s", fpimm("s", 0x7f800001), 3), fop_ea(FP_SUB, "s", fpimm("s", 0xff7fffff), 4)]
+        for k in range(8):
+            c += [move("l", imm(0x12345678 + k * 0x1111, "l"), Dn(k % 4)),
+                  fop_ea(FP_MOVE, "l", Dn(k % 4), k), fop_ea(FP_ADD, "w", Dn(k % 4), k),
+                  fop_ea(FP_SUB, "b", Dn(k % 4), k), fop_ea(FP_MUL, "s", Dn(k % 4), k)]
+        c += aregs()
+        for k in range(8):
+            v = FP_VALS[(k * 5 + fpcr) % len(FP_VALS)]
+            c += [fop_ea(FP_MOVE, "d", fpimm("d", v), k)]
+            for f in ("l", "w", "b", "s"):
+                c += [fmove_out(f, k, Dn(k % 8)), fmove_out(f, k, post(0)), fmove_out(f, k, ind(1))]
+            c += [fmove_out("d", k, post(2)), fmove_out("x", k, post(3)), fmove_out("d", k, d16(16, 4)),
+                  fmove_out("x", k, pre(5))]
+            c += [fop_ea(FP_MOVE, "d", pre(2), (k + 1) % 8), fop_ea(FP_ADD, "x", pre(3), (k + 2) % 8),
+                  fop_ea(FP_MOVE, "l", ind(1), (k + 3) % 8), fop_ea(FP_MOVE, "s", d16(-4, 0), (k + 4) % 8)]
+    return c
+
+
+def t_fp_movem():
+    """FMOVEM.X both ways, static and dynamic lists, -(An), (An)+ and control
+    modes; FMOVEM of the control registers to and from memory; FSAVE /
+    FRESTORE of null and idle frames (the reset state from a null frame)"""
+    c = setup_regs()
+    c += [fsave(pre(7)), frestore(post(7)),                 # a null frame
+          fop_ea(FP_MOVE, "l", imm(5, "l"), 0),              # used: an idle frame now
+          fsave(pre(7)), move("l", ind(7), Dn(6)), frestore(post(7))]
+    c += fp_setup()
+    def rev(x): return int("{:08b}".format(x)[::-1], 2)   # a -(An) list (bit 7 FP7) as a normal one
+    for lst in (0xff, 0x81, 0x3c, 0x01, 0x80, 0x5a):
+        c += aregs()
+        c += [fmovem_x(lst, True, pre(0)), fmovem_x(rev(lst), False, post(0)),
+              fmovem_x(lst, True, d16(0x40, 1)), fmovem_x(lst, False, d16(0x40, 1)),
+              moveq(lst & 0x7f, 2), moveq(rev(lst & 0x7f), 6), fmovem_x(0, True, pre(3), dyn=2),
+              fmovem_x(0, False, post(3), dyn=6),
+              fmovem_ctl(["cr", "sr", "iar"], True, pre(4)), fmovem_ctl(["cr", "sr", "iar"], False, post(4)),
+              fmovem_ctl(["iar"], True, An(5)), fmovem_ctl(["iar"], False, An(5)),
+              fmovem_ctl(["sr", "iar"], True, absl(BUF + 0x200)), fmovem_ctl(["sr", "iar"], False, absl(BUF + 0x200))]
+    # a null frame resets the FPU; FSAVE of it, used again
+    c += [move("l", imm(0, "l"), pre(7)), frestore(post(7)), fsave(pre(7)), move("l", post(7), Dn(7)),
+          fmovem_x(0xff, True, pre(6)), fop_r(FP_ADD, 0, 1), fsave(pre(7)), frestore(post(7))]
+    return c
+
+
+def t_fp_cond():
+    """FBcc, FScc, FDBcc and FTRAPcc (not taken) for all 32 predicates under
+    the FPSR's condition codes of a positive, a negative, a zero, an
+    infinity and a NaN (the signalling predicates set BSUN on a NaN)"""
+    c = setup_regs() + fp_setup()
+    for v in (0x3ff0000000000000, 0xbff0000000000000, 0, 0x7ff0000000000000, 0x7ff8000000000000):
+        c += [fop_ea(FP_TST, "d", fpimm("d", v), 0)]
+        for cond in range(32):
+            c += [fscc(cond, Dn(cond % 8)), fbcc(cond, 4), nop(), fbcc(cond, 6, "l"), nop(), fscc(cond, post(1)),
+                  ftrapcc(0, "w"), ftrapcc(0x10, "l"), ftrapcc(0), moveq(1, 3), fdbcc(cond, 3, -4)]
+    return c
+
+
+def t_fp_fault(p8k=False):
+    """FP1: access faults in the FPU routines (W5's assist; acc_fault's
+    environment): operand loads from an invalid page (FMOVE.D / .X, FADD.S,
+    FMOVEM.X, FMOVEM of the control registers, FRESTORE), stores to a W page
+    (FMOVE.X / .D / .L out, FMOVEM.X, FSAVE, FScc), and accesses that cross
+    into the broken page (the stores before the fault stay written, as in
+    q800sim).  The FPSR / FPIAR / registers the faulting instruction would
+    change must be unchanged when it restarts; the areas are read back"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    ROOT, PT40, PG40, PG40B = 0xc0000, 0xc0a00, 0xc0c00, 0xc0e00
+    CB = 0x21
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2, PT40 + 4: PG40B | 2}
+    for k in range(8):
+        good[PG40 + 4 * k] = (ACC_PA + k * pg) | CB
+    for k in range(2):
+        good[PG40B + 4 * k] = (ACC_PA + k * pg) | CB
+    va = lambda k, off=0: ACC_V + pg * k + off
+    def brk(addr, v):
+        return [move("l", imm(v, "l"), absl(addr)), pflush("a")]
+    def pgd(k): return PG40 + 4 * k
+    W = lambda k: good[pgd(k)] | 4
+    c = acc_mmu_on(good, tcv) + dpat()
+    c += fp_setup() + [fmovem_ctl(["cr"], False, imm(0x30, "l")), fmovem_ctl(["sr"], False, imm(0x0f00f0f8, "l"))]
+    c += [movea("l", imm(va(1), "l"), 2), movea("l", imm(va(2, -4), "l"), 3), movea("l", imm(va(2, -8), "l"), 4)]
+    # loads from an invalid page, and across into it
+    for k, ins in enumerate((fop_ea(FP_MOVE, "d", ind(2), 1), fop_ea(FP_ADD, "x", post(2), 2),
+                             fop_ea(FP_MUL, "s", d16(8, 2), 3), fop_ea(FP_SUB, "d", ind(3), 4),
+                             fop_ea(FP_MOVE, "x", ind(4), 5), fop_ea(FP_DIV, "l", d16(4, 3), 6))):
+        c += brk(pgd(1 if k < 3 else 2), 0) + [ins]
+    c += [fmovem_x(0xff, True, ind(3))] + brk(pgd(2), 0) + [fmovem_x(0xff, False, ind(3))]
+    c += brk(pgd(1), 0) + [fmovem_ctl(["cr", "sr", "iar"], False, ind(2))]
+    c += brk(pgd(2), 0) + [frestore(ind(3))]
+    # stores to a W page, and across into it (the first page's part stays)
+    c += [movea("l", imm(va(1), "l"), 2)]
+    for k, ins in enumerate((fmove_out("x", 1, ind(2)), fmove_out("d", 2, d16(0x10, 2)), fmove_out("l", 3, post(2)),
+                             fmove_out("s", 4, d16(0x20, 2)), fmove_out("x", 5, ind(4)), fmove_out("d", 6, ind(3)),
+                             fmove_out("w", 7, pre(2)))):
+        c += brk(pgd(1 if k < 4 or k == 6 else 2), W(1 if k < 4 or k == 6 else 2)) + [ins]
+    c += brk(pgd(2), W(2)) + [movea("l", imm(va(2, -0x18), "l"), 5), fmovem_x(0xff, True, ind(5))]
+    c += brk(pgd(2), W(2)) + [movea("l", imm(va(2, 0x30), "l"), 5), fmovem_x(0xff, True, pre(5))]
+    c += brk(pgd(1), W(1)) + [fmovem_ctl(["cr", "sr", "iar"], True, d16(0x40, 2))]
+    c += brk(pgd(1), W(1)) + [fsave(d16(0x60, 2))]
+    c += brk(pgd(1), W(1)) + [fscc(0x0f, d16(0x70, 2))]
+    # read the areas back (doubles' images: loaded into the FP registers too)
+    c += [move("l", absl(va(1, off)), Dn(i % 5)) for i, off in enumerate(range(0, 0x80, 4))]
+    c += [move("l", absl(va(2, off - 0x40)), Dn(i % 5)) for i, off in enumerate(range(0, 0x80, 4))]
+    c += [movea("l", imm(va(2, -0x18), "l"), 5), fmovem_x(0xff, False, ind(5))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
+def t_fp_movem_round():
+    """FMOVEM.X loads of extended values that are not doubles: q800sim rounds
+    each to a double with the FPCR's rounding mode (to_d under it), the FPSR
+    untouched; every mode, values with ties, sticky bits, unnormals,
+    denormals below the double range, overflows, NaNs with a sign and a
+    payload, pseudo-infinities.  (Before the user's 2026-11-20 change q800sim
+    kept the raw image: FP1's known gap, a stop then)"""
+    xs = [(0x3fff, 0x8000000000000001), (0x3fff, 0x8000000000000400), (0x3fff, 0x8000000000000c00),
+          (0xbfff, 0x80000000000007ff), (0x4000, 0xfffffffffffffc00), (0x3c00, 0x8000000000000c00),
+          (0x3bcd, 0xfffffffffffffc00), (0xbbcc, 0x8000000000000001), (0x43fe, 0xfffffffffffffc00),
+          (0xc3fe, 0xffffffffffffffff), (0x5000, 0x8000000000000000), (0x0000, 0x0000000000000001),
+          (0x3fff, 0x4000000000000001), (0xffff, 0x4000000000000123), (0x7fff, 0x8000000000000000),
+          (0x7fff, 0x0000000000000000)]
+    c = setup_regs() + fp_setup() + aregs()
+    for fpcr in (0x00, 0x10, 0x20, 0x30, 0x60):
+        c += [fmovem_ctl(["cr"], False, imm(fpcr, "l")), fmovem_ctl(["sr"], False, imm(0x0f00f0f8, "l"))]
+        for i in range(0, len(xs), 4):
+            for j, (se, m) in enumerate(xs[i:i + 4]):
+                o = 12 * j
+                c += [move("l", imm(se << 16, "l"), d16(o, 0)), move("l", imm(m >> 32, "l"), d16(o + 4, 0)),
+                      move("l", imm(m & 0xffffffff, "l"), d16(o + 8, 0))]
+            c += [fmovem_x(0xf0 >> (i // 4 % 2 * 4), False, ind(0)), fmovem_x(0xff, True, d16(0x100, 0)),
+                  fop_r(FP_ADD, 0, 1), fop_r(FP_MOVE, 4, 2)]
+    return c
+
+
+def t_fp_transc():
+    """a transcendental (FSIN) is FP2's: out of the slice"""
+    return setup_regs() + fp_setup() + [fop_r(0x0e, 1, 2)]
+
+
+def t_fp_denorm():
+    """gradual underflow (FP1: the units compute denormals in full): products,
+    quotients, sums and narrowings whose results are denormal or round to the
+    smallest normal, double and single, in every rounding mode; denormal
+    operands to every unit; FSCALE / FGETEXP / FGETMAN / FINT of denormals"""
+    tiny = [0x0010000000000000, 0x000fffffffffffff, 0x0000000000000001, 0x0008000000000001, 0x001fffffffffffff,
+            0x3810000000000000, 0x380fffffffffffff, 0x36a0000000000000, 0x3690000000000001, 0x369fffffffffffff]
+    fac = [0x3fe0000000000000, 0x3fefffffffffffff, 0x3fd5555555555555, 0x3ff8000000000000, 0x4000000000000000,
+           0x3cb0000000000000, 0x3fe0000000000001, 0x3ff0000000000001]
+    c = setup_regs() + fp_setup()
+    for fpcr in (0x00, 0x10, 0x20, 0x30, 0x40, 0x60):
+        c += [fmovem_ctl(["cr"], False, imm(fpcr, "l"))]
+        for i, t in enumerate(tiny):
+            f = fac[i % len(fac)]
+            sg = 0x8000000000000000 if (i + fpcr // 16) & 1 else 0
+            c += [fop_ea(FP_MOVE, "d", fpimm("d", t | sg), 1), fop_ea(FP_MOVE, "d", fpimm("d", f), 2)]
+            c += [fop_r(FP_MUL, 2, 1), fop_ea(FP_DIV, "d", fpimm("d", fac[(i + 3) % len(fac)]), 1),
+                  fop_ea(FP_MOVE, "d", fpimm("d", t), 3), fop_ea(FP_SUB, "d", fpimm("d", t ^ 0x8000000000000001), 3),
+                  fop_ea(FP_ADD, "d", fpimm("d", (t + 1) | 0x8000000000000000), 3),
+                  fop_ea(0x63, "d", fpimm("d", f), 3), fop_ea(0x67, "d", fpimm("d", f), 3),   # FSMUL / FDMUL
+                  fop_ea(0x60, "d", fpimm("d", 0x4000000000000000), 3),                      # FSDIV
+                  fop_ea(FP_SGLMUL, "d", fpimm("d", f), 3), fop_ea(FP_SGLDIV, "d", fpimm("d", 0x4010000000000000), 3),
+                  fop_ea(FP_MOVE, "d", fpimm("d", t), 4), fop_r(FP_SQRT, 4, 5), fop_r(FP_GETEXP, 4, 5),
+                  fop_r(FP_GETMAN, 4, 5), fop_r(FP_INT, 4, 5), fop_ea(FP_SCALE, "l", fpimm("l", (i * 37) - 200), 4),
+                  fop_ea(FP_DIV, "d", fpimm("d", t), 2), fop_ea(FP_MUL, "d", fpimm("d", t), 4),
+                  fmove_out("s", 4, Dn(0)), fop_ea(FP_MOVE, "s", Dn(0), 6),
+                  fop_ea(FP_MOVE, "s", fpimm("s", 0x00400001 + i), 7), fop_ea(FP_MUL, "s", fpimm("s", 0x00000003), 7),
+                  fop_ea(FP_CMP, "d", fpimm("d", t ^ 1), 4)]
+    return c
+
+
 TESTS = {
     "nop_moveq": ("halt", t_nop_moveq),
+    "mis_basic": ("halt", t_mis_basic),
+    # FP1: the FPU
+    "fp_basic": ("halt", t_fp_basic),
+    "fp_formats": ("halt", t_fp_formats),
+    "fp_movem": ("halt", t_fp_movem),
+    "fp_cond": ("halt", t_fp_cond),
+    "fp_denorm": ("halt", t_fp_denorm),
+    "fp_fault": ("halt", t_fp_fault, {"acc_faults": (">=", 20), "acc_faults_mc": (">=", 20)}),
+    "fp_fault8k": ("halt", lambda: t_fp_fault(True), {"acc_faults": (">=", 20)}),
+    "fp_movem_round": ("halt", t_fp_movem_round),
+    "fp_transc": ("not in slice", t_fp_transc),
+    "mis_fwd": ("halt", t_mis_fwd),
+    "mis_mc": ("halt", t_mis_mc, {"mis_reruns_mc": (">=", 20)}),
+    "mis_divl": ("halt", t_mis_divl, {"mis_reruns": (">=", 16)}),
+    "mis_mc_crack": ("halt", t_mis_mc, {"_args": "--crack 6", "mis_reruns_mc": (">=", 20)}),
+    "mis_irq": ("halt", t_mis_irq, {"_args": "--irq-every 5 --irq-level 0", "irqs_taken": (">=", 50),
+                                    "mis_reruns": (">=", 150)}),
+    "mis_xflush": ("halt", t_mis_basic, {"_args": "--xflush-every 13", "mis_reruns": (">=", 150)}),
+    "mis_unc": ("halt", t_mis_unc, {"mis_reruns": (">=", 30), "reruns": (">=", 0)}),
+    "mis_cas": ("not in slice", t_mis_cas),
+    "mis_fault": ("halt", t_mis_fault, {"acc_faults": (">=", 45), "mis_reruns": (">=", 60), "mis_reruns_mc": (">=", 8)}),
+    "mis_fault8k": ("halt", lambda: t_mis_fault(True), {"acc_faults": (">=", 45)}),
     "alu_reg": ("halt", t_alu_reg),
     "ea_modes": ("halt", t_ea_modes),
     "immediates": ("halt", t_immediates),
@@ -1236,6 +2853,11 @@ TESTS = {
     "mc_divl": ("halt", t_mc_divl),
     "mc_bitfield": ("halt", t_mc_bitfield),
     "mc_misc": ("halt", t_mc_misc),
+    "mc_mmu": ("halt", t_mc_mmu),
+    "mc_mmu_walk": ("halt", t_mc_mmu_walk),
+    "mc_mmu_walk_um": ("halt", lambda: t_mc_mmu_walk(True), {"_args": "--walk-um 1"}),
+    "mc_mmu_xlate": ("halt", t_mc_mmu_xlate, {"atc_fills": (">=", 40), "atc_bad": 0}),
+    "mc_mmu_xlate8k": ("halt", lambda: t_mc_mmu_xlate(True), {"atc_fills": (">=", 30), "atc_bad": 0}),
     "mc_full_ea": ("halt", t_mc_full_ea, {"mc_exit_mis": (">=", 8)}),
     "mc_mispredict": ("halt", t_mc_mispredict, {"mc_mis": (">=", 20), "mc_restarts": (">=", 20)}),
     "mc_xflush": ("halt", t_mc_mispredict, {"_args": "--xflush-every 7", "mc_restarts": (">=", 20)}),
@@ -1279,10 +2901,67 @@ TESTS = {
     "line_cross": ("halt", t_line_cross, {"pd_mismatch": 0, "pd_dec_inc": (">=", 100)}),
     "pd_incomplete": ("halt", t_pd_incomplete, {"pd_mismatch": 0, "pd_dec_inc": (">=", 200)}),
     "icache_thrash": ("halt", t_icache_thrash, {"l1i_evictions": (">=", 600)}),
+    # W5: access faults (the counts are the front end's access-fault assists)
+    "acc_fault": ("halt", t_acc_fault, {"acc_faults": (">=", 60), "acc_faults_mc": (">=", 15)}),
+    "acc_fault8k": ("halt", lambda: t_acc_fault(True), {"acc_faults": (">=", 60), "acc_faults_mc": (">=", 15)}),
+    # (xflushes landing on an assist's entry sequence: it must be entered
+    # again, not the faulting instruction run twice)
+    "acc_fault_xflush": ("halt", t_acc_fault, {"_args": "--xflush-every 13", "acc_faults": (">=", 60)}),
+    "acc_double": ("not in slice", t_acc_double, {"acc_double": 1}),
+    "acc_wrongpath": ("halt", t_acc_wrongpath, {"acc_faults": 0, "mis": (">=", 8)}),
+    # B0: uncached accesses inside flows (serialized re-runs; the device's
+    # reads and writes are compared with q800sim's at the end)
+    "unc_ttr": ("halt", t_unc_ttr, {"reruns": (">=", 100), "dev_reads": (">=", 40)}),
+    # (--crack 6, test-only: millicode words' guest loads and stores are two
+    # uops (fe_cxx.sv mc_crack), so the routines' accesses to noncachable
+    # memory -- the stack, MOVES, bitfields -- are flows: re-runs at a
+    # millicode pc, serialized to the routine's end)
+    "unc_ttr_mc": ("halt", t_unc_ttr, {"_args": "--crack 6", "reruns": (">=", 100), "reruns_mc": (">=", 20)}),
+    "unc_page_mc": ("halt", t_unc_page, {"_args": "--crack 6", "reruns": (">=", 200), "reruns_mc": (">=", 20)}),
+    "unc_irq_mc": ("halt", t_unc_irq, {"_args": "--crack 6 --irq-every 5 --irq-level 0", "reruns_mc": (">=", 20),
+                                       "irqs_taken": (">=", 30)}),
+    "unc_ttr_xflush": ("halt", t_unc_ttr, {"_args": "--xflush-every 13", "reruns": (">=", 100)}),
+    "unc_irq": ("halt", t_unc_irq, {"_args": "--irq-every 5 --irq-level 0", "reruns": (">=", 100),
+                                    "irqs_taken": (">=", 30)}),
+    "unc_page": ("halt", t_unc_page, {"reruns": (">=", 200), "dev_reads": (">=", 80), "atc_bad": 0}),
+    "unc_page8k": ("halt", lambda: t_unc_page(True), {"reruns": (">=", 200), "atc_bad": 0}),
+    "unc_fault": ("halt", t_unc_fault, {"reruns": (">=", 20), "acc_faults": (">=", 15)}),
+    "unc_fault_xflush": ("halt", t_unc_fault, {"_args": "--xflush-every 11", "acc_faults": (">=", 15)}),
+    "unc_irqfault": ("halt", t_unc_irqfault, {"_args": "--irq-every 2 --irq-level 0", "irqs_taken": (">=", 30),
+                                              "acc_faults": (">=", 10)}),
+    # B1 / B2: the Quadra 800 board (--q800)
+    "q8_bootinfo": ("halt", t_q8_bootinfo, {"_q800": "bootinfo"}),
+    "q8_via": ("halt", t_q8_via, {"_q800": "via", "q8_reads": (">=", 30), "q8_writes": (">=", 6)}),
+    "q8_mis": ("halt", t_q8_mis, {"_q800": "mis", "mis_dev_split": (">=", 8), "mis_reruns": (">=", 8)}),
+    "q8_mis_devfirst": ("not in slice", t_q8_mis_devfirst, {"_q800": "misdev"}),
+    # (the checker must catch a device read the reference never replays)
+    "q8_via_skip": ("desync", t_q8_via, {"_q800": "via", "_args": "--replay-skip 5"}),
+    # B3: the console (_console: the --console-out text must match; _script:
+    # a --console-script)
+    "q8_hello": ("halt", t_q8_hello, {"_q800": "hello", "_console": r"hello, q800\r\n"}),
+    "q8_echo": ("halt", t_q8_echo, {"_q800": "echo", "_console": r"ready> abc\r\r\nok\r\n",
+                                    "_script": "expect ready>\nsend abc\\r\n"}),
+    # B4: the board's interrupts; _q800sim: the same ELF on q800sim, whose
+    # console must give the same groups of "re"
+    "q8_via_t1": ("halt", t_q8_via_t1, {"_q800": "t1", "_console": r"T1 ticks=0000", "irqs_taken": (">=", 25),
+                                        "_q800sim": {"re": r"T1 ticks=(\w+)", "until": "DONE"}}),
+    "q8_scc_rx": ("halt", t_q8_scc_rx, {"_q800": "rx", "_console": r"ready> xyz\r\r\ngot 00000004",
+                                        "_script": "expect ready>\nsend xyz\\r\n", "irqs_taken": 4,
+                                        "_q800sim": {"re": r"ready> (xyz\r)\r\ngot (\w+)", "until": "DONE"}}),
+    "q8_via_race": ("halt", t_q8_via_race, {"_q800": "race", "_console": r"T1 entries=", "irqs_taken": (">=", 10)}),
+    # B8: started from q800sim's checkpoint of the same ELF (_restore: its
+    # instruction count) and compared with q800sim's run without one
+    "q8_restore": ("halt", t_q8_restore, {"_q800": "restore", "_restore": RS_CKPT,
+                                          "_console": r"T1 ticks=\w+ X=00000001\r", "irqs_taken": (">=", 40),
+                                          "_q800sim": {"re": r"T1 ticks=(\w+) X=(\w+)", "until": "DONE"}}),
+    "q8_fp_restore": ("halt", t_q8_fp_restore, {"_q800": "fprestore", "_restore": RS_CKPT, "_console": r"DONE",
+                                                  "_q800sim": {"re": r"((?: \w+)+)\r\nDONE", "until": "DONE"}}),
+    "unc_wrongpath": ("halt", t_unc_wrongpath, {"reruns": 1, "dev_reads": 1, "dev_writes": 0, "mis": (">=", 8)}),
 }
 
 
 def data():
     return {BUF: [(0x9e3779b9 * (i + 1)) & 0xffffffff for i in range(0x2000)],
             PTR: [BUF + 0x40 * i for i in range(0x100)],
-            LOW: [(0x7f4a7c15 * (i + 3)) & 0xffffffff for i in range(0x100)]}
+            LOW: [(0x7f4a7c15 * (i + 3)) & 0xffffffff for i in range(0x100)],
+            ACC_PA: [(0x6b43a9b5 * (i + 7)) & 0xffffffff for i in range(0x4000)]}

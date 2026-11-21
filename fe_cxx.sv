@@ -28,6 +28,14 @@
  *                           zero-divide exception (the zero-divide assist).
  *                           be_exc_req a cycle late (r_exc_req), when be_exc_pc
  *                           (the core's r_trap_pc) holds the pc
+ *                           W5: exc_req is 2 for the access-fault assist (a
+ *                           guest access fault at the ROB head, be_exc_acc[0]):
+ *                           the front end enters the `exception` routine with
+ *                           vector 2 at exc_pc (the 68k instruction's pc); 3
+ *                           when the faulting uop was millicode (be_exc_acc[1]:
+ *                           a fault inside an exception or interrupt routine,
+ *                           by exc_upc, the uop's millicode pc, is q800sim's
+ *                           double fault, a stop)
  *     irq_level             S6: be_irq_level, the pending interrupt level above
  *                           the committed SR mask (core.sv: the IPL pins against
  *                           r_gsr_i), 0 if none: the front end takes it at the
@@ -103,6 +111,7 @@ module fe_cxx(clk,
 	      reset,
 	      m68k_mode,
 	      no_fold,
+	      mc_crack,
 	      /* front end -> back end (core) */
 	      fe_uop0,
 	      fe_uop0_valid,
@@ -125,6 +134,9 @@ module fe_cxx(clk,
 	      be_exc_req,
 	      be_exc_nf,
 	      be_exc_pc,
+	      be_exc_acc,
+	      be_exc_upc,
+	      be_exc_mis,
 	      /* S6: interrupts, and the L1I's invalidate port */
 	      be_irq_level,
 	      irq_ack,
@@ -155,6 +167,12 @@ module fe_cxx(clk,
     * writeback stores cracked into store + addi again.  (The lanes' bwb is the
     * model's, which top.cc's --no-fold turns off too: fe68k::set_fold) */
    input logic no_fold;
+   /* B0, test-only (top.cc --crack 2 / 4 with --m68k): crack millicode words'
+    * guest loads / stores into two uops (uop.vh CRACK_LD / CRACK_ST), so a
+    * routine's access through a noncachable page is a flow (GFAULT_FLOW, the
+    * serialized re-run at a millicode pc).  The ROM has no multi-uop guest
+    * access otherwise.  68k (PLA) uops are never cracked */
+   input logic [5:0] mc_crack;
 
    output uop_t	      fe_uop0;
    output logic	      fe_uop0_valid;
@@ -177,6 +195,12 @@ module fe_cxx(clk,
    input logic	      be_exc_req;
    input logic	      be_exc_nf;
    input logic [`M_WIDTH-1:0] be_exc_pc;
+   input logic [1:0]  be_exc_acc;   /* W5: [0] an access fault (enter vector 2), [1] in millicode */
+   input logic [`M_WIDTH-1:0] be_exc_upc;   /* W5: the faulting uop's pc (its millicode address if [1]) */
+   /* MA: a misaligned access's serialized re-run at be_exc_pc (a millicode pc
+    * if be_exc_acc[1]): exc_req 4 (5 in millicode) to the model, which
+    * splits the re-run's accesses into byte pieces */
+   input logic 	      be_exc_mis;
    input logic [2:0]  be_irq_level;
    output logic	      irq_ack;
    output logic [2:0] irq_ack_level;
@@ -204,7 +228,7 @@ module fe_cxx(clk,
    import "DPI-C" function void fe68k_tick(input int rst, input int ack0, input int ack1,
 					   input int dq_clear, input int dec_active, input int dec_hold,
 					   input int restart_valid, input int restart_pc, input int restart_mc,
-					   input int exc_req, input int exc_pc, input int irq_level,
+					   input int exc_req, input int exc_pc, input int exc_upc, input int irq_level,
 					   input int inv_valid, input int inv_op, input int inv_addr,
 					   input int rsp_valid, input int rsp_tag, input int rsp_addr,
 					   input int rsp_w0, input int rsp_w1, input int rsp_w2, input int rsp_w3,
@@ -234,6 +258,9 @@ module fe_cxx(clk,
     * writes rs1 + sext(binc) to rs1 (FO_BWB: bit 16 valid, [15:0] binc) */
    logic       r_l_bwb[2];
    logic [15:0] r_l_binc[2];
+   /* MA: a byte piece of a split misaligned access (uop.vh mis; FO_BWB bits
+    * 20:17) */
+   logic [3:0] 	r_l_mis[2];
    /* the pipetrace tag (fe68k.cc fuop.tag), as the uop's raw_insn: a
     * Verilator-only debug word with no hardware counterpart, which the core
     * keeps per ROB entry and top.cc reads back at retire to print the uop
@@ -251,6 +278,7 @@ module fe_cxx(clk,
     * with the trap) holds the trapped instruction's pc; the restart at it
     * comes later still (WRITE_EPC, then the drain) */
    logic       r_exc_req;
+   logic       r_exc_mis;
    logic [1:0] r_inv_op;
    logic [31:0] r_inv_addr;
    logic       r_req_valid;
@@ -274,6 +302,7 @@ module fe_cxx(clk,
    always_ff@(posedge clk)
      begin
 	r_exc_req <= !reset & m68k_mode & be_exc_req;
+	r_exc_mis <= !reset & m68k_mode & be_exc_mis;
 	if(reset | !m68k_mode)
 	  begin
 	     r_inv_valid <= 1'b0;
@@ -354,7 +383,7 @@ module fe_cxx(clk,
    uisa_uop #(.GUEST_JR(1)) c0 (.xflush(w_xflush0), .xflush_op(be_xflush_op), .iacc_exc(1'b0), .iacc_mmu('0),
 		.gidx_valid(w_gidx_0), .gidx(r_gidx), .dec(t_dec0), .raw_insn(r_l_tag[0]),
 		.pc(r_l_pc[0]), .npc(r_l_npc[0]), .pred(r_l_pred[0]), .pred_target(r_l_ptgt[0]),
-		.bpu_idx(r_l_bpu[0]), .fold(!no_fold), .bwb(r_l_bwb[0]), .binc(r_l_binc[0]), .csp(r_dec_csp), .crack(6'd0),
+		.bpu_idx(r_l_bpu[0]), .fold(!no_fold), .bwb(r_l_bwb[0]), .binc(r_l_binc[0]), .csp(r_dec_csp), .crack(r_l_mc[0] ? mc_crack : 6'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 		.fetch_cycle(64'd0),
 `endif
@@ -362,7 +391,7 @@ module fe_cxx(clk,
    uisa_uop #(.GUEST_JR(1)) c1 (.xflush(1'b0), .xflush_op(be_xflush_op), .iacc_exc(1'b0), .iacc_mmu('0),
 		.gidx_valid(w_gidx_1), .gidx(r_gidx), .dec(t_dec1), .raw_insn(r_l_tag[1]),
 		.pc(r_l_pc[1]), .npc(r_l_npc[1]), .pred(r_l_pred[1]), .pred_target(r_l_ptgt[1]),
-		.bpu_idx(r_l_bpu[1]), .fold(!no_fold), .bwb(r_l_bwb[1]), .binc(r_l_binc[1]), .csp(w_dec_csp1), .crack(6'd0),
+		.bpu_idx(r_l_bpu[1]), .fold(!no_fold), .bwb(r_l_bwb[1]), .binc(r_l_binc[1]), .csp(w_dec_csp1), .crack(r_l_mc[1] ? mc_crack : 6'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 		.fetch_cycle(64'd0),
 `endif
@@ -408,12 +437,17 @@ module fe_cxx(clk,
 		  /* the flush op alone (uisa_uop: eoi set).  It restarts at its own
 		   * pc, in its uop's space (mc), and never ends a 68k instruction */
 		  fe_uop0 = set_flow(t_c0_uop, 1'b1, 1'b1, r_l_mc[0], 1'b0);
+		  fe_uop0.mis = 4'd0;
 	       end
 	     else if(w_wb0)
 	       begin
 		  /* the store, then the base update (the 68k instruction's eoi) */
 		  fe_uop0 = set_flow(t_c0_uop, r_sof, 1'b0, r_l_mc[0], 1'b0);
 		  fe_uop1 = set_flow(t_c0_wb, 1'b0, r_l_eoi[0], r_l_mc[0], r_l_end[0]);
+		  /* (MA: a cracked piece -- --crack's millicode split -- carries
+		   * its mis on both core uops; only the access can fault) */
+		  fe_uop0.mis = r_l_mis[0];
+		  fe_uop1.mis = r_l_mis[0];
 		  fe_uop1_valid = 1'b1;
 		  fe_uop_pair = 1'b1;
 	       end
@@ -421,6 +455,8 @@ module fe_cxx(clk,
 	       begin
 		  fe_uop0 = set_flow(t_c0_uop, r_sof, r_l_eoi[0], r_l_mc[0], r_l_end[0]);
 		  fe_uop1 = set_flow(t_c1_uop, r_l_eoi[0], r_l_eoi[1], r_l_mc[1], r_l_end[1]);
+		  fe_uop0.mis = r_l_mis[0];
+		  fe_uop1.mis = r_l_mis[1];
 		  t_lane1_offered = r_l_valid[1] & !w_wb1;
 		  fe_uop1_valid = t_lane1_offered;
 		  fe_uop_pair = t_lane1_offered & r_pair;
@@ -506,8 +542,10 @@ module fe_cxx(clk,
 	  begin
 	     fe68k_tick(reset ? 1 : 0, w_ack0 ? 1 : 0, w_ack1 ? 1 : 0,
 			be_dq_clear ? 1 : 0, be_dec_active ? 1 : 0, be_dec_hold ? 1 : 0,
-			restart_valid ? 1 : 0, 32'(restart_pc), restart_mc ? 1 : 0, r_exc_req ? 1 : 0,
-			32'(be_exc_pc), 32'(be_irq_level), r_inv_valid ? 1 : 0, 32'(r_inv_op), r_inv_addr,
+			restart_valid ? 1 : 0, 32'(restart_pc), restart_mc ? 1 : 0,
+			r_exc_mis ? (be_exc_acc[1] ? 5 : 4) :
+			r_exc_req ? (be_exc_acc[0] ? (be_exc_acc[1] ? 3 : 2) : 1) : 0,
+			32'(be_exc_pc), 32'(be_exc_upc), 32'(be_irq_level), r_inv_valid ? 1 : 0, 32'(r_inv_op), r_inv_addr,
 			r_fp_valid[FETCH_LAT-1] ? 1 : 0, 32'(r_fp_tag[FETCH_LAT-1]), r_fp_addr[FETCH_LAT-1],
 			r_fp_w[FETCH_LAT-1][0], r_fp_w[FETCH_LAT-1][1], r_fp_w[FETCH_LAT-1][2], r_fp_w[FETCH_LAT-1][3],
 			branch_pc_valid ? 1 : 0, 32'(branch_pc), 32'(branch_target), took_branch ? 1 : 0,
@@ -531,6 +569,7 @@ module fe_cxx(clk,
 		  r_l_tag[l] <= fe68k_out(16 * l + FO_TAG);
 		  r_l_bwb[l] <= ((fe68k_out(16 * l + FO_BWB) >> 16) & 1) != 0;
 		  r_l_binc[l] <= 16'(fe68k_out(16 * l + FO_BWB));
+		  r_l_mis[l] <= 4'(fe68k_out(16 * l + FO_BWB) >> 17);
 	       end
 	     r_pair <= fe68k_out(FO_PAIR) != 0;
 	     r_restart_ack <= fe68k_out(FO_RESTART_ACK) != 0;
@@ -562,6 +601,7 @@ module fe_cxx(clk,
 		  r_l_tag[l] <= 32'd0;
 		  r_l_bwb[l] <= 1'b0;
 		  r_l_binc[l] <= 16'd0;
+		  r_l_mis[l] <= 4'd0;
 	       end
 	     r_pair <= 1'b0;
 	     r_restart_ack <= 1'b0;

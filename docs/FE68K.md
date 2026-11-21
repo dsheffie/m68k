@@ -1,6 +1,6 @@
 # The 68k front end: a C++ model on the RTL back end
 
-Status: milestone 1, slices S0-S6 done (2026-11-18); S7 (folded base updates) done.
+Status: milestone 1, slices S0-S6 done (2026-11-18); S7 (folded base updates) done; S8 (a second, simple integer ALU pipe) done.
 
 ## Goal
 
@@ -1680,7 +1680,7 @@ the update into the memory uop and computes it in the AGU.
   `in_flow`.  An uncached guest store there is an ordinary single access at
   the ROB head instead of the GFAULT_FLOW trap to millicode.
 - **Pipetrace.**  A folded uop's text shows the update, e.g.
-  `ld.8u.gd x28, 0(a2)  ; a2 += 1` or `st.32.pre.gd d0, -4(a7)  ; a7 += -4`.
+  `ld.8u.gd x28, (a2), 1` (post-index) or `st.32.pre.gd d0, -4(a7)!` (pre-index), as AArch64 writes them.
 - **Gating.**
   - In m68k mode folding is on unless `--no-fold 1`.  With `--no-fold 1`,
     Dhrystone's cycles are identical to the pre-S7 binary.
@@ -1807,3 +1807,2467 @@ All results are from the final `ooo_core` (md5 6a22a4d9), except the mutants
 - The 68k `move.x Dn,(An)+` is now a one-uop instruction, so an uncached
   guest store there no longer takes the GFAULT_FLOW trap.  No test maps
   such a store uncached.
+
+## Status: S8, a second simple ALU pipe (2026-11-18)
+
+**Why.**  The one integer ALU pipe (exec.sv: a 4-of-8-entry matrix
+scheduler, oldest ready first) had two or more ready entries in 48% of
+Dhrystone-1100 cycles with `--no-fold 1` and 26% with S7 folding.  S8 adds
+ALU1, a pipe for simple single-cycle ops, behind `ENABLE_ALU1` in machine.vh
+(on; `+define+DISABLE_ALU1` or commenting the line turns it off).  The
+question for the owner: is S7 folding still worth its cost once ALU1 exists?
+
+### What ALU1 executes
+
+From the uop mix at the pick (Dhrystone 1100, fold on), the *second-oldest*
+ready entry in the cycles with two or more was: `addi` 40%, guest `mov.32`
+(full32) 30%, guest `cmp.8` 11%, `add` 5%, guest `mov.8` merge 5%, `jal` 4%,
+`gjr` 3%, `cmp.32` 1%, `lsl.32` (writes X) 1%; the rest under 1%.  ALU1 takes
+(exec.sv `alu1_ok`, decided once, when a uop enters the scheduler, into a
+per-entry bit `r_alu_sched_simple`):
+- `U_ALU`: add addi sub and(i) or(i) xor(i) andn orn sll(i) srl(i) sra(i)
+  slt(i) sltu(i) sext8/16 zext8/16 mrg8/16 lui.  Not the bitfield ops,
+  clz/ctz/cpop, min/max, rotates, czero, shNadd or auipc.
+- `U_GOP` in a guest form: add sub neg cmp and or eor not mov (8/16/32)
+  and ext.w ext.l extb.l.
+- and only uops that read no flag (NZVC, X, u), write no X or u, and use
+  no Y/HILO, FCR, srcC or FP source, are not `oldest_first`, serializing or
+  `must_restart`.  So: no branch, no fault, no multiply / divide / CSR /
+  probe, no base flag op (rdccr wrccr sel s).
+
+**Flags.**  ALU1 writes NZVC.  Without it ALU1 would get `addi`/`add` only
+(45% of the candidates); `mov`/`cmp` with NZVC are the other 46%.  NZVC is a
+16 x 4-bit flop file (`r_icc_prf`), so the second write port is cheap, and
+the scheduler's NZVC wakeup grows by one 4-bit tag compare per entry.  ALU1
+does not write X: the X writers in the mix (add/sub with flags, lsl) are 2%
+of candidates, and X would cost a second X write port and wakeup tag.  ALU1
+reads no flag: no flag read port, and a NZVC or X reader (branches, addx,
+shifts) stays on ALU0.  The guest ops it takes are the generated
+`uisa_gop_pkg` functions of those families alone, called with the flag
+inputs at 0 (the families pass no input flag to NZVC or the result when the
+variant reads none, which `flags_src_valid` says).
+
+**Branches: no.**  `jal`/`gjr` are 7% of the candidates, and a branch needs
+the mispredict / restart path on a completion port.  Not justified.
+
+### The pick (exec.sv, after the age matrix)
+
+- ALU0's pick is unchanged: the oldest ready entry
+  (`w_alu_sched_oldest_ready`, one-hot, then its find-first).
+- ALU1's candidates are the ready simple entries minus ALU0's one-hot
+  pick: `t_alu1_cand = t_alu_entry_rdy & r_alu_sched_simple &
+  ~w_alu_sched_oldest_ready`.  It takes the oldest of them through the same
+  age matrix (`t_alu1_pick`), then its own 4-bit find-first.  ALU1's path is
+  one AND-OR level deeper than ALU0's; ALU0's is untouched.
+- Both picks leave the scheduler (`t_alu_sel_any`: valid, ready bits, age
+  matrix).  The scheduler size is unchanged (`INT_SCHED_ENTRIES` 4,
+  `LG_INT_SCHED_ENTRIES` 3, `LG_ROB_ENTRIES` 4).
+- Tried and dropped (scratch build, not in the tree): ALU1 takes the oldest
+  simple entry and ALU0 the oldest of the rest, which always finds two when
+  two are possible.  Dhrystone 1100: 778,894 cycles vs 778,899 (fold) and
+  873,988 vs 873,994 (no fold).  It moves ALU0's pick behind ALU1's, for
+  nothing.
+
+### Register file, wakeup, bypass
+
+- **Reads:** two more read ports on `rf4r2w` (`rdptr5`/`rdptr6` ->
+  `rd5`/`rd6`, both banks), addressed by ALU1's picked uop.
+- **Write: shared with S7's port 2.**  The ALU bank's second write port
+  (`wr2`) carries either the AGU's folded base update or ALU1's result.  The
+  base update wins: when the LSU issues a folded uop this cycle
+  (`w_bwb_next`, the LSU's one-hot oldest-ready vector AND its entries'
+  `bdst_valid`, before its find-first), an ALU1 pick that writes a register
+  is held: it stays in the scheduler and picks again.  A flag-only ALU1 uop
+  (`cmp`) is never held.
+- **The port-2 bus** (`w_p2_valid/dst/data`) replaces `w_bwb_*` in every
+  consumer: the ALU and LSU scheduler wakeups, the alloc-time matches, the
+  ALU0 / LSU / ALU1 operand forwards, the in-flight clear, `[VALCHK]`.  So
+  ALU1 adds **no register-tag compare** in any scheduler entry.  The
+  `bwb_rob_*` checker report still takes the base update alone.
+- **Why share:** the conflict rate is low: 7,899 holds against 85,612 ALU1
+  issues (Dhrystone 1100, fold; 8%), and none with `--no-fold 1`.  A hold costs at most a cycle of one uop: the bound
+  is 7,899 cycles = 1.0% of 778,899.  The scheme-B experiment above had 6.5x
+  the holds (51,003) and the same cycle count, so the real cost is far
+  below the bound.  A third ALU-bank write port would have cost another
+  write port on the RF and a fourth tag compare on every scheduler entry
+  (ALU, LSU, alloc) and every operand forward.
+- **Timing:** picked in T-1 (RF read, forward captures `r_fwd1_*` from
+  ALU0's result, the load, port 2), executes in T (`r_start_alu1`,
+  `alu1_uop`), writes port 2 and NZVC in T, completes in the ROB at T+1.  A
+  dependent picks in T and runs in T+1 on either pipe: back to back.
+
+### Interface changes
+
+- `machine.vh`: `ENABLE_ALU1` (and `DISABLE_ALU1`).
+- `rf4r2w.sv`: `rdptr5`, `rdptr6`, `rd5`, `rd6` (under `ENABLE_ALU1`).
+- `exec.sv`: outputs `complete_bundle_3` / `complete_valid_3`: ALU1's
+  completion (never faulted, no branch, `restart_pc` = npc, the result as
+  data for the checker).
+- `core.sv`: a third completion port: `r_rob_complete`, the ROB result
+  fields (as port 1's), `r_rob_inflight`, the drain mask `t_clr_mask`,
+  `t_any_complete`.  `exec.sv` clears `r_uq_wait` for ALU1's uop.
+- Pipetrace: an ALU1 execution is event `T` (ALU0's is `S`).
+- New `[ALU]` line at the end of a run: ALU0 / ALU1 / both issue cycles,
+  ALU1's NZVC writes, ALU1 picks held for a base write, and cycles with >= 2
+  ready entries (the one-ALU build prints ALU0's and the last).
+
+### New simulation checks (all `$stop`)
+
+- `[ALU1SEL]` both pipes take one entry; `[ALU1PORT]` the base update and
+  ALU1 on port 2 in one cycle; `[ALU1ICC]` both write one NZVC version;
+  `[ALU1CMPL]` (core.sv) an entry completes on port 3 and another port.
+- `[ALU1CHK]` ALU1's result and NZVC against the full ALU: `uisa_alu`
+  for `U_ALU`, the generated `uisa_gop_alu` for guest ops, with the flag
+  inputs at 0 and at 1 (so the op does not depend on the flags ALU1 does
+  not read), and no trap.
+- `[VALCHK]` covers ALU1's srcA and srcB, `[RDAGREE]` ALU1's srcA (and
+  that ALU0 and ALU1 agree when they read one register in one cycle);
+  `[STALEEXEC]` covers ALU1.
+- `run_m68k.py` fails a test on `[VALCHK]`, `[RDAGREE]` or any `[ALU1*]`.
+
+### Results
+
+Dhrystone, checked, every instruction against the 68040 (68k instructions:
+534,904 for 1100 runs, 88,863 for 100).  Off = ENABLE_ALU1 off (identical to
+the S7 binary ooo_core.pre_s8 on all four); on = this binary.  "Held" =
+ALU1 picks held for a base update on the shared write port: the only
+write-port conflict there is.
+
+| 1100 runs | fold, ALU1 off | fold, ALU1 on | no-fold, ALU1 off | no-fold, ALU1 on |
+|---|---|---|---|---|
+| cycles (`total_cycle`) | 809,692 | 778,899 (-3.8%) | 893,870 | 873,994 (-2.2%) |
+| 68k IPC | 0.661 | 0.687 | 0.598 | 0.612 |
+| uops retired | 843,409 | 843,409 | 1,024,836 | 1,024,836 |
+| ALU0 issue cycles | 545,574 | 461,269 | 729,408 | 629,755 |
+| ALU1 issue cycles | - | 85,612 | - | 97,639 |
+| ALU1 NZVC writes | - | 71,775 | - | 43,018 |
+| port-2 conflicts (held) | - | 7,899 | - | 0 |
+| cycles with >= 2 ready | 219,688 | 104,772 | 441,704 | 104,412 |
+
+| 100 runs | fold, ALU1 off | fold, ALU1 on | no-fold, ALU1 off | no-fold, ALU1 on |
+|---|---|---|---|---|
+| cycles (`total_cycle`) | 160,546 | 155,755 (-3.0%) | 168,722 | 164,847 (-2.3%) |
+| 68k IPC | 0.554 | 0.571 | 0.527 | 0.539 |
+| uops retired | 131,347 | 131,347 | 152,772 | 152,772 |
+| ALU0 issue cycles | 92,509 | 79,206 | 114,340 | 101,689 |
+| ALU1 issue cycles | - | 13,609 | - | 12,635 |
+| ALU1 NZVC writes | - | 10,775 | - | 6,018 |
+| port-2 conflicts (held) | - | 899 | - | 0 |
+| cycles with >= 2 ready | 47,658 | 16,767 | 56,672 | 13,406 |
+
+**Is S7 folding still worth it?  Yes.**  With ALU1, folding takes 1100 runs
+from 873,994 to 778,899 cycles (-10.9%; it was -9.4% without ALU1), and
+100 runs -5.5% (was -4.9%).  ALU1 alone (no fold, 873,994) recovers less than
+a quarter of what folding alone does (809,692).  Folding removes uops
+(-17.7% retired), which also frees ROB, scheduler and retire slots; ALU1
+only adds issue bandwidth, and after S7 the integer issue is no longer the
+limit (S7: the single memory pipe and whole-instruction commit are).  The
+two compose: ALU1 gains more with folding on (-3.8%) than off (-2.2%),
+because folding moves the base updates off the ALU and leaves the
+flag-writing `mov`/`cmp` that ALU1 takes.
+
+### Hardware added (estimate; no synthesis was run)
+
+- **Scheduler (4 usable entries):** one flop per entry (`simple`), the
+  `alu1_ok` decode on the two uop-queue pop paths (op class, uisa op set,
+  guest family/size, a dozen valid bits); the ALU1 pick: per entry a 4-bit
+  AND-NOT-OR over the age-matrix row (as ALU0's), one 4-bit find-first, a
+  4:1 mux of the uop fields ALU1 uses; the union `t_alu_sel_any` into valid,
+  ready and matrix updates; one 4-bit NZVC tag compare per entry and per
+  alloc path (uq, uq2).  No register-tag compare.  The hold: an AND-OR of
+  the LSU's one-hot oldest-ready vector with 6 `bdst_valid` bits, into the
+  ALU1 select (a path from the LSU's pick to the int scheduler's flop
+  enables).
+- **PRF:** two more read ports on both banks (a 5R -> 7R register file;
+  on the FPGA's replicated LUT RAM about two more copies of each bank), and
+  a 2:1 mux (9-bit tag + 32-bit data) in front of the shared write port 2.
+- **Operand capture:** 6 tag compares (srcA/srcB x ALU0 result, load,
+  port 2), two 32-bit forward-data registers and two 2:1 operand muxes.
+- **ALU1 datapath:** a 32-bit adder/subtracter (add sub cmp neg slt),
+  logic, a 32-bit barrel shifter (the uisa shifts), sign/zero extend and
+  merge, lui; NZVC for 8/16/32-bit results; the guest form's merge /
+  zero-fill mux.
+- **Flags:** a second write port on the 16 x 4 NZVC file and its in-flight
+  vector.
+- **ROB:** a third completion port (complete bit, result, `restart_pc` and a
+  few flags into the banked entry; one more decoded clear on
+  `r_rob_inflight` and the uop-queue wait vector).
+
+### Verification (final binary, ooo_core md5 e8f0a9f6)
+
+- uisa (`run_tests.py -j 8`): 157/157 plain, `--crack 15`, `--crack 47`,
+  no debug-check line.  With ENABLE_ALU1 off: every comparable
+  `total_cycle` (156 per mode) identical to ooo_core.pre_s8 in all three
+  modes, 157/157 each.  With ALU1 on, 38/39/39 tests change cycles; the
+  suite's total falls 0.42% (ALU1 issued 47,579 uops in the plain run).
+- m68k (seeds 90000-90963, x 20000): all clean; `run_m68k.py` now fails a test on any
+  `[VALCHK]` / `[RDAGREE]` / `[ALU1*]` line as well as S7's checks.
+
+  | Campaign | Runs | 68k instructions checked |
+  |---|---|---|
+  | directed (62, with `fe68k_unit`) + straight 90000-90063 | 126 | 2,466,902 |
+  | `--cf` 90100-90163 | 64 | 1,282,578 |
+  | `--s5` 90200-90215 | 16 | 379,600 |
+  | `--xflush-every 97` straight 90300-90315 | 16 | 596,307 |
+  | `--xflush-every 97 --cf` 90400-90415 | 16 | 320,602 |
+  | `--irq-every 5 --irq-level 0` straight 90500-90531 | 32 | 1,621,232 |
+  | `--irq-every 5 --irq-level 0 --cf` 90600-90631 | 32 | 855,343 |
+  | `--xflush-every 97 --irq-every 11 --irq-level 0` 90700-90715 | 16 | 726,659 |
+  | `--no-fold 1` straight 90800-90863 | 64 | 2,393,389 |
+  | `--no-fold 1 --cf` 90900-90963 | 64 | 1,281,836 |
+- Dhrystone 100 and 1100 run to M68K END with no mismatch in all four
+  configurations, no debug-check line.
+
+### Mutants
+
+Each built in its own scratch copy (`s8alu/mkvar.sh`, `mutate.py`), run on
+the 62 directed tests + 8 straight seeds, 8 `--cf` seeds and 8 straight
+seeds at `--xflush-every 97` (all x 3000, seeds 99900-99928), and
+Dhrystone 100.  Columns: directed tests failed (of 62), straight, `--cf`,
+xflush seeds failed (of 8 each), Dhrystone.
+
+| Mutant | Caught by |
+|---|---|
+| ALU1 writes V and C swapped (`a1_flags`) | `[ALU1CHK]` in 2 directed tests (`rts_corrupt`, `jtab`), 7/8 straight, 7/8 `--cf`, 4/8 xflush; Dhrystone.  With `[ALU1CHK]` off (`a1_flags_nochk`): M68K MISMATCH (CCR, after a `cmp`) in 0 directed, 7/8 straight, 4/8 `--cf`, 4/8 xflush, Dhrystone |
+| scheduler entries not woken by ALU1's NZVC write (`a1_nowake_icc`) | "no retire" hang in 0 directed, 8/8 straight, 8/8 `--cf`, 7/8 xflush; Dhrystone (no retire) |
+| ALU1's candidates include ALU0's pick: both pipes take one entry (`a1_same_entry`) | `[ALU1SEL]` in 61 directed, 8/8, 8/8, 8/8, Dhrystone.  With `[ALU1SEL]` off: `[ALU1ICC]` in the same tests, `[ALU1CMPL]` on Dhrystone |
+| no hold for the base update: ALU1's write and wakeup lost on port 2 (`a1_port_drop`) | `[ALU1PORT]` in 9 directed, 8/8, 8/8, 8/8, Dhrystone |
+| ALU1's operand capture misses port 2 (`a1_nofwd_p2`) | `[VALCHK]` in 10 directed, 8/8, 8/8, 8/8, Dhrystone |
+| ALU1 takes X writers (`a1_takes_x`: X never written) | M68K MISMATCH (CCR X) in 5 directed, 8/8, 8/8, 8/8, Dhrystone |
+
+### Bugs found
+
+None in the existing RTL.  Mine: the first scheme-B build was a Verilator
+UNOPTFLAT loop (the union of the two picks computed in the same block as
+ALU1's pick), an experiment only.
+
+### Open problems
+
+- **Not modelled for timing.**  ALU1's pick is one matrix level deeper than
+  ALU0's, and the hold adds a path from the LSU's oldest-ready vector into
+  the int scheduler's flop enables.  If that path is a problem, the hold can
+  be made conservative from registered state, or the LSU's folded issue
+  held instead.
+- ALU1 writes no X, so `add`/`sub`/`neg` with flags (2% of the candidates)
+  and the shifts stay on ALU0.  Reading flags (branches, addx) would need a
+  flag read port and, for branches, the restart path.
+- The int scheduler's `r_wb_bitvec[1]` gate (a multiply / divide owns
+  port 1 next cycle) also blocks an entry ALU1 could run.  Rare here.
+- `r_prf_zero` (MIPS movn/movz, the FP queue's srcC) is not updated by
+  port 2: S7's base update did not update it either.  uisa never reads it.
+- After S8 the integer issue is far from the limit on Dhrystone (cycles
+  with >= 2 ready entries fell from 26% to 13%); the memory pipe and
+  whole-instruction commit are.
+
+
+## Fault flows and the zero-divide assist (2026-11-19)
+
+**Illegal encodings are flows.** The uisa decoder (`tools/m68kdec.py`) now
+rejects every encoding the 68040 does not define, including an operation
+with an addressing mode outside its category (10,027 opwords). Each of them
+decodes as ILLEGAL and matches no other form. In `spec/flows.yaml`, ILLEGAL
+(the `4AFC` instruction too), LINE-A and the unclaimed line-F opwords are
+one-uop flows: `gfault 4`, `gfault 10` and `gfault 11`.
+`decode_exc_vector` (`fe68k_scope.hh`) raises a flow that is a single
+`gfault k` at decode, with the table's vector. Its older cases (K_ILLEGAL,
+the BTST Dn,#imm exception, MOVEM's illegal modes) match nothing in current
+tables. q800sim's line-4 fallback applied an `(An)+` / `-(An)` before
+raising illegal; it now raises first, as a 68040 does.
+
+**The assist waits for its restart.** The front end used to spend the
+zero-divide assist on the next decode at the trapped pc. The trap reaches
+the model a cycle after ARCH_FAULT, and the restart (WRITE_EPC) comes later
+still. In a tight loop, fetch could decode the next iteration's copy of the
+divide in between. That copy took the assist, the restart discarded it, and
+the re-decode ran the PLA flow, which trapped again forever (`--cf` seed
+60223). `assist_armed` (`fe68k.cc`) now applies the assist only to the
+decode after the restart at `assist_pc`.
+
+Verified on binary 07d336d0:
+- uisa 157/157;
+- directed + 64: 126/126;
+- `--cf`: 128/128;
+- `--s5`: 16/16;
+- xflush: 16/16, and 32/32 with `--cf`;
+- interrupts: 32/32, and 32/32 with `--cf`;
+- xflush + interrupts: 16/16;
+- `--no-fold 1 --cf`: 32/32;
+- Dhrystone cycle-identical (155,755 / 778,899);
+- 1,128 assists in the `--cf` runs.
+
+## Milestone 2: a Linux boot on the RTL (plan, 2026-11-19)
+
+The target is the Debian image that boots on q800sim, and on q800sim's
+`--engine uisa` with 0 mismatches over 5.64B checked instructions
+(`root=/dev/sda5 console=ttyS0`, `guest/scripts/login.script`).
+`ooo_core --m68k` runs about 83k 68k instructions/s (Dhrystone: 120k
+cycles/s), so a whole boot is 19-45 h. Bring-up therefore runs from
+q800sim checkpoints taken late in boot: windows of 20-150M instructions
+(minutes to an hour). The lockstep checker is the correctness argument; the
+RTL takes interrupts at other boundaries than q800sim, so the two runs
+diverge and cannot be compared at the end.
+
+### The 68040 MMU (W slices)
+
+The reference is q800sim's `mmu_translate` (cpu.cc): TTRs first (TT0 wins),
+then TC.E, then the three-level tables (4K and 8K pages, indirect page
+descriptors, accumulated WP, U on every level, M on the page for a write,
+MMUSR with no T bit). Every fault restarts the instruction; memory already
+written stays written.
+
+| Slice | Content | Done when |
+|---|---|---|
+| W1 | Checker plumbing, no RTL: `m68k_ref::translate`, a walk-write path into sm1, TC/TTR/MMUSR/URP/SRP in the compare, DPIs to mirror walker U/M writes and check ATC fills | existing tests stay clean |
+| W2 | exec.sv exports TC/URP/SRP/TTRs and an ATC flush pulse on their writes; decode_uisa.sv decodes `tlbflush` (serializing) | directed PFLUSH test with TC.E = 0; uisa_tests |
+| W3 | `mmu040.sv`: the 68040 walker on `GNT_MMU` (the SRMMU is idle in m68k mode); l2.sv's `pte_set` learns descriptor kinds (never OR into an indirect pointer); probes of walked addresses move to the mem pipe | a uisa_test builds 4K/8K/indirect/WP/S tables and probes; MMUSR equals `mmu_translate`'s |
+| W4 | A guest D-ATC (forked from tlb.sv, ~16 entries, {S, VA[31:12]}) in the l1d's port-2 slot; exec.sv raises a translate request instead of the `GFAULT_WALK` stop; CM from the entry; U/M set by the walker (M speculatively in the first cut, mirrored to the checker) | directed tests with remapped, 8K, indirect and TTR-overlapped pages; generator seeds under an identity-mapped TC.E prologue |
+| W5 | The access-fault assist: an ATC/WP fault at the ROB head writes the fault CSRs (0x41-0x50) and enters `exception` with vector 2 (format 7) at the 68k pc, as the zero-divide assist does; the last non-millicode pc for faults inside routines | invalid, WP and S-only faults from PLA flows, MOVEM long flows, millicode; a handler that maps the page and RTEs |
+| W6 | The I side: the C++ front end owns an ITLB (ITT match itself), walks through a fe_cxx port to the shared walker, fetches by PA (the C++ L1I re-tagged by PA); a fetch fault becomes one fault uop at the faulting instruction | code in remapped pages; faults on an opword and on an extension word across a page |
+
+### The Quadra 800 board (B slices)
+
+q800sim's `q800_t` uses the CPU only for its instruction count (the time
+base) and pc, so `top.cc` hosts it as it hosted sun4m_t, behind an opaque
+`m68k_board.{hh,cc}` built with Q8_FLAGS (q800sim's `esp_t`, `escc_t` and
+`scsi_dev_t` collide with ss10sim's). Device reads are replayed to the
+checker, device writes compared, as the sun4m board did.
+
+| Slice | Content | Done when |
+|---|---|---|
+| B1 | `m68k_board` wrapper, Makefile objects and renames, stub `net_t`; `--q800 --kernel --initrd --append` (`load_linux` into the checker's memory, copied into the RTL's) | a bare-metal image reads the bootinfo records |
+| B2 | The memory map in the memory port (RAM, VRAM to the image; the I/O window, DAFB, NuBus to the device path; the testdev at 0x50f00000 off in board mode); the reference's replay bus | bare-metal VIA reads under a DTT; an injected replay skip is caught |
+| B3 | SCC to stdout; the console script (from q800sim main.cc) keyed on the reference's icnt | polled "hello"; a `send` echoed back |
+| B4 | VIA timers and the interrupt glue drive `m68k_ipl`; the checker's interrupt checks relaxed for a level-sensitive source | a VIA1 T1 handler's tick count matches q800sim's |
+| B5 | STOP in the core and the idle warp | `stop #0x2000` woken by a VIA tick |
+| B6 | SCSI disks (ESP pseudo-DMA: plain loads and stores, no coherence) | a bare-metal READ(10) checksum matches q800sim's |
+| B7 | SONIC DMA coherence (`rtl_dma_hook`, `rtl_dma_busy`) | Linux's macsonic probe; an injected skipped snoop is caught |
+| B8 | `--q800-restore`: a q800sim checkpoint into the reference, the board and the RTL (preload DPIs for registers and CSRs) | 1M clean instructions from a post-MMU checkpoint |
+
+Also needed before Linux runs far: bus errors (Linux's NuBus probe uses
+`hwreg_present`), MOVE16 (the 040 `copy_page`), RESET, and the FPU. The
+kernel saves FPU state on context switches and Debian's userland is
+hard-float. Decided (2026-11-19): the FPU would be a harness assist (the
+reference executing each FPU instruction for the core). **Replaced
+(2026-11-20, FP1, below):** 68k FP runs on the core's own double-precision
+FPU (`fpu.sv`, the shared divider), through uisa FP ops and millicode. The FP
+registers hold doubles; 80-bit values are converted at the memory boundary;
+every operation is q800sim's double arithmetic, bit for bit. Extended
+precision and the transcendentals are millicode soft-float later (FP2). No
+FPSP frames (q800sim takes no FP traps).
+
+Order: W1-W5, B1-B4, B8 (the kernel from a post-MMU checkpoint), MA, FP1,
+bus errors, B5, B6, W6, B7, then the checkpoint ladder to `debian login:`.
+
+### Status: W1 and W2 (2026-11-19)
+
+**W1, checker plumbing (no RTL change).**
+- `m68k_ref::translate(fc, va, write, probe, mmusr, pa)` wraps q800sim's
+  `mmu_translate` (`m68k_ref.cc` includes `cpu_int.hh`).
+- `m68k_bus::walk_write` is forwarded from q800sim's `bus_t::walk_write`.
+  The reference's U/M descriptor writes land in sm1, and `sparse_bus`
+  counts them.
+- The reference's MMU was never forced off; it only resets with TC = 0, like
+  the core. The comments now say that it is live.
+- `m68k_compare` also compares uisa CSRs 0x04-0x0b (TC, ITT0/1, DTT0/1,
+  MMUSR, URP, SRP) with `ctl(4..11)` after every 68k instruction.
+- DPIs for W3/W4, not called by the RTL yet:
+  - `m68k_walk_set(pa, bits)` ORs a walker's U/M bits into sm1.
+  - `m68k_atc_fill(va, fc_s, pa, attrs)` checks a fill against a reference
+    probe. `attrs` uses the MMUSR's low-bit layout, and M is not compared. A
+    mismatch prints a warning and is counted, as in `tlb_fill`.
+- A new `M68K MMU:` line counts reference walk writes, mirrors, fills
+  (checked and mismatched) and ATC flushes.
+- A standalone check of `translate` passed. It built a 3-level 4K table,
+  then a probe, a write walk (three walk writes, page U|M set) and an
+  invalid VA each gave the expected result.
+
+**W2.**
+- exec.sv exports `g_mmu_regs` (TC, URP, SRP, ITT0/1, DTT0/1; machine.vh
+  `g_mmu_regs_t`) through core.sv to `core_l1d_l1i` (`w_g_mmu_regs`).
+- It also exports `atc_flush` (`atc_flush_t`: valid, how, fc = DFC, va).
+  The pulse is registered, so it lands the cycle the written CSR holds its
+  new value. It fires for a `tlbflush` and for any write of CSRs 0x04-0x08,
+  0x0a or 0x0b (not MMUSR or CACR, as in q800sim's `movec`). Nothing
+  consumes it yet.
+- `w_csr_wr` is now limited to csrw / csrs / csrc.
+- `decode_uisa.sv` is hand-written and decodes through `uisa_uop.sv` (also
+  hand-written). Only `uisa_pkg.sv` is generated, and it already had
+  `UISA_TLBFLUSH`. `tlbflush` now decodes in `uisa_uop.sv` as a
+  serializing `U_CSR` that writes no CSR and no register.
+- `rtl_accepts` (`fe68k_mc.hh`) and the ISS's `implemented()`
+  (`uisa_iss.hh`) take `tlbflush`. The pflush routine (1350) is therefore
+  in the slice, and the generator now draws PFLUSH, which changes the
+  programs every seed generates.
+- New directed test `mc_mmu`:
+  - MOVEC to and from TC, ITT0/1, DTT0/1, URP and SRP, with write masks.
+  - Every PFLUSH form under DFC 1 and 5.
+  - PTEST through enabled TTRs, with MMUSR compared.
+  - TC.E = 0 throughout. 190 instructions, 49 ATC flushes.
+- New uisa test `tlbflush.s` covers every imm form and the MMU CSR writes.
+- A mutant with the URP write mask at 0xffffff00 was caught by `mc_mmu`
+  (`M68K MISMATCH: URP`).
+
+Verified on binary 6b8d2420:
+- uisa 158/158 plain, `--crack 15` and `--crack 47`.
+- directed (63, with `fe68k_unit`) + straight 91000-91063: 127/127,
+  2,252,824 instructions checked.
+- `--cf` 91100-91227: 128/128, 2,563,116 instructions checked.
+- `--s5`: 16/16.
+- xflush: 16/16, and 32/32 with `--cf`.
+- interrupts: 32/32, and 32/32 with `--cf`.
+- xflush + interrupts: 16/16.
+- `--no-fold 1 --cf`: 32/32.
+- PFLUSH retired in the straight campaign: 26,555 instructions; 68,552 ATC
+  flushes over all runs.
+- Dhrystone 1100: 778,899 cycles, unchanged. The 100-run image is not in
+  the tree, so it was not rerun.
+
+For W3-W5:
+- q800sim's walked MMUSR is `(pg & pmask) | (pg & 0x7e4) | 1`, which has
+  no M bit (0x10), though its comment lists M. The RTL's probe must match
+  this, because the checker compares MMUSR after every instruction.
+- q800sim's PFLUSH flushes everything for every form. The RTL's page and
+  non-global forms are finer, which is still safe.
+
+### Status: W3 (2026-11-19)
+
+**The walker (`mmu040.sv`, new).** q800sim's `mmu_translate` table search
+for a VA no TTR matches with TC.E set (exec.sv's AGU still resolves the TTR
+and TC.E = 0 cases).
+- Root from SRP/URP by S, indexed by VA[31:25]; pointer by VA[24:18]; both
+  valid if UDT[1] is set.
+- Page index VA[17:12] in a table at `& ~0xff` (4K), or VA[17:13] at
+  `& ~0x7f` (8K, TC.P).
+- PDT 2 (indirect) costs one more read at `desc & ~3`, whose PDT must be 1
+  or 3. The indirect descriptor's own W is ignored, as in q800sim.
+- WP accumulates over the root, pointer and final page descriptors.
+- MMUSR = `(pg & pmask) | (pg & 0x7e4) | 1`, exactly q800sim's: no M, no T,
+  and the page's own W, not the accumulated WP. A fault on an invalid
+  descriptor gives 0.
+- The walker's memory cannot answer with a bus error, so B (0x800) never
+  occurs.
+- Outputs `rsp_fault` and `rsp_pa` too, for W4.
+- One walk at a time. The walker shares the SRMMU's L2 port (`GNT_MMU`,
+  source 2) through a mux in `core_l1d_l1i.sv`. A `$stop` fires if both
+  walkers ever request at once.
+
+**U / M (`l2.sv` pte_set).** The descriptor kind travels in-band, in bits
+1:0 of the entry's bus word in the request's store data (descriptor bits
+25:24, never a bit to set). pte_set strips it before ORing.
+- 0: SRMMU (ET == 2). Unchanged.
+- 1: 040 table descriptor. OR if UDT[1] is set.
+- 2: 040 page descriptor, supervisor access. OR if PDT is 1 or 3 (never
+  into an indirect pointer), and not when M is requested on a W page.
+- 3: as 2, for a user access, and also not on an S page.
+
+The page kinds' S / W gating is needed to match q800sim: it writes no page
+U / M for an access that faults on S or WP. The walker asks for no page bits
+when the table levels already write-protect a write. The response is the old
+line.
+
+Every bit the walker expects the L2 to have set is mirrored with
+`m68k_walk_set`. The mirror now writes sm1 in uisa mode too (`g_walk_mem`).
+
+**Walked probes in the mem pipe.**
+- With TC.E set, `core.sv` allocates every U_PROBE to the LSU (`is_mem`,
+  a mem-pool rd). TC is final at allocation because CSR writes serialize.
+  With TC.E clear, probes stay in the ALU as before.
+- exec.sv's AGU (`w_mp_*`) finds the TTR match itself.
+  - A match is answered as a `MEM_MOV` of the MMUSR. It is held, so its
+    response frees the LSU entry.
+  - No match is a `gwalk` request (new `mem_req_t` fields `gwalk`,
+    `gw_sup`, `gw_write`).
+- l1d handles the walk like the SRMMU probe:
+  - Speculative: BLK_UNCACHEABLE.
+  - At the ROB head: a walk is started (shared `r_walk_busy` / tlb_busy),
+    and the probe goes back with BLK_TLB.
+  - The replay takes the MMUSR from a single-use result keyed by
+    {VA[31:12], S, probe.w}.
+- The walk request waits until every retired store has reached the L1D
+  (`!lsu_sb.retired_pending`, MQ empty, port 1 idle). The L2 probes the
+  L1D's copy of a line out before the walker reads it.
+- A result from a walk that was outstanding across a restart is dropped.
+- u (.us / .ua) is written from the mem response through a second u write
+  port (`w_mwb_u*`: PRF write, ALU-scheduler wakeups, in-flight clear,
+  checker DPI). The value is computed from the probe's LSU entry, which is
+  still held then.
+- `t_mem_kill` no longer applies to .ua probes.
+- Probes never walk in the ALU now. `w_pr_walk`'s stop remains as a safety
+  net.
+
+**Checker.**
+- `m68k_ref::walk` runs q800sim's `mmu_translate` on any bus with the given
+  TC / URP / SRP and no TTRs.
+- The uisa ISS computes walked probes with it (`uisa_iss::walk_probe`,
+  defined in top.cc).
+- New test-only option `--walk-um 1`. W3 has no non-probe walk, so this
+  makes the U / M path testable: every walked probe sets U / M as an
+  access's walk would.
+  - In the RTL, through `mmu040.sv`'s `r_um`.
+  - In the checker: the uisa ISS in uisa mode; in `--m68k` mode, a
+    reference walk at `m68k_walk_done`.
+  - The mirror then only counts, so the halt-time memory compare checks the
+    L2's writes against q800sim's.
+- The M68K MMU line now also counts walks. `[WALK040]` prints walker
+  statistics.
+
+**Tests.**
+- uisa: `mmu_walk4k.s`, `mmu_walk8k.s`, `mmu_walk_dyn.s` (tables written
+  through DTT0 and `.h` stores and probed at once) and `mmu_walk_um.s`
+  (`--walk-um`, descriptors read back).
+- `u_probe_walk.s` now expects the walk: an invalid root, MMUSR 0, u = 0.
+  Before W3 it ended at the walk stop.
+- m68k directed: `mc_mmu_walk` (PTESTR/W under DFC 1, 2, 5 and 6; 4K and
+  8K pages; descriptors rewritten just before a PTEST; 172 walks) and
+  `mc_mmu_walk_um` (the same under `--walk-um`, with descriptor read-back;
+  35 U / M writes).
+
+Verified on binary 5efa00ae:
+- uisa 162/162 plain, `--crack 15` and `--crack 47`.
+- directed (65, with `fe68k_unit`) + straight 92000-92063: 128 of 129
+  pass, 2,289,998 instructions checked. The one failure was seed 92047,
+  where `m68k_gen` itself crashed (SIGBUS in `run_handler`, an exception
+  frame stacked outside memory), so no RTL run happened. The generator now
+  rejects such an exception, and seed 92047 passes. Replacement seed 92064
+  is clean too.
+- `--cf` 92100-92227: 128/128, 2,563,894 instructions checked.
+- `--s5` 92300-92315: 16/16.
+- xflush 97: 16/16, and 32/32 with `--cf`.
+- irq every 5, level 0: 32/32, and 32/32 with `--cf`.
+- xflush 97 + irq 11: 16/16.
+- `--no-fold 1 --cf` 92900-92931: 32/32.
+- Dhrystone 1100: 778,899 cycles, unchanged.
+
+Mutants, each caught:
+- pte_set ORs into an indirect descriptor: `mmu_walk_um` (register
+  mismatch on the read-back), and `mc_mmu_walk_um` (MMUSR mismatch: the
+  OR redirects the pointer).
+- The walker does not accumulate WP over the table levels: both `_um`
+  tests (M set under a W pointer).
+- The walk does not wait for retired stores: `mmu_walk_dyn` (a stale page
+  descriptor). `mc_mmu_walk` does not catch this one.
+
+For W4 / W5:
+- Today a walk starts only at the ROB head, after a store drain. A D-ATC
+  fill walk for speculative loads needs the drain rule (retired stores
+  only) but not the ROB-head rule.
+- U writes from speculative walks are allowed by the mirror. M should stay
+  at the head (or be mirrored).
+- The single-use probe result (`r_gprb_*`) is a stand-in. The spec says
+  probes load the ATC; q800sim's do not, and the RTL's do not either.
+- Under TC.E, every probe (TTR hits too) is now a mem-pipe round trip.
+  This matters for probe-guarded millicode once the kernel runs with
+  TC.E = 1.
+- Because the MMUSR's W is the page's own, `probe.w` reports ok under a
+  write-protecting pointer while the write itself faults. This is spec
+  (and q800sim) behaviour. W5's access-fault assist must expect WP faults
+  after a successful guard probe.
+- No bus-error walks (MMUSR B, 0x800): needed if tables can ever sit
+  outside RAM.
+
+### Status: W4 (2026-11-19)
+
+**The D-ATC (`atc040.sv`, new).** Forked from `tlb.sv`: 16 entries
+(`N_GATC_ENTRIES`), fully associative, outputs registered (they line up
+with the l1d's `r_req2`, as the dtlb's do), round-robin replacement.
+- Tagged {S, VA[31:12]}. An entry maps one 4K granule: an 8K page fills
+  one entry per 4K half that is accessed, each with the walker's PA for
+  that half. So the ATC has no page-size logic, and VA bit 12 always
+  comes from the VA (`mmu040.sv` `rsp_pa`).
+- No FC bits beyond S. The tables depend only on S (SRP / URP); program
+  space differs only in its TTRs, which exec.sv resolves first.
+- Per entry: PA[31:12], CM, W (the WP accumulated over root, pointer and
+  page) and M (the page's M after the walk).
+- Every `atc_flush` pulse clears it (any PFLUSH form, or a TC / TTR /
+  URP / SRP write), as q800sim flushes everything.
+- Every fill is checked with `m68k_atc_fill` (W1). attrs are the walked
+  MMUSR's low bits, i.e. the page's own W, as the reference's probe.
+
+**exec.sv.** A guest access with TC.E set and no TTR match is no longer
+`GFAULT_WALK`. It goes to the l1d with `gxlate` (new `mem_req_t` fields
+`gxlate`, `gprog`, `g_in_flow`; `gw_sup` / `gw_write` carry its FC S bit
+and is_store). `cached` carries CACR.DE alone; the l1d adds the entry's
+CM and makes the `GFAULT_FLOW` check (an uncached page under a flow's
+uop) on a hit.
+
+**l1d.sv.**
+- The ATC is looked up with the incoming request (`active` =
+  `core_mem_req.gxlate`). On a hit, `w_mapped_addr` is the entry's PA and
+  `w_req2_cm` its CM. Everything downstream (store buffer PAs,
+  forwarding, the colour / VIPT handling, uncached ordering) is the
+  SRMMU's mapped path, unchanged.
+- A miss, or a store or cas hitting an entry with M = 0 (q800sim's
+  access1 re-walks a write whose entry lacks `wok`), makes a fill walk:
+  `mmu040.sv` with `req_probe = 0`, sharing `r_walk_busy` / `tlb_busy`
+  with the probes and the SRMMU. The access goes back to the LSU
+  (BLK_TLB) and hits on its replay.
+- A store hitting an entry with W, or a faulted walk, answers with an
+  mmu fault: FT_GUEST, level `GFAULT_WP` or `GFAULT_WALK` (invalid, or
+  S-only from user). That only stops the core at the ROB head (the
+  existing `UISA_TT_GACCESS` / `UISA_TT_GWALK` halts, "trap tt e6 / e7"),
+  so a speculative fault never stops a run. 167 wrong-path walks faulted
+  in the first 256-seed `--mmu` campaign; none reached the head.
+- A fault is kept per LSU slot (`r_gfc_valid[lsu_idx]`, cleared on a
+  restart or a flush) and answered to that slot's replay. This replaces
+  the SRMMU's one-entry fault cache with its "only the ROB head walks while
+  it holds a fault" rule. A non-first uop of a flow is never the head, so
+  under that rule it deadlocked behind a wrong-path store's fault
+  (`mmu_94000`, `mmucf_94000/1`, before the change).
+
+**When a fill walk may start (decided: the drain rule, and older stores
+for non-head accesses).**
+- The W3 drain rule, always: every retired store has reached the L1D.
+  The drain condition is now also `r_n_inflight == 0` and port 1 back in
+  ACTIVE: a store that misses leaves the MQ when its fill goes out and
+  writes the line only when the fill returns. No test shows the
+  difference (the W3 condition passes everything); it is the safe reading
+  and applies to the W3 probes too.
+- The drain rule alone is not enough. An older store that has not retired
+  may write a descriptor the walk reads (a never-used page remapped by a
+  store and used at once, which the 68040 allows without a PFLUSH). So:
+  - At the ROB head: walk.
+  - A load with an older plain store still in the LSU waits for those
+    stores (BLK_SB_CONFLICT on `t_sb_older`, as an uncached load does).
+  - A store or cas in that case waits for the head (BLK_UNCACHEABLE).
+  - A non-first uop of a flow (`flow_nf`) can wait for neither. It is
+    never the head, and its own instruction's older stores commit with
+    it. It walks once its instruction is the head one (new
+    `core.sv` `head_insn_mask`: the ICQ window's h_in by ROB index; every
+    other older store has retired then), and re-issues (BLK_TLB) until
+    then.
+  - Not covered: an older store of the same instruction to a descriptor
+    the walk reads, and an older cas (not a plain store).
+- `mc_mmu_xlate` found this hazard: an indexed load (a flow) of a page
+  remapped one instruction earlier filled the old mapping.
+- U is set by speculative walks, and M by speculative store walks. Both
+  are mirrored with `m68k_walk_set`.
+
+**Checker (top.cc).** The mirror keeps the checker's memory in step with
+the RTL's. But it also means the reference never makes a U / M write of
+its own (`ref_walk_writes` is 0 in every `--mmu` run: the RTL's walks set
+the bits first). On its own that would let any U / M write the RTL makes
+pass both the memory compare and descriptor read-backs. So
+`m68k_walk_done` now checks each fill walk: q800sim's walk for the same
+VA, S and write, on the memory before the walk (the mirrored bits taken
+out), must make exactly the RTL's U / M writes. A difference prints `M68K
+WALK U/M MISMATCH`. The M68K MMU line counts the checks, and
+`run_m68k.py` sums the line (`atc_fills`, `atc_bad`, `um_checked`,
+`um_bad`, ...).
+
+**Tests.**
+- `mc_mmu_xlate` / `mc_mmu_xlate8k` (directed, 4K / 8K pages; code
+  fetched through ITT0). They cover:
+  - Region 0x00 identity-mapped by a DBF loop, except 0x87000 -> 0x80000:
+    read with DTT0 on (the TTR wins) and off. After DTT0 goes off, the
+    stack, data and tables run translated.
+  - Region 0x40 remapped (VA != PA).
+  - An indirect descriptor.
+  - A W page and a page under a W pointer, both read only.
+  - An S-only page (a supervisor access).
+  - Two VAs aliasing one PA.
+  - A store-first page, and a store after a load (the M walk).
+  - URP and SRP mapping 0x40000000 differently: MOVES under SFC / DFC 1
+    against MOVE.L, both orders.
+  - MOVEM.L / MOVEM.W and word stores straddling a page boundary into a
+    differently mapped page.
+  - A 24-page loop, twice (more than the ATC holds).
+  - Descriptors rewritten and flushed by every PFLUSH form, then used at
+    once.
+  - Four never-used pages remapped by a store and used at once, without
+    a PFLUSH. The load's address waits for a divide, so it issues as the
+    head while the store drains.
+  - Every descriptor read back (U / M).
+  - 8K: the descriptor's bit 12 is set where the VA's is 0.
+  - They make 1236 / 833 instructions and 112 / 105 fills, checked.
+- `m68k_gen --mmu` / `run_m68k.py --mmu` (with `--cf` too; runs named
+  `mmu_<seed>` / `mmucf_<seed>`):
+  - Tables at 0xf0000 in the image map the 1 MB one to one: 4K pages for
+    an even seed, 8K (TC.P) for an odd one.
+  - Each page gets a random CM 00 / 01, U1 / U0 / G, M preset 1 in 4, and
+    1 in 8 is reached through an indirect descriptor.
+  - The prologue sets URP = SRP, ITT0 over region 0x00 (the I side stays
+    untranslated until W6), then TC.
+  - The generator's reference walks the tables (no violation) and writes
+    U / M straight into its memory. The `--cf` replay check skips the
+    table region.
+  - The uisa model's probes take the reference's translation, so PTEST
+    stays in the programs.
+- Misaligned accesses that cross pages cannot happen on this core. It
+  requires natural alignment, as the uisa ISS does, so no single access
+  crosses a page. Crossing happens only between the accesses of one
+  instruction (MOVEM, the frame's word pairs), which the directed tests
+  and the generators cover.
+
+Verified on binary 02333ac3 (seeds 94000+, one campaign at a time, -j 8):
+- uisa 162/162 plain, `--crack 15` and `--crack 47`.
+- directed (67, with `fe68k_unit`) + straight 94000-94063 x 20000:
+  131/131, 2,336,991 instructions checked.
+- `--cf` 94100-94227: 128/128, 644,672 instructions checked.
+- `--s5` 94300-94315: 16/16.
+- xflush 97: 16/16, and 32/32 with `--cf`.
+- irq every 5, level 0: 32/32, and 32/32 with `--cf`.
+- xflush 97 + irq 11: 16/16.
+- `--no-fold 1 --cf` 94900-94931: 32/32.
+- `--mmu` 95000-95255 x 5000 (128 4K, 128 8K): 256/256, 2,232,878
+  instructions checked. 389,183 walks, 374,429 fills checked (0 bad),
+  374,622 U / M walks checked (0 bad), 19,209 ATC flushes, 193 faulted
+  (wrong-path) walks, none at the head.
+- `--mmu --cf` 95300-95555 x 5000: 256/256, 1,289,755 instructions
+  checked. 118,327 walks, 112,289 fills (0 bad), 112,629 U / M checks
+  (0 bad), 347 faulted walks, none at the head.
+- An earlier `--mmu` campaign (94000-94255, before the last two fixes)
+  was also 256/256.
+- Dhrystone 1100: 778,899 cycles, unchanged (TC.E = 0: no access is
+  `gxlate`).
+
+Mutants, each caught (and reverted):
+- The ATC ignores S in the tag: `mc_mmu_xlate` / `8k` (MOVES (a2) under
+  SFC 1 reads the SRP page: `M68K MISMATCH: d0`).
+- The ATC is not flushed on PFLUSH (only on TC / TTR / URP / SRP writes):
+  both (`d4`, the load after the remap and PFLUSH).
+- An 8K page takes PA bit 12 from the descriptor, not the VA:
+  `mc_mmu_xlate8k` (`M68K ATC FILL MISMATCH ... rtl pa 85000 | reference
+  pa 84000`). The 4K test cannot see it.
+- The fill walk does not wait for retired stores: both (`ATC FILL
+  MISMATCH` on the remapped-before-use pages). This needed the
+  remap-before-use part of the test: the PFLUSH part does not catch it,
+  presumably because the serializing PFLUSH leaves no retired store
+  undrained.
+- W3's drain condition (no `r_n_inflight` / ACTIVE terms) is not caught
+  by any test (above).
+
+**Follow-up: `mmu_96243` (not an MMU bug).** A spot check on 02333ac3
+(`--mmu` 96200-96263) failed one seed: `memory differs in 2 pages, first
+at 837 : rtl 10 reference 20`.
+- top.cc now lists the differing bytes of the first pages: 0x837 and
+  0x8ea63. They are the low byte of an exception frame's vector-offset
+  word, on the stack (0x8ea62) and in the handler's copy (HCNT 0x836):
+  vector 4 (0x010) in the RTL, vector 8 (0x020) in the reference.
+- The instruction is `0x46cd`, MOVE A5,SR, in user state.
+  - The uisa flow tables call it illegal in both states (the decoder
+    rejects the An mode), so the front end raises vector 4 at decode.
+  - q800sim checks the privilege first (`need_super` before the EA check,
+    also for MOVE from SR and the other privileged ops with an EA), so it
+    raises 8 in user state.
+  - Which is right for a 68040 is a uisa / q800sim question; neither tree
+    is changed here.
+- The generator never compared the reference's vector with the decode-time
+  one it computes (`xvec`); it only checked where the handler returns. It
+  now rejects a decode-time exception whose vector differs ("a decode-time
+  exception with another vector"), in both modes. With that check,
+  `mmu_96243` passes (its generator rejected 1 such attempt). Seeds that
+  never drew such a case generate the same programs as before.
+- It was rare: the program's only decode-time exception the generator
+  recorded as vector 8 (176 others came from millicode), and no earlier
+  campaign drew one. Nothing about it depends on the MMU.
+- Rerun on binary 0d0f5048 (the generator check and the top.cc byte
+  list; the RTL is unchanged from 02333ac3):
+  - `--mmu` 96200-96263: 64/64.
+  - `--mmu` 97000-97255: 256/256, 2,231,853 instructions checked, 389,389
+    walks, 374,662 fills, 0 bad fills or U / M checks.
+  - `--mmu --cf` 97300-97555: 256/256, 1,289,764 instructions checked,
+    0 bad.
+  - Directed (67) + straight 97600-97663 x 20000: 131/131.
+  - `--cf` 97700-97763: 64/64.
+  - The mutant is the check itself: without it seed 96243 fails as
+    above.
+
+Deviations from the plan:
+- An entry maps a 4K granule, not a page: an 8K page takes two entries
+  when both halves are used. The reference's ATC is 4K-granular too.
+- M is set speculatively by store walks (mirrored, and checked against
+  q800sim's walk), not at the ROB head. A wrong-path store can therefore
+  leave M set on a page the program never writes. The checker's memory
+  follows (the mirror), so this is only visible to software.
+- The fill-walk rule (above) adds the older-store condition to the drain
+  rule. The plan said the drain rule alone sufficed; it does not.
+- The fault cache is per LSU slot, not the SRMMU's single entry with the
+  ROB-head rule.
+- Noncachable pages (CM 1x) are not tested. Every 68k load and store the
+  PLA cracks is a flow (it sets the flags), and its uncached guest access
+  traps (`GFAULT_FLOW`). `--m68k` has no assist for that trap: the run
+  halts ("uncached access in a flow"), for the D-ATC's CM exactly as for
+  a TTR's. Even `move.l Dn,(An)+` is a flow here.
+- The uisa ISS has no data translation: an access with TC.E and no TTR
+  match is still `STOP_GWALK` there. The uisa tests that expect that stop
+  (`ttr_*`, `u_ldc_walk`) still pass, because their URP is 0 over zeroed
+  memory: the RTL's fill walk faults (invalid root) and the access halts
+  with the same `UISA_TT_GWALK`. A uisa test with valid tables and data
+  accesses would need the ISS to translate (and to model an ATC, or to
+  walk every access, which differs from the RTL only for software that
+  does not flush).
+- Probes still neither consult nor fill the ATC (as q800sim's).
+
+For W5:
+- The fault is already delivered to the ROB head: the l1d answers a
+  faulting gxlate access with `mmu.fault`, FT_GUEST, level `GFAULT_WALK`
+  (invalid, or S-only from user) or `GFAULT_WP` (a walk's accumulated WP,
+  or an entry's W on a store / cas), data = the VA. Today that halts
+  (core.sv ARCH_FAULT, tt e7 / e6). W5 turns it into the assist. Notes:
+  - `mmu.at` is `w_at2`, whose S bit is `r_req2.asi[0]`: meaningless for
+    a guest access. Use `gw_sup` / `gprog` for the SSW's FC (TM).
+  - The size is in `r_req2.op`; RW is `!is_store` (a cas is a write).
+  - The ATC bit is always set: no bus-error walks.
+- The fault verdict comes from a walk that may have run speculatively. It
+  is kept per LSU slot and dropped on any restart or flush, and the gating
+  above makes the walk see the program's tables. The `flow_nf`
+  same-instruction-store and older-cas holes apply to faults too.
+- q800sim's 68040 keeps the memory an instruction wrote before its fault
+  (it writes access by access; a page-crossing access is split into
+  bytes, the second page's fault with SSW.MA). The core commits a flow's
+  stores only when the whole instruction commits. So while a MOVEM to
+  memory that faulted on its second page is in its handler, memory differs
+  from the reference's until the restart rewrites it. That matters to a
+  handler (or a checker compare at the fault) that reads it, and to a
+  restart that does not rewrite the same bytes. W5 has to commit the
+  stores before the faulting access (point-of-no-return territory), or
+  make the checker agree.
+- A fault inside a millicode routine (the frame's word pairs, MOVES,
+  bitfields, CAS) must report the last non-millicode pc, as planned.
+- Linux maps device memory through its tables noncachable (ioremap:
+  CM 10). Every such access in a flow then takes `GFAULT_FLOW`, which
+  `--m68k` cannot run yet. It needs the assist (or flows that do not trap)
+  before B2's device path is reached through page tables rather than TTRs.
+- ATC misses are frequent on random programs (16 entries, about 25 pages
+  touched): about one walk per 6 checked instructions. Every miss with an
+  older store in flight waits for it, and walks are one at a time on the
+  shared `tlb_busy`. Linux's working set will need more entries, or a
+  second walker port, if this shows up in the boot-window cycle counts.
+- `ref_walk_writes` stays 0: the RTL's walks always set U / M before the
+  reference walks. The per-walk U / M check (`um_checked`) is what
+  verifies them.
+
+### Status: W5 (2026-11-19)
+
+**The access-fault assist (`core.sv` `w_m68k_afault`).** A guest access
+fault at the ROB head in m68k mode no longer halts. The kinds are a fill
+walk's verdict (invalid descriptor, S-only page from user state, WP over the
+walk: `GFAULT_WALK` / `GFAULT_WP`) and a TTR's W on a store (exec.sv's
+`GFAULT_WP`). `GFAULT_FLOW` (an uncached access in a flow) still halts.
+- Nothing of the instruction commits except the stores before the faulting
+  one (below). The core restarts at the 68k instruction and pulses
+  `be_exc_req` with `be_exc_acc` = {millicode, access}. The front end then
+  enters the uisa `exception` routine with vector 2 at that pc, as a
+  decode-time exception (`enter_exc(2, 0)`: x1 = 2, x2 = x3 = gpc = the pc).
+  It does this on the decode after the restart (`assist_acc`, armed as the
+  zero-divide assist is).
+- The assist stays pending until the next gexit retires, which is
+  necessarily the exception routine's. A restart at the pc before then (an
+  xflush that replaced the entry sequence) enters the routine again.
+  Decoding the instruction instead would run it a second time, including
+  the stores it made before the fault. `acc_fault` under `--xflush-every`
+  found this: BFCHG toggled its first page's bytes twice.
+- The frame's pc: a PLA flow's uops carry the 68k pc. A millicode uop's
+  68k pc is that of the last retired non-millicode uop (`r_last_gpc`, the
+  instruction's entry sequence). That pc is also the restart pc.
+- The millicode return stack is emptied (`r_arch_csp` = 0). A routine can
+  fault inside a call: ea.s `ea_full_mem` loads a memory-indirect pointer at
+  depth 1.
+- Double fault: a fault whose millicode pc is in exception.s's exception
+  and interrupt code (`exception` up to `trap`, by the new `be_exc_upc`)
+  makes the front end stop ("double fault"). q800sim halts there. Only
+  memory is compared at that stop, as at any stop inside a routine (the
+  routine moved a7 before its frame store faulted).
+
+**The fault CSRs (`exec.sv`, `g_fault_wr`).** They are written the cycle the
+fault is taken, from the ROB head, as q800sim's `take_access_fault` builds
+its frame:
+
+| CSR | Value | q800sim frame slot |
+|---|---|---|
+| 0x41 fault_addr | the VA (ROB data) | FA, and WB3A (exception.s stores both from it) |
+| 0x48 fault_ea | the VA | EA |
+| 0x42 fault_status | SSW = TM (the access's FC) \| SIZE (B 01, W 10, L 00) \| RW (a read) \| ATC | SSW |
+| 0x43 fault_pc | the 68k pc | (not in the frame: x2 carries it) |
+| 0x49-0x50 | 0 | WB2S, WB2A, WB3S, WB3D, PD0-PD3 / WB1D: q800sim leaves them 0 |
+
+- TM is the access's own function code. A new `mem_req_t` field `gfc`
+  (exec.sv `w_g_fc`: 1 / 5, 2 / 6, or SFC / DFC for MOVES, whatever its
+  value) becomes the fault's `mmu.at` for FT_GUEST in l1d.sv. This is not
+  `r_req2.asi[0]`, which is meaningless for a guest access. The SSW's S bit
+  is TM bit 2.
+- SIZE comes from the ROB head's opcode; a cas is cas.32. RW is
+  `!is_store` (a cas writes).
+- Bitfields are the exception. q800sim's `bitfield()` reads and writes
+  memory a byte at a time, so its SSW says SIZE byte for a fault in any
+  bitfield instruction. The core's flows and the uisa `bitfield` routine
+  read words and longwords: BFFFO / BFEXTU / BFTST on memory gave L or W.
+  So for a bitfield opword on memory, the front end patches the stacked SSW
+  (`mc_rec.fix_ssw`).
+  - Before the exception routine's gexit, decode inserts four millicode
+    uops at the gexit's pc, each its own ICQ instruction:
+    `ld.16u.gd x5, 12(a7); andi x5, ~0x60; ori x5, 0x20; st.16.gd x5,
+    12(a7)`. The load and store are built from the ROM's own words.
+  - The patch is idempotent, so a restart into the routine sends it again.
+  - fault_status itself keeps the core's SIZE; nothing reads it after the
+    frame is built.
+  - A first version patched fault_status with csrr / csrw ahead of the
+    entry. Its serializing csrw made the entry depend on a restart, which
+    an xflush could replace, so it was dropped.
+  - FA needs no fixup: the field's longwords are aligned, so the first
+    faulting byte is the faulting access's address.
+  - No patch when the fault is on a memory-indirect EA's pointer: that is
+    a long read in q800sim too.
+    - In millicode, the front end knows this from the faulting uop's pc
+      (`exc_upc` inside ea.s, `get_ext` up to `dbcc`). The
+      `afault --irq` campaign found the case (BFFFO ([d8,A0,Xn],od) with its
+      pointer's page invalid), and mutant `eaupc` checks it.
+    - A PLA bitfield flow with a full-format memory-indirect EA cannot tell
+      the two kinds of fault apart, so it is left unpatched (SIZE right
+      for a pointer fault, wrong for a field fault). This is a known gap:
+      the generator rejects such faults, and the front end would need the
+      faulting uop's index in its flow to close it.
+  - Found by the first `--afault` campaigns (binary 5a1d73e7): 21 of 576 seeds failed with
+    `memory differs`, always one SSW byte in a stacked frame (e.g. rtl 45,
+    reference 25). The frame is not read back at once, so the end-of-run
+    memory compare caught it.
+- ATC is always set: no walk ends in a bus error.
+- MA is never set: no single access crosses a page on this core. q800sim
+  sets MA for the second page of a misaligned access it splits, which the
+  core never makes (it stops on misalignment).
+
+Where q800sim's frame differs from a 68040's, the core matches q800sim:
+- Every fault restarts the instruction: the stacked pc is the faulting
+  instruction even for a store.
+- A 68040 completes a faulting store through WB3 (WB3S valid, WB3D the
+  data, the pc past the instruction); q800sim leaves WB3S / WB3D 0, so a
+  handler finds no write-back to do.
+- CM / CT / CU / CP / LK are never set.
+- MMUSR is untouched by a fault: PTEST alone writes it.
+
+**Partial stores (`core.sv` `t_disc_st_commit`).** q800sim writes access by
+access and keeps the writes before a fault. The core matches this:
+- Earlier ICQ instructions of a long flow, and earlier millicode words, have
+  retired.
+- Within the faulting ICQ instruction, the head discards the clean uops
+  before the oldest faulting one (`w_flow_disc`). When that fault is a guest
+  access fault (`r_rob_gaf`, per ROB entry; `w_icq_h_gaf`, the window's
+  oldest faulting uop), the plain stores among them commit as they leave:
+  `retired_rob_ptr_valid` is raised for them, so the LSU and the l1d drain
+  them. Nothing else of them retires.
+- A flow's store order is q800sim's. MOVEM goes register by register.
+  Byte-wise bitfield read-modify-writes read every byte, then write
+  ascending, as q800sim's `bitfield()` does.
+- The checker sees the difference: a byte-wise BFCHG across a page whose
+  second page is write-protected. q800sim toggles the first page's bytes,
+  faults, and toggles them back on the restart, so a core that dropped
+  those stores ends with different memory and flags (mutant `disc` below).
+  A MOVEM's lost stores would be invisible unless the handler read them,
+  because the restart rewrites the same bytes.
+- Remaining gap: the uisa routine `bfwrite` (BFINS / BFCHG / BFCLR / BFSET
+  with a register offset or width, on memory). It writes the CCR (`bw_op`'s
+  `wrccr`) and then stores byte 4 before bytes 0-3. A fault on one of its
+  stores therefore leaves the flags changed where q800sim restores them, and
+  memory differs during the handler. That breaks uisa millicode rule 2
+  ("faults before commits") and needs a fix in the uisa tree, which W5 does
+  not change: store first, ascending, then `wrccr`. A read fault in
+  `bfwrite` and every fault in `bitfield` are fine. The directed test and
+  the generator avoid write faults in `bfwrite`.
+
+**The verdict and the gating holes (`l1d.sv`).**
+- A fault from a walk started before the safe point is provisional
+  (`r_gfc_prov`). The safe point is the ROB head, or a non-first uop of the
+  head instruction (`w_gx_safe2`). This covers a load with no older plain
+  store, which may still have an older cas. A provisional fault is not
+  answered: the access waits for the safe point (BLK_UNCACHEABLE; a flow's
+  non-first uop re-issues), then walks again.
+- So a fault taken at the head comes from a walk made with everything older
+  retired and drained. This closes W4's older-cas hole for fault verdicts.
+  It also means a wrong-path access never completes with a walk fault
+  (`acc_wrongpath`: 24 faulted wrong-path walks, no fault taken).
+- Still open: an older store of the same instruction to a descriptor that
+  a later uop's walk reads, for fills and faults alike (W4's hole).
+  W4's older-cas hole for fills (a stale successful translation) is also
+  still open.
+- A store or cas on an entry that does not allow the write as it stands
+  (W, or M clear) now walks again, as q800sim's `access1` re-walks a write
+  whose entry lacks `wok`. W4 answered an entry's W with a fault, which
+  differs from q800sim when a page is made writable without a PFLUSH. So
+  every WP fault is a walk's verdict.
+- A walk outstanding across a pipeline restart (`r_gwalk_stale`) no longer
+  fills the ATC. The checker does not hold its U / M writes against the
+  reference's memory (new `stale` argument of `m68k_walk_done`, counted as
+  `um_stale`): stores that retired after the restart may have changed the
+  tables since the walker read them.
+  - `acc_fault` found this. A wrong-path walk under a mispredicted RTE
+    finished after the program had rewritten the page's descriptor and
+    retired the store, but before its PFLUSHA. The result was `M68K WALK
+    U/M MISMATCH` and `ATC FILL MISMATCH` (harmless here: the PFLUSHA
+    flushed the stale entry).
+
+**A halt that did not wait for its L2 write-back (`core.sv`, an older
+bug).**
+- The L2 also answers an L1I-only flush (a CINV / CPUSH of the I-cache)
+  with `flush_complete`, though such a flush does not wait for it.
+  `core.sv` latched that pulse in ACTIVE (`r_l2_flush_complete`). A later
+  halt (FLUSH_FOR_HALT) then stopped two cycles after its L1D flush,
+  before the L2's own write-back, and the end-of-run memory compare saw old
+  memory: `afaultcf_99905`, "memory differs in 22 pages".
+- Entering FLUSH_FOR_HALT, and a whole-L1D uisa cache op that chains an L2
+  flush, now clear the latch.
+- It is not specific to W5: any program whose last cache op before the end
+  opword was an I-cache-only one could hit it.
+
+**Front end / boundary.** `fe68k_tick` gains `exc_upc`. `exc_req` is now 1
+(the zero-divide assist), 2 (an access fault) or 3 (an access fault in
+millicode). `fe_cxx.sv` passes `be_exc_acc` / `be_exc_upc` (`core_l1d_l1i.sv`
+wires them). The M68K BP line has a new part, "access faults: N entered, M in
+millicode, K double, F bitfield SIZE fixups", which `run_m68k.py` sums
+(`acc_faults`, `acc_faults_mc`, `acc_double`).
+
+**Tests.**
+- `acc_fault` / `acc_fault8k` (directed, 4K / 8K pages). Code, stack,
+  vectors and tables are under ITT0 / DTT0; region 0x40 is translated. The
+  handler `h_acc` (`acc_handler`) does the following:
+  - records EA, format / vector | SSW and FA in d5-d7, which the checker
+    compares;
+  - adds the frame's 30 words into a memory sum, so every slot, the zero
+    ones included, is compared;
+  - rewrites each descriptor on a fix list with its good value;
+  - PFLUSHA, then RTE.
+
+  Each case breaks a descriptor and PFLUSHAs. The cases:
+  - PLA loads and stores .B / .W / .L, (An)+ / -(An), on invalid and W
+    pages;
+  - read-modify-writes where the load faults or the store faults;
+  - a W pointer, an invalid pointer, an invalid root;
+  - MOVEM to memory faulting on its first page, on a later page in its
+    first ICQ instruction, in its second ICQ instruction, .W on a W page,
+    and -(An); MOVEM from memory on a later page, .L and .W;
+  - MOVES under SFC / DFC 1, 2, 3, 5 and 6 (the TM field);
+  - MOVE to CCR / SR from memory, and DIVU.L 64-bit;
+  - six faults in a row on a memory-indirect pointer (depth 1), then its
+    target;
+  - a register-operand BFEXTU, and byte-wise immediate BFEXTU / BFSET /
+    BFINS / BFCHG, on fields across two pages;
+  - word / longword bitfield accesses (BFEXTU, BFTST, BFFFO, BFCLR): the
+    SIZE fixup;
+  - user state: an S-only page, a W page, an invalid page (TM 1);
+  - a BFFFO whose memory-indirect pointer's page faults (not patched), then
+    its field's page (patched).
+
+  Each run makes 74 faults, 29 of them in millicode, with 11 SIZE patches
+  (9026 / 9067 instructions checked). `acc_fault_xflush` is `acc_fault`
+  under `--xflush-every 13`.
+- `acc_wrongpath`: 72 cold BNE.S, always taken, each behind a divide; the
+  fall-through is wrong-path material:
+  - 48 have a MOVEM store to a DTT1 W region (its fault completes at
+    address generation, and it is the ROB entry after the branch), then a
+    load from an invalid page;
+  - 24 have the load alone (24 faulted, provisional walks).
+
+  72 mispredicts, and no fault may be taken.
+- `acc_double`: TRAP #0 with a7 on an invalid page (expects the stop).
+- `m68k_gen --afault` (`run_m68k.py --afault`, runs named `afault_<seed>` /
+  `afaultcf_<seed>`). It is `--mmu` plus a page breaker and `h_acc`:
+  - The breaker runs before one random instruction in 24 in straight mode,
+    and before one item in 12 in `--cf` mode, in supervisor state only. It
+    emits MOVE.L #d,(slot).L / PFLUSHA for the page some a0-a6 points into:
+    invalid 1/2, W 1/4, S-only 1/4; an indirect slot is made invalid.
+  - The vector 2 handler copies the page's good descriptor back from a
+    shadow table at 0xf2000 (in the image), PFLUSHA, RTE. It records PC,
+    format, EA, SSW and FA words in HCNT + 0x60.
+  - The generator follows the reference through the fault, the handler and
+    the retry (`afault_rounds`, up to three faults per instruction). The
+    attempts' and handler's writes are kept apart (`gen_bus::pend0`, which
+    the model reads too). Then the retry is checked against the flow model
+    as usual.
+  - Rejected: a fault outside the data regions; a PLA bitfield fault with a
+    memory-indirect EA (above); a stack pointer not
+    4-aligned at the fault (below); a write fault in `bfwrite`.
+  - The interrupt-stack window must be on pages that can take a frame
+    (`stack_page_ok` in `irq_safe`). `data_addr` picks such pages, and the
+    breaker never breaks the interrupt stack's pages.
+  - The reference's U / M writes now go into a pending descriptor when the
+    instruction or its handler run has one. Without that, a commit dropped
+    them, and a `--cf` rollback restored a fixed, valid descriptor where
+    the program had a broken one: the generator's replay check failed.
+  - `--mmu` programs are unchanged byte for byte (no new draw when
+    `--afault` is off).
+
+Verified on binary 4dd6d601, m68k_gen c152bf8e. q800sim was rebuilt with
+the coordinator's change: an invalid EA raises vector 4 before the
+privilege check. Fresh seeds from 98000 up, one campaign at a time, -j 8:
+- uisa: 162/162 plain, `--crack 15` and `--crack 47`.
+- directed: 72/72 (71 programs and `fe68k_unit`, which now passes the new
+  tick argument), 107,348 instructions checked.
+- straight 98000-98063 x 20000: 64/64, 2,243,623 checked.
+- `--cf` 98100-98227: 128/128, 644,696 checked.
+- `--s5` 98300-98315: 16/16.
+- xflush 97: 16/16, and 32/32 with `--cf`.
+- irq every 5, level 0: 32/32, and 32/32 with `--cf`.
+- xflush 97 + irq 11: 16/16.
+- `--no-fold 1 --cf` 98900-98931: 32/32.
+- `--mmu` 99000-99255 x 5000: 256/256, 2,237,981 checked. 370,199 fills, 0
+  bad fills or U / M checks, 21,827 stale walks.
+- `--mmu --cf` 99300-99555: 256/256, 1,289,875 checked, 0 bad.
+- `--afault` 99600-99855 x 5000: 256/256, 2,915,448 checked.
+  - 26,132 access faults taken, 1,016 of them in millicode.
+  - 755,856 walks, 655,325 fills, 0 bad fills or U / M checks.
+- `--afault --cf` 99900-100155: 256/256, 1,289,916 checked. 12,954 faults
+  (537 millicode), 0 bad.
+- `--afault` + irq every 5: 32/32, 494,402 checked, 3,298 faults, and
+  interrupts.
+- `--afault --cf` + xflush 97: 32/32, 3,020 faults.
+- Dhrystone 1100: 778,899 cycles, unchanged.
+
+Earlier runs of the same campaigns found these, all fixed above:
+- binary 5a1d73e7: 21 of 576 `--afault` seeds failed on the bitfield SSW
+  SIZE, and 1 on the halt / L2 latch;
+- binary 8876af38: 1 xflush seed, where the fixup was lost to an xflush;
+- binary d843f730: 1 irq seed, a patch on an EA-pointer fault.
+
+Mutants, each caught and reverted:
+
+| Mutant | Caught by |
+|---|---|
+| SSW R/W inverted | `acc_fault` / `8k`: `d6` (the recorded SSW) 0x425 vs 0x525 |
+| FA (and EA) = VA - the access size (the last byte of the previous page for a later-page MOVEM fault) | both: `d5` 0x40000fff vs 0x40001000 |
+| frame pc = the faulting uop's pc (the millicode pc) | both: `M68K DESYNC` (the restart at a millicode address) |
+| a wrong-path fault taken: a mispredicted branch at the head whose next ROB entry has a guest fault enters ARCH_FAULT on it | `acc_wrongpath`: DESYNC at the first cold BNE |
+| no partial-store commit (`t_disc_st_commit` = 0) | both: CCR after the byte-wise BFCHG / BFSET on a W page |
+| the return stack not emptied on the assist | both: return-stack overflow stop in the sixth memory-indirect fault |
+| fills from stale walks kept | `acc_fault`: `ATC FILL MISMATCH` |
+| no bitfield SSW patch | `acc_fault` / `8k` / `_xflush`: `d6` 0x545 vs 0x525 |
+| the assist cleared at entry (not at its gexit's retire) | `acc_fault_xflush`: CCR after BFCHG (toggled twice) |
+| the SIZE patch also for an EA-pointer fault (`ea_upc` ignored) | both: `d6` 0x525 vs 0x505 |
+
+Not caught (as expected): answering provisional faults at once (`prov`).
+The head-only rule still keeps a wrong-path fault out of the handler; only
+an older cas changing a descriptor would show it, and no test does that.
+
+Deviations and notes:
+- The format 7 frame needs a 4-aligned stack pointer. exception.s
+  (`exc_fmt7`) stores the frame's longwords with `st.32.gd` at longword
+  offsets, and the core requires natural alignment, so an access fault taken
+  with a7 = 2 mod 4 stops the core (misaligned access). Formats 0 / 2 store
+  their pc as words and have no such limit. Linux keeps its kernel stack
+  4-aligned at exception entry, as far as we know; a user-state fault's
+  frame goes on the kernel stack.
+- No noncachable assist (CM 1x). An uncached access by any uop of a flow is
+  `GFAULT_FLOW`, and the run halts ("uncached access in a flow"), for a TTR's
+  CM as for the D-ATC's. Every 68k load and store the PLA cracks is a flow.
+  q800sim's uisa mode has no such trap: device accesses simply happen. The
+  uisa tree has no routine that re-runs a PLA opword with probe-guarded
+  accesses (`insn` dispatches only the millicode opwords), so the assist
+  would need either:
+  - new millicode; or
+  - a core mode that re-runs the trapped instruction serialized, alone in
+    the ROB, with its uncached accesses issued at the ROB head. A later
+    fault in the same instruction would re-read the device, as on a 68040
+    and in q800sim.
+
+  That is not small. It is needed before B2 reaches devices through page
+  tables (Linux's ioremap: CM 10). Bare-metal B2 tests can use TTRs only if
+  every device access is a one-uop instruction; nothing in the PLA is.
+- Bus errors are still absent: no SSW with ATC = 0, and no MMUSR B. Linux's
+  NuBus probe (`hwreg_present`) needs them.
+
+For B1-B4 and B8:
+- A checkpoint start needs no fault-CSR preload: they are written at each
+  fault. `r_last_gpc` is set by the first retired 68k uop. Restore q800sim
+  with its TLB flushed, matching the RTL's empty ATC. Otherwise a
+  descriptor changed without a PFLUSH before the checkpoint would hit in
+  the reference and walk in the RTL. Linux flushes, but the window starts
+  wherever the checkpoint was taken.
+- Linux's 040 access-error path (`access_error040`, from memory, not
+  re-read for this slice) reads SSW (ATC, RW, TM, SIZE) and FA, then calls
+  `do_page_fault`. With WB2S / WB3S 0 it does no
+  write-back and returns through RTE, restarting the instruction, as in
+  q800sim. Every field it reads comes from the frame built here.
+- The kernel's bitops on 68020+ use BFSET / BFCLR / BFCHG with a register
+  offset on memory (as I recall; to be checked): the `bfwrite` gap. A fault there needs an unmapped
+  bitmap page; kernel bitmaps are always mapped, so this is a userland risk
+  (rare).
+- Every fault costs a second walk at the head (provisional verdicts and the
+  re-walk of writes to W / M-clear entries). Faults are rare (page faults),
+  so this should not show in boot windows; ATC misses will (W4's note).
+- `um_stale` walks are not U / M checked. In the `--afault` campaigns they
+  are about 7% of fill walks.
+
+### Status: B0, uncached accesses inside flows (2026-11-20)
+
+**Decision (user, 2026-11-20: "serialized re-run").** Until now an uncached
+guest access by a uop of a multi-uop instruction (exec.sv / l1d.sv
+`GFAULT_FLOW`, core.sv `UISA_TT_GFLOW`) halted the run. The uisa spec's
+answer is a millicode re-run with probe-guarded accesses; the uisa tree has no
+such routine for PLA opwords, and every 68k load or store the PLA cracks is a
+flow (even `move.l Dn,(An)+`). Instead, in m68k mode, when a `GFAULT_FLOW`
+reaches the ROB head the core flushes and re-runs that ICQ instruction
+serialized: allocated whole and alone into an empty ROB (the
+`ALLOC_FOR_SERIALIZE` / `WAIT_FOR_SERIALIZE_AND_RESTART` path that cas flows
+use, `rob_one_insn`), where its uncached accesses are non-speculative and are
+simply made. In uisa mode `GFAULT_FLOW` still halts (the uisa ISS's
+`STOP_GFLOW`; the uisa tests expect it).
+
+**The core (`core.sv`).**
+- `w_m68k_gflow`: `GFAULT_FLOW` at the ROB head in ARCH_FAULT, m68k mode.
+  Nothing of the ICQ instruction commits. `GFAULT_FLOW` is not `r_rob_gaf`, so
+  W5's partial-store commit does not apply: the stores before it are
+  discarded and the re-run makes them again. No front-end exception
+  (`be_exc_req` stays 0). WRITE_EPC restarts at the faulting uop's own pc:
+  the 68k pc for a PLA flow or a long flow (every chunk carries it), the
+  millicode pc (restart_mc) for a routine's word. It sets `r_gflow_ser`.
+- `r_gflow_ser` holds until a uop with `insn_end` retires (the 68k
+  instruction is done). While it is set:
+  - ACTIVE never allocates normally: every ICQ instruction at the decode
+    queue's head goes through `ALLOC_FOR_SERIALIZE` into an empty ROB.
+  - A 68k flow (up to FLOW_MAX = 8 uops) can be longer than the decode queue
+    (4 entries), which a serialized flow had to fit in ("nothing pushed
+    outside ACTIVE"). For a re-run ICQ instruction that does not serialize on
+    its own, `ALLOC_FOR_SERIALIZE` starts without the whole instruction in the
+    queue, and `be_dec_active` stays on in `ALLOC_FOR_SERIALIZE` so decode keeps
+    handing uops over until the instruction's eoi. (`unc_fault` hung on the
+    first MOVEM before this.)
+  - `r_ser_own` records whether the instruction serializes on its own (a cas
+    flow, a csrw). If not, its last uop does not restart the front end in
+    `WAIT_FOR_SERIALIZE_AND_RESTART`: the state goes back to ACTIVE, which
+    retires it (or takes its fault or mispredict) as usual. The decode queue
+    already holds what follows: a long flow's next chunk, or the routine's next
+    word, cannot be refetched from the middle of a 68k instruction.
+  - `be_xflush_req` is held off: an xflush between two chunks would restart the
+    long flow at its first chunk, whose device accesses the re-run has already
+    made.
+- `gflow_ser` (to exec.sv) is `r_gflow_ser` in `ALLOC_FOR_SERIALIZE` /
+  `WAIT_FOR_SERIALIZE_AND_RESTART`, when the ROB holds nothing but the re-run
+  instruction. Its uops make their uncached accesses: exec.sv raises no
+  `GFAULT_FLOW` (`w_g_in_flow`), and clears `g_in_flow` (the l1d's D-ATC CM
+  check, `w_gx_flow2`) and `flow_nf` (FLOW SPLIT) on their requests.
+- Program order (`ser_order`, `ser_first_ptr`, to the l1d and to exec.sv's
+  BLK_UNCACHEABLE release). In a re-run, `rob_one_insn` ("every uop of the one
+  instruction is non-speculative") is narrowed to the oldest uop of the ROB
+  not yet completed cleanly (complete, store data complete, no fault: the ICQ
+  window's `done`). So an uncached access goes only after every older uop of
+  its instruction has completed without a fault: device accesses in program
+  order, and none past an access the 68040 would fault on first. (This also
+  orders the re-run's walks and its other non-speculative ops; it is slower,
+  and only re-runs pay for it.)
+- Forward progress: the re-run cannot `GFAULT_FLOW` again (`gflow_ser`).
+- Two new simulation-only items: `[STALL]` prints the decode queue's count,
+  whether its head instruction is whole, and `r_gflow_ser`; a DPI
+  (`m68k_gflow_rerun`) counts re-runs for the checker's line.
+
+**What serialized means for each kind of instruction.**
+- A PLA flow (one ICQ instruction): the re-run is that one instruction.
+- A long flow (several ICQ instructions, S5): the re-run restarts at the 68k
+  pc, so it runs from the first chunk (as every restart into a long flow
+  does), each chunk alone in the ROB, until the last chunk's insn_end retires.
+  Earlier chunks retire as they finish, with their accesses made. The
+  point-of-no-return rules make the chunks restartable, as before. In the
+  first attempt any chunk with an uncached access traps there, so the chunks
+  before it made only cached accesses: running them again is harmless (P3:
+  their stores are a function of registers P2 keeps unchanged).
+- A millicode routine: the restart is at the faulting word's millicode pc
+  (earlier words have retired). From there every word is serialized up to the
+  routine's gexit, which carries insn_end. A mispredict inside the routine
+  restarts as usual and the mode stays on. The current ROM makes no
+  multi-uop guest access: frame stores, MOVES and the bitfield routines use
+  one-uop `ld` / `st`, which wait for the ROB head and never trap. So a
+  millicode re-run happens only under the new test-only `--crack 2` / `--crack
+  4` in m68k mode (`fe_cxx.sv` `mc_crack`: millicode words' guest loads and
+  stores become two uops; PLA uops are never cracked).
+- A later fault in the same instruction (W5's access fault, after the uncached
+  access in program order) restarts the whole 68k instruction and makes the
+  device access again. q800sim does the same: `exec_one` restores the
+  registers on `access_fault` but not the device; `take_access_fault` stacks
+  the frame and the RTE re-executes the instruction, which reads the device
+  again (cpu.cc). The checker stays aligned (`unc_fault`: 21 device reads, 18
+  faults).
+
+**Interrupts and xflushes during a re-run.** The front end never takes an
+interrupt at a restart's pc before decoding the instruction there
+(`fe68k.cc` `irq_hold`, S6), never inside a routine (`in_mc`), and never
+between a long flow's chunks (`seqq`). So no interrupt lands between the
+`GFAULT_FLOW` and its re-run, or inside the re-run. The xflush is held off
+(above). `unc_irq` / `unc_irq_mc` (interrupts every 5 instructions) and
+`unc_ttr_xflush` / `unc_fault_xflush` run clean. `unc_irqfault` was written
+to put an interrupt there, with a handler that breaks the page the re-run
+reads first. Over `--irq-every` 2-13 none ever landed at a re-run's restart.
+
+**Checker (`top.cc`).**
+- The side-effect test device (0x50f00000, uisa_iss.hh `testdev`) now also
+  exists on the reference's bus in `--m68k` mode without a board
+  (`g_ref_dev`, `sparse_bus::dev`). At the end of the run its state and the
+  number of device reads and writes must equal the RTL's ("FAIL: the test
+  device differs"). Before this change the reference read memory there.
+- The PNR probe's copies (`capture_bus`) read a snapshot of the device, so a
+  probe does not move it.
+- A new `M68K UNCACHED:` line gives the re-runs (and how many restarted at a
+  millicode pc) and the device's reads and writes on both sides.
+  `run_m68k.py` sums it (`reruns`, `reruns_mc`, `dev_reads`, `dev_writes`,
+  `ref_dev_reads`, `ref_dev_writes`).
+
+**Tests.**
+- Directed (`directed.py`, `unc_body`):
+  - PLA stores and loads (.B / .W / .L, (An), (An)+, -(An), d16,
+    (d8,An,Xn), abs.L) to noncachable RAM; read-modify-writes; memory to
+    memory both ways; ADDX / SUBX / CMPM.
+  - MOVEM .L long flows and .W, -(An).
+  - Millicode: MOVES, MOVE to SR / CCR, DIVU.L, register-operand BFEXTU /
+    BFINS, byte-wise BFCHG / BFEXTU.
+  - Exceptions with the supervisor stack in noncachable memory: TRAP, TRAPV,
+    the zero divide (DIVU.W and DIVU.L), PEA, JSR / RTS.
+  - The test device inside flows: TICK through loads, TST, ADD, CMP and
+    (d8,An,Xn); MOVEM.L of TICK / COUNT / FIFO (COUNT read after TICK in the
+    same instruction) and 11 registers from the device (a long flow); CMPM of
+    TICK against COUNT; DIVU.L by TICK; MOVES; device-to-RAM moves; the reset
+    (a store to ID, in a flow and by MOVEM).
+
+  The cases:
+  - `unc_ttr`: through DTT1 (CM 10), TC.E = 0.
+  - `unc_page` / `unc_page8k`: through CM 10 and CM 11 pages under TC.E, one of
+    them mapping the device, plus MOVEMs that cross from a cachable page into
+    a noncachable one (the first chunk cached, a later one uncached).
+  - `unc_fault`: a device read followed by a faulting store in the same
+    instruction (invalid and W pages), so the device is read again after the
+    handler, as in q800sim; a faulting load before a device read (CMPM: no
+    device read before the fault); a MOVEM from a noncachable page into a
+    broken one.
+  - `unc_wrongpath`: 48 cold BNEs behind divides, with device reads in flows,
+    a one-uop MOVEA load, a MOVEM, MOVES and a device store on the wrong path.
+    The device must see nothing.
+  - `_xflush`, `unc_irq`, and `_mc` (`--crack 6`: millicode re-runs) variants.
+  - `unc_irqfault` (above).
+- `m68k_gen --unc` (implies `--mmu`; `run_m68k.py --unc`, runs named
+  `uncmmu_<seed>`, `uncmmucf_<seed>`, `uncafault_<seed>`, ...): one page
+  descriptor in four gets CM 10 / 11. Without `--unc` no draw is added, so the
+  `--mmu` and `--afault` programs are unchanged. About one instruction in five
+  is re-run: 28,089 re-runs over 140,556 checked instructions in a 16-seed
+  trial.
+
+**Verification.** Fresh seeds from 200000 up, one campaign at a time, -j 8. The
+campaigns ran on the B0 binary (ooo_core 11ee7c70, m68k_gen 94b9e039), whose
+RTL is the final one but for comments. The final binary (9bc75d20, with
+B1 / B2) reran the directed set:
+- uisa: 162/162 plain, `--crack 15` and `--crack 47`.
+- directed (final binary): 87/87 (86 programs and `fe68k_unit`), 135,538
+  instructions checked. That includes the 13 B0 tests and the 3 board tests.
+- straight 200000-200063 x 20000: 64/64, 2,249,346 checked.
+- `--cf` 200100-200227: 128/128, 653,146 checked.
+- `--s5`: 16/16.
+- xflush 97: 16/16, and 32/32 with `--cf`.
+- irq every 5, level 0: 32/32, and 32/32 with `--cf`.
+- xflush 97 + irq 11: 16/16.
+- `--no-fold 1 --cf`: 32/32.
+- `--mmu` 201000-201255 x 5000: 256/256, 2,238,498 checked, 0 bad fills or
+  U / M checks.
+- `--mmu --cf`: 256/256, 1,290,045 checked.
+- `--afault` 201600-201855: 256/256, 2,918,997 checked, 26,388 access faults.
+- `--afault --cf`: 256/256, 1,287,993 checked, 13,187 faults.
+- `--afault` + irq 5: 32/32, 494,902 checked.
+- `--afault --cf` + xflush 97: 32/32.
+- New, with `--unc`:
+  - `--unc` (4K / 8K pages) 202400-202655 x 5000: 256/256, 2,240,053 checked,
+    447,870 re-runs.
+  - `--unc --cf`: 256/256, 1,288,703 checked, 162,415 re-runs.
+  - `--unc --afault`: 256/256, 2,909,449 checked, 562,154 re-runs, 26,113
+    access faults.
+  - `--unc --afault --cf`: 128/128, 643,851 checked, 93,558 re-runs.
+  - `--unc` + irq 5: 32/32, 410,671 checked, 64,244 re-runs, 42,613
+    interrupts.
+  - `--unc --cf` + xflush 97: 32/32, 20,484 re-runs.
+  - `--unc` + `--crack 6`: 32/32, 279,883 checked, 50,460 re-runs, 7,629 of
+    them in millicode.
+  - Every `--unc` campaign had 0 bad ATC fills and 0 bad U / M checks.
+- Dhrystone 1100: 778,899 cycles, unchanged.
+
+Directed B0 runs (instructions checked / re-runs / device reads):
+- `unc_ttr`: 237 / 138 / 41.
+- `unc_page`, `unc_page8k`: 487 / 284 / 82.
+- `unc_fault`: 1849 / 27 / 21, with 18 access faults.
+- `unc_irq`: 377 / 138.
+- `_mc` variants: 20-40 re-runs in millicode.
+- `unc_wrongpath`: 1 re-run (the final COUNT read), 1 device read, 0 writes.
+
+Mutants (each reverted):
+
+| Mutant | Result |
+|---|---|
+| the re-run not serialized: ACTIVE allocates normally, uncached flows not trapped while `r_gflow_ser` | caught by `unc_ttr`, `unc_page`, `unc_fault` and `unc_ttr_mc`: no retire. A non-first uop waits for the head, which its own instruction holds. |
+| an uncached access made on the wrong path: the l1d lets an uncached guest load go before it is non-speculative (admission, port 2, the MQ head) | caught by `unc_wrongpath`: `M68K MISMATCH: d7` (COUNT 16 where q800sim has 0) |
+| the re-run unordered: `ser_order` = 0, so every uop of the re-run counts as non-speculative | **not caught** (below) |
+
+Why the order rule's mutant is not caught: uncached loads that are ready
+together already go oldest first (the age matrix after the BLK_UNCACHEABLE
+release, one INJECT_UNCACHE_LOAD at a time). The rule matters only when an
+older access of the instruction faults in the re-run but did not in the
+first attempt; otherwise that fault would have been taken instead of the
+`GFAULT_FLOW`. That needs the translation to change between the two attempts:
+a stale ATC entry evicted by the first attempt's own walks, or an interrupt
+handler, which `irq_hold` keeps out. The rule is kept as cheap insurance and
+is documented as untested.
+
+Deviations from the plan:
+- The re-run serializes every ICQ instruction until the 68k instruction's
+  insn_end retires, not one instruction. For a long flow it must, because the
+  restart is at the first chunk; for millicode it is the simple rule.
+- Serialized re-runs are allowed to be longer than the decode queue
+  (`be_dec_active` in `ALLOC_FOR_SERIALIZE`); a cas flow must still fit.
+- Program order inside a re-run (`ser_order`) is an addition.
+- `--crack 2 / 4` now also affects millicode in m68k mode (test-only,
+  `fe_cxx.sv` `mc_crack`). The ROM has no multi-uop guest access, so
+  millicode re-runs are otherwise unreachable.
+- Known gap: the zero-divide assist reads a device operand twice (below).
+
+### Status: B1, the `m68k_board` wrapper (2026-11-20)
+
+- `m68k_board.{hh,cc}` (new) hosts q800sim's `q800_t` behind an opaque
+  interface:
+  - `load_linux`, `ram()` / `ram_size()`, `reset_pc()` / `reset_sp()`;
+  - `is_device(pa)` and `read` / `write` (one access, size 1 / 2 / 4; false
+    is a bus error);
+  - `irq_level()` and `set_trace_unmapped()`.
+
+  `m68k_board.cc` and q800sim's `q800.cc`, `via.cc`, `escc.cc`, `esp.cc`,
+  `scsi.cc` and `sonic.cc` (`q8_*.o`) are built with `Q8_FLAGS`. Those now
+  also rename `esp_t`, `escc_t`, `scsi_dev_t` and `scsi_req_t`, which collide
+  with the sun4m board's copies of ss10sim's. A symbol check of the board
+  objects against the tree's found only shared standard-library
+  instantiations.
+- `m68k_net_stub.cc`: `net_t` without libslirp. The board never enables the
+  network, so SONIC frames are dropped, as in q800sim without `--net`.
+- The board's clock is the reference CPU. `q800_t` reads `cpu->icnt` (and
+  `cpu->pc` for its logs). `m68k_ref::q8_state()` (new, with `icnt()`) hands
+  over the reference's q800sim `state_t`, which `m68k_board::set_cpu`
+  installs. A device access the RTL makes is non-speculative: at the ROB
+  head, or in a B0 re-run. Every older instruction has then retired and the
+  reference has stepped it, so the board sees the access at q800sim's own
+  instruction count. q800sim's `icnt` counts completed instructions and is
+  read mid-instruction, the same way.
+- `top.cc` options:
+  - `--q800` (with `--m68k`, no `-f`), `--kernel`, `--initrd`, `--append`;
+  - `--ram` (MB, default 128);
+  - `--rtc`: fixed by default (0xd8000000), not the host clock, so runs repeat;
+  - `--q800-buserr-log`.
+
+  `load_linux` runs into the board's RAM, whose nonzero pages are copied into
+  both images (sm0, the RTL's; sm1, the reference's). The core and the
+  reference start at the reset PC (RAM 4) with every register 0. The reset SP
+  (RAM 0) is 0 after a direct boot, as q800sim's `reset()` loads it; a nonzero
+  one is refused. The plan said "into the checker's memory, copied into the
+  RTL's"; it goes through the board's own RAM instead, which q800sim's
+  `load_linux` writes, and is copied into both.
+- `m68kasm.elf()` (new) writes a big-endian 68k ELF32 with one PT_LOAD at the
+  entry. `run_m68k.py` runs a `directed.TESTS` entry marked `_q800` as
+  `--q800 --kernel <test>.elf --initrd <file> --append ... --ram 128`.
+- **`q8_bootinfo`** (the done-when). A bare-metal kernel walks the records
+  that `load_linux` put past its end. It folds every record's tag, size and
+  data words (not the RNG seed's) into a checksum and copies them to RAM. It
+  also copies the command line, and reads the initrd's first and last
+  longwords at RAMDISK's base and size. Then it compares the record count
+  (17), the checksum and the initrd words with values that `directed.py`
+  computes from q800sim's `load_linux` (`q8_bootinfo`). On a difference it
+  executes TAS, which is out of the slice, so the run fails. Every register
+  and memory byte is checked against the reference, which reads the same
+  records from its image. Clean: 816 instructions. With another `--append` it
+  stops at the TAS. With CACR 0 at reset (below), every one of its flows is
+  re-run: 222 re-runs.
+
+### Status: B2, the memory map (2026-11-20)
+
+- The map (`m68k_board::is_device`):
+  - RAM [0, 0x40000000) and VRAM [0xf9000000, 0xf9400000) are the memory
+    images. Unpopulated RAM space is image memory too; q800sim reads it as 0
+    and drops writes there.
+  - Everything else goes to the board: the ROM and its alias (direct boot:
+    40 bytes of 0, writes ignored), the I/O window 0x50000000-0x53ffffff with
+    its mirrors, the machine ID, the DAFB registers, NuBus, and unmapped space
+    (bus errors).
+- The side-effect test device is off in board mode. 0x50f00000 is the I/O
+  window's mirror (VIA1), and `q8_via` reads it as such.
+- The RTL's side (`m68k_dev_access`, the memory port): one uncached access
+  per request (a mask of 1, 2 or 4 bytes in one longword), made on the board.
+  - A read is recorded (pa, size, value, bus error).
+  - A write is compared with the reference's next one: "M68K DEVICE DESYNC"
+    on a different address, size or value, or when the reference made none.
+  - These are FAILs: a cached access (device space mapped cachable), a mask
+    the board does not take, an atomic, and a bus error (the core has no bus
+    errors yet).
+- The reference's side (its `sparse_bus` with `board`):
+  - A device read replays the RTL's next one, which must have the same
+    address and size; else a DESYNC.
+  - A device write is made on the board at once (the reference steps the
+    instruction when the RTL retires it) and queued for the RTL's own write,
+    which comes later from the store buffer.
+  - At the end, reads the reference never replayed, or writes the RTL never
+    made, are a FAIL.
+- The PNR probe's copies peek at the recorded reads without consuming them.
+- New line `M68K Q800: N device reads replayed, M device writes compared`.
+  `run_m68k.py` sums it as `q8_reads` / `q8_writes`.
+- **`q8_via`** (the done-when). DTT1 covers 0x50-0x5f, noncachable; DTT0
+  covers 0xf9 (VRAM and the DAFB), noncachable. The test:
+  - reads VIA1's DDRB, ORB, IER and IFR, and VIA2's DDRB;
+  - writes IER and IFR, and VIA2's DDRB, then reads them back;
+  - loads timer 1 (latch 0x0400) and reads its counter eight times as it runs.
+    The values come from the board's clock, the reference's instruction count;
+  - reads with MOVEM.W, TST and byte loads (every one a B0 re-run);
+  - reads the I/O mirror at 0x50040000 and at 0x50f00000, the SCC's RR0 and
+    the machine ID;
+  - writes a DAFB register and reads it back, and writes VRAM (the image) and
+    reads it back.
+
+  Clean: 145 instructions, 33 device reads replayed, 6 writes compared, 50
+  re-runs. `--q800` starts with CACR 0, so every flow is uncached here.
+- **`q8_via_skip`** (the injected replay skip). `--replay-skip 5` drops the
+  RTL's fifth device read from the replay. The checker stops with "M68K
+  DEVICE DESYNC: the reference reads 1 bytes at pa 50001c00 but the RTL read
+  nothing". `run_m68k.py`'s new expected end `desync` passes only if the run
+  is caught.
+
+**The real kernel, briefly (not a test).** `ooo_core --m68k --q800 --kernel
+q800sim/guest/vmlinux --append "root=/dev/sda5 console=ttyS0"` ran 3M cycles
+(357,834 instructions) with no mismatch or desync and stopped at the cycle
+limit.
+- The ELF's PT_LOAD covers RAM 0, so q800sim's reset loads a nonzero SP from
+  there. The core now starts with it too: a7 is preloaded through the
+  checkpoint seeding path (`have_checkpoint` / `loadprf`, `g_m68k_preload`;
+  the rest at reset values), and the reference gets the same a7.
+- The kernel's first device access (the early SCC console at 0x5000c020)
+  came with the data cache on (ooo_core's default `--cacr 0x80008000`), which
+  is a FAIL (a cached device access). `--q800` now resets the CACR to 0, as
+  q800sim does, unless `--cacr` is given.
+- With the caches off every load and store is uncached, so every flow is
+  re-run: 89,487 re-runs in 357,834 instructions, IPC 0.12. Linux turns the
+  caches on after head.S.
+
+For B3 / B4 and B8:
+- **Console (B3).**
+  - The SCC is q800sim's `escc_t` inside the board. Its output (`on_tx`) is
+    produced by device writes, and the reference makes those on the board
+    when it steps the instruction. So output is ordered and timed by the
+    reference's instruction count, as q800sim's console script expects.
+  - `m68k_board` needs `on_tx` / `console_in` passthroughs (escc_t's types
+    stay behind the interface).
+  - The script's `expect` / `send` / `wait` should be keyed on
+    `g_ref->icnt()`, sampled where q800sim samples it (every 1024
+    instructions).
+  - Console input reaches the RTL only through device reads (RR0 / data),
+    which are replayed, so nothing else needs syncing.
+- **Interrupts (B4).**
+  - `m68k_board::irq_level()` is q800_t's. It has side effects: it runs
+    `via.update`, `scc.poll` and `sonic.tick` at the board's time. Call it at
+    one deterministic point, e.g. once per reference step or per RTL
+    retirement, and drive `tb->m68k_ipl` from its value.
+  - The reference must take the interrupt where the RTL did (its
+    `bus_adapter.level` is top.cc's `set_irq`), not where the board raises
+    it. A level-sensitive source may have dropped by the time the RTL
+    acknowledges, so the checker's level check must be relaxed (the B4 plan).
+  - VIA timer reads are already consistent: the board's clock is the
+    reference's `icnt`, and every RTL device read happens with the reference
+    at that instruction.
+  - `idle` (STOP) belongs to B5.
+- **Wider B0 effects for Linux.**
+  - Every device access through a page (ioremap: CM 10), and every access
+    through a noncachable TTR, from a PLA flow costs a `GFAULT_FLOW` restart
+    plus a serialized re-run: two pipeline drains.
+  - A VIA-heavy timer interrupt handler will show this. The cheap fix is a
+    one-uop flow for the common forms (MOVE.B (An),Dn without flags is
+    already MOVEA-like), or a per-pc uncached predictor that serializes on
+    first decode. q800sim's `Q8_LDSTATS` uncached-by-PC study measures how
+    predictable it is.
+- **The zero-divide assist re-reads memory.** DIVU / DIVS by a divisor read
+  from a device that reads 0 is a gap. The re-run reads the device; the
+  divide traps (UISA_TT_GTRAP); the assist then re-runs the instruction
+  through millicode (`divw` / `divl`), which reads the operand again. q800sim
+  reads it once. RAM operands are unaffected.
+- **Bus errors.**
+  - A device access answered with a bus error is a FAIL for now (the core has
+    no bus errors).
+  - Linux's NuBus probe (`hwreg_present`) reads empty slots (0xfa000000 and
+    up) on purpose, so bus errors have to come before the kernel gets far.
+  - The replay already records the bus-error bit per read, and the
+    reference's bus returns it.
+- **The fake ROM.** Linux's reboot jumps to 0x40800000 (q800sim stops there:
+  a guest reset). The front end fetches from the RTL's memory image, and there
+  is no ROM in it.
+- **B8 (a q800sim checkpoint).**
+  - `q800_t::restore_checkpoint` fills the board: RAM, VRAM, the DAFB, the
+    VIAs, the SCC, the ESP and the SONIC, plus the CPU through its `cpu`
+    pointer. Restore with the board's stand-in CPU (`impl::idle_cpu`) and copy
+    that `state_t` into the reference's, which needs an `m68k_ref` setter from
+    q800sim state. Point the board at the reference (`set_cpu`) so `icnt`
+    continues. `idle` comes from the checkpoint.
+  - Copy RAM and VRAM into both images.
+  - Seed the RTL's registers through `g_m68k_preload` (all of d0-d7 / a0-a7,
+    the CCR and the gsr) and the uisa CSRs through `g_csr_preload`: VBR, SFC,
+    DFC, CACR, TC, TTRs, URP, SRP, USP, ISP, MSP. MMUSR is not used by the
+    hardware.
+  - `restore_checkpoint` flushes q800sim's TLB, which matches the RTL's empty
+    ATC (W5's note).
+  - A checkpoint taken mid-STOP needs B5.
+
+### Status: B3, the SCC console (2026-11-20)
+
+- **Output.** The SCC is q800sim's `escc_t` inside the board. A byte written
+  to channel A's data port with the transmitter on is printed on stdout by
+  `escc_t::write` itself (as in q800sim) and handed to `on_tx`. The device
+  write that makes it is the reference's (the reference makes its device
+  writes on the board when it steps the instruction; B2), so the console
+  text is ordered and timed by the reference's instruction count. The RTL's
+  own write of the same byte comes later from the store buffer and is only
+  compared.
+- **`m68k_board` passthroughs** (escc_t's types stay behind the interface):
+  `set_on_tx(fn)`, `console_in(keys)` (into `escc_t::console_in`) and
+  `console_pending()`.
+- **The console script** (`m68k_console.hh`, new: the testbench's copy of
+  q800sim main.cc's). Same syntax: `expect TEXT`, `send TEXT`, `wait N`,
+  `quit`, `on TEXT => KEYS`, `ondelay N`, `#` comments, `\r \n \t \e \xNN`
+  escapes. `expect` matches the output with escape sequences and control
+  characters folded to single spaces. Options: `--console-script F`;
+  `--console-out F` (the raw channel A bytes, for tests). `quit` ends the run
+  cleanly (`M68K CONSOLE: the script quit at instruction N`). Not carried
+  over: q800sim's stdin input every 65536 instructions (nondeterministic).
+- **One deterministic point** (`top.cc` `m68k_board_step`): after every
+  reference step (the interrupt steps included) and once before the first.
+  This is where q800sim's loop does the same work, before its next step:
+  - the script's poll, when the reference's `icnt` is a multiple of 1024;
+  - `q800_t::irq_level()`. It has side effects: `via.update`, `sonic.tick`,
+    and `scc.poll`, which hands the receiver the next queued key when it is
+    free. q800sim's `service_interrupt` calls it at the start of every step.
+    B3 needs the call for input; B4 drives the IPL from its value.
+- **Input reaches the RTL only through device reads** (RR0's Rx available,
+  the data port), which the reference replays. Keys typed at instruction N
+  are seen by every instruction after N on both sides.
+- A new line for every board run, however it ended: `M68K Q800 RUN: N
+  instructions checked in C cycles (IPC), reference at instruction I, R
+  serialized re-runs, device reads / writes, interrupts taken`.
+
+**Tests** (`directed.py`; `run_m68k.py`'s new `_console` regex is matched
+against `--console-out`, and `_script` is the console script):
+- `q8_hello`: the SCC set up (WR9 hard reset, WR4, WR3, WR5, WR14 with
+  loopback off, WR1), then "hello, q800\r\n" printed by polling RR0's Tx
+  empty. 98 instructions checked; the output matches.
+- `q8_echo`: prints `ready> `, then echoes keys (polling RR0's Rx available,
+  reading the data port) until a CR, storing each at 0x3000. The script is
+  `expect ready>` / `send abc\r`. The expect matches at instruction 1024 and
+  the send happens at 2048. Output `ready> abc\r\r\nok\r\n`; 2148
+  instructions checked; 522 device reads replayed, 29 writes compared, 597
+  re-runs. `getc` gives up after 4000 empty polls with TAS (out of the slice:
+  a fast failure instead of a cycle limit).
+
+**Mutants** (each reverted):
+
+| Mutant | Result |
+|---|---|
+| `m68k_board_step` without `irq_level()` (the receiver is never fed) | caught by `q8_echo`: TAS after 4000 empty polls |
+| `on_tx` not connected (the script never sees the prompt, never sends) | caught by `q8_hello` (empty console) and `q8_echo` |
+
+**Regression:** the directed set (89 with `fe68k_unit`) and straight seeds
+210000-210015 x 20000: 105/105.
+
+### Status: B4, VIA timers and interrupts (2026-11-20)
+
+- **The IPL pins** (`top.cc`). With `--q800`, `tb->m68k_ipl` is the board's
+  interrupt glue: `q800_t::irq_level()` (A/UX table: VIA1 6, SCC 4, SONIC 3,
+  VIA2 2; the classic table if VIA1 port B bit 6 is set). B3's
+  `m68k_board_step` computes it after each reference step and holds it until
+  the next step. That is the one deterministic call point: the board's time
+  is the reference's instruction count, and q800sim calls it once at the
+  start of each step. `--irq-every` is refused with `--q800`.
+- **Where the interrupt is taken.** Unchanged from S6: the front end decides
+  at a 68k boundary (`be_irq_level`: the pins above the committed SR mask).
+  The reference takes it when the interrupt routine's gexit retires
+  (`set_irq(level)` for that one step; it never takes one on its own). So the
+  reference takes each interrupt exactly where the RTL did.
+- **The relaxed checks, for a level-sensitive source.** Without a board, the
+  acknowledge and the taken level must equal the one pending request. With
+  the board, `m68k_ipl_seen` records every level presented on the pins since
+  the last acknowledge. The level the core takes (at the gexit) and the
+  level it acknowledges must be in that set; at the acknowledge the set
+  restarts from the current level. The level may have dropped by then, when
+  an older instruction's device access cleared the source after the front
+  end decided. The core and the reference still take it. q800sim, which
+  looks at every boundary with no pipeline between, would not. A new line
+  counts these: `M68K Q800 IRQ: N interrupts taken, M with the board's level
+  below theirs by then`.
+- VIA reads stay consistent (B2): every RTL device read happens with the
+  reference at that instruction. A device access that changes the level
+  (the handler's T1C-L read) is followed by a reference step that recomputes
+  it, before any younger instruction retires. So an RTE that lowers the mask
+  never commits while a stale level is on the pins.
+
+**Tests** (`run_m68k.py`'s new `_q800sim` runs the same ELF on
+`~/code/q800sim/q800sim`, with the test's console script plus `expect DONE` /
+`quit`, `--rtc 0xd8000000`. The groups of a regex must be the same in both
+consoles; q800sim's output is in `out/<test>/q800sim.out`):
+- `q8_via_t1`: VIA1 T1 free-running (ACR 0x40, latch 0x60: a period of 98
+  VIA cycles, about 3,100 instructions), IER on, mask 0, a 100,000-instruction
+  loop. The level 6 handler reads T1C-L (which clears the flag) and counts.
+  - The count is printed: `T1 ticks=00000020` on ooo_core and on q800sim
+    (32 = 32).
+  - 100,364 instructions checked (100,332 reference instructions plus 32
+    interrupt steps); 32 raised, taken and acknowledged; 0 taken after the
+    level dropped; 0.55 instructions per cycle.
+- `q8_scc_rx`: the SCC's receive interrupt (WR1 0x10; level 4). The program
+  prints `ready> ` and waits with mask 0; the script types `xyz\r`. The
+  handler reads the character (which drops the request), stores and echoes
+  it, counts, resets the highest IUS (WR0 0x38) and flags the CR.
+  - Output `ready> xyz\r\r\ngot 00000004`, the same on q800sim.
+  - 4 interrupts taken; 2809 instructions checked; 784 re-runs.
+- `q8_via_race` (the relaxation): T1 with a short latch while the loop itself
+  reads T1C-L with a one-uop MOVEA word load and the mask at 0. The front end
+  decides ahead of retirement, so all 48 interrupts were taken after an
+  older read had dropped the level ("48 with the board's level below theirs
+  by then"; the handler found no T1 flag in the IFR 48 times). The run is
+  clean. With the check made strict (the taken level must be the board's
+  current one) this test fails and `q8_via_t1` / `q8_scc_rx` still pass, so
+  the relaxation is needed and no wider than that.
+
+**Mutants** (each reverted):
+
+| Mutant | Result |
+|---|---|
+| the reference takes the interrupt one instruction late (steps the interrupted instruction, then takes it) | caught by `q8_via_t1` (`M68K MISMATCH: d1`) and `q8_scc_rx` (`M68K DESYNC` after the RTE) |
+| the level check strict (the core must take the board's current level) | caught by `q8_via_race` |
+
+**Regression:** the directed set (92 with `fe68k_unit`) and straight seeds
+210100-210115 x 20000: 108/108; `--irq-every 5 --irq-level 0` seeds
+210200-210215: 16/16.
+
+### Status: B8, `--q800-restore` (2026-11-20)
+
+**The start from a checkpoint** (`ooo_core --m68k --q800-restore F
+[--scsi-disk ID:FILE] [--ram MB]`; implies `--q800`; no `--kernel`):
+- **The board** (`m68k_board::restore`): `q800_t::restore_checkpoint` with the
+  board's stand-in CPU, which takes the checkpoint's CPU state. That fills
+  RAM, VRAM, the DAFB, the VIAs, the SCC, the ESP, the SONIC and the idle
+  time, and flushes q800sim's TLB, which matches the core's empty ATC.
+  `--scsi-disk ID:FILE` attaches disks (`m68k_board::attach_scsi`). With a
+  checkpoint, give it an APFS clone of q800sim's `F.scsiN`, since writes go
+  straight to the image.
+- **The reference** (`m68k_board::copy_cpu_to` → `m68k_ref::set_q8_state`,
+  new): it takes every field q800sim checkpoints (`state_t::ckpt`'s field
+  list, through an in-memory stream): registers, SR, control and MMU
+  registers, FPU, stopped / halted, `icnt`, `last_ipl`. Its TLB is flushed.
+  Then `set_cpu` makes the board's clock continue from the checkpoint's
+  instruction count.
+- **Memory:** RAM's and VRAM's nonzero pages go into both images (sm0, the
+  RTL's; sm1, the reference's).
+- **The core:**
+  - d0-d7 / a0-a7 through the checkpoint seeding path (`g_m68k_preload`,
+    rf4r2w `loadprf`).
+  - The CCR: NZVC through `ckpt_sreg(3)` (exec.sv's reset icc version, as
+    the SPARC checkpoints had), and X through a new `ckpt_sreg(6)` into
+    exec.sv's reset X version (`r_x_prf[0]`, under `ifdef VERILATOR` and
+    `have_checkpoint`, as the icc preload). top.cc's mirrors of both start
+    from the same values.
+  - The SR system byte: the front end's reset sequence writes gsr with it
+    (`fe68k::set_reset_sr`, new; 0x2700 by default). The gsr write
+    retirement then sets core.sv's `r_gsr_s` / `r_gsr_i` as any gsr write
+    does. Arch register 49 is preloaded with the same value.
+  - The control registers through `g_csr_preload` (uisa CSRs 0x00-0x0e: VBR
+    SFC DFC CACR TC ITT0 ITT1 DTT0 DTT1 MMUSR URP SRP USP ISP MSP; the CACR
+    keeps DE / IE, as the uisa CSR does).
+  - The FPU state stays the reference's (the FPU is a future harness assist).
+    (FP1: no longer: FP0-FP7, FPCR, FPSR, FPIAR and the FSAVE state are
+    loaded into the core too; see FP1.)
+- **Refused:** a checkpoint taken during STOP (B5). The 4.02M checkpoint
+  below is not one.
+- **A misaligned data access is an out-of-slice stop** (`M68K NOT IN SLICE: pc
+  ... a misaligned data access`, exit 3) when the core stops on it at a 68k
+  pc with the reference at the same pc. It used to be a FAIL. The core
+  requires natural alignment (an S1 open problem).
+
+**Directed test `q8_restore`** (`run_m68k.py`'s new `_restore N`: q800sim
+runs the test's ELF with `--checkpoint-at N`, and ooo_core starts from that
+checkpoint):
+- The program sets up the MMU on (TC.E; ITT0 / DTT0 over RAM and DTT1 over
+  the I/O window, so nothing is walked; URP / SRP), the USP, SFC / DFC, the
+  VBR, the SCC, and VIA1 T1 with its interrupt on. The SR is 0x2010: mask 0,
+  X set.
+- A 4-instruction loop (EOR, ROL, EOR, DBF: none touches X) runs across
+  q800sim's checkpoint at instruction 150,000. After it, ADDX reads X, and
+  the T1 ticks and X are printed. They must equal q800sim's run of the ELF
+  without a checkpoint: `T1 ticks=00000125 X=00000001` on both.
+- 769,012 instructions checked from the checkpoint (SR 0x2018 there; CACR 0),
+  of which 246 are interrupt steps; 0 taken after the level dropped. 282
+  device reads replayed, 642 re-runs.
+
+**Mutants** (each reverted):
+
+| Mutant | Result |
+|---|---|
+| X not preloaded (`ckpt_sreg(6)` 0) | caught by `q8_restore`: `M68K MISMATCH: CCR ... rtl 0 reference 10` at the first RTE |
+| the reference's instruction count restarts at 0 after the restore (the board's clock jumps back) | caught by `q8_restore`: `T1 ticks` 0xF5 where q800sim has 0x125 |
+
+**The Debian kernel from a post-MMU checkpoint.**
+- The checkpoint, made in scratch space with q800sim's own options:
+  `q800sim --kernel guest/installed/vmlinux --initrd guest/installed/initrd.img
+  --append "root=/dev/sda5 console=ttyS0" --scsi-disk 0:<cp -c of
+  guest/installed/disk.img> --rtc 3623878656 --quiet-buserr --checkpoint-at
+  4020000 --checkpoint-out ck -m 4020001`.
+- At instruction 4,020,000: pc 0x5b91ae, SR 0x2704 (mask 7), TC 0x8000 (4K
+  pages, on since before 2M), CACR 0x80008000 (both caches on), SRP 0x1000,
+  ITT1 / DTT1 0xf807a040, VBR 0x56d0ec. Not stopped.
+- `ooo_core --m68k --q800-restore ck.4020000 --scsi-disk 0:<cp -c of
+  ck.4020000.scsi0>`:
+  - **3,308,235 instructions clean**, from 4,020,000 to 7,328,235, in
+    5,676,432 cycles.
+  - IPC: **0.583** 68k instructions per cycle (including about 70k reset and
+    seeding cycles); 45.6 s on the host (72.5k instructions/s).
+  - **0 serialized re-runs**, 0 device accesses and 0 interrupts. This window
+    is early memory setup with interrupts masked; the kernel's first device
+    access is at 11.29M.
+  - It stops at pc 0x5a6e2e (`tst.l $48(a3)`) on the first misaligned data
+    access, as `M68K NOT IN SLICE`.
+- **Why this checkpoint, and what stops the kernel.** Misaligned data
+  accesses stop every other window, so the 1M-instruction goal can only be
+  met here. Other checkpoints of the same boot:
+  - 2M: 221,046 clean instructions;
+  - 10M: 4,328;
+  - 30M: 4 (`move.l (a1),d0` in a little-endian load helper);
+  - 60M: 21 (`move.l (a1)+,(a3)+` in memcpy).
+
+  Each stopped on a misaligned access.
+
+  A scan of q800sim's interpreter from the same checkpoint over 3.0B
+  instructions (through `/init`, the SCSI probe and systemd's start; a
+  scratch tool linking the `q8_*.o` objects behind a bus wrapper with no
+  host-page fast path) counts what the core cannot run yet:
+
+  | Blocker | Count in 3.0B instructions | First at instruction | Slice |
+  |---|---|---|---|
+  | misaligned data access (word at an odd address, longword not 4-aligned) | 73.85M instructions (2.5%) | 7,328,235 | none planned (S1 open problem) |
+  | FPU (line F, coprocessor 1: FSAVE / FRESTORE in the context switch, FMOVEM, ...) | 50,967 | 14,704,412 | the FPU assist |
+  | bus error (NuBus probe of the empty slots: 24 instructions, 0xf9ffffff and up) | 24 | 17,446,248 | bus errors |
+  | user-mode instructions (`/init` at 32.77 s guest time) | 1.40B | 818,662,166 | W6 (the I side's MMU) |
+  | SONIC registers | 21 (+7 PROM) | 1,026,737,872 | B7 |
+  | ESP registers / pseudo-DMA | 110,039 / 14.2M | 1,044,340,170 / 1,093,328,477 | B6 |
+  | STOP | 114 (182 idle steps) | 1,092,800,422 | B5 |
+
+  - Misaligned accesses come in about 20k per 1M instructions after 8M; the
+    only other window of more than 300k instructions free of every blocker
+    is 7,484,524-8,269,115 (784,591).
+  - The hottest misaligned pcs are memcpy's `move.l (a1)+,(a3)+` (0x3b4b42-48,
+    13M accesses), 0x219474 `move.l (a0),d0` and 0x20d79a / 0x20d79c (6.8M).
+  - Interrupts start at 11.5M: the VIA1 timer at 100 Hz, 45,602 in the scan.
+    The SCC is first touched at 11,390,355. At 7,333,192 a JSR reaches an
+    illegal opword (0x7300 at 0xcb70) and takes vector 4 (S6 handles illegal
+    opwords).
+  - So the next blocker for the kernel is misaligned accesses, which the plan
+    did not list. Then come the FPU assist (14.7M) and bus errors (17.4M), all
+    long before STOP (B5) and SCSI (B6).
+
+**Deviations from the plan:**
+- The gsr goes through the front end's reset sequence, not `g_m68k_preload`
+  alone. The sequence writes gsr anyway, and its retirement sets the core's
+  committed S / mask.
+- X needed a new RTL preload (exec.sv, simulation-only).
+- A misaligned stop is reported as out of slice.
+- The 1M window is the only one Linux offers without misaligned support: it
+  ends before interrupts are enabled, so it exercises no device and no
+  interrupt. `q8_restore` covers those across a restore.
+
+### Regression after B3, B4 and B8 (2026-11-20)
+
+Final binary: ooo_core c6bb0f4c (m68k_gen 94b9e039, unchanged). Fresh seeds
+from 220000 up, one campaign at a time, -j 8:
+- uisa: 162/162 plain, `--crack 15` and `--crack 47`.
+- directed: 93/93 (fe68k_unit and the 6 new board tests included).
+- straight 220000-220063 x 20000: 64/64, 2,251,664 checked.
+- `--cf`: 128/128, 644,687 checked.
+- `--s5`: 16/16.
+- xflush 97: 16/16; with `--cf` 32/32.
+- irq every 5, level 0: 32/32, 131,119 interrupts; with `--cf` 32/32.
+- xflush 97 + irq 11: 16/16.
+- `--no-fold 1 --cf`: 32/32.
+- `--mmu` x 5000: 256/256, 2,238,572 checked; with `--cf` 256/256.
+- `--afault`: 256/256, 26,434 access faults; with `--cf` 256/256.
+- `--afault` + irq 5: 32/32; `--afault --cf` + xflush 97: 32/32.
+- `--unc`: 256/256, 427,839 re-runs; with `--cf` 256/256.
+- `--unc --afault`: 256/256, 587,168 re-runs; with `--cf` 128/128.
+- `--unc` + irq 5: 32/32; `--unc --cf` + xflush 97: 32/32.
+- `--unc` + `--crack 6`: 32/32, 10,356 millicode re-runs.
+- 0 bad ATC fills and 0 bad U / M checks everywhere.
+- Dhrystone 1100: 778,899 cycles, unchanged.
+
+### Status: MA, misaligned data accesses (2026-11-20)
+
+**Decision (user, 2026-11-20).** A misaligned guest data access faults when
+it reaches the ROB head, the pipeline flushes, and the instruction re-runs
+alone (B0's serialized re-run) with each access split into naturally aligned
+pieces. No predictor: every misaligned access pays the drain. Instruction
+fetch is unchanged (an odd pc is still an address error), and uisa mode is
+unchanged (a misaligned access still halts there, as the uisa ISS's
+`STOP_MISALIGN`).
+
+**The core (`core.sv`).**
+- `w_m68k_misal`: `mem_address_not_aligned` at the ROB head in m68k mode
+  (exec.sv's `bad_addr`; the l1d made no access, no store-buffer data). It
+  takes B0's path: nothing of the ICQ instruction commits, WRITE_EPC restarts
+  at the faulting uop's own pc (the 68k pc of a PLA flow or long flow, the
+  millicode pc of a routine's word: `r_exc_gflow`, `r_trap_upc`,
+  `restart_mc`), and `r_gflow_ser` is set until the 68k instruction's
+  `insn_end` retires. `w_take_trap` excludes it.
+- A new port `be_exc_mis` (a pulse with the ARCH_FAULT, as `be_exc_req`;
+  `be_exc_pc` is the restart pc, `be_exc_acc[1]` whether it is a millicode
+  pc) tells the front end; `fe_cxx.sv` hands the model `exc_req` 4 (68k pc)
+  or 5 (millicode pc). `core_l1d_l1i.sv` wires it.
+- A new uop / ROB field `mis` (uop.vh): [3] a byte piece of a split access,
+  [2] not the access's first byte, [1:0] the whole access's SSW SIZE. The
+  front end sets it (lanes: `FO_BWB` bits 20:17; `fe_cxx.sv r_l_mis`, on both
+  core uops of a `--crack`ed millicode piece). The access-fault assist's SSW
+  takes SIZE from it and sets MA (0x800) for a piece other than the first
+  (`w_afault_size`, `w_afault_ma`).
+- **A latent B0 + W5 gap, fixed.** W5's partial-store commit (the stores
+  before the oldest faulting uop of the faulting ICQ instruction commit when
+  the fault is a guest access fault) lived only in ACTIVE's `w_flow_disc`.
+  A serialized re-run takes its faults in WAIT_FOR_SERIALIZE_AND_RESTART,
+  whose discard path dropped those stores. `t_disc_st_commit` is now raised
+  there too. B0 never needed it (its tests' faulting re-runs had no store
+  ahead of the fault); a split store does (mutant 1 below).
+- A DPI `m68k_misal_rerun(pc, mc, va)` counts re-runs for the checker.
+
+**The front end (`fe68k.cc`, `fe68k_scope.hh`).**
+- `mis_pending` from `exc_req` 4 / 5 to the restart at that pc (and space);
+  then `mis_mode`: decode splits every 2- and 4-byte access of the 68k
+  instruction until it delivers the instruction's `insn_end` (a PLA flow's
+  last uop, a routine's gexit). A restart into the same routine keeps it; a
+  restart to a 68k pc ends it (an access fault's, an xflush's: the next
+  misaligned access just re-runs again). For a millicode re-run decode
+  restarts at the faulting word, so the words before it (retired) are not
+  repeated and every word after it, to the gexit, is split.
+- **Pieces are bytes** (`split_mis`, `mis_split_one`). Decode does not know
+  the address, and a byte is naturally aligned at any address; the core
+  needs nothing new (no piece-merging datapath, no store-buffer change). In
+  ascending address order:
+  - `ld.32 rd, d(b)` -> 4 x `ld.8u` + `slli` / `or` merges (10 uops); `ld.16s`
+    starts with `ld.8s` (sign extension for free); the register is written
+    by the last uop only.
+  - `st.32 rd, d(b)` -> `srli` T0/T1/T2 first, then 4 x `st.8` (7 uops), so
+    the stores can make a chunk of their own.
+  - `st.N.pre` / `.post` (pushes, -(An) / (An)+ stores): the pieces at b + d /
+    b, then `addi b, b, d` (the old b throughout); a displacement whose last
+    byte does not fit 16 bits takes `addi TA, b, d` first.
+  - `ld.c` / `st.c` (probe-guarded millicode) -> `ld.c.8u` / `st.c.8`.
+  - Temporaries: the reserved specifiers 55-63 (uop.vh: 50-53 are the return
+    stack, 54 the crack modes'), which no flow or routine names.
+    `low_guest_write` now counts only 32-49 as guest state.
+  - Locked accesses are not split (`mis_locked`: a misaligned CAS / CAS2 is
+    out of the slice). They are out of the slice already (the front end
+    delivers no cas flow; TAS is a byte).
+- **Why bytes match q800sim exactly.** q800sim (cpu.cc `mem_read` /
+  `mem_write`) makes an access that stays in one 4K page as one access (one
+  translation: a fault there has FA = its address, MA clear, SIZE its own),
+  and one that crosses a page byte by byte (`access1` per byte; a fault on
+  byte i > 0 has FA = that byte's address and MA set, SIZE the whole
+  access's). The core's pieces go in the same order and each makes its own
+  ATC lookup, walk and fault, so the first piece to fault is q800sim's byte:
+  for a non-crossing access that is piece 0 (FA = the address, MA clear);
+  for a crossing one it is the first byte of the bad page (FA = the page
+  start, MA set). A piece never crosses a line or a page.
+- **Stores.** A store piece commits only when its ICQ instruction does, as
+  any store. A fault on a later piece commits the pieces before it (W5's
+  partial-store commit, and every earlier chunk of the split flow has
+  retired): q800sim writes the bytes before its fault and keeps them. A
+  read-modify-write then restarts (after the handler) by reading those new
+  bytes back: q800sim's behaviour (a real 68040 would retry differently;
+  matched, as W5 matched q800sim's quirks). A store-only split flow (MOVEM
+  to memory, MOVE to memory) may retire store chunks before its last chunk,
+  as S5's long flows already do: no interrupt or xflush lands between chunks,
+  and a fault in a later chunk leaves them written, as q800sim does.
+- **The point-of-no-return rule** (`mis_sink`, then `chunk_flow`). A split
+  flow is usually longer than an ICQ instruction (FLOW_MAX 8), and P1 / P4
+  want every access before the first guest write. `mis_sink` moves each uop
+  that writes guest state ahead of the last access to just after it, keeping
+  their order, when nothing it passes reads what it writes, writes what it
+  reads or writes, or uses its flags:
+  - a register a temporary it reads is overwritten by a later uop (WAR):
+    that writer takes a fresh temporary instead (`rename_dst`);
+  - a flag-setting op whose result the accesses need (ADD.L Dn,(An)'s sum):
+    its `.nf` twin computes the value into a fresh temporary where it stood
+    (a tied form, rd = rs1, copies its source there first), and the op moves
+    past the last access, where it writes its register and the flags;
+  - a guest register written ahead of an access that reads it (UNLK's a7):
+    `rename_from` (S5's P2 repair: a free x register, copied back at the
+    end).
+  The flow computes the same thing, and a fault on a piece finds the guest
+  state untouched (q800sim's `exec_one` restores it). `chunk_flow` then cuts
+  it (and runs S5's own repairs); a split flow it cannot cut is a stop
+  ("a misaligned access whose split flow ... breaks the point-of-no-return
+  rule", counted) -- none in any campaign or in Linux.
+- **Millicode.** A misaligned word (one uop) becomes 4-10 uops, one or two
+  ICQ instructions at the word's pc through the sequencer queue. A restart
+  inside them is at the word's pc, which runs again whole. Under `--crack
+  2 / 4` (fe_cxx.sv `mc_crack` cracks millicode accesses into two core
+  uops) they go four to an ICQ instruction (`fe68k::set_mc_crack`, from
+  top.cc).
+- **Bitfields.** W5's SSW patch for a bitfield opword (q800sim's `bitfield()`
+  is byte-wise: SIZE byte) now also clears MA (`andi 0xfffff79f`): its byte
+  accesses never set MA.
+
+**Uncached and device accesses.**
+- The re-run is serialized and B0's `ser_order` makes each piece wait for
+  every older uop of its instruction to complete cleanly, so uncached pieces
+  go out in program order, one at a time (`mis_unc`).
+- A device sees the byte pieces. q800sim makes the misaligned access as one
+  bus access, and its board composes a wider access from bytes for the
+  byte-wide devices (q800.cc `io_read` / `io_write`: VIA1 / VIA2, the SCC, the
+  ESP's registers, unmodelled I/O; the ROM, the SONIC's PROM). There the
+  pieces do exactly what q800sim's access does. `m68k_board::bytewise(pa)`
+  names those regions; the checker (top.cc) replays a reference read of N
+  bytes from the RTL's N byte reads at ascending addresses, and compares the
+  RTL's byte writes against the reference's one write split into bytes
+  (`M68K MISALIGN: ... device accesses as byte pieces`). Every access of a
+  re-run instruction is split, aligned ones too (decode does not know which
+  is misaligned), so this also covers an aligned device access in an
+  instruction with a misaligned one.
+- Out of the slice (the checker stops: `M68K NOT IN SLICE`):
+  - byte pieces in a region that does not compose from bytes: the SONIC's
+    registers (byte writes ignored), the ESP's pseudo-DMA port (sized), the
+    DAFB, the machine ID;
+  - a device read ahead of a misaligned access in one instruction
+    (`q8_mis_devfirst`): the first attempt is a B0 re-run that reads the
+    device, then the misaligned access re-runs the instruction again, which
+    reads it a second time (q800sim reads it once). Device writes go out
+    after retirement, so never twice. The checker notices a device read
+    still queued when the misaligned re-run starts.
+  - the side-effect test device without a board: its registers are not byte
+    composable (TICK counts reads); no test splits an access to it.
+
+**Checker and tools (`top.cc`).** A new line `M68K MISALIGN: N misaligned
+re-runs (M in millicode, L across a line, P across a page), I instructions
+split, W millicode words split, B byte pieces, S stops, D device accesses as
+byte pieces` (`run_m68k.py` sums it: `mis_reruns`, `mis_reruns_mc`, ...),
+and the count in `M68K Q800 RUN`. `M68K_WATCH=<hex address>` prints the
+reference's reads and writes over that address (pc, a4, a7). A run that
+ends with device accesses left over lists them. `STOP_MISALIGN`'s
+out-of-slice stop stays for uisa-style stops but no longer happens in m68k
+mode.
+
+**A Linux blocker on the way (`flags_repair`, fe68k_scope.hh).** With
+misaligned accesses running, Linux stopped at 7,359,619 on DIVSL.L
+<ea>,Dr:Dq (32-bit, Dr != Dq), a 12-uop PLA flow that was never in the slice
+("flags read and then written before the last chunk (P2)": `divs.32` keeps
+N Z V on a zero divisor or an overflow, so it reads the flags it writes, and
+it sits in the first chunk). `chunk_flow` now tries, when the cut fails on
+P2's flags, the same `.nf`-twin move as `mis_sink`: the twin computes the
+quotient where the divide stood (it traps on a zero divisor as the divide
+does, so the zero-divide assist is unchanged), the reads of its register
+take the twin's, and the flag-setting divide moves to the flow's end. Only
+flows that failed the rule change; the generator now draws DIVSL.L too
+(`mis_divl` covers overflow and a zero divisor).
+
+**The generator (`m68k_gen --misalign`, `run_m68k.py --misalign`, names
+`mis<mode>_<seed>`: `misrand`, `miscf`, `mismmu`, `misafault`, `misunc...`).**
+- The reference's and the flow model's misaligned accesses are no longer
+  rejected (and the access-fault rule "the stack pointer 4-aligned at the
+  fault" goes: the format 7 frame's longwords re-run split).
+- `data_addr` (both generators) moves half of the address-register values to
+  `mis_addr`: an offset 1-3, the last bytes of a 16-byte line, or the last
+  bytes of a 4K page (accesses there cross into the next page, which
+  `--afault` breaks now and then). Displacements may be odd. a7 stays even.
+- Every instruction's scope is its split re-run's as well
+  (`fe68k::scope_mis()`): its split flow must be deliverable whether or not
+  its accesses turn out misaligned (the flow model's accesses and the
+  reference's differ: q800sim's bitfields are byte-wise).
+- Without `--misalign` no draw is added: every other mode's programs are
+  unchanged by MA. (`flags_repair` widens the slice, so the S5-S6 pools now
+  include DIVSL.L, and seeds draw differently from before MA.)
+- About one checked instruction in 10 is re-run in a straight `--misalign`
+  campaign (213,134 re-runs over 2,139,012), one in 7 in `--cf`; 6.6% of the
+  straight campaign's re-runs cross a page.
+- The `--cf` generator set `scope_mis` only after its own entry point, so its
+  first `--misalign` campaigns drew two MOVEMs the split cannot deliver (a
+  memory-indirect EA's pointer load before stores: P3, below); fixed, and the
+  `--cf` campaigns rerun.
+
+**Directed tests (`directed.py`).**
+- `mis_basic`: word / longword loads and stores at offsets 1, 2, 3, 0xd,
+  0xe, 0xf (across lines) through (An), (An)+, -(An), d16, (d8,An,Xn),
+  abs.W / .L; memory to memory; read-modify-writes; CMPM; MOVEA. 189
+  re-runs. `mis_xflush` is it under `--xflush-every 13`.
+- `mis_fwd`: a misaligned read-modify-write across a page, then a load of
+  the bytes it stored (store-to-load forwarding from byte pieces).
+- `mis_fault` / `mis_fault8k` (acc_fault's environment; h_acc records EA,
+  SSW, FA): loads and stores across pages, the second page invalid or W
+  (MA, FA = the page start), the first page invalid (no MA); a misaligned
+  fault inside a page; read-modify-writes across a W page and a load of what
+  they stored after the restart (the partial commit); MOVEM .L / .W across a
+  page from a misaligned base; MOVES under SFC / DFC 1 and 5, MOVE to CCR,
+  DIVU.L across a page (millicode); a supervisor stack at 2 mod 4 (the
+  faults' format 7 frames and a TRAP's frame split in the exception
+  routine); user state on a W page (TM 1). 49 access faults, 136 re-runs (13
+  in millicode, 91 across a page).
+- `mis_mc`: millicode at odd and 2 mod 4 addresses -- MOVES, MOVE to / from
+  SR and CCR, DIVx.L 64-bit and DIVx.W, register-operand bitfields and
+  BFFFO, TRAP / TRAPV / a zero divide / RTE / BSR / RTS / PEA / LINK /
+  UNLK / MOVEM on a 2 mod 4 stack; `mis_mc_crack` under `--crack 6`.
+- `mis_divl`: DIVx.L / DIVxL.L with misaligned operands, overflow and a zero
+  divisor.
+- `mis_irq`: `mis_basic` and `mis_mc` under `--irq-every 5`: no interrupt
+  lands inside a re-run (`irq_hold` at the restart pc, `seqq` between
+  chunks).
+- `mis_unc`: misaligned accesses to noncachable RAM (DTT1 CM 10).
+- `mis_cas`: a misaligned CAS (out of the slice).
+- `q8_mis` (board): misaligned word and longword reads of VIA1 / VIA2
+  registers and the SCC, misaligned writes to VIA2, an aligned device write
+  in an instruction whose read is misaligned (split too), VRAM across a
+  line, RAM across a page; 8 device accesses as byte pieces.
+  `q8_mis_devfirst`: the device-read-then-misaligned case (expects the
+  out-of-slice stop).
+
+**Mutants** (in an APFS-clone copy of the tree, each build checked by its
+`ooo_core` md5; the misalign directed tests: `mis_basic`, `mis_fwd`,
+`mis_fault`, `mis_fault8k`, `mis_mc`, `mis_mc_crack`, `mis_irq`,
+`mis_xflush`, `mis_unc`, `q8_mis`, `mis_divl`; built before `flags_repair`,
+which touches none of them):
+
+| Mutant | Mechanism | Result |
+|---|---|---|
+| no partial-store commit in WAIT_FOR_SERIALIZE (the pre-MA state) | store pieces before the fault | caught: `mis_fault` / `8k`, CCR after an RMW across a W page restarts (it re-reads the bytes q800sim wrote) |
+| SSW MA never set | fault frame | caught: `mis_fault` / `8k`, `d6` 0x70080545 vs 0x70080d45 |
+| SSW SIZE from the piece (byte), not the access | fault frame | caught: `d6` 0x...d25 vs 0x...d45 |
+| front end: MA on the last piece instead of every piece after the first | fault frame | caught: `d6` 0x...505 vs 0x...d05 |
+| FA of a piece aligned down to its longword (the wrong piece's address) | fault frame | caught: `d5` 0x40001ffc vs 0x40001fff |
+| `mis_sink` moves a uop past a reader of what it writes | split flow (PNR sink) | caught by 9 of 11 tests (registers, CCR, memory) |
+| re-run restarts at the 68k instruction, not the faulting millicode word | re-run restart | caught by 6 (`mis_mc`, `mis_irq`, `mis_divl`, `mis_fault`: run-away / wrong pc / gsr) |
+| `r_gflow_ser` not set by a misaligned access (re-run not serialized) | serialization | not caught, as expected: a split cached flow is correct unserialized, and an uncached piece then takes B0's GFAULT_FLOW and a serialized re-run (which re-splits on the next misaligned fault). Serialization is the chosen cost model, not needed for correctness |
+
+The "store visible before commit" direction cannot be mutated observably
+here: a flow's loads precede its stores (FLOW ORDER) and its stores go in
+q800sim's order, so an early-visible piece is one q800sim also writes before
+any later fault. The device ordering of pieces is covered by the replay
+(`q8_mis`: a different order or address is a DESYNC).
+
+**Regression** (final binary ooo_core 8033ddcd; m68k_gen 394fda16 for every
+campaign but the three `--misalign --cf` reruns, d6099468 after the `--cf`
+scope fix; fresh seeds 241000+; one campaign at a time, -j 8):
+
+| Campaign | Result | Checked | Notes |
+|---|---|---|---|
+| uisa plain / `--crack 15` / `--crack 47` | 162/162 each | | |
+| directed (incl. `fe68k_unit` and 18 new MA / q8 tests) | 106/106 | | |
+| straight 241000-63 x 20000 | 64/64 | 2,255,159 | |
+| `--cf` | 128/128 | 644,918 | |
+| `--s5` | 16/16 | 94,608 | |
+| xflush 97; with `--cf` | 16/16; 32/32 | | |
+| irq 5; with `--cf` | 32/32; 32/32 | 376,557; 215,226 | |
+| xflush 97 + irq 11 | 16/16 | | |
+| `--no-fold 1 --cf` | 32/32 | | |
+| `--mmu`; with `--cf` | 256/256; 256/256 | 2,241,183; 1,289,998 | |
+| `--afault`; with `--cf` | 256/256; 256/256 | 2,919,450 | 26,203 access faults |
+| `--afault` + irq 5; `--afault --cf` + xflush 97 | 32/32; 32/32 | | |
+| `--unc`; with `--cf` | 256/256; 256/256 | 2,237,406 | 435,165 B0 re-runs |
+| `--unc --afault`; with `--cf` | 256/256; 128/128 | 2,918,250 | |
+| `--unc` + irq 5; `--unc --cf` + xflush 97 | 32/32; 32/32 | | |
+| `--unc --crack 6` | 32/32 | | |
+| `--misalign` | 256/256 | 2,139,012 | 213,134 MA re-runs (12,947 millicode, 14,083 across a page) |
+| `--misalign --cf` (rerun) | 128/128 | 646,335 | 95,495 re-runs |
+| `--misalign --mmu` | 128/128 | 1,069,562 | 106,720 |
+| `--misalign --afault` | 256/256 | 2,876,401 | 270,802 re-runs, 28,811 access faults |
+| `--misalign --afault --cf` (rerun) | 128/128 | 646,009 | 83,746 re-runs, 6,748 faults |
+| `--misalign --unc` | 128/128 | 1,068,722 | 107,177 MA + 180,843 B0 re-runs |
+| `--misalign --unc --afault` | 128/128 | 1,437,121 | 14,244 faults |
+| `--misalign` + irq 5; `--misalign --afault` + irq 5 | 32/32; 32/32 | 375,231; 507,825 | |
+| `--misalign --cf` + xflush 97 (rerun) | 32/32 | | 22,842 re-runs |
+| `--misalign --unc --crack 6` | 32/32 | 266,450 | 1,634 millicode re-runs |
+| Dhrystone 1100 | 778,899 cycles, unchanged | 534,904 | |
+
+0 bad ATC fills and 0 bad U / M checks in every MMU campaign; 0 split stops.
+The first `--misalign --cf` and `--misalign --cf` + xflush runs (before the
+generator fix) had 127/128 and 31/32: the two MOVEMs above, stopped cleanly
+as out of the slice.
+
+**The cost.** A misaligned access costs a drain and a serialized re-run.
+`move.l (a1)+,(a3)+` in a 2000-iteration DBF loop: 53,388 cycles for the
+whole run aligned, 190,437 with the source or both sides 2 mod 4, 190,937
+odd (one re-run covers both sides): about 68 extra cycles a re-run.
+
+**Linux** (the B8 checkpoints of the Debian boot, `--q800-restore`, the
+final binary; disks are `cp -c` clones; logs in the scratch area's
+`ckpt/mb*/log`):
+
+| Checkpoint | Clean instructions | Reached | IPC | MA re-runs (per 1000) | B0 re-runs | Device reads / writes, interrupts | Stop |
+|---|---|---|---|---|---|---|---|
+| 2M | 12,704,440 | 14,704,427 | 0.500 | 62,097 (4.9) | 4,196 | 1,960 / 2,236, 13 | FSAVE (FPU) |
+| 4.02M | 10,684,440 | 14,704,427 | 0.477 | 59,149 (5.5) | 4,196 | 1,960 / 2,236, 13 | FSAVE (FPU) |
+| 10M | 4,704,440 | 14,704,427 | 0.452 | 48,419 (10.3) | 4,196 | 1,960 / 2,236, 13 | FSAVE (FPU) |
+| 30M | 13,753,405 | 43,753,350 | 0.307 | 403,172 (29.3) | 495 | 440 / 55, 55 | FSAVE (FPU) |
+| 60M | 4,448,071 | 64,448,053 | 0.286 | 144,940 (32.6) | 162 | 144 / 18, 18 | FSAVE (FPU) |
+
+(Before `flags_repair` the 2M and 4.02M windows stopped at 7,359,619 on
+DIVSL.L, above; 10M / 30M / 60M ran the same with both binaries.) Every
+window now ends at the FPU (the kernel's FSAVE at pc 0x274c, a context
+switch: the FPU assist is next); bus errors (17.4M) were not reached from
+the early windows. At about 68 cycles a re-run, the misaligned re-runs are
+roughly 60% of the cycles of the 30M and 60M windows (403,172 x 68 = 27M of
+44.8M): an IPC near 0.75 without them. A predictor (decode the pc's next
+instance split at once) is the obvious next step if this matters.
+
+**Deviations and loose ends.**
+- Pieces are bytes, not the widest naturally aligned pieces: decode does not
+  know the address. 10 uops for a longword load, 7 for a store. The cost
+  above is the drain, not the uops.
+- Every access of a re-run instruction is split, aligned ones too.
+- A split MOVEM to memory through a memory-indirect EA (its pointer load
+  before many byte stores) cannot be cut under P3 (a store before the last
+  chunk in a flow that loads): out of the slice (the generator rejects it;
+  none in Linux so far). P3 is stricter than q800sim needs here (q800sim
+  also re-reads a pointer its own earlier writes may have changed), but the
+  PNR probe holds the core to it.
+- Device accesses: the byte-composable regions only (above). Linux's SONIC
+  driver and the ESP's pseudo-DMA (B6 / B7) would stop if they ever made a
+  misaligned access, or an aligned one in an instruction with a misaligned
+  one (`mac_esp`'s PIO loops move between the PDMA port and a buffer that
+  could be misaligned).
+- A device read ahead of a misaligned access in one instruction: out of the
+  slice (read twice).
+- The test device without a board: not split-compatible; no test does it.
+- `flags_repair` widens the slice (DIVSL.L and any flow failing P2 on its
+  flags the same way); not misalignment, but the next Linux blocker after it.
+
+### Status: FP1, 68k floating point on the core's FPU (2026-11-20)
+
+**Decisions (user, 2026-11-20).** The harness assist of the Milestone 2
+plan is replaced: 68k FP runs on the core's existing double-precision FPU
+(`fpu.sv` and its units, the shared divider `uni_divider.sv` for FDIV /
+FSQRT). The FP register file stays 64 bits and holds doubles; 80-bit values
+are converted at the memory boundary only (FMOVE.X, FMOVEM.X), exactly as
+q800sim's `to_d` / `from_d`. Every operation runs in double; single
+precision (the FPCR's, or an FS* form) rounds the double result to single,
+as q800sim does (double rounding). Extended precision and the
+transcendentals are FP2 (millicode soft-float, with q800sim calling the same
+C). q800sim takes no enabled FP traps; neither does the core. Not in the
+slice (a clean `M68K NOT IN SLICE` stop, the front end's `brk`): the
+transcendentals and FMOD / FREM, packed decimal, full-format index words in
+an FP operand, and the forms q800sim answers with an F-line or illegal
+exception after changing some state.
+
+**Update (user, 2026-11-20, during FP1): extended precision is double
+everywhere**, no floatx80 soft-float is planned. q800sim's `fmovem_data`
+now rounds each FMOVEM.X load to a double (`from_d(to_d(x))` with the
+host's rounding mode set from FPCR bits 5:4 around it, the FPSR untouched),
+so no FP register ever holds more than a double. The brief's known gap (an
+FMOVEM.X load of a value that is not a double, a NOT IN SLICE stop) is gone:
+`fpd.c` rounds the same way (`ext_to_d_rm`), the stop (`brk 32`) is
+unused, `fp_gap` became `fp_movem_round`, and `--fp` loads random memory
+with FMOVEM.X (arbitrary extended values). Results before that change (the
+Linux 30M / 60M windows and the mutant table's first fifteen rows) ran on
+binaries built against the raw-copy q800sim (ooo_core 8748f594); their FPU
+use never reached an FMOVEM.X load.
+
+**The reference, precisely.** q800sim's FPU (`fpu.cc`) holds 80-bit
+registers but computes in host doubles on AArch64; what the core must match
+is its compiled code (the checker's `q8_fpu.o` under LTO and q800sim's own
+binary were checked: the same instructions):
+- `to_d` rounds a 64-bit significand to 53 bits (`ucvtf`, the host mode),
+  then `ldexp` rounds again below the normal range, both on the magnitude
+  (the sign is applied after: toward -inf and +inf act on |x|). For FMOVE.X
+  and an X operand it runs before `begin_op`, so to nearest; for FMOVEM.X
+  under the FPCR's mode (q800sim's header says FMOVE.X uses it too; its code
+  does not). Its flags are discarded. `from_d` is exact; a NaN becomes se
+  0x7fff, m all ones (sign dropped), which `to_d` reads back as +qNaN.
+- `round_prec`'s `(double)(float)r` is computed unconditionally and
+  selected with `fcsel` (the compiler if-converted it): the single
+  conversion's overflow / underflow / inexact / invalid flags land in the
+  FPSR for every arithmetic op and FMOVECR, whatever the precision. (FMOVE.D
+  of 0.1 sets INEX2; FMOVE.D of a double denormal sets UNFL and INEX2.)
+- FADD and FMUL compute `src op dst` (commuted), FSUB / FDIV / FCMP / FSGLDIV
+  `dst op src`, FSGLMUL `(float)src * (float)dst`: which NaN operand an
+  AArch64 op returns (its sign is the FPSR's N) follows the operand order.
+- An FS* / FD* opmode is masked with 0x3b: FSSQRT / FDSQRT (0x41 / 0x45)
+  are FINT in q800sim. Matched.
+- FSCALE converts its source with `fcvtzs w0, d0` (the `(int)trunc(src)`):
+  inexact for a fraction, invalid out of the int range; then libm `scalbn`
+  (one rounding, AArch64 underflow).
+- FINT / FINTRZ are `frinti` / `frintz` (no inexact), FGETEXP / FGETMAN of
+  an infinity a NaN with no invalid; FCMP of like-signed infinities is +-0
+  with the subtraction's invalid flag; `fcond`'s BSUN on a signalling
+  predicate; FSAVE writes 4 bytes (0 or 0x41000000) and FRESTORE reads 4
+  (a null frame resets the FPU: FPCR / FPSR / FPIAR 0, registers NaN).
+- Tininess before rounding (AArch64), underflow only when inexact; the
+  default NaN 0x7ff8000000000000; NaN propagation: a signaling operand
+  (first, then second), else the first quiet one.
+
+**uisa: the FP extension** (`spec/uisa.yaml`, `doc/uisa.md`, `doc/intro.md`
+*Floating point*). Major 48 (`FP`, R format, `fn` selects); 49-52 stay
+reserved. FP registers are a namespace of their own, named by the register
+fields an op lists in `fp:` (the decoder's new `fpregs`: bit 0 rd, 1 rs1, 2
+rs2): `f0`-`f7` the guest's FP0-FP7 as doubles, `f8`-`f15` millicode
+temporaries. The ops:
+
+| op | fn | semantics |
+|---|---|---|
+| `fadd.d fsub.d fmul.d fdiv.d` | 0-3 | binary64, FPCR rounding mode, ORs its IEEE flags into `fflags` |
+| `fsqrt.d` | 4 | |
+| `fmul.s fdiv.s` | 5, 6 | binary32 in bits 31:0 (a single result writes bits 63:32 zero) |
+| `fcvt.s.d fcvt.d.s` | 7, 8 | narrow (rounds, flags) / widen (exact, NV on an sNaN) |
+| `fmov.d fneg.d fabs.d` | 9-11 | bit copies, no flags |
+| `fsethi fsetlo` | 16, 17 | an x register into half of fd (the other half kept: fd is a source) |
+| `fgethi fgetlo` | 18, 19 | half of fs into an x register |
+
+IEEE 754 with denormals in full, tininess before rounding, the AArch64 NaN
+rules above. New CSRs: `fpcr` (0x20; bits 5:4 are the FP ops' dynamic
+rounding mode in the 68k's order), `fpsr` (0x21), `fpiar` (0x22), `fflags`
+(0x23: NV DZ OF UF NX accrued by the FP ops; a read sees every older FP
+op's), `fpused` (0x24: the FSAVE state). The model (`uisa_machine.cc`
+`fpop`) computes the ops on the host with fenv and the NaN rules applied
+explicitly; `uisa_m68k_state` carries the FPU when `fp_valid` says so (the
+engine and the shadow leave coprocessor-1 opwords to the host otherwise:
+q800sim's uisa mode and Previous's shadow are unchanged). `guest_write`
+counts writes of FP0-FP7 and of the FP control CSRs (not `fflags`) for the
+point-of-no-return bookkeeping. Generators: `gen.py` (`fpregs`, unit `fpu`,
+the FP register table in the doc), `gen_intrinsics.py` (FP register
+operands are constants printed as `fN`; FP ops are ordered side effects),
+`check_millicode.py` (FP fields are not x registers). ucc compiles
+`__fadd_d(10, 8, 9)` and friends.
+
+**Millicode** (`millicode/fpd.c`, ucc; `millicode/fpd_num.h`, its integer
+side). Entries `fpd_gen` (FPU-gen F200-F23F), `fpd_cc` (FScc / FDBcc /
+FTRAPcc), `fpd_bcc` (FBcc), `fpd_save`, `fpd_restore` (`dispatch.yaml`).
+Operands are loaded with the ordinary guest loads (so misaligned, uncached
+and faulting operands take MA's, B0's and W5's paths unchanged) and moved
+into FP temporaries with `fsethi` / `fsetlo`; FP registers by number at run
+time are a `switch` (eight cases of constant-register ops). An arithmetic
+instruction: the operand loads and conversions (`ext_to_d`, `s_to_d`,
+`i32_to_d`: no flags), `csrw fflags, 0`, the op on the FP ops (FINT /
+FINTRZ / FGETEXP / FGETMAN / FSCALE's integer parts in software, their
+flags kept aside), `fcvt.s.d` always (the round_prec quirk) and `fcvt.d.s`
+for single precision, `csrr fflags`; then the commit (after every access
+that can fault): FPSR (quotient cleared, condition codes from the result
+before canonicalization, exception byte, accrued byte ORed), FPIAR,
+`fpused`, the register (a NaN canonical: 0x7ff8...), An, gpc. FMOVE out
+converts in software (q800sim's `to_int`: saturation, INEX2, OPERR) or with
+`fcvt.s.d` (single); FMOVEM.X stores `d_to_ext` images and loads into
+f8-f15 first, rounded with the FPCR's mode (`ext_to_d_rm`), then copies.
+`brk 30, 31, 33, 34` name the out-of-slice forms.
+`tests/fpd/test_num.cc` (in uisa's `make test`) checks the integer side
+against the host's arithmetic and q800sim's `to_d` (under every rounding
+mode) / `from_d`, results and flags (100,000 cases; an AArch64 host).
+
+**The core.**
+- `uisa_uop.sv`: the FP ops. FP register n is FP arch register 2n (the FP
+  rename's 64-bit pairs, as SPARC's doubles); arithmetic and converts go to
+  the FP queue as `DP_ADD` ... `CVT_D_S` (`SP_MUL` / `SP_DIV` with the low
+  halves selected), `fmov` / `fneg` / `fabs` to its single-cycle sign ops;
+  `fsethi` / `fsetlo` are `MTC1` and `fgethi` / `fgetlo` `MFC1` in the mem
+  pipe. A `csrr` of `fflags` serializes.
+- `exec.sv`: the units' rounding mode is the FPCR's (`w_fpcr_rm`, the 68k
+  order mapped); no flush to zero (`w_fsr_ns` 0: the SPARC FSR's NS and RD
+  are gone with the SPARC decoder); `fflags` (CSR 0x23) ORs the retiring FP
+  ops' flags (`core_fcsr_flags5`, the SPARC FSR's retire path); `MTC1` /
+  `MFC1` are `MEM_MOV`s the l1d echoes (no access): `MTC1` writes the FP PRF
+  merged with the kept half of the old pair (the FR=0 `lwc1` merge path),
+  `MFC1` writes the integer PRF.
+- The units (gradual underflow in full, no `unfinished_FPop` punt):
+  `fpu_add.sv` (a denormal operand without its hidden bit at exponent 1;
+  normalization stops at exponent 1, a result left with its leading bit
+  clear packs as a denormal), `fpu_mul.sv` (denormal operands normalized in
+  S1, a tiny product shifted right to exponent 1 with sticky in S3, rounded
+  in place), `uni_divider.sv` (operands normalized; a tiny quotient
+  denormalized in FP_NORM), `fpu_f2f.sv` (a denormal single widens to a
+  normal double; a narrowing below the single range rounds to a denormal
+  single); underflow is tiny-before-rounding and inexact; `fp_nan.vh`: the
+  AArch64 NaN order and default NaNs.
+- `fp_tests/tb_fpu.{sv,cc}` (`make fp-unit`): the four units against the
+  host's double and single arithmetic, every rounding mode, results and
+  flags, operands aimed at denormals, the limits, NaNs and infinities:
+  400,000 operations, 0 failures.
+- `Makefile`: `fp_nan.vh` is a Verilator dependency now (a change to it did
+  not rebuild the core: found by the first RTL mutant).
+
+**Front end** (`fe68k.cc`, `fe68k_mc.hh`): the FP ops are taken
+(`rtl_accepts`); the routines' static scope ignores FP register fields;
+its step limit is 5M (`fpd_gen`, 4,400 words of compiled C, needs about
+1M: 0.7 s once); the `brk` stops name the FPU's reasons;
+`fe68k::fp_entry` names the FPU routines for the checker.
+
+**Checker** (`top.cc`, `m68k_ref`): after each instruction FP0-FP7 (the
+core's doubles, from the FP PRF mirror and retire RAT, as q800sim's `from_d`
+would store them) against q800sim's 80-bit registers, FPCR, FPSR, FPIAR, and
+`fpused` against q800sim's `fpu_null`. `--q800-restore` loads the
+checkpoint's FPU (the registers are doubles: anything else is a NOT IN
+SLICE stop, unreachable now)
+through `loadfpr` and the CSR preloads. `M68K FPU:` counts the FPU
+instructions retired (and the `M68K Q800 RUN` line).
+
+**Generator** (`m68k_gen --fp`, `run_m68k.py --fp`, names `fprand_<seed>`,
+`fpcf_<seed>`, `fpmis_<seed>`, ...): one random instruction in two is an FPU
+instruction made by `fp_maker`: every opmode the routine computes (FS* / FD*
+forms included) from registers, Dn (L S W B), memory (every non-indexed
+mode, abs.L into the data regions) and immediates (L S X W D B: special
+doubles and singles, extended values that are and are not doubles); FMOVE
+out in every format; FMOVECR; FMOVEM of the control registers (Dn, An,
+memory, #imm); FMOVEM.X stores and loads (of random memory: arbitrary
+extended values, rounded; or of the images an earlier FMOVEM.X stored);
+FScc, FBcc / FDBcc to their fall-through, FTRAPcc; FSAVE /
+FRESTORE; special values into registers; FPCR with every rounding mode and
+precision. The model checks each instruction against q800sim as for every
+other millicode instruction (`uisa_m68k_state`'s FPU, `fp_state`). Without
+`--fp` no draw is added and the coprocessor-1 opwords stay out of the pools:
+the other modes' programs are unchanged. Combinable with `--cf`, `--mmu`,
+`--afault`, `--unc`, `--misalign` and the `--args` stimuli.
+
+**Directed tests** (`directed.py`): `fp_basic` (every opmode on registers
+and immediates in every rounding mode and precision, FS* / FD*, FMOVECR,
+FPSR / FPCR / FPIAR moves), `fp_formats` (every source and destination
+format, Dn / memory / immediates, to_int saturation, single over- and
+underflow), `fp_movem` (FMOVEM.X both ways, static and dynamic lists, every
+mode; FSAVE / FRESTORE of null and idle frames), `fp_cond` (FBcc / FScc /
+FDBcc / FTRAPcc, all 32 predicates under positive, negative, zero, infinite
+and NaN condition codes), `fp_denorm` (products, quotients, sums,
+narrowings and FSCALE into the denormal range, every rounding mode),
+`fp_fault` / `fp_fault8k` (access faults in the FPU routines: operand loads
+from invalid pages, stores to W pages, accesses across into the broken page;
+20 faults, all in millicode), `fp_movem_round` (FMOVEM.X loads of ties,
+sticky bits, unnormals, values below and above the double range, signed
+NaNs with payloads, pseudo-infinities, in every rounding mode), `fp_transc`
+(FSIN: NOT IN SLICE), `q8_fp_restore` (the FPU across a q800sim checkpoint,
+the console compared with q800sim's run).
+
+**Mutants** (an APFS clone of both trees; millicode mutants in the uisa
+clone's ROM, the generator unmutated so the programs are the baseline's; the
+FP directed tests and `--fp` seeds 1-6, each build checked by its `ooo_core`
+md5):
+
+| Mutant | Mechanism | Result |
+|---|---|---|
+| `ext_to_d` truncates the significand instead of rounding | to_d at FMOVE.X / FMOVEM.X | caught: `fp_formats`, 5 of 6 seeds (`FP3`) |
+| a NaN result not canonicalized (`d_canon` the identity) | the register's NaN | caught: `fp_basic`, `fp_formats`, 6 of 6 (FPSR N / OPERR of a later op) |
+| FSMUL rounded once, in single (`fmul.s` of the narrowed operands) | single precision as double rounding | caught: `fp_basic`, 6 of 6 |
+| the accrued byte replaced, not ORed | FPSR accrued | caught: every test and seed |
+| FSAVE -(An) an 8-byte frame | FSAVE frame | caught: `fp_movem`, 5 of 6 (`a7`) |
+| `fp_nan.vh` back to SPARC's operand order | NaN propagation (RTL) | caught: `fp_basic` (FPSR N) |
+| `fpu_mul` never denormalizes a tiny product | gradual underflow (RTL) | caught: `fp_denorm`, 1 of 6 (written for it: `fp_basic` missed it) |
+| the FPCR's RM / RP not swapped into the units' order | rounding mode (RTL) | caught: `fp_basic`, `fp_formats`, `fp_denorm`, `fp_fault`, 6 of 6 |
+| `fflags` replaced by the last op's flags, not ORed | the flags accumulator (RTL) | caught: `fp_basic`, `fp_formats`, `fp_denorm`, 6 of 6 |
+| a `csrr` of `fflags` not serializing | flag ordering (RTL) | caught: every test but `fp_movem`, 6 of 6 |
+| `fpu_f2f` underflow on an exact tiny result | underflow = tiny and inexact (RTL) | caught: `fp_basic`, `fp_formats`, `fp_denorm`, 5 of 6 |
+| `fsethi` / `fsetlo` keep the wrong half | integer -> FP moves (RTL) | caught: every test and seed |
+| no FMOVEM.X gap check (the rounded double loaded; against the raw-copy q800sim) | the gap stop (since retired) | caught: `fp_gap` (`FP0` 3fff:8000000000000000 vs ...0001) |
+| the FPU never marked used | FSAVE state (`fpused` / `fpu_null`) | caught: every test and seed |
+| `--q800-restore` does not load the FP registers | restore | caught: `q8_fp_restore` (`FP0` at the first instruction) |
+| FMOVEM.X loads round to nearest whatever the FPCR (after the q800sim change) | FMOVEM.X rounding | caught: `fp_movem_round`, 6 of 6 seeds |
+
+**The cost.** An FPU instruction is a routine of about 170 uops (`fp_basic`:
+773 FPU instructions, 131,336 millicode uops) with four or five
+serializations (`csrw fflags`, `csrr fflags`, `csrw fpsr`, `csrw fpiar`, and
+`fpused` once), about 350 cycles. Nothing is tuned: the kernel's FPU use
+before user space is the context switch's FSAVE / FRESTORE of null frames.
+The obvious steps, when user-space FP matters: FPSR's exception and accrued
+bytes updated by hardware at retire (no flag CSR round trip), PLA flows for
+the register-to-register forms, and FP registers named by the extension word
+at decode instead of a `switch`.
+
+**Deviations and loose ends.**
+- The quirks matched are q800sim's compiled code's (above), not its
+  source's: a q800sim built by another compiler could compute different
+  FPSR bits (the unconditional `(float)r`) or NaN signs (the commuted FADD /
+  FMUL). FP2's shared C code is the place to make them explicit (or fix
+  them, a user decision).
+- FMOD / FREM wait for FP2: q800sim computes `fmod` / `remainder` (exact)
+  and the quotient byte from `trunc` / `nearbyint` of `dst / src` (whose
+  flags count): the divider gives the division, but the exact remainder and
+  libm's flags are software, as the transcendentals.
+- FSSQRT / FDSQRT compute FINT, as q800sim does (its 0x3b mask).
+- The uisa-mode ISS (`uisa_iss.hh`, the uisa tests' checker) has no FP ops:
+  the RTL takes them in uisa mode too, no uisa test uses them.
+  `uisa_tests/tests/illegal_word.s` used major 48 as its unassigned word: now
+  49.
+- The FPU is uisa-only now: the SPARC FSR's RD, NS, TEM and the
+  `unfinished_FPop` punt are gone from the units (the SPARC decoder left the
+  core before FP1). `FP_FLUSH_TO_ZERO` in machine.vh still drives the SPARC
+  ISS (`sparc_iss`), not the core.
+- An F-line / illegal form with side effects, a full-format index word in
+  an FP operand and packed decimal stop cleanly (NOT IN SLICE).

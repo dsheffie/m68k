@@ -79,6 +79,7 @@ typedef struct packed {
                                                * architectural retirement) */
    logic                         mc;          /* uop.vh mc: pc / npc are millicode addresses */
    logic                         insn_end;    /* uop.vh insn_end: ends its 68k instruction */
+   logic [3:0]                   mis;         /* uop.vh mis: a misaligned access's byte piece */
 
    /* Low 8 bits of the free-running cycle counter, stamped when the uop COMPLETES
     * (for a load: when its memory response lands).  Deliberately OUTSIDE the
@@ -158,6 +159,7 @@ typedef struct packed {
    logic eoi;   /* uop.vh: this uop ends its instruction */
    logic mc;          /* uop.vh mc */
    logic insn_end;    /* uop.vh insn_end */
+   logic [3:0] mis;   /* uop.vh mis */
    logic post_restart;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] fetch_cycle;
@@ -280,6 +282,26 @@ typedef struct packed {
    logic 	guest;
    logic [1:0]	cm;
    logic [1:0]	gfault;
+   /* W3: a walked probe (exec.sv: probe.r / probe.w with TC.E set and no TTR
+    * match): no access; the l1d walks the 68040 tables (mmu040.sv) at the ROB
+    * head and answers the MMUSR as load data.  gw_sup: the probe's FC S bit;
+    * gw_write: probe.w */
+   logic 	gwalk;
+   logic 	gw_sup;
+   logic 	gw_write;
+   /* W4: a guest access with TC.E set and no TTR match (exec.sv w_g_xlate):
+    * the l1d translates it through its guest D-ATC (atc040.sv), filled by
+    * the 68040 walker.  gw_sup is then the access's FC S bit, gw_write
+    * is_store (a store or cas), gprog its FC a program space (the checker's
+    * fill check), g_in_flow the uop's in_flow (an uncached page traps,
+    * GFAULT_FLOW, as exec.sv does for a TTR's CM).  cm is unused: the CM is
+    * the ATC entry's, and cached carries CACR.DE alone. */
+   logic 	gxlate;
+   logic 	gprog;
+   /* W5: the guest access's function code (exec.sv w_g_fc): a guest
+    * fault's mmu.at (l1d.sv), the SSW's TM (core.sv w_afault_ssw) */
+   logic [2:0]	gfc;
+   logic 	g_in_flow;
    /* uop.vh flow_nf: a non-first uop of an unserialized flow, which must never
     * wait for the non-speculative point (l1d.sv FLOW SPLIT; debug) */
    logic 	flow_nf;

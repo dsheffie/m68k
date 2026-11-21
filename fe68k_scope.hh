@@ -86,6 +86,10 @@ struct low_uop {
    * (the field lanes' bwb attribute, fe_cxx.sv FO_BWB; uop.vh bdst) */
   bool bwb = false;
   int16_t binc = 0;
+  /* MA (split_mis): a byte piece of a split misaligned access (uop.vh mis:
+   * bit 3 piece, bit 2 not the first byte, bits 1:0 the whole access's SSW
+   * SIZE) */
+  uint8_t mis = 0;
 };
 
 struct lowered {
@@ -152,7 +156,7 @@ static inline bool low_flags_write(const low_uop &u) {
 }
 static inline bool low_guest_write(const low_uop &u) {
   const uisa::opinfo &o = uisa::OPS[u.op];
-  return (o.writes_rd and u.rd >= uisa_model::G_D) or low_flags_write(u) or o.wb != 0;
+  return (o.writes_rd and u.rd >= uisa_model::G_D and u.rd <= uisa_model::G_SR) or low_flags_write(u) or o.wb != 0;
 }
 static inline bool low_reads(const low_uop &u, int r) {
   const uisa::opinfo &o = uisa::OPS[u.op];
@@ -199,7 +203,7 @@ static inline std::string pnr_check(const lowered &L) {
 	  }
 	}
       }
-      if(not last and ((o.writes_rd and u.rd >= uisa_model::G_D) or o.wb != 0)) {
+      if(not last and ((o.writes_rd and u.rd >= uisa_model::G_D and u.rd <= uisa_model::G_SR) or o.wb != 0)) {
 	/* P2: the register's first access in the flow must be a write */
 	const int r = (o.wb != 0) ? u.rs1 : u.rd;
 	for(size_t j = 0; j <= i; j++) {
@@ -333,6 +337,107 @@ static inline bool rename_from(lowered &L, size_t i, int r) {
   L.n_core += core_uops(mv.op);
   return true;
 }
+/* the .nf twin of a flag-setting op (the same result, no flags), or 0 */
+static inline uint16_t nf_op(uint16_t op) {
+  const std::string want = std::string(uisa::OPS[op].mnem) + ".nf";
+  for(int j = 0; j < uisa::UISA_NUM_OPS; j++) {
+    if(want == uisa::OPS[j].mnem) {
+      return static_cast<uint16_t>(j);
+    }
+  }
+  return 0;
+}
+/* MA (found by the Linux run: DIVSL.L <ea>,Dr:Dq, a 12-uop flow): P2's repair
+ * for the flags.  The first flag-setting op that reads the flags it writes,
+ * or follows a read of them (a divide keeps N Z V on a zero divisor or an
+ * overflow), would write them in a chunk before the last.  Its .nf twin
+ * computes its register into a free x register (x1-x26, dead outside a
+ * routine) where it stood, the later reads of the register take that, and
+ * the op itself moves to the flow's end (before a final branch), where it
+ * writes the register and the flags with the same inputs: nothing it passes
+ * writes its sources or its register or uses the flags.  A flags-only op
+ * (rd x0) just moves.  The twin traps as the op does (a zero divisor), at
+ * the op's old place.  false: no such op, or it cannot move */
+static inline bool flags_repair(lowered &L) {
+  using namespace uisa;
+  size_t end = L.u.size();
+  if(end > 0 and OPS[L.u[end - 1].op].cti != CTI_NONE) {
+    --end;
+  }
+  for(size_t i = 0; i < end; i++) {
+    const low_uop m = L.u[i];
+    const opinfo &o = OPS[m.op];
+    if(not(o.writes_nzvc or o.writes_x) or o.is_load or o.is_store or o.cti != CTI_NONE or o.serialize) {
+      continue;
+    }
+    bool rb = false;
+    for(size_t j = 0; j <= i; j++) {
+      const opinfo &oj = OPS[L.u[j].op];
+      rb |= (o.writes_nzvc and oj.reads_nzvc) or (o.writes_x and oj.reads_x);
+    }
+    if(not rb) {
+      continue;
+    }
+    const bool reg = o.writes_rd and m.rd != 0;
+    if(reg and (o.reads_rd or nf_op(m.op) == 0)) {
+      return false;
+    }
+    for(size_t k = i + 1; k < end; k++) {
+      const low_uop &v = L.u[k];
+      const opinfo &ov = OPS[v.op];
+      for(int r = 1; r < 64; r++) {
+	if(low_writes(v, r) and (low_reads(m, r) or (reg and r == m.rd))) {
+	  return false;
+	}
+      }
+      if((o.writes_nzvc and (ov.reads_nzvc or ov.writes_nzvc)) or (o.writes_x and (ov.reads_x or ov.writes_x))) {
+	return false;
+      }
+    }
+    if(reg) {
+      int t = -1;
+      for(int c = 1; c <= 26 and t < 0; c++) {
+	bool used = false;
+	for(const low_uop &u : L.u) {
+	  used |= (u.rd == c or u.rs1 == c or u.rs2 == c);
+	}
+	t = used ? -1 : c;
+      }
+      if(t < 0) {
+	return false;
+      }
+      low_uop tw = m;
+      tw.op = nf_op(m.op);
+      tw.rd = static_cast<uint8_t>(t);
+      for(size_t k = i + 1; k < end; k++) {
+	low_uop &v = L.u[k];
+	const opinfo &ov = OPS[v.op];
+	if(ov.reads_rs1 and v.rs1 == m.rd) v.rs1 = static_cast<uint8_t>(t);
+	if(ov.reads_rs2 and v.rs2 == m.rd) v.rs2 = static_cast<uint8_t>(t);
+	if(ov.reads_rd and v.rd == m.rd) v.rd = static_cast<uint8_t>(t);
+	if(ov.wb != 0 and v.rs2 == m.rd) v.rs2 = static_cast<uint8_t>(t);
+      }
+      L.u[i] = tw;
+      L.u.insert(L.u.begin() + static_cast<long>(end), m);
+      if(o.tied) {
+	/* (a tied form -- rd is rs1, the divides -- takes its source in the
+	 * twin's register first) */
+	L.u[i].rs1 = static_cast<uint8_t>(t);
+	L.u.insert(L.u.begin() + static_cast<long>(i), low_uop{UISA_ADD, static_cast<uint8_t>(t), m.rs1, 0, 0});
+      }
+    }
+    else {
+      L.u.erase(L.u.begin() + static_cast<long>(i));
+      L.u.insert(L.u.begin() + static_cast<long>(end) - 1, m);
+    }
+    L.n_core = 0;
+    for(const low_uop &u : L.u) {
+      L.n_core += core_uops(u.op);
+    }
+    return true;
+  }
+  return false;
+}
 /* cut L into ICQ instructions (L.ends) and check the rule (L.chunk_why) */
 static inline void chunk_flow(lowered &L) {
   L.ends.clear();
@@ -376,6 +481,10 @@ static inline void chunk_flow(lowered &L) {
   }
   cut_chunks(L);
   L.chunk_why = (L.ends.size() > 1) ? pnr_check(L) : "guest state written by the first uop (P4)";
+  if(L.chunk_why.find("flags read and then written") != std::string::npos and flags_repair(L)) {
+    cut_chunks(L);
+    L.chunk_why = (L.ends.size() > 1) ? pnr_check(L) : "guest state written by the first uop (P4)";
+  }
   if(not L.chunk_why.empty()) {
     L.chunk_why = "a long flow of " + std::to_string(L.n_core) + " core uops breaks the point-of-no-return rule: " +
       L.chunk_why;
@@ -458,6 +567,310 @@ static inline void fold_bwb(lowered &L, int *n_post = nullptr, int *n_pre = null
   }
   L.u.swap(out);
   L.ends.swap(ends);
+}
+
+/* ---- MA: misaligned accesses (docs/FE68K.md, "MA") ----
+ *
+ * The core requires natural alignment.  A misaligned guest access reaches
+ * the ROB head with mem_address_not_aligned (exec.sv bad_addr; the l1d makes
+ * no access), and in m68k mode the core flushes and re-runs the ICQ
+ * instruction serialized (B0's r_gflow_ser) at the faulting uop's pc,
+ * telling the front end (core.sv be_exc_mis).  Decode then splits every
+ * 2- or 4-byte access of that 68k instruction into byte pieces (the
+ * re-run's mis_mode, fe68k.cc): a byte is naturally aligned whatever the
+ * address, and decode does not know the address.  The pieces go in
+ * ascending address order, which is q800sim's order for an access it splits
+ * (a page-crossing one, byte by byte: cpu.cc mem_read / mem_write), so the
+ * first piece to fault is the byte q800sim faults on, FA is its address,
+ * and MA is set for a fault on any byte but the first (uop.vh mis; core.sv
+ * w_afault_ssw).  A fault on a later piece leaves the earlier pieces'
+ * stores written (W5's partial-store commit, and every earlier ICQ
+ * instruction of the split flow has retired), as q800sim leaves the bytes
+ * before its fault written.
+ *
+ *   ld.32 rd, d(b)   ->  ld.8u T0, d(b) ; ld.8u T1, d+1(b) ; slli T0, T0, 8 ;
+ *                        or T0, T0, T1 ; ... ; or rd, T0, T1          (10)
+ *   ld.16s rd, d(b)  ->  ld.8s T0, d(b) ; ld.8u T1, d+1(b) ; slli T0, T0, 8 ;
+ *                        or rd, T0, T1                                (4)
+ *   st.32 rd, d(b)   ->  srli T0, rd, 24 ; srli T1, rd, 16 ; srli T2, rd, 8 ;
+ *                        st.8 T0, d(b) ; st.8 T1, d+1(b) ; st.8 T2, d+2(b) ;
+ *                        st.8 rd, d+3(b)                              (7)
+ *   st.N.pre / .post rs2, d(b): the pieces of rs2 at b + d / b, then
+ *                        addi b, b, d (the old b is read throughout)
+ * (a displacement whose last byte does not fit 16 bits signed first takes
+ * addi TA, b, d).  ld.c / st.c become ld.c.8 / st.c.8 pieces (each reads
+ * u).  The register is written by the last uop only, after every piece.
+ * The temporaries are the reserved specifiers 55-63 (uop.vh: 50-53 the
+ * return stack, 54 the crack modes' temporary), which no flow or routine
+ * names.  Locked accesses (ldl / stu / cas: CAS, CAS2, TAS) are not split:
+ * a misaligned one is outside the slice.  The split flow is cut into ICQ
+ * instructions by chunk_flow (the point-of-no-return rule) as any long
+ * flow. */
+static const uint8_t MIS_TA = 55, MIS_T0 = 56, MIS_T1 = 57, MIS_T2 = 58;   /* (59-63: mis_sink's) */
+static inline bool mis_splittable(uint16_t op) {
+  const uisa::opinfo &o = uisa::OPS[op];
+  return (o.is_load != o.is_store) and o.mem_bytes > 1 and not o.lock_begin and not o.lock_end and
+    not o.is_probe and o.cti == uisa::CTI_NONE;
+}
+/* a locked access of more than a byte (ldl / stu / cas) */
+static inline bool mis_locked(uint16_t op) {
+  const uisa::opinfo &o = uisa::OPS[op];
+  return (o.is_load or o.is_store) and o.mem_bytes > 1 and (o.lock_begin or o.lock_end or (o.is_load and o.is_store));
+}
+/* the byte op of op's form and space: ld[.c].8u / ld[.c].8s, st[.c].8 */
+static inline uint16_t mis_byte_op(uint16_t op, bool sgn) {
+  static std::vector<int> tab;
+  if(tab.empty()) {
+    tab.assign(uisa::UISA_NUM_OPS * 2, -1);
+    for(int i = 0; i < uisa::UISA_NUM_OPS; i++) {
+      if(not mis_splittable(static_cast<uint16_t>(i))) {
+	continue;
+      }
+      const std::string m = uisa::OPS[i].mnem;
+      if(m.compare(0, 3, "ld.") != 0 and m.compare(0, 3, "st.") != 0) {
+	continue;   /* (gpushr: lowered to a st.32.pre before splitting) */
+      }
+      const std::string sp = m.substr(m.rfind('.'));   /* the space: .h .gd .gp .ga */
+      const bool cond = (m.compare(0, 5, "ld.c.") == 0) or (m.compare(0, 5, "st.c.") == 0);
+      const bool ld = uisa::OPS[i].is_load;
+      for(int sg = 0; sg < 2; sg++) {
+	const std::string want = std::string(ld ? "ld" : "st") + (cond ? ".c" : "") + ".8" +
+	  (ld ? (sg ? "s" : "u") : "") + sp;
+	for(int j = 0; j < uisa::UISA_NUM_OPS; j++) {
+	  if(want == uisa::OPS[j].mnem) {
+	    tab[static_cast<size_t>(i) * 2 + static_cast<size_t>(sg)] = j;
+	  }
+	}
+      }
+    }
+  }
+  const int r = tab[static_cast<size_t>(op) * 2 + (sgn ? 1 : 0)];
+  if(r < 0) {
+    abort();
+  }
+  return static_cast<uint16_t>(r);
+}
+/* the pieces of one access u (mis_splittable) appended to out */
+static inline void mis_split_one(const low_uop &u, std::vector<low_uop> &out) {
+  using namespace uisa;
+  const opinfo &o = OPS[u.op];
+  const int n = o.mem_bytes;
+  const uint8_t sz = (n == 2) ? 2 : 0;   /* SSW SIZE: W 10, L 00 */
+  uint8_t b = u.rs1;
+  int32_t d = static_cast<int32_t>(u.imm);
+  int32_t upd = 0;
+  if(o.wb != 0) {
+    upd = d;
+    d = (o.wb == 1) ? d : 0;   /* pre: at b + d; post: at b */
+  }
+  if(d < -32768 or d + n - 1 > 32767) {
+    out.push_back(low_uop{UISA_ADDI, MIS_TA, b, 0, static_cast<uint32_t>(d)});
+    b = MIS_TA;
+    d = 0;
+  }
+  auto piece = [&](uint16_t op, uint8_t rd, int i) {
+    low_uop p{op, rd, b, 0, static_cast<uint32_t>(d + i)};
+    p.mis = static_cast<uint8_t>(8 | (i > 0 ? 4 : 0) | sz);
+    out.push_back(p);
+  };
+  if(o.is_load) {
+    for(int i = 0; i < n; i++) {
+      piece(mis_byte_op(u.op, i == 0 and o.load_signed), i == 0 ? MIS_T0 : MIS_T1, i);
+      if(i > 0) {
+	out.push_back(low_uop{UISA_SLLI, MIS_T0, MIS_T0, 0, 8});
+	out.push_back(low_uop{UISA_OR, static_cast<uint8_t>(i + 1 == n ? u.rd : MIS_T0), MIS_T0, MIS_T1, 0});
+      }
+    }
+    return;
+  }
+  /* the shifted bytes first (each its own temporary), then the stores:
+   * the stores can then make a chunk of their own */
+  const uint8_t data = (o.wb != 0) ? u.rs2 : u.rd;
+  const uint8_t tb[3] = {MIS_T0, MIS_T1, MIS_T2};
+  for(int i = 0; i + 1 < n; i++) {
+    out.push_back(low_uop{UISA_SRLI, tb[i], data, 0, static_cast<uint32_t>(8 * (n - 1 - i))});
+  }
+  for(int i = 0; i < n; i++) {
+    piece(mis_byte_op(u.op, false), (i + 1 < n) ? tb[i] : data, i);
+  }
+  if(o.wb != 0) {
+    out.push_back(low_uop{UISA_ADDI, u.rs1, u.rs1, 0, static_cast<uint32_t>(upd)});
+  }
+}
+/* the split flow is longer than an ICQ instruction more often than not, and
+ * the point-of-no-return rule wants every access before the first guest
+ * write (P1, P4).  A uop that writes guest state (a flags-only op such as
+ * MOVE's flag setting, an (An)+ / -(An) update) ahead of the last access is
+ * moved to just after it when nothing it passes reads what it writes, writes
+ * what it reads or writes, and it is no access itself; the moved uops keep
+ * their order.  The flow computes the same thing (the accesses' addresses
+ * and data never depended on it), and a fault on a piece then finds the
+ * guest state untouched, as q800sim's restore does */
+static inline uint16_t mis_nf_op(uint16_t op) { return nf_op(op); }
+static inline void mis_sink(lowered &L, bool pla) {
+  using namespace uisa;
+  /* fresh temporaries for the .nf twins and the renames below */
+  static const uint8_t pool[5] = {59, 60, 61, 62, 63};
+  int next = 0;
+  auto flags_dep = [](const low_uop &a, const low_uop &b) {
+    /* a and b conflict on nzvc / x / u (either writes one the other uses) */
+    const opinfo &x = OPS[a.op], &y = OPS[b.op];
+    const bool n = (x.writes_nzvc and (y.reads_nzvc or y.writes_nzvc)) or (y.writes_nzvc and x.reads_nzvc);
+    const bool xx = (x.writes_x and (y.reads_x or y.writes_x)) or (y.writes_x and x.reads_x);
+    const bool uu = (x.writes_u and (y.reads_u or y.writes_u)) or (y.writes_u and x.reads_u);
+    return n or xx or uu;
+  };
+  auto is_acc = [](const low_uop &u) { return OPS[u.op].is_load or OPS[u.op].is_store; };
+  auto is_temp = [](int r) { return r >= 1 and r < uisa_model::G_D; };
+  /* rename the register uop j writes (r, a temporary) to F from j on: every
+   * later read of r up to and including the next write's own reads */
+  auto rename_dst = [&](size_t j, uint8_t F) {
+    const uint8_t r = L.u[j].rd;
+    L.u[j].rd = F;
+    for(size_t k = j + 1; k < L.u.size(); k++) {
+      low_uop &v = L.u[k];
+      const opinfo &ov = OPS[v.op];
+      if(ov.reads_rs1 and v.rs1 == r) v.rs1 = F;
+      if(ov.reads_rs2 and v.rs2 == r) v.rs2 = F;
+      if(ov.wb != 0 and v.rs2 == r) v.rs2 = F;
+      if(ov.reads_rd and v.rd == r) {
+	v.rd = F;   /* (a merge form: it reads and writes rd) */
+	continue;
+      }
+      if(low_writes(v, r)) {
+	break;
+      }
+    }
+  };
+  int la = -1;
+  for(size_t i = 0; i < L.u.size(); i++) {
+    if(is_acc(L.u[i])) la = static_cast<int>(i);
+  }
+  for(int i = la - 1; i >= 0; i--) {
+    const opinfo &o = OPS[L.u[static_cast<size_t>(i)].op];
+    if(is_acc(L.u[static_cast<size_t>(i)]) or not low_guest_write(L.u[static_cast<size_t>(i)]) or
+       o.cti != CTI_NONE or o.serialize) {
+      continue;
+    }
+    bool sunk = false;
+    for(int tries = 0; tries < 4 and not sunk; tries++) {
+      const low_uop m = L.u[static_cast<size_t>(i)];
+      int block = -1, war = -1;
+      for(int j = i + 1; j <= la and block < 0; j++) {
+	const low_uop &v = L.u[static_cast<size_t>(j)];
+	for(int r = 1; r < 64 and block < 0; r++) {
+	  const bool mw = low_writes(m, r), mr = low_reads(m, r), vw = low_writes(v, r), vr = low_reads(v, r);
+	  if((mw and (vr or vw)) or (mr and vw)) {
+	    block = j;
+	    /* only m reading a temporary v overwrites: v can write another */
+	    war = (pla and mr and vw and not mw and is_temp(r) and not OPS[v.op].reads_rd and OPS[v.op].wb == 0 and
+		   v.rd == r) ? r : -1;
+	  }
+	}
+	if(block < 0 and flags_dep(m, v)) {
+	  block = j;
+	}
+      }
+      if(block < 0) {
+	L.u.erase(L.u.begin() + i);
+	L.u.insert(L.u.begin() + la, m);   /* (la now indexes the uop after the last access) */
+	--la;
+	sunk = true;
+      }
+      else if(war >= 0 and next < 5) {
+	rename_dst(static_cast<size_t>(block), pool[next++]);
+      }
+      else {
+	break;
+      }
+    }
+    if(sunk) {
+      continue;
+    }
+    const low_uop m = L.u[static_cast<size_t>(i)];
+    /* a flag-setting op whose result the accesses need (a read-modify-
+     * write's data: ADD.L Dn,(An)): its .nf twin computes the value into a
+     * fresh temporary for them, and the op itself moves past the last
+     * access, where it writes its register and the flags.  Only when nothing
+     * it passes writes its sources or its register, or uses the flags, and
+     * it is not a merge form (those read rd: the twin could not write
+     * another register) */
+    const int t = m.rd;
+    if((o.writes_nzvc or o.writes_x) and o.writes_rd and not o.reads_rd and t != 0 and t <= uisa_model::G_SR and
+       next < 5 and mis_nf_op(m.op) != 0) {
+      bool dok = true;
+      for(int j = i + 1; j <= la and dok; j++) {
+	const low_uop &v = L.u[static_cast<size_t>(j)];
+	for(int r = 1; r < 64 and dok; r++) {
+	  dok = not(low_writes(v, r) and (low_reads(m, r) or r == t));
+	}
+	dok = dok and not flags_dep(m, v);
+      }
+      if(dok) {
+	const uint8_t T = pool[next++];
+	low_uop tw = m;
+	tw.op = mis_nf_op(m.op);
+	tw.rd = T;
+	for(int j = i + 1; j <= la; j++) {
+	  low_uop &v = L.u[static_cast<size_t>(j)];
+	  const opinfo &ov = OPS[v.op];
+	  if(ov.reads_rs1 and v.rs1 == t) v.rs1 = T;
+	  if(ov.reads_rs2 and v.rs2 == t) v.rs2 = T;
+	  if(ov.reads_rd and v.rd == t) v.rd = T;
+	  if(ov.wb != 0 and v.rs2 == t) v.rs2 = T;
+	}
+	L.u[static_cast<size_t>(i)] = tw;
+	L.u.insert(L.u.begin() + la + 1, m);
+	if(o.tied) {
+	  /* (a tied form -- rd is rs1 -- takes its source in T first) */
+	  L.u[static_cast<size_t>(i)].rs1 = T;
+	  L.u.insert(L.u.begin() + i, low_uop{UISA_ADD, T, m.rs1, 0, 0});
+	  ++la;
+	}
+	continue;
+      }
+    }
+    /* a guest register written ahead of an access that reads it (UNLK's
+     * a7, an address computed into An): in a PLA flow, renamed to a free x
+     * register from there on and copied back at the end (rename_from) */
+    if(pla and o.writes_rd and not(o.writes_nzvc or o.writes_x) and o.wb == 0 and m.rd >= uisa_model::G_D and
+       m.rd < uisa_model::G_PC) {
+      (void)rename_from(L, static_cast<size_t>(i), m.rd);
+    }
+  }
+}
+/* split L's accesses (above) and cut it again; "" or why it cannot run
+ * (a misaligned locked access, or a split flow the point-of-no-return rule
+ * cannot cut) */
+static inline std::string split_mis(lowered &L, int *n_pieces = nullptr, bool pla = true) {
+  using namespace uisa;
+  std::vector<low_uop> out;
+  for(const low_uop &u : L.u) {
+    if(mis_locked(u.op)) {
+      return "a misaligned locked access (CAS / CAS2: the core does not split one)";
+    }
+    if(mis_splittable(u.op) and not u.bwb) {
+      const size_t k = out.size();
+      mis_split_one(u, out);
+      if(n_pieces) {
+	for(size_t j = k; j < out.size(); j++) *n_pieces += out[j].mis ? 1 : 0;
+      }
+    }
+    else {
+      out.push_back(u);
+    }
+  }
+  L.u.swap(out);
+  mis_sink(L, pla);
+  L.n_core = 0;
+  for(const low_uop &u : L.u) {
+    L.n_core += core_uops(u.op);
+  }
+  chunk_flow(L);
+  if(not L.chunk_why.empty()) {
+    return "a misaligned access whose split flow " + L.chunk_why;
+  }
+  return "";
 }
 
 static inline bool is_flow_temp(int r) { return r >= 27 and r <= 31; }
@@ -1174,6 +1587,11 @@ static const int EXC_ENTRY_UOPS = 4;
 
 /* S6: the exception the front end raises at decode for opword op (the uisa
  * `exception` entry's "decode-time condition"), or 0.  f: its flow (eff_flow)
+ *   - a flow that is one gfault k: vector k.  These are the tables' ILLEGAL,
+ *     LINE-A and LINE-F flows, and ILLEGAL covers every encoding the uisa
+ *     decoder rejects (undefined, or an addressing mode outside the
+ *     operation's category, MOVEM's included).  The cases below predate
+ *     those flows and match nothing in current tables;
  *   - an opword the flow tables call illegal (K_ILLEGAL): the illegal
  *     instruction (4), format 0, the stacked pc the instruction's.  Except
  *     BTST Dn,#imm (0x013c | Dn << 9): the tables call it illegal, the 68040
@@ -1194,6 +1612,9 @@ static inline int decode_exc_vector(int op, const uisa_model::Flow &f) {
     return 0;
   }
   const uint16_t w = static_cast<uint16_t>(op);
+  if(f.kind == K_PLA and f.len == 1 and f.uops[0].op == uisa::UISA_GFAULT and f.uops[0].ik == 0) {
+    return static_cast<int>(f.uops[0].imm);
+  }
   if(f.kind == K_ILLEGAL) {
     if((w & 0xf1ff) == 0x013c) {
       return 0;
@@ -1219,6 +1640,14 @@ static inline int decode_exc_vector(int op, const uisa_model::Flow &f) {
  * the S5 programs byte for byte); op: the opword (-1: unknown, no
  * decode-time exception); exc_vec: the vector of a decode-time exception
  * (decode_exc_vector), or 0 */
+/* MA: scope() as for the re-run of a misaligned access (the generator's
+ * --misalign, for an instruction the reference made a misaligned access in):
+ * the flow split into byte pieces must be deliverable (split_mis), and a
+ * millicode CAS / CAS2 (locked accesses) is out */
+static inline bool &scope_mis() {
+  static bool b = false;
+  return b;
+}
 static inline std::string scope(const uisa_model::Flow &f0, const uisa_model::Flow &f_user, bool cf,
 				int *n_core = nullptr, int *cls = nullptr, const idx_word *idx = nullptr,
 				const seq_words *sw = nullptr, bool s5 = true, int *chunks = nullptr, bool s6 = true,
@@ -1252,9 +1681,15 @@ static inline std::string scope(const uisa_model::Flow &f0, const uisa_model::Fl
     if(sw == nullptr) {
       return "MOVEM without its words";
     }
-    const lowered L = lower_movem(*sw, idx);
+    lowered L = lower_movem(*sw, idx);
     if(not L.why.empty()) {
       return L.why;
+    }
+    if(scope_mis() and L.chunk_why.empty()) {
+      const std::string mw = split_mis(L);
+      if(not mw.empty()) {
+	return mw;
+      }
     }
     if(cls) {
       *cls = BC_NONE;
@@ -1277,6 +1712,9 @@ static inline std::string scope(const uisa_model::Flow &f0, const uisa_model::Fl
      * line A -- is in: its gfault enters the exception routine) */
     if(not m.exits and not s6) {
       return "millicode: always an exception (S6)";
+    }
+    if(scope_mis() and op >= 0 and (op & 0xf9c0) == 0x08c0 and (op & 0x0600) != 0 and (op & 0x0600) != 0x0200) {
+      return "a misaligned locked access (CAS / CAS2: the core does not split one)";
     }
     if(n_core) {
       *n_core = MC_ENTRY_UOPS;
@@ -1319,9 +1757,15 @@ static inline std::string scope(const uisa_model::Flow &f0, const uisa_model::Fl
     us.push_back(u);
   }
   std::vector<uint32_t> zero(us.size(), 0);
-  const lowered L = lower(us.data(), zero.data(), static_cast<int>(us.size()), 0, idx);
+  lowered L = lower(us.data(), zero.data(), static_cast<int>(us.size()), 0, idx);
   if(not L.why.empty()) {
     return L.why;
+  }
+  if(scope_mis() and L.chunk_why.empty()) {
+    const std::string mw = split_mis(L);
+    if(not mw.empty()) {
+      return mw;
+    }
   }
   if(cls) {
     *cls = L.cls;

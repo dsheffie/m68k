@@ -352,6 +352,30 @@ def image(code, entry=0x10000, data=None):
     return "\n".join(out) + "\n"
 
 
+def elf(code, entry=0x10000):
+    """B1: code (and the end opword) as a big-endian 68k ELF32 executable,
+    one PT_LOAD segment at entry (p_paddr = p_vaddr = entry), for ooo_core
+    --q800 --kernel (q800sim's load_linux, which puts the bootinfo records at
+    the segment's end, rounded up to even: elf_end(code, entry))"""
+    import struct
+    words = [w for insn in resolve(code, entry) for w in insn] + halt() + halt()
+    if len(words) % 2:
+        words += halt()
+    body = b"".join(struct.pack(">H", w & 0xffff) for w in words)
+    ehsize, phsize = 52, 32
+    off = ehsize + phsize
+    eh = struct.pack(">4sBBBB8sHHIIIIIHHHHHH", b"\x7fELF", 1, 2, 1, 0, b"\0" * 8, 2, 4, 1, entry, ehsize, 0, 0,
+                     ehsize, phsize, 1, 40, 0, 0)
+    ph = struct.pack(">IIIIIIII", 1, off, entry, entry, len(body), len(body), 7, 2)
+    return eh + ph + body
+
+
+def elf_end(code, entry=0x10000):
+    """where load_linux puts the first bootinfo record for elf(code, entry)"""
+    n = sum(len(insn) for insn in resolve(code, entry)) + 2
+    return entry + 2 * (n + (n % 2))
+
+
 # ---- MOVEM (slice S5) ----
 
 def reglist(s):
@@ -405,3 +429,78 @@ def movem_fpcidx(size, label, regs, xn, extra=0, xl=False, scale=1):
     def fn(pc, L):
         return [w0, movem_mask(regs, False)] + _full(xn, xl, scale, False, L[label] + extra - (pc + 4), "none", 0, 32)
     return Insn(10, fn)
+
+
+# ---- the FPU (FP1): coprocessor 1, opword F200 + the extension word ----
+# formats (the 68881's): L S X P W D B
+FP_FMT = {"l": 0, "s": 1, "x": 2, "p": 3, "w": 4, "d": 5, "b": 6}
+
+
+def fpimm(fmt, v):
+    """an FP immediate operand: v is an int (L W B), the bits (S: 32, D: 64),
+    or (se, m) for X"""
+    if fmt == "x":
+        se, m = v
+        return (7, 4, [se & 0xffff, 0, (m >> 48) & 0xffff, (m >> 32) & 0xffff, (m >> 16) & 0xffff, m & 0xffff])
+    if fmt == "d":
+        return (7, 4, [(v >> 48) & 0xffff, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff])
+    if fmt in ("l", "s"):
+        return (7, 4, [(v >> 16) & 0xffff, v & 0xffff])
+    return (7, 4, [v & (0xff if fmt == "b" else 0xffff)])
+
+
+def fop_r(opm, fpm, fpn):
+    """FPm,FPn (opclass 000): opmode opm (0x22 FADD, ...)"""
+    return [0xf200, (fpm << 10) | (fpn << 7) | (opm & 0x7f)]
+
+
+def fop_ea(opm, fmt, ea, fpn):
+    """<ea>.fmt,FPn (opclass 010)"""
+    return [0xf200 | ea6(ea), 0x4000 | (FP_FMT[fmt] << 10) | (fpn << 7) | (opm & 0x7f)] + ea[2]
+
+
+def fmove_out(fmt, fpn, ea, k=0):
+    """FMOVE FPn,<ea>.fmt (opclass 011)"""
+    return [0xf200 | ea6(ea), 0x6000 | (FP_FMT[fmt] << 10) | (fpn << 7) | (k & 0x7f)] + ea[2]
+
+
+def fmovecr(off, fpn): return [0xf200, 0x5c00 | (fpn << 7) | (off & 0x7f)]
+
+
+def fmovem_ctl(regs, to_mem, ea):
+    """FMOVE(M) of control registers: regs a subset of "cr" "sr" "iar"
+    (FPCR 4, FPSR 2, FPIAR 1)"""
+    lst = sum({"cr": 4, "sr": 2, "iar": 1}[r] for r in regs)
+    return [0xf200 | ea6(ea), 0x8000 | (0x2000 if to_mem else 0) | (lst << 10)] + ea[2]
+
+
+def fmovem_x(lst, to_mem, ea, dyn=None):
+    """FMOVEM.X: lst the 8-bit list (bit 7 FP0 for control / (An)+ modes,
+    bit 7 FP7 for -(An)), or the list in Dn dyn"""
+    pre = ea[0] == 4
+    lmode = (0 if pre else 2) | (1 if dyn is not None else 0)
+    low = (dyn << 4) if dyn is not None else (lst & 0xff)
+    return [0xf200 | ea6(ea), 0xc000 | (0x2000 if to_mem else 0) | (lmode << 11) | low] + ea[2]
+
+
+def fbcc(cond, disp, size="w"):
+    """FBcc to pc + 2 + disp (FNOP is fbcc(0, 0))"""
+    if size == "l":
+        return [0xf2c0 | cond, (disp >> 16) & 0xffff, disp & 0xffff]
+    return [0xf280 | cond, disp & 0xffff]
+
+
+def fscc(cond, ea): return [0xf240 | ea6(ea), cond & 0x3f] + ea[2]
+def fdbcc(cond, dn, disp): return [0xf248 | dn, cond & 0x3f, disp & 0xffff]   # to pc + 4 + disp
+
+
+def ftrapcc(cond, size=None):
+    if size == "w":
+        return [0xf27a, cond & 0x3f, 0x1234]
+    if size == "l":
+        return [0xf27b, cond & 0x3f, 0x1234, 0x5678]
+    return [0xf27c, cond & 0x3f]
+
+
+def fsave(ea): return [0xf300 | ea6(ea)] + ea[2]
+def frestore(ea): return [0xf340 | ea6(ea)] + ea[2]

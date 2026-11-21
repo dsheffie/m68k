@@ -2,7 +2,7 @@
 """Run the --m68k tests on ooo_core: the C++ 68k front end (fe_cxx.sv,
 fe68k.cc) feeding the core, checked against q800sim's 68040 (top.cc).
 
-usage: run_m68k.py [-j N] [--seeds A:B] [--n N] [--cf] [--no-mc] [--s4] [--s5] [--no-directed] [--no-random]
+usage: run_m68k.py [-j N] [--seeds A:B] [--n N] [--cf] [--no-mc] [--s4] [--s5] [--mmu] [--afault] [--no-directed] [--no-random]
                    [--args "ooo_core options"] [directed test names: only these]
 
   directed   m68k_tests/directed.py (hand-encoded with m68kasm.py), and
@@ -16,7 +16,20 @@ usage: run_m68k.py [-j N] [--seeds A:B] [--n N] [--cf] [--no-mc] [--s4] [--s5] [
              the S5 programs (m68k_gen --s5: no exceptions, no user state;
              byte-identical to S5's).  The default (S6) programs take
              exceptions (a vector table at 0, handlers, user-state
-             segments) and stay safe under --args "--irq-every N"
+             segments) and stay safe under --args "--irq-every N"; --mmu
+             (W4): m68k_gen --mmu, an MMU prologue (identity-mapped tables,
+             4K or 8K pages by seed, TC.E = 1): the data accesses run
+             translated (named mmu_<seed> / mmucf_<seed>); --afault (W5):
+             m68k_gen --afault, --mmu with pages broken now and then and an
+             access-fault handler that maps them back (named afault_<seed> /
+             afaultcf_<seed>); --unc (B0): m68k_gen --unc (with --mmu or
+             --afault): one page in four noncachable (CM 1x), so flows make
+             uncached accesses and run serialized (named uncmmu_<seed>,
+             uncafault_<seed>, ...); --misalign (MA): m68k_gen
+             --misalign (with any of the above): misaligned addresses
+             (odd, 2 mod 4, at a line's or a page's end), each access re-run
+             with byte pieces (named mis<...>_<seed>, e.g. misrand_1,
+             miscf_1, misafault_1)
 
 A test passes when the run ends as expected with a clean co-sim: "M68K END:
 halt" (every instruction checked, the reference at the end opword, memory
@@ -37,8 +50,8 @@ import sys
 EXTRA_ARGS = []
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.join(HERE, "..")
-CORE = os.path.join(TOP, "ooo_core")
-GEN = os.path.join(TOP, "m68k_gen")
+CORE = os.environ.get("OOO_CORE", os.path.join(TOP, "ooo_core"))   # (OOO_CORE / M68K_GEN: other binaries)
+GEN = os.environ.get("M68K_GEN", os.path.join(TOP, "m68k_gen"))
 OUT = os.environ.get("M68K_OUT", os.path.join(HERE, "out"))   # (M68K_OUT: a campaign of its own)
 sys.path.insert(0, HERE)
 import directed  # noqa: E402
@@ -75,6 +88,28 @@ L1I_KEYS = ["l1i_hits", "l1i_misses", "l1i_fills", "l1i_evictions", "l1i_inv_lin
             "pd_mismatch", "pd_fetch_preds"]
 IRQ_RE = r"^M68K IRQ: (\d+) interrupt requests raised, (\d+) taken, (\d+) acknowledged"
 IRQ_KEYS = ["irqs_raised", "irqs_taken", "irqs_acked"]
+# W5: the front end's access-fault assists (M68K BP line)
+ACC_RE = r"access faults: (\d+) entered, (\d+) in millicode, (\d+) double"
+ACC_KEYS = ["acc_faults", "acc_faults_mc", "acc_double"]
+# W1-W4: the 68040 MMU's counts (top.cc's M68K MMU line)
+MMU_RE = (r"^M68K MMU: (\d+) reference table-walk writes, (\d+) walker U/M mirrors, (\d+) ATC fills checked, "
+          r"(\d+) mismatched, (\d+) ATC flushes, (\d+) walks, \d+ ISS walk writes"
+          r"(?:, (\d+) fill walks' U/M checked, (\d+) mismatched)?(?:, (\d+) stale)?")
+# B0: the serialized re-runs of flows with uncached accesses and the test
+# device's bus accesses (top.cc's M68K UNCACHED line)
+UNC_RE = (r"^M68K UNCACHED: (\d+) serialized re-runs \((\d+) in millicode\), test device (\d+) bus reads / (\d+) writes "
+          r"\(reference (\d+) reads / (\d+) writes\)")
+# B2: the Quadra 800 board's device accesses (top.cc's M68K Q800 line)
+Q8_RE = r"^M68K Q800: (\d+) device reads replayed, (\d+) device writes compared"
+Q8_KEYS = ["q8_reads", "q8_writes"]
+UNC_KEYS = ["reruns", "reruns_mc", "dev_reads", "dev_writes", "ref_dev_reads", "ref_dev_writes"]
+# MA: misaligned-access re-runs (top.cc's M68K MISALIGN line)
+MIS_RE = (r"^M68K MISALIGN: (\d+) misaligned re-runs \((\d+) in millicode, (\d+) across a line, (\d+) across a page\), "
+          r"(\d+) instructions split, (\d+) millicode words split, (\d+) byte pieces, (\d+) stops, (\d+) device accesses")
+MIS_KEYS = ["mis_reruns", "mis_reruns_mc", "mis_line", "mis_page", "mis_insns", "mis_mc_words", "mis_pieces", "mis_stops",
+            "mis_dev_split"]
+MMU_KEYS = ["ref_walk_writes", "walk_sets", "atc_fills", "atc_bad", "atc_flushes", "walks", "um_checked", "um_bad",
+            "um_stale"]
 
 
 def bp_counts(text):
@@ -91,7 +126,8 @@ def bp_counts(text):
     m = re.search(LONG_RE, text, re.M)
     if m:
         out.update(zip(LONG_KEYS, map(int, m.groups())))
-    for rx, keys in ((EXC_RE, EXC_KEYS), (L1I_RE, L1I_KEYS), (IRQ_RE, IRQ_KEYS)):
+    for rx, keys in ((EXC_RE, EXC_KEYS), (L1I_RE, L1I_KEYS), (IRQ_RE, IRQ_KEYS), (MMU_RE, MMU_KEYS),
+                     (ACC_RE, ACC_KEYS), (UNC_RE, UNC_KEYS), (Q8_RE, Q8_KEYS), (MIS_RE, MIS_KEYS)):
         m = re.search(rx, text, re.M)
         if m:
             out.update(zip(keys, (int(g or 0) for g in m.groups())))
@@ -109,7 +145,10 @@ def check(name, img, want, maxcycle=50000000, expect=None):
     wd = os.path.dirname(img)
     log = os.path.join(wd, "log")
     expect = dict(expect or {})
-    args = expect.pop("_args", "").split()
+    args = [a.replace("\x00", " ") for a in expect.pop("_args", "").split()]
+    # (B3: the console output (--console-out) must match this regex)
+    console_re = expect.pop("_console", None)
+    q8sim = expect.pop("_q800sim", None)
     # a test's own options win over --args's (ooo_core takes each once)
     extra, i = [], 0
     while i < len(EXTRA_ARGS):
@@ -118,18 +157,27 @@ def check(name, img, want, maxcycle=50000000, expect=None):
             continue
         extra.append(EXTRA_ARGS[i])
         i += 1
+    # (B1: an ELF is a --q800 kernel: the board's direct boot, no -f; B8:
+    # _load, a --q800-restore)
+    load = expect.pop("_load", None) or (["--q800", "--kernel", img] if img.endswith(".elf") else ["-f", img])
     with open(log, "w") as f:
-        rc = subprocess.call([CORE, "--m68k", "-f", img, "--maxcycle", str(maxcycle)] + extra + args, cwd=wd,
+        rc = subprocess.call([CORE, "--m68k"] + load + ["--maxcycle", str(maxcycle)] + extra + args, cwd=wd,
                              stdout=f, stderr=subprocess.STDOUT)
     text = open(log, errors="replace").read()
+    if want == "desync":
+        # (a test the checker must fail: a device desync, e.g. --replay-skip)
+        ok = re.search(r"^M68K DEVICE DESYNC|^M68K MISMATCH", text, re.M) is not None
+        return name, ok, "caught: %s" % (re.search(r"^M68K (DEVICE DESYNC|MISMATCH).*$", text, re.M).group(0)[:150]
+                                         if ok else "not caught (rc %d)" % rc), 0
     end = re.search(r"^M68K END: halt at pc ([0-9a-f]+), (\d+) instructions checked", text, re.M)
     nis = re.search(r"^M68K NOT IN SLICE: (.*), (\d+) instructions checked", text, re.M)
     cyc = re.search(r"^total_cycle\s*=\s*(\d+)", text, re.M)
     # (S7: the core's debug invariants -- free list, allocation, PRF banks, the
-    # folded base updates -- count as failures too)
+    # folded base updates -- count as failures too; S8: the operand checks and
+    # ALU1's: [ALU1SEL] [ALU1PORT] [ALU1ICC] [ALU1CHK] [ALU1CMPL])
     bad = [l for l in text.splitlines()
            if re.search(r"FAIL|MISMATCH|DESYNC|no retire|FLOW|Assertion|\[FREEQ\]|\[DBLALLOC\]|\[DBLFREE\]|"
-                        r"\[RF-BANK\]|BWB CHECK", l)]
+                        r"\[RF-BANK\]|BWB CHECK|\[VALCHK\]|\[RDAGREE\]|\[ALU1[A-Z]+\]", l)]
     if bad:
         return name, False, "rc %d: %s" % (rc, bad[0]), 0
     if want == "halt" and end and expect:
@@ -137,6 +185,16 @@ def check(name, img, want, maxcycle=50000000, expect=None):
         off = ["%s %s (expected %s)" % (k, got.get(k), v) for k, v in expect.items() if not expect_ok(got.get(k), v)]
         if off:
             return name, False, "predictor: " + ", ".join(off), 0
+    if want == "halt" and end and console_re is not None:
+        con = open(os.path.join(wd, "console.txt"), "rb").read().decode("latin-1")
+        if re.search(console_re, con) is None:
+            return name, False, "console: %r does not match %r" % (con[-80:], console_re), 0
+        if q8sim is not None:
+            # B4: the same ELF (and script) on q800sim: the regex's groups
+            # must be q800sim's
+            ok, why = q800sim_compare(name, img, wd, q8sim, con)
+            if not ok:
+                return name, False, why, 0
     if want == "halt" and end:
         return name, True, "halt at %s, %s instructions checked, %s cycles" % (
             end.group(1), end.group(2), cyc.group(1) if cyc else "?"), int(end.group(2))
@@ -145,6 +203,35 @@ def check(name, img, want, maxcycle=50000000, expect=None):
     if nis:
         return name, False, "not in slice: " + nis.group(1), 0
     return name, False, "rc %d: no clean end" % rc, 0
+
+
+Q800SIM = os.environ.get("Q800SIM", os.path.expanduser("~/code/q800sim/q800sim"))
+
+
+def q800sim_compare(name, img, wd, spec, con):
+    """B4: run the test's ELF on q800sim (its direct boot, the same
+    --console-script with 'quit' appended, -m spec["max"]) and compare the
+    groups of spec["re"] in both consoles"""
+    script = os.path.join(wd, "q800sim.script")
+    with open(script, "w") as f:
+        if os.path.exists(os.path.join(wd, "script")):
+            f.write(open(os.path.join(wd, "script")).read())
+        f.write("expect %s\nquit\n" % spec["until"])
+    rd = os.path.join(wd, "initrd")
+    cmd = [Q800SIM, "--kernel", img, "--ram", str(directed.Q8_RAM_MB), "--rtc", str(0xd8000000), "--quiet-buserr",
+           "--console-script", script, "-m", str(spec.get("max", 50000000))]
+    if os.path.exists(rd):
+        cmd += ["--initrd", rd, "--append", directed.Q8_APPEND]
+    r = subprocess.run(cmd, capture_output=True, cwd=wd)
+    q8 = r.stdout.decode("latin-1")
+    with open(os.path.join(wd, "q800sim.out"), "w") as f:
+        f.write(q8 + "\n---- stderr\n" + r.stderr.decode("latin-1"))
+    a, b = re.search(spec["re"], con), re.search(spec["re"], q8)
+    if a is None or b is None:
+        return False, "q800sim: %r not in %s" % (spec["re"], "ooo_core's console" if a is None else "q800sim's")
+    if a.groups() != b.groups():
+        return False, "q800sim: %s, ooo_core: %s" % (b.groups(), a.groups())
+    return True, ""
 
 
 def run_unit():
@@ -163,6 +250,42 @@ def run_directed(name):
     expect = directed.TESTS[name][2] if len(directed.TESTS[name]) > 2 else None
     wd = os.path.join(OUT, name)
     os.makedirs(wd, exist_ok=True)
+    if expect and "_q800" in expect:
+        # B1 / B2: an ELF for the board's direct boot (q800sim's load_linux),
+        # with the initrd and command line the bootinfo test expects
+        expect = dict(expect)
+        expect.pop("_q800")
+        img = os.path.join(wd, name + ".elf")
+        with open(img, "wb") as f:
+            f.write(directed.q8_elf(fn))
+        rd = os.path.join(wd, "initrd")
+        with open(rd, "wb") as f:
+            f.write(directed.Q8_INITRD)
+        expect["_args"] = ("--initrd %s --append %s --ram %d " % (rd, directed.Q8_APPEND.replace(" ", "\x00"),
+                                                                   directed.Q8_RAM_MB) + expect.get("_args", "")).strip()
+        if "_restore" in expect:
+            # B8: q800sim's checkpoint of the same ELF at instruction N; the
+            # run starts there
+            n = expect.pop("_restore")
+            ck = os.path.join(wd, "ck")
+            r = subprocess.run([Q800SIM, "--kernel", img, "--initrd", rd, "--append", directed.Q8_APPEND, "--ram",
+                                str(directed.Q8_RAM_MB), "--rtc", str(0xd8000000), "--quiet-buserr", "--checkpoint-at",
+                                str(n), "--checkpoint-out", ck, "-m", str(n + 1)], capture_output=True, cwd=wd)
+            if r.returncode != 0 or not os.path.exists("%s.%d" % (ck, n)):
+                return name, False, "q800sim made no checkpoint: " + r.stderr.decode("latin-1")[-200:], 0
+            expect["_load"] = ["--q800-restore", "%s.%d" % (ck, n)]
+            expect["_args"] = "--ram %d" % directed.Q8_RAM_MB
+        if "_console" in expect:
+            # B3: the console's output to a file; the console script
+            sc = os.path.join(wd, "script")
+            if "_script" in expect:
+                with open(sc, "w") as f:
+                    f.write(expect.pop("_script"))
+                expect["_args"] += " --console-script " + sc
+            elif os.path.exists(sc):
+                os.remove(sc)
+            expect["_args"] += " --console-out " + os.path.join(wd, "console.txt")
+        return check(name, img, want, expect=expect)
     img = os.path.join(wd, name + ".hex")
     with open(img, "w") as f:
         f.write(m68kasm.image(fn(), data=directed.data()))
@@ -173,10 +296,17 @@ CF = False
 NO_MC = False
 S4 = False
 S5 = False
+MMU = False
+AFAULT = False
+UNC = False
+MISALIGN = False
+FP = False
 
 
 def rand_name(seed):
-    return ("cf_%d" if CF else "rand_%d") % seed
+    pre = ("fp" if FP else "") + ("mis" if MISALIGN else "") + ("unc" if UNC else "") + ("afault" if AFAULT else "mmu" if MMU else "")
+    # (FP1: --fp alone is fprand_ / fpcf_, not fp_: the directed fp_ tests)
+    return pre + (("cf_%d" if CF else ("_%d" if pre and pre != "fp" else "rand_%d")) % seed)
 
 
 def run_random(seed, n):
@@ -185,7 +315,8 @@ def run_random(seed, n):
     os.makedirs(wd, exist_ok=True)
     img = os.path.join(wd, name + ".hex")
     st = os.path.join(wd, "stats")
-    r = subprocess.run([GEN] + (["--cf"] if CF else []) + (["--no-mc"] if NO_MC else []) + (["--s4"] if S4 else []) + (["--s5"] if S5 else []) +
+    r = subprocess.run([GEN] + (["--cf"] if CF else []) + (["--no-mc"] if NO_MC else []) + (["--s4"] if S4 else []) + (["--s5"] if S5 else []) + (["--mmu"] if MMU and not AFAULT else []) + (["--afault"] if AFAULT else []) + (["--unc"] if UNC else []) +
+                       (["--misalign"] if MISALIGN else []) + (["--fp"] if FP else []) +
                        ["--seed", str(seed), "--n", str(n), "-o", img, "--stats", st],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -207,7 +338,7 @@ def mc_names():
 
 
 def main():
-    global CF, NO_MC, S4, S5
+    global CF, NO_MC, S4, S5, MMU, AFAULT, UNC, MISALIGN, FP
     args = sys.argv[1:]
     jobs = os.cpu_count() or 4
     seeds = (0, 16)
@@ -231,6 +362,16 @@ def main():
             S4 = True
         elif a == "--s5":
             S5 = True
+        elif a == "--mmu":
+            MMU = True
+        elif a == "--afault":
+            MMU = AFAULT = True
+        elif a == "--unc":
+            MMU = UNC = True
+        elif a == "--misalign":
+            MISALIGN = True
+        elif a == "--fp":
+            FP = True
         elif a == "--no-directed":
             do_dir = False
         elif a == "--no-random":
@@ -257,7 +398,7 @@ def main():
             print("%-4s %-14s %s" % ("PASS" if ok else "FAIL", name, why), flush=True)
             fails += not ok
     if do_rand:
-        mn, ea, rej, dis, br, con, mcg, mvm, lng, exc = (collections.Counter() for _ in range(10))
+        mn, ea, rej, dis, br, con, mcg, mvm, lng, exc, fpm = (collections.Counter() for _ in range(11))
         total = 0
         for s in range(*seeds):
             p = os.path.join(OUT, rand_name(s), "stats")
@@ -289,6 +430,8 @@ def main():
                     exc[" ".join(w[2:])] += int(w[1])
                 elif w[0] == "disagree":
                     dis[" ".join(w[2:]).split(" e.g. ")[0]] += int(w[1])
+                elif w[0] == "fp":
+                    fpm[" ".join(w[2:])] += int(w[1])
         pre = rand_name(0)[:-1]
         okr = sum(1 for (nm, ok, _) in results if nm.startswith(pre) and ok)
         nr = sum(1 for (nm, _, _) in results if nm.startswith(pre))
@@ -341,6 +484,16 @@ def main():
                                                        for k, v in sorted(by["direction.size mode"].items()))))
         if exc:
             print("exceptions generated (%d): %s" % (sum(exc.values()), "; ".join("%s %d" % kv for kv in sorted(exc.items()))))
+        if fpm:
+            # FP1: the FPU instructions made (--fp), and those retired in clean runs (top.cc M68K FPU)
+            fpr = 0
+            for (nm, ok, _) in results:
+                lp = os.path.join(OUT, nm, "log")
+                if nm.startswith(pre) and ok and os.path.exists(lp):
+                    m = re.search(r"^M68K FPU: (\d+) FPU instructions retired", open(lp, errors="replace").read(), re.M)
+                    fpr += int(m.group(1)) if m else 0
+            print("fpu generated (%d): %s" % (sum(fpm.values()), "; ".join("%s %d" % kv for kv in sorted(fpm.items()))))
+            print("fpu retired (clean runs): %d" % fpr)
         if lng:
             print("long flows (instructions of more than one ICQ instruction): %s" % "; ".join(
                 "%s %d" % kv for kv in sorted(lng.items())))
@@ -356,10 +509,19 @@ def main():
             lp = os.path.join(OUT, nm, "log")
             if nm.startswith(pre) and ok and os.path.exists(lp):
                 for k, v in bp_counts(open(lp, errors="replace").read()).items():
-                    if k in EXC_KEYS or k in IRQ_KEYS or k in L1I_KEYS:
+                    if k in EXC_KEYS or k in IRQ_KEYS or k in L1I_KEYS or k in ACC_KEYS or k in UNC_KEYS or k in MIS_KEYS:
                         s6r[k] += v
         if s6r:
             print("S6 (clean runs): %s" % " ".join("%s:%d" % kv for kv in sorted(s6r.items())))
+        mmr = collections.Counter()
+        for (nm, ok, _) in results:
+            lp = os.path.join(OUT, nm, "log")
+            if nm.startswith(pre) and ok and os.path.exists(lp):
+                for k, v in bp_counts(open(lp, errors="replace").read()).items():
+                    if k in MMU_KEYS:
+                        mmr[k] += v
+        if mmr["walks"] or mmr["atc_flushes"]:
+            print("MMU (clean runs): %s" % " ".join("%s:%d" % kv for kv in sorted(mmr.items())))
         if lr:
             print("long flows retired (clean runs): %d instructions (%d restarted after part retired), %d PNR probes; "
                   "front end: %d long instructions as %d ICQ instructions, %d MOVEM decoded" % (

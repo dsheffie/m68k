@@ -102,9 +102,15 @@ static inline bool rtl_accepts(const uisa::dec_t &d, std::string *why = nullptr)
   case UISA_B_U: case UISA_B_NU:
   case UISA_RDG: case UISA_WRG:
   case UISA_CSRR: case UISA_CSRW: case UISA_CSRS: case UISA_CSRC:
-  case UISA_FENCE: case UISA_CPUSH: case UISA_CINV:
+  case UISA_FENCE: case UISA_CPUSH: case UISA_CINV: case UISA_TLBFLUSH:
   case UISA_CAS_32_GD: case UISA_CAS_32_GP: case UISA_CAS_32_GA:
   case UISA_GEXIT:
+  /* FP1: the FP ops (uisa_uop.sv: the FP queue, its sign ops, the mem pipe's
+   * integer <-> FP moves) */
+  case UISA_FADD_D: case UISA_FSUB_D: case UISA_FMUL_D: case UISA_FDIV_D: case UISA_FSQRT_D:
+  case UISA_FMUL_S: case UISA_FDIV_S: case UISA_FCVT_S_D: case UISA_FCVT_D_S:
+  case UISA_FMOV_D: case UISA_FNEG_D: case UISA_FABS_D:
+  case UISA_FSETHI: case UISA_FSETLO: case UISA_FGETHI: case UISA_FGETLO:
     return true;
   default:
     break;
@@ -187,7 +193,7 @@ static inline mc_scope_t mc_scope_calc(int32_t entry) {
     else {
       seen[k] = ws;
     }
-    if(++steps > 200000) {
+    if(++steps > 5000000) {   /* FP1: fpd_gen (4400 words of compiled C) needs ~1M */
       r.why = "millicode analysis did not converge";
       break;
     }
@@ -222,9 +228,10 @@ static inline mc_scope_t mc_scope_calc(int32_t entry) {
       }
     };
     const bool is_b = (o.fmt == FMT_B);
-    if(o.reads_rs1 or (is_b and d.op != UISA_B_U and d.op != UISA_B_NU)) rd_reg(d.rs1);
-    if(o.reads_rs2 or (is_b and d.op != UISA_B_U and d.op != UISA_B_NU)) rd_reg(d.rs2);
-    if(o.reads_rd or (o.is_store and not o.is_load)) rd_reg(d.rd);
+    /* (FP1: FP register fields name the FP namespace, not tracked here) */
+    if((o.reads_rs1 and !(o.fpregs & 2)) or (is_b and d.op != UISA_B_U and d.op != UISA_B_NU)) rd_reg(d.rs1);
+    if((o.reads_rs2 and !(o.fpregs & 4)) or (is_b and d.op != UISA_B_U and d.op != UISA_B_NU)) rd_reg(d.rs2);
+    if((o.reads_rd and !(o.fpregs & 1)) or (o.is_store and not o.is_load)) rd_reg(d.rd);
     if(d.op == UISA_WRG or d.op == UISA_RDG) rd_reg(d.rs1);
     if(d.op == UISA_WRG) rd_reg(d.rs2);
     if(o.reads_u and not ws.u and r.why.empty()) {
@@ -234,11 +241,12 @@ static inline mc_scope_t mc_scope_calc(int32_t entry) {
       break;
     }
     wset nw = ws;
-    if(o.writes_rd and d.rd != 0) nw.r |= 1ull << d.rd;
+    const bool wr_x = o.writes_rd and !(o.fpregs & 1);
+    if(wr_x and d.rd != 0) nw.r |= 1ull << d.rd;
     if(o.writes_u) nw.u = true;
     const uint32_t npc = k.pc + 4;
     std::map<int, uint32_t> kc = k.kc;
-    if(o.writes_rd and d.rd != 0) {
+    if(wr_x and d.rd != 0) {
       kc.erase(d.rd);
       if(d.op == UISA_ADDI and d.rs1 == 0) kc[d.rd] = d.imm;
       else if(d.op == UISA_ADD and d.rs1 == 0 and d.rs2 == 0) kc[d.rd] = 0;

@@ -71,6 +71,9 @@ module l1d(clk,
 	   head_of_rob_ptr,
 	   head_of_rob_ptr_valid,
 	   rob_one_insn,
+	   ser_order,
+	   ser_first_ptr,
+	   head_insn_mask,
 	   retired_rob_ptr_valid,
 	   retired_rob_ptr_two_valid,
 	   retired_rob_ptr,
@@ -149,6 +152,19 @@ module l1d(clk,
 	   page_walk_rsp_valid,
 	   page_walk_rsp,
 	   page_walk_pte,
+	   gwalk_req_valid,
+	   gwalk_req_va,
+	   gwalk_req_sup,
+	   gwalk_req_write,
+	   gwalk_req_probe,
+	   gwalk_rsp_valid,
+	   gwalk_stale,
+	   gwalk_rsp_mmusr,
+	   gwalk_rsp_fault,
+	   gwalk_rsp_pa,
+	   gwalk_rsp_wp,
+	   gwalk_rsp_m,
+	   gatc_flush,
 	   tlb_busy,
 	   mmureg_wr,
 	   mmureg_fsr_clr,
@@ -193,6 +209,26 @@ module l1d(clk,
    input logic page_walk_rsp_valid;
    input page_walk_rsp_t page_walk_rsp;
    input logic [31:0] page_walk_pte;   /* the raw PTE (a probe's answer) */
+   /* W3: the 68040 walker (mmu040.sv) for a walked probe (mem_req_t gwalk): a
+    * request pulse (va, the FC S bit, probe.w, probe) and its answer, the MMUSR */
+   output logic gwalk_req_valid;
+   output logic [31:0] gwalk_req_va;
+   output logic gwalk_req_sup;
+   output logic gwalk_req_write;
+   output logic gwalk_req_probe;
+   input logic gwalk_rsp_valid;
+   /* W5: the walk in flight was outstanding across a pipeline restart (its
+    * fill is dropped; the checker does not hold its U / M writes against the
+    * reference's memory, which stores after the restart may have changed) */
+   output logic gwalk_stale;
+   input logic [31:0] gwalk_rsp_mmusr;
+   /* W4: a fill walk's answer for the guest D-ATC (atc040.sv), and the ATC
+    * flush (exec.sv atc_flush: any PFLUSH, or a TC / TTR / URP / SRP write) */
+   input logic gwalk_rsp_fault;
+   input logic [31:0] gwalk_rsp_pa;
+   input logic gwalk_rsp_wp;
+   input logic gwalk_rsp_m;
+   input logic gatc_flush;
    output logic tlb_busy;
    /* lda/sta to the SRMMU registers (ASI 4, register = VA[10:8]), performed here
     * at the ROB head: a write (mmu.sv), the fault-status read-clear, and the
@@ -216,6 +252,16 @@ module l1d(clk,
    /* the ROB is one serialized instruction (core.sv): any of its uops is
     * non-speculative, as the head is */
    input logic 			     rob_one_insn;
+   /* B0 (FE68K.md): in a serialized re-run only the oldest uop of the ROB's
+    * one instruction not yet completed cleanly is non-speculative (core.sv) */
+   input logic 			     ser_order;
+   input logic [`LG_ROB_ENTRIES-1:0] ser_first_ptr;
+   /* rob_one_insn's "every uop of the one instruction is non-speculative",
+    * narrowed in a re-run to the oldest not done */
+   function automatic logic w_one_insn_ok(input logic [`LG_ROB_ENTRIES-1:0] p);
+      return rob_one_insn & (!ser_order | (p == ser_first_ptr));
+   endfunction
+   input logic [(1<<`LG_ROB_ENTRIES)-1:0] head_insn_mask;   /* core.sv: the head instruction's ROB entries */
    
    input logic retired_rob_ptr_valid;
    input logic retired_rob_ptr_two_valid;
@@ -1468,7 +1514,7 @@ endfunction
    always_ff@(posedge clk)
      begin
 	if(!reset && (r_state == ACTIVE) && (n_state == INJECT_UNCACHE_LOAD) &&
-	   !(head_of_rob_ptr_valid && ((head_of_rob_ptr == r_req.rob_ptr) | rob_one_insn)))
+	   !(head_of_rob_ptr_valid && ((head_of_rob_ptr == r_req.rob_ptr) | w_one_insn_ok(r_req.rob_ptr))))
 	  begin
 	     $display("[UCSPEC] cyc=%0d speculative uncached load pa=%x rob_ptr=%0d head=%0d",
 		      r_cycle, r_req.addr, r_req.rob_ptr, head_of_rob_ptr);
@@ -2567,10 +2613,10 @@ endfunction
 `endif
    /* the queued head op is non-speculative: at the ROB head, or everything left
     * is dead (drain) */
-   wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == t_mem_head.rob_ptr) | rob_one_insn) : 1'b0) |
+   wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == t_mem_head.rob_ptr) | w_one_insn_ok(t_mem_head.rob_ptr)) : 1'b0) |
 			    drain_ds_complete;
    /* the port-2 op is non-speculative (same test as w_uncachable_req) */
-   wire	w_req2_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == r_req2.rob_ptr) | rob_one_insn) : 1'b0) |
+   wire	w_req2_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == r_req2.rob_ptr) | w_one_insn_ok(r_req2.rob_ptr)) : 1'b0) |
 			 drain_ds_complete;
    /* CACHE hit ops are serializing (the LSU issues one only when it is the oldest
     * memory op and holds everything younger): admit it only when non-speculative,
@@ -2584,7 +2630,7 @@ endfunction
     * so nothing older can be queued behind them. */
    wire	w_uncachable_req = (core_mem_req_valid & (((core_mem_req.cached==1'b0) & !core_mem_req.lsu_hold) |
 						   w_fence_load | w_serialize_all | w_chop_req)) ?
-	(((head_of_rob_ptr_valid ? ((head_of_rob_ptr == core_mem_req.rob_ptr) | rob_one_insn) : 1'b0) | drain_ds_complete)): 1'b1;
+	(((head_of_rob_ptr_valid ? ((head_of_rob_ptr == core_mem_req.rob_ptr) | w_one_insn_ok(core_mem_req.rob_ptr)) : 1'b0) | drain_ds_complete)): 1'b1;
 `ifdef VERILATOR
    /* FLOW SPLIT (uop.vh eoi): the non-speculative point is the plain ROB
     * head (or any uop of a serialized instruction, rob_one_insn), so an op that
@@ -2715,6 +2761,38 @@ endfunction
 	r_bmode2 <= !mmu_ctrl_e & mmu_ctrl_bm & !core_mem_req.is_store &
 		    ((core_mem_req.asi == 8'h08) | (core_mem_req.asi == 8'h09));
      end
+   /* W4: the guest D-ATC (atc040.sv), looked up with the incoming request as
+    * the dtlb is (its outputs line up with r_req2): a guest access exec.sv
+    * found needing translation (gxlate: TC.E, no TTR match).  It gives the
+    * PA (w_mapped_addr), the CM (w_req2_cm), and W / M for a store.  A miss,
+    * or a store on an entry with M = 0, makes a fill walk (below). */
+   wire 		w_gatc_hit, w_gatc_w, w_gatc_m;
+   wire [19:0] 		w_gatc_ppn;
+   wire [1:0] 		w_gatc_cm;
+   logic 		t_gatc_fill;
+   logic 		r_gwalk_fill, r_gwalk_prog;
+   atc040 #(.N(`N_GATC_ENTRIES)) gatc(
+				   .clk(clk),
+				   .reset(reset),
+				   .clear(gatc_flush),
+				   .active(core_mem_req.gxlate),
+				   .req(core_mem_req_valid),
+				   .va(core_mem_req.addr[31:0]),
+				   .sup(core_mem_req.gw_sup),
+				   .hit(w_gatc_hit),
+				   .ppn(w_gatc_ppn),
+				   .cm(w_gatc_cm),
+				   .w(w_gatc_w),
+				   .m(w_gatc_m),
+				   .fill(t_gatc_fill),
+				   .fill_va(r_walk_va),
+				   .fill_sup(r_gwalk_sup),
+				   .fill_prog(r_gwalk_prog),
+				   .fill_pa(gwalk_rsp_pa),
+				   .fill_mmusr(gwalk_rsp_mmusr),
+				   .fill_wp(gwalk_rsp_wp),
+				   .fill_m(gwalk_rsp_m)
+				   );
    /* Port 2's cacheability, from its 68040 cache mode (CM: 00 write-through, 01
     * copyback, 10 noncachable serialized, 11 noncachable; cachable is CM[1] == 0).
     *   guest space (r_req2.guest): the CM exec.sv's TTR match chose (or the
@@ -2730,7 +2808,7 @@ endfunction
     * point after every older store, a store after retirement): right for 10,
     * stricter than the 68040 needs for 11, which may be relaxed later.  Write-
     * through is cached as copyback: the L1D writes back. */
-   assign w_req2_cm = r_req2.guest ? r_req2.cm :
+   assign w_req2_cm = r_req2.guest ? (r_req2.gxlate ? w_gatc_cm : r_req2.cm) :
 		      r_req2.mapped ? (r_xlate2 ? w_dtlb_cm : (mmu_ctrl_ac ? 2'b01 : 2'b10)) :
 		      (r_req2.cached ? 2'b01 : 2'b10);
    assign w_req2_cached = !w_req2_cm[1] &
@@ -2738,7 +2816,8 @@ endfunction
    always_comb
      begin
 	w_tlb_c = w_dtlb_cm[1] ? 3'd2 : 3'd3;
-	w_mapped_addr = r_bmode2 ? (`SUN4M_PROM_PA | `PA_WIDTH'(w_dtlb_pa[18:0])) :
+	w_mapped_addr = r_req2.gxlate ? `PA_WIDTH'({w_gatc_ppn, r_req2.addr[11:0]}) :
+			r_bmode2 ? (`SUN4M_PROM_PA | `PA_WIDTH'(w_dtlb_pa[18:0])) :
 			{w_dtlb_pa[`PA_WIDTH-1:32] | r_bypass_hi, w_dtlb_pa[31:0]};
      end
 
@@ -2790,11 +2869,102 @@ endfunction
    logic 		t_walk_start, t_walk_mark, t_fc_use;
    logic 		r_walk_stale, n_walk_stale;
    wire 		w_fc_hit2 = r_fc_valid & (r_fc_vpn == r_req2.addr[31:12]);
+   /* W3: a walked probe (r_req2.gwalk, exec.sv w_mp_*): at the ROB head it
+    * starts a 68040 walk (mmu040.sv) and goes back to the LSU (BLK_TLB, held
+    * until the walk is done: tlb_busy is r_walk_busy, shared with the SRMMU's
+    * walks, which never run in m68k / uisa mode); the replay takes the MMUSR
+    * from r_gprb_* (single use, matched on the page, S and probe.w).  The
+    * walker reads through the L2, which probes the L1D's copy of a line out
+    * first, so the request waits (r_gwalk_pend) until every retired store has
+    * reached the L1D (lsu_sb.retired_pending, the MQ) -- the descriptors the
+    * walk reads are then exactly those the program has written.  A result
+    * from a walk outstanding across a pipeline restart is not kept (the
+    * tables may have changed by the time the probe runs again). */
+   logic 		r_gwalk_pend, n_gwalk_pend;
+   logic 		r_gwalk_req, n_gwalk_req;
+   logic 		r_gwalk_sup, n_gwalk_sup, r_gwalk_write, n_gwalk_write;
+   logic 		r_gwalk_stale, n_gwalk_stale;
+   logic 		r_gprb_valid, n_gprb_valid;
+   logic [19:0] 	r_gprb_vpn;
+   logic 		r_gprb_sup, r_gprb_write;
+   logic [31:0] 	r_gprb_mmusr;
+   logic 		t_gwalk_start, t_gprb_use;
+   /* W4: a D-ATC fill walk (r_gwalk_fill; probe = 0, so the walker sets U /
+    * M, mirrored to the checker by mmu040.sv).  It is started from port 2 by
+    * a gxlate access that misses (or a store on an M = 0 entry), never by a
+    * probe, under the same drain rule (r_gwalk_pend, w_gwalk_drained: every
+    * retired store has reached the L1D, so the walk reads what the program
+    * wrote) but not the ROB-head rule.  An older store not yet retired may
+    * write a descriptor the walk reads, so port 2 also holds back an access
+    * with an older plain store still in the LSU, unless it is at the ROB
+    * head: loads wait for those stores (BLK_SB_CONFLICT), stores and cas
+    * for the head (BLK_UNCACHEABLE).  A non-first uop of a flow (flow_nf)
+    * can wait for neither (it is never the head, and its older stores may
+    * be its own instruction's, which commit with it): it walks once its
+    * instruction is the head one (core.sv head_insn_mask; every other older
+    * store has retired then) and until then re-issues (BLK_TLB).  Not
+    * covered: an older store of the same instruction to a descriptor the
+    * walk reads, and an older cas (not a plain store).  The answer fills the ATC unless it faulted or an ATC
+    * flush came while the walk was out (r_gfill_flushed).  A fault is kept
+    * for the access that walked, by its LSU slot (r_gfc_valid[lsu_idx], its
+    * kind in r_gfc_kind; dropped on a restart or a flush): its replay is
+    * answered with an mmu fault, FT_GUEST, GFAULT_WALK (invalid, or S-only
+    * from user) or GFAULT_WP, which only stops the core if it reaches the
+    * ROB head (W5 makes it an exception).  Per slot, not the SRMMU's
+    * one-entry fault cache with its "only the ROB head walks while it holds
+    * a fault" rule: a non-first uop of a flow is never the ROB head, and
+    * under that rule it deadlocked behind another access's fault. */
+   logic 		t_gfill_start, t_gfc_use;
+   logic 		n_gwalk_fill, n_gwalk_prog;
+   logic 		r_gfill_flushed, n_gfill_flushed;
+   logic [N_LSU-1:0] 	r_gfc_valid, n_gfc_valid;
+   logic [1:0] 		r_gfc_kind[N_LSU-1:0];
+   logic [N_LSU-1:0] 	r_gfc_prov;
+   logic 		r_gwalk_safe, n_gwalk_safe;
+   logic [`LG_MEM_SCHED_ENTRIES-1:0] r_gwalk_lsu, n_gwalk_lsu;
+   wire 		w_gfc_hit2 = r_gfc_valid[r_req2.lsu_idx];
+   /* the port-2 access's D-ATC verdict */
+   /* W5: a store or cas on an entry that does not allow the write as it
+    * stands (W set, or M clear) walks again, as q800sim's access1 re-walks a
+    * write whose entry lacks wok.  So a WP fault is always a walk's verdict:
+    * a page made writable without a PFLUSH is written, as in q800sim (the
+    * W4 entry-W fault, w_gx_wp2, is gone) */
+   wire 		w_gx_miss2 = r_req2.gxlate & (!w_gatc_hit | (r_req2.gw_write & !(w_gatc_m & !w_gatc_w)));
+   wire 		w_gx_wp2 = 1'b0;
+   wire 		w_gx_flow2 = r_req2.gxlate & w_gatc_hit & r_req2.g_in_flow & !(r_req2.cached & !w_gatc_cm[1]);
+   /* a non-first uop of a flow: once its instruction is the head one, every
+    * older store not its own has retired (the drain rule covers those); its
+    * own instruction's older stores it cannot wait for (they commit with it) */
+   wire 		w_req2_head_insn = head_of_rob_ptr_valid & head_insn_mask[r_req2.rob_ptr];
+   wire 		w_gx_may_walk2 = w_req2_nonspec | (r_req2.flow_nf & w_req2_head_insn) | !(|t_sb_older);
+   /* W5: a walk is "safe" when the access is the ROB head, or a non-first
+    * uop of the head instruction: everything older (but its own
+    * instruction's earlier uops) has retired and drained, so the walk reads
+    * the program's tables.  A fault from any other walk (a load with no
+    * older plain store, which may still have an older cas) is provisional
+    * (r_gfc_prov): the access waits for the safe point and walks again
+    * before its fault is answered, so a fault taken at the head always
+    * comes from a walk made there */
+   wire 		w_gx_safe2 = w_req2_nonspec | (r_req2.flow_nf & w_req2_head_insn);
+   wire 		w_gprb_hit2 = r_gprb_valid & (r_gprb_vpn == r_req2.addr[31:12]) &
+			      (r_gprb_sup == r_req2.gw_sup) & (r_gprb_write == r_req2.gw_write);
+   /* (W4: not only the MQ empty -- a store that missed leaves the MQ when its
+    * fill goes out and writes the line when it returns: it is still counted
+    * in r_n_inflight until then (core_mem_st_done), and the port-1 state
+    * machine is not back in ACTIVE) */
+   wire 		w_gwalk_drained = !lsu_sb.retired_pending & mem_q_empty & !r_got_req &
+			  (r_n_inflight == 'd0) & (r_state == ACTIVE);
+   assign gwalk_req_valid = r_gwalk_req;
+   assign gwalk_req_va = r_walk_va;
+   assign gwalk_req_sup = r_gwalk_sup;
+   assign gwalk_req_write = r_gwalk_write;
+   assign gwalk_req_probe = !r_gwalk_fill;
    assign page_walk_req_valid = r_walk_req;
    assign page_walk_req_va = r_walk_va;
    assign page_walk_req_mark = r_walk_mark;
    assign page_walk_req_probe = r_walk_probe;
    assign tlb_busy = r_walk_busy;
+   assign gwalk_stale = r_gwalk_stale | restart_valid;
 
    always_comb
      begin
@@ -2809,6 +2979,58 @@ endfunction
 	n_fc_valid = r_fc_valid & !t_fc_use & !restart_valid;
 	n_walk_stale = (r_walk_stale | (r_walk_busy & restart_valid)) & r_walk_busy;
 	t_dtlb_replace = 1'b0;
+	n_gwalk_pend = r_gwalk_pend;
+	n_gwalk_req = 1'b0;
+	n_gwalk_sup = r_gwalk_sup;
+	n_gwalk_write = r_gwalk_write;
+	n_gwalk_stale = (r_gwalk_stale | (r_walk_busy & restart_valid)) & r_walk_busy;
+	n_gprb_valid = r_gprb_valid & !t_gprb_use & !restart_valid;
+	n_gwalk_fill = r_gwalk_fill;
+	n_gwalk_prog = r_gwalk_prog;
+	n_gfill_flushed = r_gfill_flushed | (r_walk_busy & gatc_flush);
+	n_gfc_valid = r_gfc_valid & ~((N_LSU)'(t_gfc_use) << r_req2.lsu_idx);
+	n_gwalk_lsu = r_gwalk_lsu;
+	n_gwalk_safe = r_gwalk_safe;
+	t_gatc_fill = 1'b0;
+	if(t_gwalk_start | t_gfill_start)
+	  begin
+	     n_walk_busy = 1'b1;
+	     n_walk_va = r_req2.addr[31:0];
+	     n_gwalk_pend = 1'b1;
+	     n_gwalk_sup = r_req2.gw_sup;
+	     n_gwalk_write = r_req2.gw_write;
+	     n_gwalk_stale = restart_valid;
+	     n_gprb_valid = 1'b0;
+	     n_gwalk_fill = t_gfill_start;
+	     n_gwalk_prog = r_req2.gprog;
+	     n_gwalk_lsu = r_req2.lsu_idx;
+	     n_gwalk_safe = w_gx_safe2;
+	     n_gfill_flushed = gatc_flush;
+	  end
+	else if(r_gwalk_pend && w_gwalk_drained)
+	  begin
+	     n_gwalk_pend = 1'b0;
+	     n_gwalk_req = 1'b1;
+	  end
+	if(gwalk_rsp_valid)
+	  begin
+	     n_walk_busy = 1'b0;
+	     n_gprb_valid = !r_gwalk_fill & !r_gwalk_stale & !restart_valid;
+	     n_gwalk_stale = 1'b0;
+	     /* (W5: not from a walk outstanding across a restart: the access
+	      * may be gone, and stores after the restart may have changed the
+	      * tables since it read them; the replay walks again) */
+	     t_gatc_fill = r_gwalk_fill & !gwalk_rsp_fault & !r_gfill_flushed & !gatc_flush &
+			   !r_gwalk_stale & !restart_valid;
+	     if(r_gwalk_fill & gwalk_rsp_fault & !r_gwalk_stale & !r_gfill_flushed)
+	       begin
+		  n_gfc_valid[r_gwalk_lsu] = 1'b1;
+	       end
+	  end
+	if(restart_valid | gatc_flush)
+	  begin
+	     n_gfc_valid = 'd0;
+	  end
 	if(t_walk_start)
 	  begin
 	     n_walk_busy = 1'b1;
@@ -2841,6 +3063,31 @@ endfunction
 	r_walk_mark <= reset ? 1'b0 : n_walk_mark;
 	r_walk_probe <= reset ? 1'b0 : n_walk_probe;
 	r_prbres_valid <= reset ? 1'b0 : n_prbres_valid;
+	r_gwalk_pend <= reset ? 1'b0 : n_gwalk_pend;
+	r_gwalk_req <= reset ? 1'b0 : n_gwalk_req;
+	r_gwalk_stale <= reset ? 1'b0 : n_gwalk_stale;
+	r_gprb_valid <= reset ? 1'b0 : n_gprb_valid;
+	r_gwalk_sup <= n_gwalk_sup;
+	r_gwalk_write <= n_gwalk_write;
+	r_gwalk_fill <= reset ? 1'b0 : n_gwalk_fill;
+	r_gwalk_prog <= n_gwalk_prog;
+	r_gfill_flushed <= reset ? 1'b0 : n_gfill_flushed;
+	r_gfc_valid <= reset ? 'd0 : n_gfc_valid;
+	r_gwalk_lsu <= n_gwalk_lsu;
+	r_gwalk_safe <= n_gwalk_safe;
+	if(gwalk_rsp_valid)
+	  begin
+	     r_gfc_prov[r_gwalk_lsu] <= !r_gwalk_safe;
+	     /* a valid page that faults on its W, not its S: a write-protect fault */
+	     r_gfc_kind[r_gwalk_lsu] <= (gwalk_rsp_mmusr[0] & !(gwalk_rsp_mmusr[7] & !r_gwalk_sup)) ? GFAULT_WP : GFAULT_WALK;
+	  end
+	if(gwalk_rsp_valid)
+	  begin
+	     r_gprb_vpn <= r_walk_va[31:12];
+	     r_gprb_sup <= r_gwalk_sup;
+	     r_gprb_write <= r_gwalk_write;
+	     r_gprb_mmusr <= gwalk_rsp_mmusr;
+	  end
 	r_bpaction <= reset ? 13'd0 : n_bpaction;
 	if(page_walk_rsp_valid)
 	  begin
@@ -2994,6 +3241,10 @@ endfunction
 	t_walk_mark = 1'b0;
 	t_walk_probe = 1'b0;
 	t_prbres_use = 1'b0;
+	t_gwalk_start = 1'b0;
+	t_gprb_use = 1'b0;
+	t_gfill_start = 1'b0;
+	t_gfc_use = 1'b0;
 	t_fc_use = 1'b0;
 	t_sb_unres_clr = 1'b0;
 	n_core_mem_rsp.blk_st = 'd0;
@@ -3055,7 +3306,7 @@ endfunction
 	 * that write) starts its fill here.  Anything else takes the MQ path. */
 	t_direct_fill = 1'b0;
 	t_direct_fill_ok = (r_state == ACTIVE) && r_got_req2 && !drain_ds_complete &&
-			   !w_tlb_miss2 && !w_perm_fault2 &&
+			   !w_tlb_miss2 && !w_perm_fault2 && !w_gx_miss2 && !w_gx_wp2 && !w_gx_flow2 &&
 			   r_req2.lsu_hold && !r_req2.is_store && t_remapped_req2.cached &&
 			   !t_port2_hit_cache && !r_hit_busy_addr2 &&
 			   mem_q_empty && !r_got_req && !rr_last_wr && !r_lock_cache &&
@@ -3122,6 +3373,30 @@ endfunction
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
+		    else if(r_req2.gwalk && !w_req2_nonspec)
+		      begin
+			 /* W3: a walked probe, still speculative: back to the LSU
+			  * until it is at the ROB head (BLK_UNCACHEABLE's release) */
+			 t_pt2 = "W";
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = BLK_UNCACHEABLE;
+		      end
+		    else if(r_req2.gwalk && !w_gprb_hit2)
+		      begin
+			 /* ... at the ROB head: walk (mmu040.sv), then replay */
+			 t_pt2 = "W";
+			 t_gwalk_start = !r_walk_busy;
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = BLK_TLB;
+		      end
+		    else if(r_req2.gwalk)
+		      begin
+			 /* ... replayed: the walk's MMUSR is the load data */
+			 t_gprb_use = 1'b1;
+			 n_core_mem_rsp.data = `MEM_WIDTH'(r_gprb_mmusr);
+			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
+			 n_core_mem_rsp_valid = 1'b1;
+		      end
 		    else if(r_req2.bad_addr)
 		      begin
 			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
@@ -3141,7 +3416,93 @@ endfunction
 			 n_core_mem_rsp.mmu.fault = 1'b1;
 			 n_core_mem_rsp.mmu.ft = FT_GUEST;
 			 n_core_mem_rsp.mmu.level = r_req2.gfault;
-			 n_core_mem_rsp.mmu.at = w_at2;
+			 n_core_mem_rsp.mmu.at = r_req2.gfc;
+			 n_core_mem_rsp_valid = 1'b1;
+		      end
+		    else if(w_gx_miss2 & w_gfc_hit2 & r_gfc_prov[r_req2.lsu_idx] & !w_gx_safe2)
+		      begin
+			 /* W5: a provisional fault (a walk made before the safe
+			  * point): wait for it (the ROB head; a flow's non-first
+			  * uop re-issues until its instruction is the head one) */
+			 t_pt2 = "G";
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = r_req2.flow_nf ? BLK_TLB : BLK_UNCACHEABLE;
+		      end
+		    else if(w_gx_miss2 & w_gfc_hit2 & r_gfc_prov[r_req2.lsu_idx])
+		      begin
+			 /* ... at the safe point: drop it and walk again */
+			 t_pt2 = "G";
+			 t_gfill_start = !r_walk_busy;
+			 t_gfc_use = !r_walk_busy;
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = BLK_TLB;
+		      end
+		    else if(w_gx_miss2 & w_gfc_hit2 & !r_walk_busy)
+		      begin
+			 /* W4: this page's fill walk faulted: answer with the fault
+			  * (GFAULT_WALK / GFAULT_WP; the ROB head stops on it) */
+			 t_gfc_use = 1'b1;
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
+			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
+			 n_core_mem_rsp.mmu.fault = 1'b1;
+			 n_core_mem_rsp.mmu.ft = FT_GUEST;
+			 n_core_mem_rsp.mmu.level = r_gfc_kind[r_req2.lsu_idx];
+			 n_core_mem_rsp.mmu.at = r_req2.gfc;
+			 n_core_mem_rsp_valid = 1'b1;
+		      end
+		    else if(w_gx_miss2 & !w_gx_may_walk2 & r_req2.flow_nf)
+		      begin
+			 /* ... a non-first uop of a flow whose instruction is not
+			  * the head one yet: back to the LSU, re-issued while no
+			  * walk is out (it may wait for neither the ROB head nor
+			  * its own instruction's stores) */
+			 t_pt2 = "G";
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = BLK_TLB;
+		      end
+		    else if(w_gx_miss2 & !w_gx_may_walk2 & !r_req2.is_store)
+		      begin
+			 /* W4: a D-ATC miss with older plain stores still in the LSU
+			  * (one may write a descriptor this walk reads): wait for them */
+			 t_pt2 = "G";
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = BLK_SB_CONFLICT;
+			 n_core_mem_rsp.blk_st = t_sb_older;
+		      end
+		    else if(w_gx_miss2 & !w_gx_may_walk2)
+		      begin
+			 /* ... a store or cas: wait for the ROB head */
+			 t_pt2 = "G";
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = BLK_UNCACHEABLE;
+		      end
+		    else if(w_gx_miss2)
+		      begin
+			 /* W4: a D-ATC miss: the fill walk (mmu040.sv, after the drain
+			  * of retired stores), then replay */
+			 t_pt2 = "G";
+			 t_gfill_start = !r_walk_busy;
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = BLK_TLB;
+		      end
+		    else if(w_gx_wp2 | w_gx_flow2)
+		      begin
+			 /* W4: a store to a write-protected page (the entry's
+			  * accumulated W), or an uncached page under a flow's uop
+			  * (exec.sv's GFAULT_FLOW, for the entry's CM) */
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
+			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
+			 n_core_mem_rsp.mmu.fault = 1'b1;
+			 n_core_mem_rsp.mmu.ft = FT_GUEST;
+			 n_core_mem_rsp.mmu.level = w_gx_wp2 ? GFAULT_WP : GFAULT_FLOW;
+			 n_core_mem_rsp.mmu.at = r_req2.gfc;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
 		    else if(w_asi_special2 && r_req2.lsu_hold && !w_req2_nonspec)

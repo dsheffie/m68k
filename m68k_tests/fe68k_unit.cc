@@ -27,7 +27,7 @@
 #include "fe68k_mcsym.inc"      /* MC_SYM_* */
 
 extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_active, int dec_hold,
-			   int restart_valid, int restart_pc, int restart_mc, int exc_req, int exc_pc, int irq_level,
+			   int restart_valid, int restart_pc, int restart_mc, int exc_req, int exc_pc, int exc_upc, int irq_level,
 			   int inv_valid, int inv_op, int inv_addr, int rsp_valid, int rsp_tag,
 			   int rsp_addr, int rsp_w0, int rsp_w1, int rsp_w2, int rsp_w3,
 			   int br_valid, int br_pc, int br_target, int br_took, int br_type, int br_fault,
@@ -85,7 +85,7 @@ struct harness {
       for(int k = 0; k < 4; k++) w[k] = word(raddr + 4 * static_cast<uint32_t>(k));
       pipe.pop_front();
     }
-    fe68k_tick(rst, ack0, ack1, clear, 1, 0, restart, static_cast<int>(rpc), rmc ? 1 : 0, exc_req, exc_pc, irq_level,
+    fe68k_tick(rst, ack0, ack1, clear, 1, 0, restart, static_cast<int>(rpc), rmc ? 1 : 0, exc_req, exc_pc, 0, irq_level,
 	       inv_valid, inv_op, static_cast<int>(inv_addr), rv, rtag, static_cast<int>(raddr),
 	       static_cast<int>(w[0]), static_cast<int>(w[1]), static_cast<int>(w[2]), static_cast<int>(w[3]), 0, 0,
 	       0, 0, 0, 0, 0);

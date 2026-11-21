@@ -6,7 +6,8 @@
 // gop_writeback, as the reference ISS in the uisa tree) with the 68k flags
 // (N Z V C X; the base flag ops rdccr wrccr sel s bcc), the millicode
 // predicate u and its ops (the probes, every um form, from the TTRs as the
-// RTL's exec.sv w_pr_*: probe(); ld.c.N / st.c.N, which with u false make no
+// RTL's exec.sv w_pr_*, or with TC.E and no TTR match q800sim's table walk
+// as the RTL's mmu040.sv: probe(); ld.c.N / st.c.N, which with u false make no
 // access at all; b.u / b.nu -- not stu.c.N: locked sequences are not built),
 // plain loads and
 // stores and the writeback stores (st.N.pre / st.N.post) on one flat
@@ -45,6 +46,14 @@
 namespace uisa_iss {
 
 using namespace uisa;
+
+/* W3: a walked probe's MMUSR (TC.E set, no TTR match): q800sim's table walk
+ * (m68k_ref::walk, cpu.cc mmu_translate) of va in memory m with TC / URP /
+ * SRP, function code fc, probe.w (write).  commit: the probe executes (not
+ * only stop_at's look) -- under top.cc --walk-um it then sets U / M as an
+ * access's walk does.  Defined in top.cc (the ISS is header-only). */
+bool walk_probe(sparse_mem &m, uint32_t tc, uint32_t urp, uint32_t srp, uint32_t fc, uint32_t va, bool write,
+		bool commit, uint32_t &mmusr);
 
 /* the stop codes (uop.vh `UISA_TT_*: the core reports them as the ROB head's
  * fault code) */
@@ -165,6 +174,7 @@ static inline bool implemented(op_t op) {
   case UISA_CSRR: case UISA_CSRW: case UISA_CSRS: case UISA_CSRC:
   case UISA_FENCE:
   case UISA_CPUSH: case UISA_CINV:
+  case UISA_TLBFLUSH:   /* W2: serializing; no ATC yet (MMU_FLUSH below is a no-op) */
     return true;
   default:
     break;
@@ -408,8 +418,9 @@ struct machine {
    * gives q800sim cpu.cc mmu_translate's MMUSR, (va & 0xfffff000) | T | R |
    * (tt & 4) | (tt & 0x60) | (tt & 0x300); a write-protecting TTR is no
    * stop for a probe (only its ok).  No match: MMUSR 0 with TC.E clear, else
-   * the table walk (not built: STOP_GWALK). */
-  int probe(const dec_t &d, uint32_t &mmusr, bool &ok) const {
+   * (W3) the table walk, q800sim's (walk_probe: the RTL's mmu040.sv), never
+   * a stop.  commit: step()'s, which may write U / M (--walk-um) */
+  int probe(const dec_t &d, uint32_t &mmusr, bool &ok, bool commit = false) const {
     const opinfo &o = OPS[d.op];
     const bool w = std::string(o.mnem).compare(0, 7, "probe.w") == 0;
     const uint32_t va = R[d.rs1] + d.imm;
@@ -431,7 +442,7 @@ struct machine {
       break;
     }
     if(not hit and tce) {
-      return STOP_GWALK;
+      (void)walk_probe(mem, csr[4], csr[10], csr[11], fc, va, w, commit, mmusr);
     }
     ok = PROBE_OK(mmusr, w, not sup, tce);
     return STOP_NONE;
@@ -543,7 +554,7 @@ struct machine {
       /* rd = the MMUSR; .us: u = ok, .ua: u = u && ok */
       uint32_t mmusr;
       bool ok;
-      (void)probe(d, mmusr, ok);
+      (void)probe(d, mmusr, ok, true);
       R[d.rd] = mmusr;
       if(o.writes_u) {
 	U = o.reads_u ? (U and ok) : ok;

@@ -311,8 +311,10 @@ typedef enum logic [8:0]
 		  * icc_src / icc_dst), X on its own (x_src_valid / x_dst_valid) */
    U_PROBE       /* probe.r / probe.w, all um forms (decode_uisa.sv): the 68040 MMUSR
 		  * of rs1 + imm from the TTRs, in the ALU (exec.sv w_pr_*), no memory
-		  * access; .us / .ua write u (u_dst_valid), .ua reads it.  cond[0]
-		  * is probe.w, usp the space */
+		  * access; with TC.E set in the LSU instead (core.sv; exec.sv w_mp_*:
+		  * a TTR match answered at once, else the l1d's 68040 walk, W3).
+		  * .us / .ua write u (u_dst_valid), .ua reads it.  cond[0] is
+		  * probe.w, usp the space */
    } opcode_t;
 
 /* uisa stop codes: a uisa run ends at a fault at the ROB head (core.sv ARCH_FAULT;
@@ -536,7 +538,8 @@ typedef struct packed {
    logic 			    x_src_valid;
    logic 			    x_dst_valid;
    /* uisa u, the millicode predicate (machine.vh LG_U_PRF_ENTRIES): written by
-    * the probes .us/.ua (U_PROBE, in the ALU), read by probe .ua, b.u/b.nu (the
+    * the probes .us/.ua (U_PROBE, in the ALU or the LSU's response: exec.sv
+    * w_iwb_uwr / w_mwb_uwr), read by probe .ua, b.u/b.nu (the
     * ALU) and ld.c/st.c (the LSU: a false one makes no access, exec.sv) */
    logic [`LG_U_PRF_ENTRIES-1:0]   u_src;
    logic [`LG_U_PRF_ENTRIES-1:0]   u_dst;
@@ -612,7 +615,9 @@ typedef struct packed {
     *   - a uop of a multi-uop instruction (in_flow) whose GUEST-space access
     *     translates uncached makes no access: it completes with a guest fault
     *     (GFAULT_FLOW, exec.sv w_g_fault) and the instruction traps at its pc
-    *     (UISA_TT_GFLOW: millicode re-runs it with probe-guarded accesses).
+    *     (UISA_TT_GFLOW: in m68k mode the core re-runs it serialized, alone
+    *     in the ROB, where the access is made: core.sv r_gflow_ser,
+    *     docs/FE68K.md B0).
     *     Hidden-space accesses never trap; decode never puts a hidden-space
     *     load past a flow's first uop unless the flow is serialized.
     *   - a flow with an op that is always non-speculative (cas) is serialized
@@ -645,6 +650,12 @@ typedef struct packed {
     *             an ICQ flow whose last uop has eoi but not insn_end. */
    logic 		       mc;
    logic 		       insn_end;
+   /* MA (docs/FE68K.md, misaligned accesses): a byte piece of a split
+    * misaligned access (the 68k front end's re-run, fe68k_scope.hh
+    * split_mis).  [3] piece, [2] not the access's first byte (q800sim's SSW
+    * MA for a fault on it), [1:0] the whole access's SSW SIZE (W 10, L 00).
+    * 0 for everything else.  core.sv builds the access fault's SSW from it */
+   logic [3:0] 		       mis;
    logic 		       br_pred;
    logic 		       is_int;
    logic 		       is_br;

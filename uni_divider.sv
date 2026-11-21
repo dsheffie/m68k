@@ -244,9 +244,8 @@ module uni_divider(clk,
 /* SPARC NaN semantics (fp_nan.vh): IEEE quiet bit, operand NaN propagated quieted */
    wire        a_is_snan = fp_is_snan(w_in_a, w_fmt_op);
    wire        b_is_snan = fp_is_snan(w_in_b, w_fmt_op);
-   /* denormal operand -> raise E, trap to the emulator (HW path is normalized-only) */
-   wire        w_in_denorm = ((exp_a == 'd0) & (frac_a != 'd0)) |
-			     (~w_is_sqrt_op & (exp_b == 'd0) & (frac_b != 'd0));
+   /* FP1: a denormal operand is computed (no punt) */
+   wire        w_in_denorm = 1'b0;
 
    /* result sign: div = a^b; sqrt = a (sqrt(-0)=-0) */
    wire        w_sign = w_is_sqrt_op ? sgn_a : (sgn_a ^ sgn_b);
@@ -278,17 +277,39 @@ module uni_divider(clk,
    wire        w_op_early   = w_is_sqrt_op ? sqrt_early   : div_early;
    wire [63:0] w_op_early_y = w_is_sqrt_op ? sqrt_early_y : div_early_y;
 
-   /* significands (hidden bit) */
-   wire [FW:0] sig_a = {1'b1, frac_a};
-   wire [FW:0] sig_b = {1'b1, frac_b};
+   /* significands (hidden bit).  FP1: a denormal operand is normalized (its
+    * leading one to the hidden bit, the exponent 1 - shift: down to -51), so
+    * the recurrences see normal operands; FP_NORM denormalizes a tiny quotient */
+   function automatic logic [5:0] lzc52(input logic [FW-1:0] f);
+      logic [5:0] n;
+      logic 	  found;
+      begin
+	 n = 6'd52;
+	 found = 1'b0;
+	 for(integer i = FW-1; i >= 0; i = i - 1)
+	   begin
+	      if(!found && f[i])
+		begin
+		   n = 6'(FW - 1 - i);
+		   found = 1'b1;
+		end
+	   end
+	 lzc52 = n;
+      end
+   endfunction // lzc52
+   wire [5:0]  lz_a = lzc52(frac_a);
+   wire [5:0]  lz_b = lzc52(frac_b);
+   wire [FW:0] sig_a = (exp_a == 'd0) ? ({1'b0, frac_a} << (lz_a + 6'd1)) : {1'b1, frac_a};
+   wire [FW:0] sig_b = (exp_b == 'd0) ? ({1'b0, frac_b} << (lz_b + 6'd1)) : {1'b1, frac_b};
+   wire signed [EW+2:0] sexp_a = (exp_a == 'd0) ? -$signed({{(EW-3){1'b0}}, lz_a}) : $signed({3'b0, exp_a});
+   wire signed [EW+2:0] sexp_b = (exp_b == 'd0) ? -$signed({{(EW-3){1'b0}}, lz_b}) : $signed({3'b0, exp_b});
 
    /* biased result exponents: div = ea - eb + BIAS; sqrt = floor((ea-BIAS)/2)+BIAS.
     * When (ea-BIAS) is odd the radicand is doubled so the root exponent is integral. */
-   wire signed [EW+2:0] w_div_ebase = $signed({3'b0, exp_a}) - $signed({3'b0, exp_b})
-					+ $signed({3'b0, BIAS});
-   wire signed [EW+2:0] w_e_unb = $signed({3'b0, exp_a}) - $signed({3'b0, BIAS});
+   wire signed [EW+2:0] w_div_ebase = sexp_a - sexp_b + $signed({3'b0, BIAS});
+   wire signed [EW+2:0] w_e_unb = sexp_a - $signed({3'b0, BIAS});
    wire signed [EW+2:0] w_sqrt_ebase = (w_e_unb >>> 1) + $signed({3'b0, BIAS});
-   wire        w_exp_odd = exp_a[0] ^ BIAS[0];
+   wire        w_exp_odd = w_e_unb[0];
    /* radicand = X*2^108 (55 root bits), two bits consumed per step, MSB first */
    wire [109:0] w_rad = w_exp_odd ? {sig_a, 57'd0} : {1'b0, sig_a, 56'd0};
 
@@ -315,6 +336,14 @@ module uni_divider(clk,
    wire 	 w_div_rd  = w_div_ge1 ? w_q[1] : w_q[0];
    wire 	 w_div_sd  = w_div_ge1 ? (w_q[0] | w_rem_nz) : w_rem_nz;
    wire signed [EW+2:0] w_div_ebase_norm = r_ebase - $signed({{(EW+2){1'b0}}, ~w_div_ge1});
+   /* FP1: a quotient below the smallest normal (tininess before rounding):
+    * {sig, guard, round} shifted right by 1 - exponent, the lost bits into sticky */
+   wire        w_div_tiny = w_div_ebase_norm[EW+2] | ~(|w_div_ebase_norm);
+   wire signed [EW+2:0] w_den_k = $signed({{(EW+2){1'b0}}, 1'b1}) - w_div_ebase_norm;
+   wire [6:0]  w_den_sh = !w_div_tiny ? 7'd0 : (w_den_k > $signed(14'd60)) ? 7'd60 : 7'(w_den_k);
+   wire [FW+2:0] w_den_in = {w_div_sig, w_div_gd, w_div_rd};
+   wire [FW+2:0] w_den_vec = w_den_in >> w_den_sh;
+   wire        w_den_lost = |(w_den_in & ~({(FW+3){1'b1}} << w_den_sh));
    /* sqrt root Q (55b) = Y*2^54, Q[54] = hidden 1; always normalized */
    wire [FW:0] 	 w_sqrt_sig = w_q[54:2];
    wire 	 w_sqrt_gd  = w_q[1];
@@ -534,6 +563,15 @@ module uni_divider(clk,
 	       n_rd = r_is_sqrt ? w_sqrt_rd : w_div_rd;
 	       n_sd = r_is_sqrt ? w_sqrt_sd : w_div_sd;
 	       n_ebase = r_is_sqrt ? r_ebase : w_div_ebase_norm;
+	       if(!r_is_sqrt && w_div_tiny)
+		 begin
+		    /* FP1: a tiny quotient, shifted right to the smallest normal's
+		     * exponent (a denormal; FP_ROUND rounds it in place) */
+		    n_sig = w_den_vec[FW+2:2];
+		    n_gd = w_den_vec[1];
+		    n_rd = w_den_vec[0];
+		    n_sd = w_div_sd | w_den_lost;
+		 end
 	       n_state = FP_ROUND;
 	    end
 	  FP_ROUND:
@@ -611,14 +649,16 @@ module uni_divider(clk,
    wire signed [EW+2:0] w_exp_real = r_ebase + {{(EW+2){1'b0}}, w_round_carry};
    wire [EW-1:0] INF_E = r_fmt ? 11'd2047 : 11'd255;
    wire        w_arith = ~r_special;
-   wire        w_overflow  = w_arith & (w_exp_real >= $signed({3'b0, INF_E}));
-   wire        w_underflow = w_arith & (w_exp_real[EW+2] | ~(|w_exp_real));
+   /* FP1: tiny (before rounding): r_sig holds a denormal, rounded in place */
+   wire        w_rtiny = r_ebase[EW+2] | ~(|r_ebase);
+   wire        w_overflow  = w_arith & ~w_rtiny & (w_exp_real >= $signed({3'b0, INF_E}));
+   wire        w_underflow = w_arith & w_rtiny & w_inexact;
    wire        w_ovf_inf =
 	       (r_rm == 2'd0) ? 1'b1 :
 	       (r_rm == 2'd1) ? 1'b0 :
 	       (r_rm == 2'd2) ? ~r_fp_sign :
 	                         r_fp_sign;
-   wire [EW-1:0] w_pack_exp = w_exp_real[EW-1:0];
+   wire [EW-1:0] w_pack_exp = w_rtiny ? {{(EW-1){1'b0}}, w_final_sig[FW]} : w_exp_real[EW-1:0];
    wire [63:0] ovf_inf = r_fmt ? {r_fp_sign, 11'h7ff, 52'd0} : {32'd0, r_fp_sign, 8'hff, 23'd0};
    wire [63:0] ovf_max = r_fmt ? {r_fp_sign, 11'h7fe, 52'hfffffffffffff} : {32'd0, r_fp_sign, 8'hfe, 23'h7fffff};
    wire [63:0] ovf_y = w_ovf_inf ? ovf_inf : ovf_max;
@@ -631,11 +671,12 @@ module uni_divider(clk,
    /* the unfinished_FPop punt (the same rule in interpret.cc fp_unfinished): any
     * denormal operand, or a nonzero exact result below the smallest normal
     * (tininess before rounding) */
-   wire        w_tiny = w_arith & (r_ebase[EW+2] | ~(|r_ebase));
+   wire        w_tiny = w_arith & w_rtiny;
    /* FSR.NS: the operands arrive flushed, and a tiny result is a zero of its sign,
     * underflowed and inexact */
    wire        w_ftz = r_ns & w_tiny;
-   wire        w_denorm = r_inden | (w_tiny & ~r_ns);
+   /* FP1: no punt */
+   wire        w_denorm = 1'b0;
    wire [63:0] w_y = w_ftz ? (r_fmt ? {r_fp_sign, 63'd0} : {32'd0, r_fp_sign, 31'd0}) : w_y_arith;
    wire        w_f_inexact = (w_arith & (w_inexact | w_overflow)) | w_ftz;
    wire [4:0]  w_fflags = {r_inv, r_dz, w_arith & w_overflow, (w_arith & w_underflow) | w_ftz, w_f_inexact};

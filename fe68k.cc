@@ -138,11 +138,19 @@ struct fuop {
   /* S7: the folded base update (fe68k_scope.hh fold_bwb; FO_BWB) */
   bool bwb = false;
   int16_t binc = 0;
+  /* MA: a byte piece of a split misaligned access (fe68k_scope.hh
+   * split_mis; FO_BWB bits 20:17, uop.vh mis) */
+  uint8_t mis = 0;
 };
 
 /* S7: base-update folding (top.cc --no-fold turns it off; fe_cxx.sv no_fold
  * then cracks writeback stores again) */
 static bool g_fold = true;
+/* MA: top.cc --crack 2 / 4 (fe_cxx.sv mc_crack: a millicode word's guest
+ * load or store becomes two core uops): a millicode word's split pieces are
+ * then cut four to an ICQ instruction (at most 8 core uops, FLOW_MAX) */
+static bool g_mc_crack = false;
+static uint32_t g_reset_sr = 0x2700;   /* B8: set_reset_sr */
 
 /* the pipetrace's tag table: the fields of the last TAG_TAB uops given a tag,
  * by tag (far more than the ROB and queues hold) */
@@ -408,6 +416,12 @@ struct mc_rec {
   uint32_t ret_pc = 0;
   bool rte = false;      /* the routine is RTE's (its gexit pops the ERS) */
   bool exc = false;      /* an exception or interrupt routine runs (its gexit pushes the ERS) */
+  /* W5: an access fault in a bitfield instruction on memory: before the
+   * exception routine's gexit, decode patches the stacked SSW's SIZE to
+   * byte (q800sim's; decode_mc); fix_out: the patch went out (a restart
+   * into the routine sends it again: it is idempotent) */
+  bool fix_ssw = false;
+  bool fix_out = false;
 };
 
 /* the decoder's view of instruction bytes: the run of block bytes from the
@@ -471,6 +485,23 @@ struct model {
    * (speculative, retired) predict the routines' exits */
   bool assist = false;
   uint32_t assist_pc = 0;
+  /* the assist applies to the decode after the core's restart at assist_pc,
+   * not before it: the trap reaches the model a cycle after ARCH_FAULT, the
+   * restart (WRITE_EPC) later, and in between fetch can decode a younger
+   * copy of the same instruction (a tight loop's next iteration), which the
+   * restart then discards */
+  bool assist_armed = false;
+  /* W5: the assist is the access-fault assist (exc_req 2 / 3: a guest
+   * access fault at the ROB head; fe_cxx.sv): decode enters the uisa
+   * `exception` routine with vector 2 at assist_pc (x2 = x3 = the
+   * instruction's pc) instead of decoding the instruction.  The back end
+   * wrote the fault CSRs the routine builds the format 7 frame from.
+   * assist_double: the faulting uop was in the exception or interrupt
+   * code (by its millicode pc): q800sim's double fault, a stop */
+  bool assist_acc = false;
+  bool assist_double = false;
+  bool assist_mc = false;           /* the faulting uop was millicode */
+  uint32_t assist_upc = 0;          /* its pc (exc_upc) */
   int irq_level = 0;
   /* a restart to a 68k pc: the instruction there goes before any interrupt.
    * A restart can land inside a long flow after part of it retired (an
@@ -481,6 +512,16 @@ struct model {
    * handler would see that half (found by the xflush + interrupt campaign:
    * MOVEM's moved registers at the interrupt's boundary) */
   bool irq_hold = false;
+  /* MA: the misaligned-access re-run (exc_req 4 / 5: the core flushed at a
+   * misaligned access and restarts serialized at mis_pc, a millicode pc if
+   * mis_mc).  mis_pending until that restart; then mis_mode: decode splits
+   * every access of the 68k instruction into byte pieces (fe68k_scope.hh
+   * split_mis), until it delivers the instruction's last uop (insn_end).
+   * A restart into the same routine keeps it; a restart to a 68k pc ends it.
+   * mis_first: the next word decoded is the faulting one (a millicode
+   * re-run restarts at it): a locked access there is the misaligned one */
+  bool mis_pending = false, mis_mc = false, mis_mode = false, mis_first = false;
+  uint32_t mis_pc = 0;
   uint32_t vtgt[256] = {0};
   bool vtgt_v[256] = {false};
   ers_t ers_spec, ers_ret;
@@ -606,6 +647,14 @@ struct model {
    * millicode instruction not yet retired -- the restarting uop's: every
    * older instruction has retired, every younger one is flushed */
   void redirect(uint32_t pc, bool mc) {
+    if(mis_pending) {
+      mis_mode = (pc == mis_pc) and (mc == mis_mc);
+      mis_first = mis_mode;
+      mis_pending = false;
+    }
+    else if(not mc) {
+      mis_mode = false;
+    }
     blocks.clear();
     q.clear();
     seqq.clear();
@@ -624,6 +673,7 @@ struct model {
 	abort();
       }
       recs.erase(recs.begin() + 1, recs.end());
+      recs.front().fix_out = false;
       in_mc = true;
       mpc = pc;
       dpc = recs.front().npc;
@@ -1029,6 +1079,67 @@ struct model {
     if(in_mc) {
       return decode_mc();
     }
+    /* W5: the access-fault assist: the back end took a guest access fault in
+     * the instruction at dpc and restarted here.  Nothing of it committed
+     * (but the stores of an earlier ICQ instruction of a long flow, or of an
+     * earlier millicode word, as q800sim's writes before its fault): enter
+     * `exception` with vector 2 at this pc, as a decode-time exception */
+    if(assist and assist_acc and assist_armed and dpc == assist_pc) {
+      slot_end = true;
+      if(assist_double) {
+	if(q.size() + 1 > UOPQ_MAX) {
+	  return false;
+	}
+	++g_stats.acc_double;
+	deliver_stop(0, uisa::UISA_ILLEGAL, dpc, false,
+		     "double fault: an access fault in an exception or interrupt routine (q800sim halts)");
+	/* (the routine committed its writes ahead of the faulting frame store,
+	 * e.g. the stack pointer: only memory compares, as at a stop inside a
+	 * routine) */
+	g_stop.mc = true;
+	assist = false;
+	return true;
+      }
+      /* q800sim's bitfield instructions read and write memory a byte at a
+       * time, so its SSW says SIZE = byte for a fault in one; the core's
+       * flows and the bitfield routine make word and longword accesses (at
+       * the same addresses: the field's longwords are aligned).  For a
+       * bitfield opword on memory the record asks decode_mc to patch the
+       * stacked SSW before the routine's gexit (fix_ssw) */
+      if(blocks.empty()) {
+	return false;
+      }
+      make_run();
+      if(run.size() < 2 or (run.size() < 6 and not run_taken_end)) {
+	return false;
+      }
+      const uint16_t aop = run16(0);
+      /* (not when the fault is on a memory-indirect EA's pointer, a long
+       * read in q800sim too: in millicode that load is ea.s's (the faulting
+       * uop's pc, assist_upc); a PLA flow's cannot be told from the field's
+       * accesses, so a full-format memory-indirect EA is left alone) */
+      const bool ea_upc = assist_mc and assist_upc >= MC_BASE + MC_SYM_get_ext and assist_upc < MC_BASE + MC_SYM_dbcc;
+      const int eam = (aop >> 3) & 7, ear = aop & 7;
+      const bool full_ea = (eam == 6 or (eam == 7 and ear == 3)) and run.size() >= 6 and (run16(4) & 0x100) and
+	(run16(4) & 7) != 0;
+      const bool bf_mem = ((aop & 0xf8c0) == 0xe8c0) and ((aop & 0x38) != 0) and not ea_upc and
+	not(full_ea and not assist_mc);
+      if(not enter_exc(2, 0)) {
+	return false;
+      }
+      --g_stats.exc_decode;
+      ++g_stats.acc_faults;
+      recs.back().fix_ssw = bf_mem;
+      g_stats.acc_bf += bf_mem ? 1 : 0;
+      g_stats.acc_faults_mc += assist_mc ? 1 : 0;
+      /* the assist stays pending until the routine's gexit retires: a
+       * restart at the pc before then (an xflush that replaced the entry
+       * sequence) enters again.  Decoding the instruction instead would run
+       * it twice, its stores before the fault included (acc_fault under
+       * --xflush-every: BFCHG toggled its first page's bytes twice) */
+      assist_armed = false;
+      return true;
+    }
     /* S6: a pending interrupt is taken here, at a 68k instruction boundary:
      * never inside a millicode routine (in_mc), between a long flow's ICQ
      * instructions (seqq) or after a stop */
@@ -1123,7 +1234,7 @@ struct model {
       deliver_stop(opword, uisa::UISA_ILLEGAL, dpc + ilen, false, why);
       return true;
     }
-    if(assist and dpc == assist_pc) {
+    if(assist and not assist_acc and assist_armed and dpc == assist_pc) {
       /* S6, the zero-divide assist: the back end trapped this instruction
        * (a PLA flow's guest divide with a zero divisor) and restarted here.
        * It runs again as its millicode routine (DIVU.W / DIVS.W: divw;
@@ -1188,6 +1299,31 @@ struct model {
       std::cerr << "fe68k: lowering at pc " << std::hex << dpc << std::dec << ": " << L.why << L.chunk_why << "\n";
       abort();
     }
+    /* the predecode's route is the unsplit flow's */
+    const bool longf0 = L.ends.size() > 1;
+    /* MA: the re-run of a misaligned access: every access split into byte
+     * pieces, the flow cut again */
+    int n_pieces = 0;
+    if(mis_mode) {
+      const std::string mw = split_mis(L, &n_pieces);
+      if(not mw.empty()) {
+	if(q.size() + 1 > UOPQ_MAX) {
+	  return false;
+	}
+	if(trace) {
+	  fprintf(stderr, "[fe68k] %08x %04x: split flow out of the slice (%s):", dpc, opword, mw.c_str());
+	  for(const low_uop &u : L.u) {
+	    fprintf(stderr, " %s r%d,r%d,r%d,%08x;", uisa::OPS[u.op].mnem, u.rd, u.rs1, u.rs2, u.imm);
+	  }
+	  fprintf(stderr, "\n");
+	}
+	pd_check(ilen, PDR_OUT, PD_NONE);
+	++g_stats.mis_stops;
+	deliver_stop(opword, uisa::UISA_ILLEGAL, dpc + ilen, false, mw);
+	mis_mode = false;
+	return true;
+      }
+    }
     /* S7: fold the (An)+ / -(An) base updates into their accesses, inside
      * each ICQ instruction */
     if(g_fold and L.why.empty() and L.chunk_why.empty() and not L.ends.empty()) {
@@ -1203,7 +1339,7 @@ struct model {
     if(not longf and q.size() + L.u.size() > UOPQ_MAX) {
       return false;
     }
-    pd_check(ilen, (longf or f.kind == K_SEQUENCER) ? PDR_LONG : PDR_PLA,
+    pd_check(ilen, (longf0 or f.kind == K_SEQUENCER) ? PDR_LONG : PDR_PLA,
 	     pd_class(opword, PDR_PLA, -1, L.cls));
 
     /* what fetch predicted for a branch ending at npc */
@@ -1284,6 +1420,7 @@ struct model {
       x.end = last;   /* a PLA flow's last uop ends the 68k instruction */
       x.bwb = u.bwb;
       x.binc = u.binc;
+      x.mis = u.mis;
       (longf ? seqq : q).push_back(x);
       chunk += eoi ? 1 : 0;
     }
@@ -1296,12 +1433,19 @@ struct model {
     if(f.kind == K_SEQUENCER) {
       ++g_stats.movem_insns;
     }
+    if(mis_mode) {
+      ++g_stats.mis_insns;
+      g_stats.mis_pieces += static_cast<uint64_t>(n_pieces);
+      mis_mode = false;
+      mis_first = false;
+    }
     if(trace) {
       fprintf(stderr, "[fe68k] %08x %04x ilen %u:", dpc, opword, ilen);
       for(size_t k = 0, c = 0; k < L.u.size(); k++) {
 	const low_uop &u = L.u[k];
-	fprintf(stderr, " %s r%d,r%d,r%d,%08x%s%s", uisa::OPS[u.op].mnem, u.rd, u.rs1, u.rs2, u.imm,
+	fprintf(stderr, " %s r%d,r%d,r%d,%08x%s%s%s", uisa::OPS[u.op].mnem, u.rd, u.rs1, u.rs2, u.imm,
 		u.bwb ? (" [r" + std::to_string(u.rs1) + "+=" + std::to_string(u.binc) + "]").c_str() : "",
+		u.mis ? (u.mis & 4) ? " [ma]" : " [mis]" : "",
 		(L.ends.size() > 1 and k == L.ends[c] and k + 1 < L.u.size()) ? " |" : "");
 	c += (k == L.ends[c]) ? 1 : 0;
       }
@@ -1497,14 +1641,116 @@ struct model {
       return lower_gfault(d);
     }
     if(d.op == UISA_BRK) {
-      deliver_mc_stop("millicode brk " + std::to_string(d.imm) + ": a form the routine does not handle");
+      /* FP1: the FPU routine's (millicode/fpd.c BRK_FP_*) */
+      static const char *const fp_why[5] = {
+	"a transcendental or FMOD / FREM (FP2)", "packed decimal", "an FMOVEM.X load of an extended value that is "
+	"not exactly a double (the FP registers hold doubles)", "a full-format index extension word",
+	"a form q800sim answers with an exception after changing state"};
+      const std::string what = (d.imm >= 30 and d.imm <= 34) ? std::string("the FPU: ") + fp_why[d.imm - 30]
+							     : std::string("a form the routine does not handle");
+      deliver_mc_stop("millicode brk " + std::to_string(d.imm) + ": " + what);
       return true;
     }
     if(not rtl_accepts(d, &bad) or d.op == UISA_JALR) {
       deliver_mc_stop("millicode word not in the core: " + (bad.empty() ? std::string(o.mnem) : bad));
       return true;
     }
+    if(d.op == UISA_GEXIT and not recs.empty() and recs.back().fix_ssw and not recs.back().fix_out) {
+      /* W5: the bitfield SIZE patch of the format 7 frame the routine just
+       * stored (its SSW at 12(a7)): ld.16u.gd / andi / ori / st.16.gd x5,
+       * each its own ICQ instruction at the gexit's pc (millicode words,
+       * not serializing); x5 is dead at the gexit.  The load and store are
+       * made from the routine's own words (rte's first load, exc_frame's
+       * first store), so the operand fields are the ROM's */
+      if(q.size() + 4 > UOPQ_MAX) {
+	return false;
+      }
+      uint32_t lw = 0, sw = 0;
+      (void)mc_read(MC_BASE + MC_SYM_rte + 8, lw);        /* ld.16u.gd x10, 0(a7) */
+      (void)mc_read(MC_BASE + MC_SYM_exc_frame, sw);      /* st.16.gd x10, 0(a7) */
+      dec_t ld = decode(lw), st = decode(sw);
+      if(ld.op != UISA_LD_16U_GD or st.op != UISA_ST_16_GD or ld.rd != 10) {
+	std::cerr << "fe68k: the SSW patch's template words moved in the ROM\n";
+	abort();
+      }
+      const uint8_t a7 = ld.rs1;
+      const bool st_rs2 = (st.rs2 == 10);
+      fuop f[4] = {fuop{UISA_LD_16U_GD, 5, a7, 0, 12, mpc, mpc, true, false, mpc, 0, false},
+		   fuop{UISA_ANDI, 5, 5, 0, 0xfffff79f, mpc, mpc, true, false, mpc, 0, false},
+		   fuop{UISA_ORI, 5, 5, 0, 0x20, mpc, mpc, true, false, mpc, 0, false},
+		   fuop{UISA_ST_16_GD, static_cast<uint8_t>(st_rs2 ? st.rd : 5), a7,
+			static_cast<uint8_t>(st_rs2 ? 5 : st.rs2), 12, mpc, mpc, true, false, mpc, 0, false}};
+      for(fuop &x : f) {
+	x.mc = true;
+	q.push_back(x);
+      }
+      recs.back().fix_out = true;
+      if(trace) {
+	fprintf(stderr, "[fe68k]   mc %04x: the SSW patch (SIZE byte) for %08x, vector %d\n", mpc, recs.back().pc,
+		recs.back().vec);
+      }
+      g_stats.fuops += 4;
+      g_stats.mc_uops += 4;
+      return true;
+    }
     const uint32_t npc = mpc + 4;
+    /* MA: the re-run of a misaligned access: a word's access split into byte
+     * pieces (fe68k_scope.hh split_mis), as one or two ICQ instructions at
+     * the word's pc through the sequencer queue.  A restart inside it is at
+     * the word's pc, so it runs again whole */
+    const bool mfirst = mis_first;
+    mis_first = false;
+    if(mis_mode and mis_locked(d.op) and mfirst) {
+      ++g_stats.mis_stops;
+      deliver_mc_stop("a misaligned locked access (CAS / CAS2: the core does not split one)");
+      return true;
+    }
+    if(mis_mode and mis_splittable(d.op)) {
+      lowered L;
+      L.u.push_back(low_uop{static_cast<uint16_t>(d.op), d.rd, d.rs1, d.rs2, d.imm});
+      int np = 0;
+      const std::string mw = split_mis(L, &np, false);
+      if(not mw.empty()) {
+	++g_stats.mis_stops;
+	deliver_mc_stop(mw);
+	return true;
+      }
+      if(g_mc_crack) {
+	L.ends.clear();
+	for(size_t k = 0; k < L.u.size(); k++) {
+	  if(k % 4 == 3 or k + 1 == L.u.size()) {
+	    L.ends.push_back(k);
+	  }
+	}
+      }
+      size_t chunk = 0;
+      for(size_t k = 0; k < L.u.size(); k++) {
+	const low_uop &p = L.u[k];
+	const bool eoi = (k == L.ends[chunk]);
+	fuop x{p.op, p.rd, p.rs1, p.rs2, p.imm, mpc, npc, eoi, false, npc, 0, false};
+	x.mc = true;
+	x.mis = p.mis;
+	seqq.push_back(x);
+	chunk += eoi ? 1 : 0;
+      }
+      if(o.writes_rd and d.rd != 0) {
+	recs.back().xk[d.rd] = false;
+      }
+      if(o.wb != 0 and d.rs1 != 0) {
+	recs.back().xk[d.rs1] = false;
+      }
+      if(trace) {
+	fprintf(stderr, "[fe68k]   mc %04x %08x %s r%d,r%d,r%d,%08x split into %zu uops, %zu ICQ instructions\n", mpc, w,
+		o.mnem, d.rd, d.rs1, d.rs2, d.imm, L.u.size(), L.ends.size());
+      }
+      g_stats.fuops += L.u.size();
+      g_stats.mc_uops += L.u.size();
+      ++g_stats.mis_mc_words;
+      g_stats.mis_pieces += static_cast<uint64_t>(np);
+      mpc = npc;
+      drain_seq();
+      return true;
+    }
     fuop u{static_cast<uint16_t>(d.op), d.rd, d.rs1, d.rs2, d.imm, mpc, npc, true, false, npc, 0, false};
     u.mc = true;
     bpu_e be;
@@ -1626,6 +1872,10 @@ struct model {
     ++g_stats.mc_uops;
     if(d.op == UISA_GEXIT) {
       in_mc = false;   /* the 68k stream resumes at dpc, the predicted target */
+      if(mis_mode) {
+	++g_stats.mis_insns;
+	mis_mode = false;
+      }
     }
     else {
       mpc = pred ? ptgt : npc;
@@ -1658,6 +1908,11 @@ struct model {
 	abort();
       }
       recs.pop_front();
+      /* W5: the first gexit to retire after an access-fault assist is its
+       * exception routine's (every older instruction had retired) */
+      if(assist and assist_acc) {
+	assist = false;
+      }
       /* S6: an exception's or interrupt's handler (the vector-target
        * cache), the exception return stack, and the interrupt acknowledge:
        * the interrupt is taken once its gexit retires */
@@ -1750,7 +2005,7 @@ struct model {
   }
 
   void tick(bool rst, bool ack0, bool ack1, bool dq_clear, bool restart_valid, uint32_t restart_pc,
-	    bool restart_mc, bool exc_req, uint32_t exc_pc, int irq_lvl, bool rsp_valid, uint32_t rsp_tag,
+	    bool restart_mc, int exc_req, uint32_t exc_pc, uint32_t exc_upc, int irq_lvl, bool rsp_valid, uint32_t rsp_tag,
 	    uint32_t rsp_addr, const uint32_t w[4],
 	    bool br_valid, uint32_t br_pc, uint32_t br_target, bool br_took, bool br_fault, int br_idx) {
     restart_ack = false;
@@ -1766,11 +2021,31 @@ struct model {
     /* S6: the back end trapped the 68k instruction at exc_pc (in m68k mode
      * only the PLA's trap: a guest divide's zero divisor) and restarts at it:
      * decode runs it through its routine (the assist, decode_one) */
-    if(exc_req) {
+    if(exc_req == 4 or exc_req == 5) {
+      mis_pending = true;
+      mis_pc = exc_pc;
+      mis_mc = (exc_req == 5);
+      ++g_stats.mis_reruns;
+      g_stats.mis_reruns_mc += mis_mc ? 1 : 0;
+      if(trace) {
+	fprintf(stderr, "[fe68k] misaligned access: re-run at %s %08x with its accesses split\n",
+		mis_mc ? "millicode" : "68k", exc_pc);
+      }
+    }
+    else if(exc_req) {
       assist = true;
       assist_pc = exc_pc;
+      assist_armed = false;
+      /* W5: 2 / 3: the access-fault assist (3: the faulting uop was
+       * millicode at exc_upc; in the exception / interrupt code of
+       * exception.s -- `exception` up to `trap` -- it is a double fault) */
+      assist_acc = (exc_req >= 2);
+      assist_double = (exc_req == 3) and exc_upc >= MC_BASE + MC_SYM_exception and exc_upc < MC_BASE + MC_SYM_trap;
+      assist_mc = (exc_req == 3);
+      assist_upc = exc_upc;
       if(trace) {
-	fprintf(stderr, "[fe68k] trap at %08x: the next decode of it is the millicode assist\n", exc_pc);
+	fprintf(stderr, "[fe68k] trap at %08x: the next decode of it is the %s\n", exc_pc,
+		assist_acc ? (assist_double ? "double fault stop" : "access-fault exception") : "millicode assist");
       }
     }
     irq_level = irq_lvl & 7;
@@ -1822,13 +2097,17 @@ struct model {
       }
       redirect(restart_pc, restart_mc);
       restart_ack = true;
+      if(assist and not restart_mc and restart_pc == assist_pc) {
+	assist_armed = true;
+      }
       if(need_reset) {
 	/* the reset sequence (S4): gsr = 0x2700, the 68040's reset SR system
-	 * byte (supervisor, interrupts masked), which millicode reads.  A
+	 * byte (supervisor, interrupts masked), which millicode reads (B8: a
+	 * checkpoint's, set_reset_sr).  A
 	 * write of gsr serializes (uisa_uop.sv), so it restarts at its npc,
 	 * the entry; it is no 68k instruction (no insn_end) */
-	q.push_back(fuop{uisa::UISA_ADDI, MC_GSR, 0, 0, 0x2700, restart_pc, restart_pc, true, false, restart_pc, 0,
-			 false});
+	q.push_back(fuop{uisa::UISA_ADDI, MC_GSR, 0, 0, g_reset_sr, restart_pc, restart_pc, true,
+			 false, restart_pc, 0, false});
 	need_reset = false;
       }
     }
@@ -1922,6 +2201,29 @@ model g_model;
 
 }  // namespace
 
+/* the address operand of a memory uop that also updates its base, in
+ * AArch64's indexed syntax: pre-index `-4(a7)!` (the access is at base + k
+ * and the base becomes that address), post-index `(a2), 1` (the access is at
+ * the base, which then moves by k).  t: the uop's disassembly, whose address
+ * operand is disp(base); dst: the register written with base + k; pre: the
+ * access is at base + k.  A form neither shape fits (another register
+ * written, or a displacement apart from the increment) keeps the explicit
+ * annotation `; dst += k` */
+static std::string index_text(const std::string &t, unsigned base, unsigned dst, int32_t disp, int32_t k, bool pre) {
+  const std::string paren = "(" + uisa_iss::reg_name(base) + ")";
+  const size_t at = t.rfind(paren);
+  const size_t sp = (at == std::string::npos) ? at : t.rfind(' ', at);
+  if(dst == base and at != std::string::npos and sp != std::string::npos and at + paren.size() == t.size()) {
+    if(pre and disp == k) {
+      return t + "!";
+    }
+    if(not pre and (disp == 0 or disp == k)) {
+      return t.substr(0, sp + 1) + paren + ", " + std::to_string(k);
+    }
+  }
+  return t + "  ; " + uisa_iss::reg_name(dst) + " += " + std::to_string(k);
+}
+
 const stop_info &last_stop() { return g_stop; }
 const stats_t &stats() { return g_stats; }
 std::string uop_text(uint32_t tag) {
@@ -1931,18 +2233,27 @@ std::string uop_text(uint32_t tag) {
   }
   std::string t = uisa_iss::disasm_fields(u.op, u.rd, u.rs1, u.rs2, u.imm);
   /* S7: a folded base update (the model's, or a writeback store the core
-   * folds: uisa_uop.sv fold) */
+   * folds: uisa_uop.sv fold), written as AArch64 writes its indexed forms
+   * (index_text) */
   if(u.bwb) {
-    t += "  ; " + uisa_iss::reg_name(u.rs1) + " += " + std::to_string(u.binc);
+    t = index_text(t, u.rs1, u.rs1, static_cast<int32_t>(u.imm), u.binc, static_cast<int32_t>(u.imm) == u.binc);
   }
   else if(g_fold and uisa::OPS[u.op].wb != 0 and u.rd != 0) {
-    t += "  ; " + uisa_iss::reg_name(u.rd) + " += " + std::to_string(static_cast<int32_t>(u.imm));
+    const int32_t k = static_cast<int32_t>(u.imm);
+    t = index_text(t, u.rs1, u.rd, k, k, uisa::OPS[u.op].wb == 1);
   }
   /* a routine's gexit is delivered as gjr gpc (S4) */
   return (u.mc and u.end and u.op == uisa::UISA_GJR) ? t + "  (gexit)" : t;
 }
 
 void set_fold(bool on) { g_fold = on; }
+void set_mc_crack(bool on) { g_mc_crack = on; }
+void set_reset_sr(uint32_t sr) { g_reset_sr = sr & 0xff00u; }
+/* FP1: a millicode entry that is the FPU's (millicode/fpd.c) */
+bool fp_entry(uint32_t mpc) {
+  return mpc == MC_SYM_fpd_gen or mpc == MC_SYM_fpd_cc or mpc == MC_SYM_fpd_bcc or mpc == MC_SYM_fpd_save or
+	 mpc == MC_SYM_fpd_restore;
+}
 bool fold_on() { return g_fold; }
 
 int uop_irq(uint32_t tag) {
@@ -2003,6 +2314,8 @@ std::string bp_summary() {
     << g_stats.assists << " assists, " << g_stats.irqs << " interrupts entered, " << g_stats.irq_acks
     << " acknowledged, " << g_stats.ic_invals << " I-cache invalidates, " << g_stats.irq_waits
     << " cycles an interrupt waited for an instruction's end";
+  o << "; access faults: " << g_stats.acc_faults << " entered, " << g_stats.acc_faults_mc << " in millicode, "
+    << g_stats.acc_double << " double, " << g_stats.acc_bf << " bitfield SIZE fixups";
   o << "; folded base updates: " << g_stats.fold_post << " post, " << g_stats.fold_pre << " pre";
   o << "; l1i: " << g_stats.l1i_hits << " hits, " << g_stats.l1i_misses << " misses, " << g_stats.l1i_fills
     << " fills, " << g_stats.l1i_evictions << " evictions, " << g_stats.l1i_inv_lines
@@ -2019,8 +2332,8 @@ enum { FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5, F
        FO_REQ_TAG = 35, FO_REQ_ADDR = 36, FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39 };
 
 extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_active, int dec_hold,
-			   int restart_valid, int restart_pc, int restart_mc, int exc_req, int exc_pc, int irq_level,
-			   int inv_valid, int inv_op, int inv_addr,
+			   int restart_valid, int restart_pc, int restart_mc, int exc_req, int exc_pc, int exc_upc,
+			   int irq_level, int inv_valid, int inv_op, int inv_addr,
 			   int rsp_valid, int rsp_tag, int rsp_addr, int rsp_w0, int rsp_w1, int rsp_w2, int rsp_w3,
 			   int br_valid, int br_pc, int br_target, int br_took, int br_type, int br_fault,
 			   int br_bpu_idx) {
@@ -2031,7 +2344,8 @@ extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_ac
 			 static_cast<uint32_t>(rsp_w2), static_cast<uint32_t>(rsp_w3)};
   fe68k::g_model.inv_in(inv_valid != 0, inv_op, static_cast<uint32_t>(inv_addr));
   fe68k::g_model.tick(rst != 0, ack0 != 0, ack1 != 0, dq_clear != 0, restart_valid != 0,
-		      static_cast<uint32_t>(restart_pc), restart_mc != 0, exc_req != 0, static_cast<uint32_t>(exc_pc),
+		      static_cast<uint32_t>(restart_pc), restart_mc != 0, exc_req, static_cast<uint32_t>(exc_pc),
+		      static_cast<uint32_t>(exc_upc),
 		      irq_level, rsp_valid != 0, static_cast<uint32_t>(rsp_tag), static_cast<uint32_t>(rsp_addr), w,
 		      br_valid != 0, static_cast<uint32_t>(br_pc), static_cast<uint32_t>(br_target), br_took != 0,
 		      br_fault != 0, br_bpu_idx);
@@ -2060,7 +2374,7 @@ extern "C" int fe68k_out(int idx) {
     case FO_BPU: return u.bpu;
     case FO_MC: return u.mc;
     case FO_END: return u.end;
-    case FO_BWB: return u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0;
+    case FO_BWB: return (u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0) | (static_cast<int>(u.mis & 15) << 17);
     case FO_TAG:
       if(u.tag == 0) {
 	u.tag = fe68k::g_next_tag;

@@ -870,11 +870,30 @@ module l2(clk,
     * is what the L1I gets.  (r9999's IRIX wrote the D-cache back in software.) */
    wire w_ifill_pd = !r_from_d && !r_is_uncache && w_hit && w_pres[N_PIDX] && (r_opcode == 6'd4);
    wire 		w_need_wb = w_valid ? w_dirty : 1'b0;
-   /* a walk read's R/M update: OR the requested bits into the entry's bus word
-    * (the big-endian entry byte-swapped, so ET = bits 25:24) if it is a PTE */
+   /* a walk read's R/M (U/M) update: OR the requested bits into the entry's bus
+    * word (the big-endian entry byte-swapped: descriptor bits 7:0 are bus bits
+    * 31:24) if the word read is the kind of descriptor that takes them.  The
+    * request's bits 1:0 (descriptor bits 25:24, never a bit to set) carry the
+    * kind (mmu040.sv):
+    *   0  SRMMU (mmu.sv): a PTE, ET (bus 25:24) == 2
+    *   1  68040 table descriptor (root / pointer): UDT[1] (bus 25) set
+    *   2  68040 page descriptor, supervisor access: PDT 1 or 3 (bus 24 set;
+    *      never PDT 2, an indirect pointer), and not M requested (bus 28) on
+    *      a W (bus 26) page
+    *   3  the same for a user access, and not on an S (bus 31) page
+    * The response is the line as read, before the update. */
    function automatic logic [31:0] pte_set(input logic [31:0] w, input logic [31:0] b);
+      logic [31:0] s;
+      logic 	   ok;
       begin
-	 pte_set = ((b != 32'd0) && (w[25:24] == 2'd2)) ? (w | b) : w;
+	 s = {b[31:2], 2'b00};
+	 case(b[1:0])
+	   2'd0: ok = (w[25:24] == 2'd2);
+	   2'd1: ok = w[25];
+	   2'd2: ok = w[24] & !(s[28] & w[26]);
+	   default: ok = w[24] & !(s[28] & w[26]) & !w[31];
+	 endcase
+	 pte_set = ((s != 32'd0) && ok) ? (w | s) : w;
       end
    endfunction
    wire [127:0] 	w_mmu_old = r_probe_dirty ? r_probe_data : w_d0;

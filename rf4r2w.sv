@@ -5,6 +5,9 @@ module rf4r2w(clk, reset,
 	      wrptr0,wrptr1,wen0,wen1,
 	      wr0, wr1,
 	      wrptr2, wen2, wr2,
+`ifdef ENABLE_ALU1
+	      rdptr5, rdptr6, rd5, rd6,
+`endif
 	      rd0, rd1, rd2, rd3, rd4);
 
    parameter WIDTH = 1;
@@ -25,7 +28,8 @@ module rf4r2w(clk, reset,
    input logic [WIDTH-1:0]    wr0;
    input logic [WIDTH-1:0]    wr1;
    /* S7: a second ALU-bank write port, the AGU's folded base update
-    * (exec.sv w_bwb_*): the ALU bank is 2W, the MEM bank stays 1W */
+    * (exec.sv w_bwb_*): the ALU bank is 2W, the MEM bank stays 1W.  S8: it is
+    * shared with ALU1's result (exec.sv w_p2_*; the base update wins) */
    input logic [LG_DEPTH-1:0] wrptr2;
    input logic 		      wen2;
    input logic [WIDTH-1:0]    wr2;
@@ -35,6 +39,13 @@ module rf4r2w(clk, reset,
    output logic [WIDTH-1:0]   rd2;
    output logic [WIDTH-1:0]   rd3;
    output logic [WIDTH-1:0]   rd4;
+`ifdef ENABLE_ALU1
+   /* S8: ALU1's operand reads (exec.sv t_picked1_uop srcA / srcB) */
+   input logic [LG_DEPTH-1:0] rdptr5;
+   input logic [LG_DEPTH-1:0] rdptr6;
+   output logic [WIDTH-1:0]   rd5;
+   output logic [WIDTH-1:0]   rd6;
+`endif
 
    /* Clustered (banked) register file (Henry Wong clustered RF).
     * Pointer MSB selects the ALU bank (0) or MEM bank (1); the low LG_DEPTH-1
@@ -71,6 +82,10 @@ module rf4r2w(clk, reset,
 	rd2 <= rdptr2[LG_DEPTH-1] ? r_ram_mem[rdptr2[LG_DEPTH-2:0]] : r_ram_alu[rdptr2[LG_DEPTH-2:0]];
 	rd3 <= rdptr3[LG_DEPTH-1] ? r_ram_mem[rdptr3[LG_DEPTH-2:0]] : r_ram_alu[rdptr3[LG_DEPTH-2:0]];
 	rd4 <= rdptr4[LG_DEPTH-1] ? r_ram_mem[rdptr4[LG_DEPTH-2:0]] : r_ram_alu[rdptr4[LG_DEPTH-2:0]];
+`ifdef ENABLE_ALU1
+	rd5 <= rdptr5[LG_DEPTH-1] ? r_ram_mem[rdptr5[LG_DEPTH-2:0]] : r_ram_alu[rdptr5[LG_DEPTH-2:0]];
+	rd6 <= rdptr6[LG_DEPTH-1] ? r_ram_mem[rdptr6[LG_DEPTH-2:0]] : r_ram_alu[rdptr6[LG_DEPTH-2:0]];
+`endif
 `else
 	/* No power-up-zero guarantee (e.g. ASIC SRAM): the rdptr==0 -> 0 mux IS the
 	 * mechanism that makes $0 read as 0.  Such a target must keep this (or add an
@@ -80,6 +95,10 @@ module rf4r2w(clk, reset,
 	rd2 <= rdptr2=='d0 ? 'd0 : (rdptr2[LG_DEPTH-1] ? r_ram_mem[rdptr2[LG_DEPTH-2:0]] : r_ram_alu[rdptr2[LG_DEPTH-2:0]]);
 	rd3 <= rdptr3=='d0 ? 'd0 : (rdptr3[LG_DEPTH-1] ? r_ram_mem[rdptr3[LG_DEPTH-2:0]] : r_ram_alu[rdptr3[LG_DEPTH-2:0]]);
 	rd4 <= rdptr4=='d0 ? 'd0 : (rdptr4[LG_DEPTH-1] ? r_ram_mem[rdptr4[LG_DEPTH-2:0]] : r_ram_alu[rdptr4[LG_DEPTH-2:0]]);
+`ifdef ENABLE_ALU1
+	rd5 <= rdptr5=='d0 ? 'd0 : (rdptr5[LG_DEPTH-1] ? r_ram_mem[rdptr5[LG_DEPTH-2:0]] : r_ram_alu[rdptr5[LG_DEPTH-2:0]]);
+	rd6 <= rdptr6=='d0 ? 'd0 : (rdptr6[LG_DEPTH-1] ? r_ram_mem[rdptr6[LG_DEPTH-2:0]] : r_ram_alu[rdptr6[LG_DEPTH-2:0]]);
+`endif
 `endif
 	/* NEVER write phys reg 0 ($0): the FPGA read path dropped the rdptr==0->0 mux
 	 * on the invariant that $0 is never written, but an r0-dest op reaches here
@@ -125,11 +144,11 @@ module rf4r2w(clk, reset,
 	  end
 	if(wen2 & (wrptr2[LG_DEPTH-1] != 1'b0))
 	  begin
-	     $display("[RF-BANK] AGU base-update write to MEM-bank pdst: wrptr2=%d", wrptr2);
+	     $display("[RF-BANK] AGU base-update / ALU1 write to MEM-bank pdst: wrptr2=%d", wrptr2);
 	  end
 	if(wen0 & wen2 & (wrptr0 != 'd0) & (wrptr0 == wrptr2))
 	  begin
-	     $display("[RF-BANK] ALU and AGU ports write p%0d in one cycle", wrptr0);
+	     $display("[RF-BANK] ALU0 and port 2 (AGU / ALU1) write p%0d in one cycle", wrptr0);
 	  end
 `endif
      end // always_ff@ (posedge clk)

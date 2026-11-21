@@ -23,7 +23,21 @@
  * (MOVEA.L #imm), and one is reloaded every 64 instructions.
  *
  * Memory: data regions [0x1000, 0x8000) (abs.W reaches it) and
- * [0x80000, 0x90000), both filled with random bytes; code from 0x10000. */
+ * [0x80000, 0x90000), both filled with random bytes; code from 0x10000.
+ *
+ * --mmu (W4, FE68K.md "Milestone 2"): the program starts with an MMU
+ * prologue (MOVEC to URP, SRP, ITT0 and TC; mmu_tables, below) and its data
+ * accesses run translated through identity-mapped tables (4K or 8K pages,
+ * by seed).
+ *
+ * --unc (B0; implies --mmu): one page in four is noncachable (CM 1x).
+ *
+ * --afault (W5; implies --mmu): the programs take access faults.  Now and
+ * then (supervisor state) a page some address register points into is
+ * broken -- MOVE.L #d,(slot).L / PFLUSHA: invalid, write-protected or
+ * supervisor-only -- and the vector 2 handler (h_acc) records the format 7
+ * frame and puts the page's good descriptor back from a shadow table,
+ * PFLUSHA, RTE: the instruction runs again (afault_rounds). */
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -115,6 +129,114 @@ const uint32_t CODE = 0x10000;
 const uint32_t R1_LO = 0x1000, R1_HI = 0x8000, R2_LO = 0x80000, R2_HI = 0x90000;
 std::vector<uint8_t> g_mem(MEM_SZ, 0);
 
+/* ---- --mmu (W4): translated data accesses ----
+ * The image holds 68040 tables at TBL_LO that map all of memory (1 MB) one
+ * to one: one root table (URP = SRP), one pointer table, four page tables
+ * of 4K pages (or 8K pages, TC.P, for an odd seed).  Each page descriptor
+ * gets a random cachable mode (CM 00 / 01), random U1 / U0 / G bits, M
+ * already set now and then, and one in eight is reached through an indirect
+ * descriptor; no page is invalid, write-protected or supervisor-only (W4
+ * runs no access faults).  The prologue enables ITT0 over region 0x00 for
+ * program space (the core's I side is untranslated until W6, and the
+ * reference must then not walk for its fetches), then TC.E.  The machine
+ * gate still rejects random MOVECs to TC / TTRs / URP / SRP; PFLUSH and
+ * PTEST stay in the programs.  The reference's table walks read the tables
+ * (gen_bus, not a violation) and write U / M into g_mem directly; the image
+ * carries the tables as they started (g_tbl0). */
+bool g_mmu = false;
+/* --mmu: the reference whose translation the uisa model's probes take
+ * (PTEST: q800sim's MMUSR, TTRs and table walk; nothing written) */
+m68k_ref *g_probe_ref = nullptr;
+bool g_mmu_setup = false;   /* the prologue's MOVECs pass the machine gate */
+const uint32_t TBL_LO = 0xf0000;
+/* --afault: the shadow table of good page descriptors follows the tables */
+const uint32_t TBL_PGT = TBL_LO + 0x400, TBL_SHADOW = 0xf2000;
+uint32_t TBL_HI = 0xf2000;
+bool g_afault = false;
+/* --unc (B0; implies --mmu): one page descriptor in four gets a noncachable
+ * mode (CM 10 / 11), so the core's flows make uncached accesses there (a
+ * serialized re-run, FE68K.md B0).  Without --unc no draw is added: the --mmu
+ * and --afault programs are unchanged */
+bool g_unc = false;
+/* --misalign (MA, FE68K.md): misaligned data accesses.  The reference and the
+ * flow model take them (no "misaligned read / write" rejection), address
+ * registers are set to misaligned addresses half the time (mis_addr: an odd
+ * or 2 mod 4 offset, the end of a 16-byte line, the end of a 4K page), and
+ * displacements may be odd.  a7 stays even (an odd stack pointer is an
+ * address error on the 68040's exception stacking: out).  Without
+ * --misalign no draw is added: every other mode's programs are unchanged */
+bool g_misalign = false;
+/* FP1 --fp: FPU instructions (fp_maker: made, not drawn), FP registers with
+ * interesting values and the FPCR's modes.  Without it no draw is added and
+ * the coprocessor-1 opwords stay out of the pools (their routines are in the
+ * slice since FP1; before it they had none): every other mode's programs are
+ * unchanged. */
+bool g_fp = false;
+bool cp1(uint32_t op) { return (op & 0xfe00) == 0xf200; }
+/* --afault: a write to the page tables is allowed (the breaker's store, the
+ * handler's fix) */
+bool g_allow_tbl = false;
+std::vector<uint8_t> g_tbl0;
+uint32_t g_mmu_tc = 0;
+bool in_tbl(uint32_t a, int n) { return a >= TBL_LO and static_cast<uint64_t>(a) + static_cast<uint64_t>(n) <= TBL_HI; }
+void put32(uint32_t a, uint32_t v) {
+  for(int i = 0; i < 4; i++) g_mem[a + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+}
+void mmu_tables(uint64_t seed) {
+  std::mt19937_64 r(seed ^ 0x6d6d7534ull);
+  const bool p8k = (seed & 1) != 0;
+  const uint32_t pg = p8k ? 0x2000 : 0x1000, npg = 0x40000 / pg, tsz = npg * 4;
+  const uint32_t root = TBL_LO, ptr = TBL_LO + 0x200, pgt = TBL_LO + 0x400, ind = TBL_LO + 0x1000;
+  put32(root, ptr | 2);
+  for(uint32_t k = 0; k < 4; k++) put32(ptr + 4 * k, (pgt + tsz * k) | 2);
+  uint32_t nind = 0;
+  for(uint32_t j = 0; j < 4 * npg; j++) {
+    uint32_t d = j * pg | 1 | ((r() & 1) << 5) | ((r() % 4 == 0) ? 0x10 : 0) | (static_cast<uint32_t>(r() & 7) << 8);
+    if(g_unc and r() % 4 == 0) {
+      d = (d & ~0x60u) | ((2u | static_cast<uint32_t>(r() & 1)) << 5);
+    }
+    if(r() % 8 == 0 and nind < 0x400) {
+      put32(ind + 4 * nind, d);
+      d = (ind + 4 * nind) | 2;
+      ++nind;
+    }
+    put32(pgt + 4 * j, d);
+  }
+  g_mmu_tc = p8k ? 0xc000 : 0x8000;
+  if(g_afault) {
+    /* the shadow: every page descriptor slot's good value (h_acc copies it back) */
+    TBL_HI = TBL_SHADOW + 4 * 4 * npg;
+    for(uint32_t j = 0; j < 4 * npg; j++) {
+      for(int i = 0; i < 4; i++) g_mem[TBL_SHADOW + 4 * j + i] = g_mem[pgt + 4 * j + i];
+    }
+  }
+  g_tbl0.assign(g_mem.begin() + TBL_LO, g_mem.begin() + TBL_HI);
+}
+/* --afault: the page size, and whether the page at a can hold the
+ * supervisor stack now (its descriptor in g_mem valid and not write-
+ * protected; an S page is fine: the stack is the supervisor's) */
+uint32_t pg_size() { return (g_mmu_tc & 0x4000) ? 0x2000 : 0x1000; }
+bool stack_page_ok(uint32_t a) {
+  if(not g_afault or a >= (1u << 20)) return true;
+  const uint32_t slot = TBL_PGT + 4 * (a / pg_size());
+  auto rd = [](uint32_t x) {
+    return static_cast<uint32_t>((g_mem[x] << 24) | (g_mem[x + 1] << 16) | (g_mem[x + 2] << 8) | g_mem[x + 3]);
+  };
+  uint32_t d = rd(slot);
+  if((d & 3) == 2) d = rd(d & ~3u);
+  return ((d & 3) == 1 or (d & 3) == 3) and not(d & 4);
+}
+/* the prologue: MOVE.L #v,D0 / MOVEC D0,<ctl> for URP, SRP, ITT0, TC */
+std::vector<std::vector<uint16_t>> mmu_prologue() {
+  std::vector<std::vector<uint16_t>> c;
+  const std::pair<uint32_t, uint16_t> regs[] = {{TBL_LO, 0x806}, {TBL_LO, 0x807}, {0x0000c000, 0x004}, {g_mmu_tc, 0x003}};
+  for(const auto &rv : regs) {
+    c.push_back({0x203c, static_cast<uint16_t>(rv.first >> 16), static_cast<uint16_t>(rv.first)});
+    c.push_back({0x4e7b, rv.second});
+  }
+  return c;
+}
+
 /* ---- S6: exceptions, user state, interrupt safety ----
  * The vector table is at 0 (VBR stays 0: the core's and the reference's
  * reset value; no MOVEC to VBR is kept), the handlers at HCODE.  Every
@@ -171,11 +293,26 @@ bool in_pool(uint32_t a, int n) {
 /* --cf: the data writes, for a rollback (address, old byte) */
 std::vector<std::pair<uint32_t, uint8_t>> g_undo;
 bool aligned(uint32_t a, int n) { return (a & static_cast<uint32_t>(n - 1)) == 0; }
+/* --misalign: a (4-aligned, in a data region) moved, half the time, to a
+ * misaligned address in its page: an offset 1-3, the last bytes of its
+ * 16-byte line, or the last bytes of its 4K page (accesses there cross into
+ * the next page) */
+uint32_t mis_addr(uint32_t a, std::mt19937_64 &r) {
+  switch(r() % 6) {
+  case 0: return a + 1 + static_cast<uint32_t>(r() % 3);
+  case 1: return (a & ~15u) + 13 + static_cast<uint32_t>(r() % 3);
+  case 2: return (a & ~0xfffu) + 0xffd + static_cast<uint32_t>(r() % 3);
+  default: return a;
+  }
+}
 
 /* the reference's bus: reads see this instruction's writes; writes wait for
  * the instruction to be kept */
 struct gen_bus : m68k_bus {
   std::map<uint32_t, uint8_t> pend;
+  /* --afault: the writes of the instruction's faulting attempts and their
+   * handler runs (afault_rounds): seen by reads, kept with the instruction */
+  std::map<uint32_t, uint8_t> pend0;
   uint32_t ilo = 0, ihi = 0;   /* the instruction's own bytes (its fetches) */
   uint32_t fetch_end = 0;      /* the end of the highest of them read */
   /* --cf: the return addresses' stack window, written only by the calls */
@@ -197,7 +334,9 @@ struct gen_bus : m68k_bus {
   std::vector<mis_t> mis;
   uint8_t byte(uint32_t a) const {
     auto it = pend.find(a);
-    return it != pend.end() ? it->second : g_mem[a];
+    if(it != pend.end()) return it->second;
+    auto it0 = pend0.find(a);
+    return it0 != pend0.end() ? it0->second : g_mem[a];
   }
   bool frame_ok(uint32_t pa, int size, bool w) {
     if(exc_ok and size == 4 and (pa & 1) == 0) {
@@ -216,19 +355,20 @@ struct gen_bus : m68k_bus {
       const bool s6x = s6() and (in_range(pa, size, 0, VEC_HI) or (in_hnd and in_range(pa, size, HCNT, HCNT_HI)));
       /* data reads only from the data regions: code bytes past the pc are
        * not final while the program is generated */
-      if(not in_data(pa, size) and not in_pool(pa, size) and not s6x) {
-	/* flagged, not a bus error: the reference then takes no double fault */
+      if(not in_data(pa, size) and not in_pool(pa, size) and not s6x and not (g_mmu and in_tbl(pa, size))) {
+	/* flagged, not a bus error: the reference then takes no double fault
+	 * (--mmu: the tables are read by the reference's walks) */
 	violation = true;
 	why = "read outside memory";
       }
-      if(not aligned(pa, size) and not frame_ok(pa, size, false)) {
+      if(not aligned(pa, size) and not g_misalign and not frame_ok(pa, size, false)) {
 	violation = true;
 	why = "misaligned read";
       }
       if(s6() and in_data(pa, size)) {
 	for(int i = 0; i < size; i++) {
 	  const uint32_t a = pa + static_cast<uint32_t>(i);
-	  if(pend.find(a) == pend.end() and g_pt[a] > g_wt[a]) {
+	  if(pend.find(a) == pend.end() and pend0.find(a) == pend0.end() and g_pt[a] > g_wt[a]) {
 	    violation = true;
 	    why = "read of memory an interrupt may have written";
 	  }
@@ -241,12 +381,13 @@ struct gen_bus : m68k_bus {
     return true;
   }
   bool write(uint32_t pa, int size, uint32_t v) override {
-    if(not in_data(pa, size) and not (s6() and in_hnd and in_range(pa, size, HCNT, HCNT_HI))) {
+    if(not in_data(pa, size) and not (s6() and in_hnd and in_range(pa, size, HCNT, HCNT_HI)) and
+       not (g_afault and (in_hnd or g_allow_tbl) and in_range(pa, size, TBL_PGT, TBL_SHADOW))) {
       violation = true;
       why = "write outside the data regions";
       return true;
     }
-    if(not aligned(pa, size) and not frame_ok(pa, size, true)) {
+    if(not aligned(pa, size) and not g_misalign and not frame_ok(pa, size, true)) {
       violation = true;
       why = "misaligned write";
     }
@@ -259,10 +400,30 @@ struct gen_bus : m68k_bus {
     }
     return true;
   }
+  /* --mmu: a U / M update by the reference's walk, at once (not the
+   * instruction's: kept even if the instruction is not) */
+  bool walk_write(uint32_t pa, int size, uint32_t v) override {
+    if(in_tbl(pa, size)) {
+      for(int i = 0; i < size; i++) {
+	/* (--afault: a descriptor the instruction's handler run rewrote is
+	 * still pending: the walk's bits go there, or the commit would drop
+	 * them and a rollback restore them) */
+	const uint32_t a = pa + static_cast<uint32_t>(i);
+	const uint8_t b = static_cast<uint8_t>(v >> (8 * (size - 1 - i)));
+	auto it = pend.find(a);
+	auto it0 = pend0.find(a);
+	if(it != pend.end()) it->second = b;
+	else if(it0 != pend0.end()) it0->second = b;
+	else g_mem[a] = b;
+      }
+    }
+    return true;
+  }
 };
 
 /* the uisa model's memory: instruction bytes from the code, loads checked as
  * the reference's, stores kept apart */
+std::map<uint32_t, uint8_t> *g_pend0 = nullptr;   /* --afault: the bus's pend0 (the model reads it too) */
 struct model_mem : Mem {
   std::map<uint32_t, uint8_t> st;
   bool bad = false;
@@ -274,7 +435,12 @@ struct model_mem : Mem {
   uint32_t load_end = 0;
   uint8_t byte(uint32_t a) const {
     auto it = st.find(a);
-    return it != st.end() ? it->second : g_mem[a];
+    if(it != st.end()) return it->second;
+    if(g_pend0 != nullptr) {
+      auto it0 = g_pend0->find(a);
+      if(it0 != g_pend0->end()) return it0->second;
+    }
+    return g_mem[a];
   }
   bool ifetch(uint32_t addr, int n, uint32_t &v) override {
     v = 0;
@@ -289,7 +455,7 @@ struct model_mem : Mem {
   bool load(int, uint32_t addr, int n, uint32_t &v) override {
     v = 0;
     if((not in_data(addr, n) and not in_pool(addr, n) and not in_range(addr, n, ilo, ihi) and
-	not (s6() and in_range(addr, n, 0, VEC_HI))) or not aligned(addr, n)) {
+	not (s6() and in_range(addr, n, 0, VEC_HI))) or (not aligned(addr, n) and not g_misalign)) {
       bad = true;
       why = "model load outside memory or misaligned";
       return false;
@@ -303,7 +469,8 @@ struct model_mem : Mem {
     return true;
   }
   void store(int, uint32_t addr, int n, uint32_t v) override {
-    if(not in_data(addr, n) or not aligned(addr, n)) {
+    if((not in_data(addr, n) and not (g_allow_tbl and in_range(addr, n, TBL_PGT, TBL_SHADOW))) or
+       (not aligned(addr, n) and not g_misalign)) {
       bad = true;
       why = "model store outside the data regions or misaligned";
       return;
@@ -312,7 +479,13 @@ struct model_mem : Mem {
       st[addr + i] = static_cast<uint8_t>(v >> (8 * (n - 1 - i)));
     }
   }
-  uint32_t probe(int, uint32_t, bool) override { return 0; }
+  uint32_t probe(int fc, uint32_t addr, bool write) override {
+    uint32_t mmusr = 0, pa = 0;
+    if(g_mmu and g_probe_ref != nullptr) {
+      (void)g_probe_ref->translate(fc, addr, write, true, mmusr, pa);
+    }
+    return mmusr;
+  }
 };
 
 struct zero_mem : Mem {
@@ -341,7 +514,7 @@ void add_mc_ext_forms(mc_pool &p) {
   const_mem cm;
   cm.w = 0x0400;
   for(uint32_t op = 0; op < 65536; op++) {
-    if(op == fe68k::HALT_OPWORD) continue;
+    if(op == fe68k::HALT_OPWORD or cp1(op)) continue;
     const Flow f = select_flow(static_cast<uint16_t>(op), 0x2700, CODE, cm);
     const Flow fu = select_flow(static_cast<uint16_t>(op), 0x0000, CODE, cm);
     int cls = fe68k::BC_NONE;
@@ -352,6 +525,350 @@ void add_mc_ext_forms(mc_pool &p) {
     }
   }
 }
+
+/* FP1: the reference's FPU state into a model state (uisa_m68k_state's FP
+ * fields): FP0-FP7 as doubles -- exactly, as q800sim's registers always are
+ * after an instruction the generator kept (an FMOVEM.X load of a value that is
+ * not a double is out of the slice: the model's routine stops) --, FPCR, FPSR,
+ * FPIAR and fpused */
+bool fp_x2d(uint16_t se, uint64_t m, uint64_t &d) {
+  const uint64_t sign = (se & 0x8000) ? (1ull << 63) : 0;
+  const uint32_t e = se & 0x7fff;
+  if(e == 0x7fff) {
+    if(m == ~0ull and se == 0x7fff) { d = 0x7ff8000000000000ull; return true; }
+    if(m == 0) { d = sign | 0x7ff0000000000000ull; return true; }
+    return false;
+  }
+  if(m == 0) { d = sign; return e == 0; }
+  if(!(m >> 63)) return false;
+  const int x = static_cast<int>(e) - 16383;
+  if(x >= 1024) return false;
+  if(x >= -1022) {
+    if(m & 0x7ff) return false;
+    d = sign | (static_cast<uint64_t>(x + 1023) << 52) | ((m >> 11) & 0x000fffffffffffffull);
+    return true;
+  }
+  const int sh = -1022 - x + 11;
+  if(sh >= 64 or (m & ((1ull << sh) - 1))) return false;
+  d = sign | (m >> sh);
+  return true;
+}
+void fp_state(const m68k_ref &ref, uisa_m68k_state &s) {
+  s.fp_valid = UISA_FP_VALID;
+  for(int k = 0; k < 8; k++) {
+    uint16_t se;
+    uint64_t m;
+    ref.fp(k, se, m);
+    if(not fp_x2d(se, m, s.fp[k])) {
+      s.fp_valid = 0;
+      s.fp[k] = 0;
+    }
+  }
+  s.fpcr = ref.fpcr();
+  s.fpsr = ref.fpsr();
+  s.fpiar = ref.fpiar();
+  s.fpused = ref.fpu_null() ? 0 : 1;
+}
+
+/* FP1 --fp: FPU instructions, made (the opwords' random draws would be
+ * mostly forms the routine stops on).  The kinds:
+ *   arith   FPm,FPn (opclass 000) or <ea>,FPn (010) for every opmode the
+ *           routine computes (FS* / FD* forms included; FSSQRT / FDSQRT,
+ *           which q800sim computes as FINT, too), every source format but
+ *           packed (L S W B from Dn), every memory mode, #imm;
+ *   out     FMOVE FPn,<ea> in every format (L W B S to Dn too);
+ *   cr      FMOVECR, any ROM offset;
+ *   ctl     FMOVE(M) of FPCR / FPSR / FPIAR, Dn / An / memory / #imm;
+ *   movem   FMOVEM.X to memory, or a store and the load of the same images
+ *           (static and dynamic lists, -(An) / (An)+ / control modes);
+ *   cond    FScc, FBcc and FDBcc to their fall-through, FTRAPcc;
+ *   save    FSAVE / FRESTORE (-(An) / (An)+ and control modes);
+ *   special FMOVE.D / .X / .S #imm of a value from a list (denormals, the
+ *           limits, infinities, signed zeros, NaNs, extended values that are
+ *           and are not doubles), and FMOVE.L #imm,FPCR (any rounding mode
+ *           and precision, enables). */
+struct fp_maker {
+  std::mt19937_64 &rng;
+  std::function<uint32_t(int)> reg;
+  std::function<uint32_t()> data_addr;
+  std::string last;
+  explicit fp_maker(std::mt19937_64 &r) : rng(r) {}
+  uint32_t rnd(uint32_t k) { return static_cast<uint32_t>(rng() % k); }
+  /* interesting doubles */
+  uint64_t special_d() {
+    static const uint64_t v[] = {
+      0x0000000000000001ull, 0x000fffffffffffffull, 0x0008000000000000ull, 0x0010000000000000ull,
+      0x0010000000000001ull, 0x7fefffffffffffffull, 0x7fe0000000000000ull, 0x7ff0000000000000ull,
+      0x0000000000000000ull, 0x7ff8000000000000ull, 0x7ff0000000000001ull, 0x7ff4000000000000ull,
+      0x7fffffffffffffffull, 0x3ff0000000000000ull, 0x3fe0000000000000ull, 0x4330000000000000ull,
+      0x41dfffffffc00000ull, 0x41e0000000000000ull, 0x47efffffe0000000ull, 0x47effffff0000000ull,
+      0x3810000000000000ull, 0x380fffffffffffffull, 0x36a0000000000000ull, 0x369fffffffffffffull,
+      0x3ff0000000000001ull, 0x3fefffffffffffffull, 0x4000000000000000ull, 0x400921fb54442d18ull,
+      0x40c3880000000000ull, 0x3cb0000000000000ull, 0x4130000000000000ull, 0x4070000000000000ull};
+    uint64_t x = v[rnd(sizeof v / sizeof v[0])];
+    if(rnd(2)) x ^= 0x8000000000000000ull;
+    if(rnd(5) == 0) x ^= rnd(4);
+    if(rnd(6) == 0) x = rng();
+    return x;
+  }
+  /* an EA for a memory operand of size bytes (or a register): returns
+   * (mode, reg) and its extension words */
+  bool ea(bool dn_ok, bool imm_ok, int size, int &mode, int &reg, std::vector<uint16_t> &x, bool write) {
+    x.clear();
+    for(int t = 0; t < 20; t++) {
+      const uint32_t k = rnd(12);
+      reg = static_cast<int>(rnd(8));
+      if(k == 0 and dn_ok) { mode = 0; return true; }
+      if(k == 1) { mode = 2; return true; }
+      if(k == 2) { mode = 3; return true; }
+      if(k == 3) { mode = 4; return true; }
+      if(k == 4 or k == 5) {
+	mode = 5;
+	x.push_back(static_cast<uint16_t>((static_cast<int16_t>(rnd(256)) - 128) & ~3));
+	return true;
+      }
+      if(k == 6) {
+	mode = 6;
+	const int xn = static_cast<int>(rnd(8));   /* a small data register index: d0-d7 masked */
+	(void)xn;
+	/* (d8,An,Xn) with Xn = An itself scaled 0: d8 small */
+	x.push_back(static_cast<uint16_t>(0x8000 | (reg << 12) | 0x0000 | ((static_cast<int>(rnd(64)) - 32) & 0xfc)));
+	/* an index of An.W: An's low half, sign-extended (often far): keep it
+	 * only when the sum stays in the data regions (attempt decides) */
+	return true;
+      }
+      if(k == 7 or k == 8) {
+	mode = 7;
+	reg = 1;
+	const uint32_t a = data_addr();
+	x.push_back(static_cast<uint16_t>(a >> 16));
+	x.push_back(static_cast<uint16_t>(a));
+	return true;
+      }
+      if(k >= 9 and imm_ok and not write) {
+	mode = 7;
+	reg = 4;
+	return true;
+      }
+    }
+    mode = 2;
+    reg = static_cast<int>(rnd(8));
+    return true;
+  }
+  void imm_words(int fmt, std::vector<uint16_t> &x) {
+    switch(fmt) {
+    case 0: case 1: {   /* L S */
+      uint32_t v = static_cast<uint32_t>(rng());
+      if(fmt == 1 and rnd(2)) {
+	static const uint32_t sv[] = {0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff, 0x7f800000, 0x7fc00000,
+				      0x7f800001, 0x3f800000, 0x00000000, 0x7fa00000};
+	v = sv[rnd(sizeof sv / sizeof sv[0])] ^ (rnd(2) ? 0x80000000u : 0);
+      }
+      if(fmt == 0 and rnd(3) == 0) v = static_cast<uint32_t>(static_cast<int32_t>(rnd(200)) - 100);
+      x.push_back(static_cast<uint16_t>(v >> 16));
+      x.push_back(static_cast<uint16_t>(v));
+      break;
+    }
+    case 2: {   /* X */
+      uint16_t se;
+      uint64_t m;
+      const uint32_t k = rnd(5);
+      if(k == 0) {
+	/* a double's image (exact) */
+	const uint64_t d = special_d();
+	const uint32_t e = static_cast<uint32_t>(d >> 52) & 0x7ff;
+	se = static_cast<uint16_t>(((d >> 63) ? 0x8000 : 0) | (e == 0x7ff ? 0x7fff : e == 0 ? 0 : e - 1023 + 16383));
+	m = e == 0 ? (d << 11) : ((1ull << 63) | (d << 11));
+      }
+      else {
+	se = static_cast<uint16_t>(rng());
+	const uint32_t r = rnd(4);
+	if(r == 0) se = static_cast<uint16_t>((se & 0x8000) | (15360 + rnd(120) - 60));       /* near the double subnormals */
+	else if(r == 1) se = static_cast<uint16_t>((se & 0x8000) | (16383 + rnd(2100) - 1050));
+	else if(r == 2) se = static_cast<uint16_t>((se & 0x8000) | (16383 + 1020 + rnd(10)));
+	m = rng();
+	if(rnd(2)) m |= 1ull << 63;
+	if(rnd(3) == 0) m = (m & ~0x7ffull) | (rnd(2) ? 0x400 : 0x3ff);
+      }
+      x.push_back(se);
+      x.push_back(0);
+      for(int i = 3; i >= 0; i--) x.push_back(static_cast<uint16_t>(m >> (16 * i)));
+      break;
+    }
+    case 5: {   /* D */
+      const uint64_t d = rnd(3) ? special_d() : static_cast<uint64_t>(rng());
+      for(int i = 3; i >= 0; i--) x.push_back(static_cast<uint16_t>(d >> (16 * i)));
+      break;
+    }
+    case 4: x.push_back(static_cast<uint16_t>(rng())); break;   /* W */
+    default: x.push_back(static_cast<uint16_t>(rng() & 0xff)); break;   /* B: a word's low byte */
+    }
+  }
+  static int fmt_size(int fmt) {
+    static const int sz[8] = {4, 4, 12, 12, 2, 8, 1, 0};
+    return sz[fmt];
+  }
+  /* the last FMOVEM.X store to an abs.L address the generator kept */
+  bool have_st = false, pend_st = false;
+  uint32_t st_addr = 0, pend_addr = 0;
+  uint8_t st_list = 0, pend_list = 0;
+  void kept() {
+    if(pend_st) {
+      have_st = true;
+      st_addr = pend_addr;
+      st_list = pend_list;
+    }
+    pend_st = false;
+  }
+  /* the instruction at pc: its words in w */
+  bool make(std::vector<uint16_t> &w, bool super) {
+    w.clear();
+    pend_st = false;
+    static const uint8_t opms[] = {0x00, 0x01, 0x03, 0x04, 0x18, 0x1a, 0x1e, 0x1f, 0x20, 0x22, 0x23, 0x24, 0x26,
+				   0x27, 0x28, 0x38, 0x3a, 0x40, 0x41, 0x44, 0x45, 0x58, 0x5a, 0x5c, 0x5e, 0x60,
+				   0x62, 0x63, 0x64, 0x66, 0x67, 0x68, 0x6c};
+    std::vector<uint16_t> x;
+    int mode, reg;
+    const uint32_t k = rnd(100);
+    if(k < 40) {
+      /* arithmetic */
+      const uint8_t opm = opms[rnd(sizeof opms)];
+      const int dn = static_cast<int>(rnd(8));
+      if(rnd(3) == 0) {
+	last = "arith FPm,FPn";
+	w = {0xf200, static_cast<uint16_t>((rnd(8) << 10) | (dn << 7) | opm)};
+	return true;
+      }
+      static const int fmts[] = {0, 1, 2, 4, 5, 6, 5, 2};
+      const int fmt = fmts[rnd(sizeof fmts / sizeof fmts[0])];
+      ea(fmt != 2 and fmt != 5, true, fmt_size(fmt), mode, reg, x, false);
+      if(mode == 7 and reg == 4) imm_words(fmt, x);
+      static const char *const fn[8] = {"L", "S", "X", "P", "W", "D", "B", "?"};
+      last = std::string("arith <ea>.") + fn[fmt] + (mode == 0 ? " Dn" : (mode == 7 and reg == 4) ? " #imm" : " mem");
+      w = {static_cast<uint16_t>(0xf200 | (mode << 3) | reg), static_cast<uint16_t>(0x4000 | (fmt << 10) | (dn << 7) | opm)};
+      w.insert(w.end(), x.begin(), x.end());
+      return true;
+    }
+    if(k < 52) {
+      /* FMOVE FPn,<ea> */
+      static const int fmts[] = {0, 1, 2, 4, 5, 6};
+      const int fmt = fmts[rnd(sizeof fmts / sizeof fmts[0])];
+      ea(fmt != 2 and fmt != 5, false, fmt_size(fmt), mode, reg, x, true);
+      static const char *const fn[8] = {"L", "S", "X", "P", "W", "D", "B", "?"};
+      last = std::string("fmove out .") + fn[fmt] + (mode == 0 ? " Dn" : " mem");
+      w = {static_cast<uint16_t>(0xf200 | (mode << 3) | reg), static_cast<uint16_t>(0x6000 | (fmt << 10) | (rnd(8) << 7))};
+      w.insert(w.end(), x.begin(), x.end());
+      return true;
+    }
+    if(k < 56) {
+      last = "fmovecr";
+      static const uint8_t offs[] = {0x00, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
+				     0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f};
+      const uint8_t off = rnd(8) ? offs[rnd(sizeof offs)] : static_cast<uint8_t>(rnd(128));
+      w = {0xf200, static_cast<uint16_t>(0x5c00 | (rnd(8) << 7) | off)};
+      return true;
+    }
+    if(k < 64) {
+      /* FMOVE(M) of control registers */
+      const uint32_t lst = 1 + rnd(7);
+      const bool to_mem = rnd(2);
+      const int n = __builtin_popcount(lst);
+      const uint32_t r = rnd(6);
+      if(n == 1 and r == 0) { mode = 0; reg = static_cast<int>(rnd(8)); }
+      else if(lst == 1 and r == 1) { mode = 1; reg = static_cast<int>(rnd(8)); }
+      else if(not to_mem and r == 2) { mode = 7; reg = 4; }
+      else ea(false, false, 4 * n, mode, reg, x, to_mem);
+      if(mode == 7 and reg == 4) {
+	for(int i = 0; i < n; i++) {
+	  uint32_t v = static_cast<uint32_t>(rng());
+	  x.push_back(static_cast<uint16_t>(v >> 16));
+	  x.push_back(static_cast<uint16_t>(v));
+	}
+      }
+      last = std::string("fmovem ctl ") + (to_mem ? "out" : "in") + " n=" + std::to_string(n);
+      w = {static_cast<uint16_t>(0xf200 | (mode << 3) | reg),
+	   static_cast<uint16_t>(0x8000 | (to_mem ? 0x2000 : 0) | (lst << 10))};
+      w.insert(w.end(), x.begin(), x.end());
+      return true;
+    }
+    if(k < 72) {
+      /* FMOVEM.X: to memory (-(An), control) or from memory ((An)+,
+       * control).  A load takes, one time in two, the images the last
+       * FMOVEM.X to an abs.L address stored; otherwise random memory
+       * (arbitrary extended values, rounded to doubles as q800sim does) */
+      if(have_st and rnd(2) == 0) {
+	last = "fmovem.x in (stored images)";
+	w = {0xf239, static_cast<uint16_t>(0xc000 | (2 << 11) | st_list), static_cast<uint16_t>(st_addr >> 16),
+	     static_cast<uint16_t>(st_addr)};
+	return true;
+      }
+      const bool to_mem = rnd(3) != 0;
+      const bool dyn = rnd(4) == 0;
+      const uint8_t lst = static_cast<uint8_t>(rng());
+      ea(false, false, 12, mode, reg, x, to_mem);
+      if(to_mem and not dyn and mode == 7 and reg == 1) {
+	pend_st = true;
+	pend_addr = (static_cast<uint32_t>(x[0]) << 16) | x[1];
+	pend_list = lst;
+      }
+      if(mode == 4 and not to_mem) mode = 3;
+      if(mode == 3 and to_mem) mode = 4;
+      const int lmode = ((mode == 4) ? 0 : 2) | (dyn ? 1 : 0);
+      last = std::string("fmovem.x ") + (to_mem ? "out" : "in") + (dyn ? " dynamic" : "");
+      w = {static_cast<uint16_t>(0xf200 | (mode << 3) | reg),
+	   static_cast<uint16_t>(0xc000 | (to_mem ? 0x2000 : 0) | (lmode << 11) | (dyn ? (rnd(8) << 4) : lst))};
+      w.insert(w.end(), x.begin(), x.end());
+      return true;
+    }
+    if(k < 84) {
+      /* conditions, to the fall-through */
+      const uint16_t cc = static_cast<uint16_t>(rnd(32));
+      const uint32_t r = rnd(5);
+      if(r == 0) { last = "fbcc.w"; w = {static_cast<uint16_t>(0xf280 | cc), 2}; return true; }
+      if(r == 1) { last = "fbcc.l"; w = {static_cast<uint16_t>(0xf2c0 | cc), 0, 4}; return true; }
+      if(r == 2) { last = "fdbcc"; w = {static_cast<uint16_t>(0xf248 | rnd(8)), cc, 2}; return true; }
+      if(r == 3) {
+	last = "ftrapcc";
+	const uint32_t t = rnd(3);
+	w = {static_cast<uint16_t>(0xf27a + t), cc};
+	if(t == 0) w.push_back(static_cast<uint16_t>(rng()));
+	if(t == 1) { w.push_back(static_cast<uint16_t>(rng())); w.push_back(static_cast<uint16_t>(rng())); }
+	return true;
+      }
+      ea(true, false, 1, mode, reg, x, true);
+      last = std::string("fscc") + (mode == 0 ? " Dn" : " mem");
+      w = {static_cast<uint16_t>(0xf240 | (mode << 3) | reg), cc};
+      w.insert(w.end(), x.begin(), x.end());
+      return true;
+    }
+    if(k < 88 and super) {
+      const bool save = rnd(2);
+      ea(false, false, 4, mode, reg, x, save);
+      if(save and mode == 3) mode = 4;
+      if(not save and mode == 4) mode = 3;
+      last = save ? "fsave" : "frestore";
+      w = {static_cast<uint16_t>((save ? 0xf300 : 0xf340) | (mode << 3) | reg)};
+      w.insert(w.end(), x.begin(), x.end());
+      return true;
+    }
+    if(k < 94) {
+      /* FMOVE.L #imm,FPCR: a rounding mode and precision (and enables) */
+      last = "fpcr";
+      const uint32_t v = (rnd(4) << 4) | (rnd(4) << 6) | (rnd(3) == 0 ? (rnd(256) << 8) : 0);
+      w = {0xf23c, 0x9000, static_cast<uint16_t>(v >> 16), static_cast<uint16_t>(v)};
+      return true;
+    }
+    /* a special value into FPn */
+    const int dn = static_cast<int>(rnd(8));
+    const uint32_t r = rnd(3);
+    const int fmt = (r == 0) ? 5 : (r == 1) ? 2 : 1;
+    imm_words(fmt, x);
+    last = std::string("special ") + (fmt == 5 ? "D" : fmt == 2 ? "X" : "S");
+    w = {0xf23c, static_cast<uint16_t>(0x4000 | (fmt << 10) | (dn << 7))};
+    w.insert(w.end(), x.begin(), x.end());
+    return true;
+  }
+};
 
 void put16(uint32_t a, uint16_t v) {
   g_mem[a] = static_cast<uint8_t>(v >> 8);
@@ -391,9 +908,26 @@ void install_handlers() {
   const uint32_t h_super = emit(cat(rec(C + 0x40, false), {0x0057, 0x2000, 0x52b8, static_cast<uint16_t>(C + 12), 0x4e73}));
   const uint32_t h_trap = emit(cat(rec(C + 0x50, false), {0x52b8, static_cast<uint16_t>(C + 16), 0x4e73}));
   const uint32_t h_irq = emit({0x52b8, static_cast<uint16_t>(ICNT), 0x4e73});
+  /* --afault: h_acc (vector 2, a format 7 frame at 12(a7) once d0-d1 / a0
+   * are saved): the PC, format / vector, EA, SSW and FA words to HCNT +
+   * 0x60, a count in HCNT + 0x70; the faulting page's descriptor slot
+   * (TBL_PGT + 4 * (FA / page)) gets its good value from the shadow table,
+   * PFLUSHA, RTE (the instruction runs again) */
+  uint32_t h_acc = h_rec;
+  if(g_afault) {
+    const uint16_t lsr2 = (g_mmu_tc & 0x4000) ? 0xea88 : 0xe888;   /* lsr.l #5 / #4,d0 */
+    std::vector<uint16_t> w = {0x48e7, 0xc080};
+    const uint16_t offs[8] = {14, 16, 18, 20, 22, 24, 32, 34};
+    for(int k = 0; k < 8; k++) w.insert(w.end(), {0x31ef, offs[k], static_cast<uint16_t>(C + 0x60 + 2 * k)});
+    w.insert(w.end(), {0x52b8, static_cast<uint16_t>(C + 0x70), 0x202f, 32, 0xe088, lsr2, 0xd080, 0xd080,
+		       0x41f9, static_cast<uint16_t>(TBL_SHADOW >> 16), static_cast<uint16_t>(TBL_SHADOW), 0x2230, 0x0800,
+		       0x41f9, static_cast<uint16_t>(TBL_PGT >> 16), static_cast<uint16_t>(TBL_PGT), 0x2181, 0x0800,
+		       0xf518, 0x4cdf, 0x0103, 0x4e73});
+    h_acc = emit(w);
+  }
   for(int v = 0; v < 256; v++) {
     const uint32_t h = fault_vec(v) ? h_skip : (v >= 5 and v <= 7) ? h_fmt2 : (v >= 24 and v <= 31) ? h_irq :
-		       (v == 47) ? h_super : (v >= 32 and v <= 46) ? h_trap : h_rec;
+		       (v == 47) ? h_super : (v >= 32 and v <= 46) ? h_trap : (v == 2) ? h_acc : h_rec;
     put16(4 * static_cast<uint32_t>(v), static_cast<uint16_t>(h >> 16));
     put16(4 * static_cast<uint32_t>(v) + 2, static_cast<uint16_t>(h));
   }
@@ -409,11 +943,15 @@ bool irq_safe(const m68k_ref &r) {
   }
   const uint32_t sp = isp_of(r);
   return (sp & 1) == 0 and (in_range(sp - GUARD, static_cast<int>(GUARD), R1_LO, R1_HI) or
-			    in_range(sp - GUARD, static_cast<int>(GUARD), R2_LO, R2_HI));
+			    in_range(sp - GUARD, static_cast<int>(GUARD), R2_LO, R2_HI)) and
+    stack_page_ok(sp - GUARD) and stack_page_ok(sp - 1);
 }
+/* (--afault: and the frames' pages can be written: an interrupt's or an
+ * access fault's frame there would be a double fault) */
 bool irq_safe_at(uint32_t sp) {
   return (sp & 1) == 0 and (in_range(sp - GUARD, static_cast<int>(GUARD), R1_LO, R1_HI) or
-			    in_range(sp - GUARD, static_cast<int>(GUARD), R2_LO, R2_HI));
+			    in_range(sp - GUARD, static_cast<int>(GUARD), R2_LO, R2_HI)) and
+    stack_page_ok(sp - GUARD) and stack_page_ok(sp - 1);
 }
 /* a boundary: what an interrupt may write from here on */
 void mark_poison(const m68k_ref &r) {
@@ -457,6 +995,11 @@ std::string check_mis(const gen_bus &bus, bool exc, uint32_t sp) {
  * format / vector word) and the pc it returns to, or 0 (why) */
 uint32_t run_handler(m68k_ref &ref, gen_bus &bus, uint64_t &steps, int &vec, std::string &why) {
   const uint32_t sp = ref.a(7);
+  /* the frame was stacked outside memory (a7 wild when the exception hit) */
+  if(sp >= MEM_SZ - 8) {
+    why = "an exception frame outside memory";
+    return 0;
+  }
   vec = ((bus.byte(sp + 6) << 8 | bus.byte(sp + 7)) & 0xfff) / 4;
   bus.in_hnd = true;
   for(int k = 0; k < 24 and in_handler(ref.pc()) and why.empty(); k++) {
@@ -492,6 +1035,109 @@ uint32_t run_handler(m68k_ref &ref, gen_bus &bus, uint64_t &steps, int &vec, std
   return why.empty() ? ref.pc() : 0;
 }
 
+/* --afault: one random instruction in BREAK_BIAS (supervisor state) is
+ * preceded by a page break: MOVE.L #d,(slot).L for a page an address
+ * register a0-a6 points into (in a data region, page 0 never: the vectors
+ * and counters), not a page under the interrupt stack pointer's window:
+ * d is the good descriptor made invalid (1/2), write-protected (1/4) or
+ * supervisor-only (1/4); an indirect slot is made invalid.  The PFLUSHA
+ * follows (the caller).  False if no register qualifies */
+const uint32_t BREAK_BIAS = 24;
+bool break_page(const m68k_ref &ref, std::mt19937_64 &rng, std::vector<uint16_t> &w) {
+  const uint32_t pg = pg_size();
+  const int r = static_cast<int>(rng() % 7);
+  const uint32_t a = ref.a(r);
+  const uint32_t sp = isp_of(ref);
+  if(not in_data(a, 4) or a < pg) return false;
+  const uint32_t page = a / pg;
+  if(page == (sp - 1) / pg or page == (sp - GUARD - 64) / pg or page == sp / pg) return false;
+  const uint32_t slot = TBL_PGT + 4 * page;
+  const uint32_t sh = TBL_SHADOW + 4 * page;
+  const uint32_t good = static_cast<uint32_t>((g_mem[sh] << 24) | (g_mem[sh + 1] << 16) | (g_mem[sh + 2] << 8) | g_mem[sh + 3]);
+  const uint32_t k = static_cast<uint32_t>(rng() % 4);
+  const uint32_t d = ((good & 3) == 2 or k < 2) ? (good & ~3u) : (k == 2) ? (good | 4) : (good | 0x80);
+  w = {0x23fc, static_cast<uint16_t>(d >> 16), static_cast<uint16_t>(d), static_cast<uint16_t>(slot >> 16),
+       static_cast<uint16_t>(slot)};
+  return true;
+}
+
+/* --afault: the instruction at at took an access fault (the reference is in
+ * h_acc with a format 7 frame): the handler runs to its RTE, which must
+ * return to at, the attempt's and the handler's writes go to bus.pend0, and
+ * the instruction runs again -- up to three faults (a later one on another
+ * page).  "" when the reference is past them (at the retry's end, or in
+ * another exception's handler: the caller's paths), else why.  steps / n:
+ * the attempts' and the handlers' steps, the faults */
+std::string afault_rounds(m68k_ref &ref, gen_bus &bus, uint32_t at, uint64_t &steps, int &n, int32_t mc_entry) {
+  const uint32_t ilo = bus.ilo, ihi = bus.ihi;
+  for(int round = 0; g_afault and in_handler(ref.pc()); round++) {
+    const uint32_t sp = ref.a(7);
+    if(sp >= MEM_SZ - 64) {
+      return "an exception frame outside memory";
+    }
+    const int vec = ((bus.byte(sp + 6) << 8 | bus.byte(sp + 7)) & 0xfff) / 4;
+    if(vec != 2) {
+      return "";
+    }
+    if(round >= 3) return "access faults that do not end";
+    if(bus.violation) return bus.why;
+    if(ref.halted()) return "halted";
+    std::string why = check_mis(bus, true, sp);
+    if(not why.empty()) return why;
+    /* (uisa exception.s stores the format 7 frame's longwords as such: the
+     * core needs them aligned) */
+    if((sp & 3) != 0 and not g_misalign) return "an access fault with the stack pointer not 4-aligned";
+    uint64_t hs = 0;
+    int v = -1;
+    /* (an access outside memory faults on the tables' invalid root before
+     * the bus sees it: h_acc cannot map it) */
+    const uint32_t fa = static_cast<uint32_t>((bus.byte(sp + 20) << 24) | (bus.byte(sp + 21) << 16) |
+					      (bus.byte(sp + 22) << 8) | bus.byte(sp + 23));
+    if(not in_data(fa, 1)) return "an access fault outside the data regions";
+    /* uisa bfwrite writes the CCR before its stores (and byte 4 before the
+     * others): a fault on one of them leaves the flags changed where
+     * q800sim restores them (FE68K.md W5) */
+    const uint16_t ssw = static_cast<uint16_t>((bus.byte(sp + 12) << 8) | bus.byte(sp + 13));
+    if(mc_entry == static_cast<int32_t>(fe68k::MC_SYM_bfwrite) and not(ssw & 0x100)) {
+      return "a write fault in bfwrite (it writes the CCR first)";
+    }
+    /* a PLA bitfield flow with a memory-indirect EA: the front end cannot
+     * tell a fault on the pointer (q800sim: SIZE long) from one on the
+     * field (SIZE byte), and patches neither (FE68K.md W5) */
+    const uint16_t aop = static_cast<uint16_t>((g_mem[at] << 8) | g_mem[at + 1]);
+    const uint16_t aext = static_cast<uint16_t>((g_mem[at + 4] << 8) | g_mem[at + 5]);
+    const int eam = (aop >> 3) & 7, ear = aop & 7;
+    if(mc_entry < 0 and (aop & 0xf8c0) == 0xe8c0 and (eam == 6 or (eam == 7 and ear == 3)) and (aext & 0x100) and
+       (aext & 7) != 0) {
+      return "an access fault in a PLA bitfield with a memory-indirect EA";
+    }
+    const uint32_t cont = run_handler(ref, bus, hs, v, why);
+    if(not why.empty()) return why;
+    if(cont != at) return "an access fault that returns elsewhere";
+    steps += 1 + hs;
+    ++n;
+    for(const auto &kv : bus.pend) bus.pend0[kv.first] = kv.second;
+    bus.pend.clear();
+    bus.mis.clear();
+    bus.violation = false;
+    bus.ilo = ilo;
+    bus.ihi = ihi;
+    bus.fetch_end = 0;
+    mark_poison(ref);
+    ref.step();
+  }
+  return "";
+}
+/* --afault: keep the faulting attempts' writes (before the instruction's own) */
+void commit_pend0(gen_bus &bus, std::vector<std::pair<uint32_t, uint8_t>> *undo) {
+  for(const auto &kv : bus.pend0) {
+    if(undo != nullptr) undo->emplace_back(kv.first, g_mem[kv.first]);
+    g_mem[kv.first] = kv.second;
+    if(s6()) g_wt[kv.first] = g_t;
+  }
+  bus.pend0.clear();
+}
+
 /* S4: what a kept instruction may not do to the machine, now that millicode
  * (MOVE / ORI / ANDI / EORI to SR, MOVEC, CINV / CPUSH ...) is in the
  * programs.  "" = fine.  op / ext: the opword and the word after it; sr: the
@@ -516,7 +1162,7 @@ std::string machine_gate(uint16_t op, uint16_t ext, uint16_t sr, uint16_t sr0 = 
   /* MOVEC to a register that changes how memory or the caches behave (CACR,
    * TC, the TTRs, URP, SRP): SFC, DFC, USP, VBR, MSP, ISP (a7) and MMUSR may
    * be written */
-  if(op == 0x4e7b) {
+  if(op == 0x4e7b and not g_mmu_setup) {
     const int c = ext & 0xfff;
     if((c >= 0x002 and c <= 0x007) or c == 0x806 or c == 0x807) {
       return "MOVEC to a control register that changes memory behaviour";
@@ -986,13 +1632,20 @@ struct cf_gen {
   std::map<std::string, std::string> disagree_ex;
   std::vector<uint16_t> exc_cand;   /* S6: opwords decode raises an exception for, drawn 1 in EXC_BIAS */
   uint64_t rollbacks = 0;
+  /* --afault: the current instruction's faulting attempts (afault_rounds),
+   * and the totals kept */
+  uint64_t af_steps = 0;
+  int af_n = 0;
+  uint64_t afaults = 0, breaks = 0;
   static const int MAXD = 12;
   idx_maker im;
   movem_maker mvm;
-  std::map<std::string, uint64_t> idx_made;
+  fp_maker fpm;
+  std::map<std::string, uint64_t> idx_made, fp_made;
 
-  explicit cf_gen(uint64_t seed) : rng(seed), ref(&bus, CODE), im(rng), mvm(rng) {
+  explicit cf_gen(uint64_t seed) : rng(seed), ref(&bus, CODE), im(rng), mvm(rng), fpm(rng) {
     ref.set_cacr(CORE_CACR);
+    g_pend0 = &bus.pend0;
     im.reg = [this](int r) { return reg(r); };
     im.readable = [](uint32_t a, int nb) { return in_data(a, nb) or in_pool(a, nb); };
     im.load32 = [](uint32_t a) {
@@ -1006,6 +1659,8 @@ struct cf_gen {
       hi = g_pools.back().second;
       return true;
     };
+    fpm.reg = [this](int r) { return reg(r); };
+    fpm.data_addr = [this]() { return data_addr(); };
   }
   uint32_t rnd(uint32_t k) { return static_cast<uint32_t>(rng() % k); }
   static uint16_t word(uint32_t a) { return static_cast<uint16_t>((g_mem[a] << 8) | g_mem[a + 1]); }
@@ -1060,6 +1715,8 @@ struct cf_gen {
       post.pc = ref.pc();
       post.sr = ref.sr();
       for(int i = 0; i < UISA_CTL_NUM; i++) post.ctl[i] = ref.ctl(i);
+
+      fp_state(ref, post);
       std::string bad;
       if(mm.bad) {
 	why6 = mm.why;
@@ -1092,6 +1749,9 @@ struct cf_gen {
 				      : (cont > at and cont <= at + static_cast<uint32_t>(ilen + (mc ? MC_XLEN : 0)) and
 					 ((cont - at) & 1) == 0);
       if(not okc) why6 = "an exception that returns elsewhere";
+      /* a decode-time exception: the reference's vector must be the one the
+       * front end raises (both were never compared before seed 96243) */
+      if(why6.empty() and xvec != 0 and vec != xvec) why6 = "a decode-time exception with another vector";
     }
     if(why6.empty()) why6 = machine_gate(op, word(at + 2), ref.sr(), sr0, false);
     if(why6.empty() and (fetch_end0 > cont or mm.load_end > cont)) why6 = "read of the code past the instruction";
@@ -1108,13 +1768,15 @@ struct cf_gen {
       ref = saved;
       return false;
     }
+    commit_pend0(bus, &g_undo);
     for(auto &kv : bus.pend) {
       g_undo.emplace_back(kv.first, g_mem[kv.first]);
       g_mem[kv.first] = kv.second;
       g_wt[kv.first] = g_t;
     }
     mark_poison(ref);
-    dyn += 1 + hsteps;
+    dyn += 1 + hsteps + af_steps;
+    afaults += static_cast<uint64_t>(af_n);
     ++g_kept;
     exc_made["vector " + std::to_string(vec) + (xvec ? " (decode)" : "")]++;
     return true;
@@ -1167,6 +1829,7 @@ struct cf_gen {
     }
     const m68k_ref saved = ref;
     bus.pend.clear();
+    bus.pend0.clear();
     bus.violation = false;
     bus.ilo = at;
     bus.ihi = at + static_cast<uint32_t>(ilen + (mc ? MC_XLEN : 0));
@@ -1174,6 +1837,13 @@ struct cf_gen {
     mm.ilo = bus.ilo;
     mm.ihi = bus.ihi;
     bus.allow_prot = construct;
+    /* (--afault: a construct may write the page tables: a page break, also
+     * when a loop replays it) */
+    struct tbl_guard {
+      bool old;
+      explicit tbl_guard(bool on) : old(g_allow_tbl) { g_allow_tbl = old or (on and g_afault); }
+      ~tbl_guard() { g_allow_tbl = old; }
+    } tg(construct);
     uisa_m68k_state pre;
     for(int i = 0; i < 8; i++) {
       pre.r[i] = ref.d(i);
@@ -1182,10 +1852,23 @@ struct cf_gen {
     pre.pc = at;
     pre.sr = ref.sr();
     for(int i = 0; i < UISA_CTL_NUM; i++) pre.ctl[i] = ref.ctl(i);
+
+    fp_state(ref, pre);
     const uint16_t sr0 = ref.sr();
     bus.exc_ok = s6();
     bus.mis.clear();
     ref.step();
+    /* --afault: access faults first (h_acc, then the instruction again) */
+    af_steps = 0;
+    af_n = 0;
+    if(g_afault) {
+      const std::string w = afault_rounds(ref, bus, at, af_steps, af_n, mc ? fe.mc_entry : -1);
+      if(not w.empty()) {
+	rejects[w]++;
+	ref = saved;
+	return false;
+      }
+    }
     if(s6() and in_handler(ref.pc()) and not in_handler(at)) {
       return exc_tail(construct, at, op, ilen, mc, xvec, fe, mm, pre, saved, sr0);
     }
@@ -1231,6 +1914,8 @@ struct cf_gen {
     post.pc = ref.pc();
     post.sr = ref.sr();
     for(int i = 0; i < UISA_CTL_NUM; i++) post.ctl[i] = ref.ctl(i);
+
+    fp_state(ref, post);
     if(mm.bad) {
       rejects[mm.why]++;
       ref = saved;
@@ -1268,6 +1953,7 @@ struct cf_gen {
       ref = saved;
       return false;
     }
+    commit_pend0(bus, &g_undo);
     for(auto &kv : bus.pend) {
       g_undo.emplace_back(kv.first, g_mem[kv.first]);
       g_mem[kv.first] = kv.second;
@@ -1276,7 +1962,12 @@ struct cf_gen {
       for(auto &kv : bus.pend) g_wt[kv.first] = g_t;
       mark_poison(ref);
     }
-    ++dyn;
+    dyn += 1 + af_steps;
+    afaults += static_cast<uint64_t>(af_n);
+    if(af_n != 0) {
+      exc_made["vector 2 (access fault)" + std::string((pre.sr & 0x2000) ? "" : " (user)") +
+	       (mc ? " millicode" : chunks > 1 ? " long flow" : "")] += static_cast<uint64_t>(af_n);
+    }
     ++g_kept;
     if(cache_op(op)) g_last_cache = g_kept;
     if(mc) {
@@ -1325,20 +2016,42 @@ struct cf_gen {
 	    static_cast<uint16_t>(v)};
   }
   void set_reg(bool addr, int r, uint32_t v) {
+    if(g_misalign and addr and r == 7) v &= ~1u;   /* (an even stack pointer) */
     if(not emit_ctl(movel_imm(addr, r, v))) {
       std::cerr << "m68k_gen: setup instruction rejected at " << std::hex << pc << std::dec << "\n";
       exit(1);
     }
   }
+  /* (--afault: on pages that could hold the stack, as main's) */
   uint32_t data_addr() {
-    if(rnd(4) == 0) return R1_LO + 0x400 + 4 * rnd((R1_HI - R1_LO - 0x800) / 4);
-    return R2_LO + 0x1000 + 4 * rnd((R2_HI - R2_LO - 0x2000) / 4);
+    for(;;) {
+      uint32_t a = (rnd(4) == 0) ? R1_LO + 0x400 + 4 * rnd((R1_HI - R1_LO - 0x800) / 4)
+				 : R2_LO + 0x1000 + 4 * rnd((R2_HI - R2_LO - 0x2000) / 4);
+      if(g_misalign) a = mis_addr(a, rng);
+      if(stack_page_ok(a) and stack_page_ok(a - GUARD - 64)) return a;
+    }
+  }
+  /* --afault: a page break (break_page) and its PFLUSHA, as constructs */
+  bool page_break() {
+    if(not g_afault or not(ref.sr() & 0x2000)) return false;
+    std::vector<uint16_t> w;
+    if(not break_page(ref, rng, w)) return false;
+    g_allow_tbl = true;
+    const bool ok = emit_ctl(w);
+    g_allow_tbl = false;
+    if(not ok or not emit_ctl({0xf518})) {
+      std::cerr << "m68k_gen: a page break rejected at " << std::hex << pc << std::dec << "\n";
+      exit(1);
+    }
+    ++breaks;
+    built["page break"]++;
+    return true;
   }
   uint16_t ext_word() {
     switch(rnd(6)) {
     case 0: return static_cast<uint16_t>(rng());
-    case 1: return static_cast<uint16_t>(static_cast<int16_t>(rnd(512)) - 256) & 0xfffe;
-    case 2: return static_cast<uint16_t>(static_cast<int16_t>(rnd(64)) - 32) & 0xfffc;
+    case 1: return static_cast<uint16_t>(static_cast<int16_t>(rnd(512)) - 256) & (g_misalign ? 0xffff : 0xfffe);
+    case 2: return static_cast<uint16_t>(static_cast<int16_t>(rnd(64)) - 32) & (g_misalign ? 0xffff : 0xfffc);
     case 3: return static_cast<uint16_t>(R1_LO + 0x100 + 4 * rnd((R1_HI - R1_LO - 0x200) / 4));
     case 4: return static_cast<uint16_t>(R2_LO >> 16);
     default: return static_cast<uint16_t>(rnd(16));
@@ -1367,6 +2080,21 @@ struct cf_gen {
   void random_insn() {
     keep_regs();
     for(int t = 0; t < 2000; t++) {
+      if(g_fp and rnd(2) == 0) {
+	/* FP1: an FPU instruction, made */
+	std::vector<uint16_t> w;
+	if(not fpm.make(w, (ref.sr() & 0x2000) != 0)) continue;
+	for(size_t k = w.size(); k < 11; k++) w.push_back(ext_word());
+	put(pc, w);
+	if(exec_one(false)) {
+	  pc = ref.pc();
+	  built["random"]++;
+	  fp_made[fpm.last]++;
+	  fpm.kept();
+	  return;
+	}
+	continue;
+      }
       if(not g_s4 and rnd(MOVEM_BIAS) == 0) {
 	/* S5: a MOVEM, made */
 	std::vector<uint16_t> w;
@@ -1505,7 +2233,7 @@ struct cf_gen {
     /* S5: room for the prologues' saved registers too (MAXD frames of up to
      * 64 bytes), and they are protected as the return addresses are */
     const uint32_t room = g_s4 ? 0x200 : 0x600;
-    if((a7 & 3) or not(in_data(a7 - room, static_cast<int>(room)) and in_data(a7, 4))) set_reg(true, 7, data_addr());
+    if((a7 & (g_misalign ? 1 : 3)) or not(in_data(a7 - room, static_cast<int>(room)) and in_data(a7, 4))) set_reg(true, 7, data_addr());
     bus.prot_hi = ref.a(7);
     bus.prot_lo = ref.a(7) - 4 * (MAXD + 4) - (g_s4 ? 0 : 64 * (MAXD + 1));
   }
@@ -1805,6 +2533,9 @@ bool cf_gen::item(int nest) {
   else if(r < 86) ok = jmp_over();
   else if(r < 89) ok = pool();
   else ok = pool_load();
+  /* --afault: a page break before one item in BREAK_BIAS / 2 (an item is
+   * about two instructions) */
+  if(g_afault and rnd(BREAK_BIAS / 2) == 0) page_break();
   (void)nest;
   if(not ok) random_insn();
   return ok;
@@ -1828,13 +2559,15 @@ struct img_bus : m68k_bus {
 
 int gen_cf(uint64_t seed, int n, const std::string &out_name, const std::string &stats_name) {
   cf_gen g(seed);
+  g_probe_ref = &g.ref;
   for(uint32_t a = R1_LO; a < R1_HI; a++) g_mem[a] = static_cast<uint8_t>(g.rng());
   for(uint32_t a = R2_LO; a < R2_HI; a++) g_mem[a] = static_cast<uint8_t>(g.rng());
+  if(g_mmu) mmu_tables(seed);
   const std::vector<uint8_t> init = g_mem;
   {
     zero_mem z;
     for(uint32_t op = 0; op < 65536; op++) {
-      if(op == fe68k::HALT_OPWORD) continue;
+      if(op == fe68k::HALT_OPWORD or cp1(op)) continue;
       const Flow f = select_flow(static_cast<uint16_t>(op), 0x2700, CODE, z);
       const Flow fu = select_flow(static_cast<uint16_t>(op), 0x0000, CODE, z);
       int cls = fe68k::BC_NONE;
@@ -1858,6 +2591,16 @@ int gen_cf(uint64_t seed, int n, const std::string &out_name, const std::string 
     }
   }
   if(not g_no_mc) add_mc_ext_forms(g.mc_cand);
+  if(g_mmu) {
+    g_mmu_setup = true;
+    for(const auto &w : mmu_prologue()) {
+      if(not g.emit_ctl(w)) {
+	std::cerr << "m68k_gen: the MMU prologue rejected at " << std::hex << g.pc << std::dec << "\n";
+	return 1;
+      }
+    }
+    g_mmu_setup = false;
+  }
   for(int r = 0; r < 8; r++) g.set_reg(false, r, static_cast<uint32_t>(g.rng()));
   for(int r = 0; r < 8; r++) g.set_reg(true, r, g.data_addr());
   if(s6()) {
@@ -1911,7 +2654,7 @@ int gen_cf(uint64_t seed, int n, const std::string &out_name, const std::string 
   for(int i = 0; i < 8; i++) same = same and r2.d(i) == g.ref.d(i) and r2.a(i) == g.ref.a(i);
   for(uint32_t a = 0; a < MEM_SZ and same; a++) {
     /* (past the end, g_mem keeps the tries' bytes) */
-    if(a < code_end or a >= R2_LO) same = (img[a] == g_mem[a]);
+    if((a < code_end or a >= R2_LO) and not in_tbl(a, 1)) same = (img[a] == g_mem[a]);
   }
   if(not same) {
     std::cerr << "m68k_gen: the program does not replay: " << steps << " steps (generated " << g.dyn << "), pc "
@@ -1938,6 +2681,7 @@ int gen_cf(uint64_t seed, int n, const std::string &out_name, const std::string 
     words(0, VEC_HI, img0);
     words(HCODE, (g_hcode_end + 3) & ~3u, img0);
   }
+  if(g_mmu) words(TBL_LO, TBL_HI, img0);
   o << "entry " << std::hex << CODE << std::dec << "\n";
   if(not stats_name.empty()) {
     std::ofstream st(stats_name);
@@ -1950,10 +2694,12 @@ int gen_cf(uint64_t seed, int n, const std::string &out_name, const std::string 
     for(auto &kv : g.idx_made) st << "index " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.mc_made) st << "millicode " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.movem_made) st << "movem " << kv.second << " " << kv.first << "\n";
+    for(auto &kv : g.fp_made) st << "fp " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.long_made) st << "longflow " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.exc_made) st << "exception " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.rejects) st << "reject " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.disagree) st << "disagree " << kv.second << " " << kv.first << " e.g. " << g.disagree_ex[kv.first] << "\n";
+    if(g_afault) st << "afault faults " << g.afaults << " breaks " << g.breaks << "\n";
   }
   return 0;
 }
@@ -1971,18 +2717,35 @@ int main(int argc, char **argv) {
     else if(a == "--no-mc") g_no_mc = true;
     else if(a == "--s4") g_s4 = true;
     else if(a == "--s5") g_s5 = true;
+    else if(a == "--mmu") g_mmu = true;
+    else if(a == "--afault") g_mmu = g_afault = true;
+    else if(a == "--unc") g_mmu = g_unc = true;
+    else if(a == "--misalign") g_misalign = true;
+    else if(a == "--fp") g_fp = true;
     else if(a == "--seed" and i + 1 < argc) seed = std::stoull(argv[++i]);
     else if(a == "--n" and i + 1 < argc) n = std::stoi(argv[++i]);
     else if(a == "-o" and i + 1 < argc) out_name = argv[++i];
     else if(a == "--stats" and i + 1 < argc) stats_name = argv[++i];
     else {
-      std::cerr << "usage: m68k_gen [--cf] [--no-mc] [--s4] [--s5] --seed S --n N -o prog.hex [--stats stats.txt]\n";
+      std::cerr << "usage: m68k_gen [--cf] [--no-mc] [--s4] [--s5] [--mmu] [--afault] [--unc] [--misalign] --seed S --n N -o prog.hex [--stats stats.txt]\n";
       return 2;
     }
   }
+  if(g_afault and not s6()) {
+    std::cerr << "m68k_gen: --afault needs the S6 programs (not --s4 / --s5)\n";
+    return 2;
+  }
+  /* (--afault: h_acc's page shift; mmu_tables sets the same) */
+  if(g_afault) g_mmu_tc = (seed & 1) ? 0xc000 : 0x8000;
   if(s6()) {
     install_handlers();
   }
+  /* --misalign: every instruction's scope is its misaligned re-run's too (its
+   * flow split into byte pieces must be deliverable: fe68k_scope.hh
+   * scope_mis), whether or not its accesses turn out misaligned (the flow
+   * model's and the reference's accesses differ: q800sim's bitfields are
+   * byte-wise) */
+  fe68k::scope_mis() = g_misalign;
   if(cf) {
     return gen_cf(seed, n, out_name, stats_name);
   }
@@ -2001,7 +2764,7 @@ int main(int argc, char **argv) {
   {
     zero_mem z;
     for(uint32_t op = 0; op < 65536; op++) {
-      if(op == fe68k::HALT_OPWORD) continue;
+      if(op == fe68k::HALT_OPWORD or cp1(op)) continue;
       const Flow f = select_flow(static_cast<uint16_t>(op), 0x2700, CODE, z);
       const Flow fu = select_flow(static_cast<uint16_t>(op), 0x0000, CODE, z);
       if(g_no_mc and fe68k::eff_flow(f, fu).kind == K_MILLICODE) continue;
@@ -2029,11 +2792,15 @@ int main(int argc, char **argv) {
 
   for(uint32_t a = R1_LO; a < R1_HI; a++) g_mem[a] = static_cast<uint8_t>(rng());
   for(uint32_t a = R2_LO; a < R2_HI; a++) g_mem[a] = static_cast<uint8_t>(rng());
+  if(g_mmu) mmu_tables(seed);
 
   gen_bus bus;
+  g_pend0 = &bus.pend0;
   m68k_ref ref(&bus, CODE);
   ref.set_cacr(CORE_CACR);
+  g_probe_ref = &ref;
   uint32_t pc = CODE;
+  uint64_t n_afault = 0, n_afault_steps = 0, n_breaks = 0;
   std::map<std::string, uint64_t> rejects, disagree, mnem, eas, mc_made, long_made, movem_made, exc_made;
   std::map<std::string, std::string> disagree_ex;
   uint64_t n_random = 0, n_setup = 0, tries = 0, n_hsteps = 0, n_user = 0;
@@ -2067,6 +2834,7 @@ int main(int argc, char **argv) {
     /* the reference */
     const m68k_ref saved = ref;
     bus.pend.clear();
+    bus.pend0.clear();
     bus.violation = false;
     bus.ilo = pc;
     bus.ihi = pc + static_cast<uint32_t>(ilen + (mc ? MC_XLEN : 0));
@@ -2081,11 +2849,28 @@ int main(int argc, char **argv) {
     pre.pc = pc;
     pre.sr = ref.sr();
     for(int i = 0; i < UISA_CTL_NUM; i++) pre.ctl[i] = ref.ctl(i);
+
+    fp_state(ref, pre);
     const uint16_t sr0 = ref.sr();
     const uint16_t ext1 = static_cast<uint16_t>((g_mem[pc + 2] << 8) | g_mem[pc + 3]);
     bus.exc_ok = s6();
     bus.mis.clear();
     ref.step();
+    /* --afault: access faults first (h_acc, then the instruction again) */
+    uint64_t af_steps = 0;
+    int af_n = 0;
+    if(g_afault) {
+      const std::string w = afault_rounds(ref, bus, pc, af_steps, af_n, mc ? fe.mc_entry : -1);
+      if(not w.empty()) {
+	rejects[w]++;
+	ref = saved;
+	if(forced) {
+	  std::cerr << "m68k_gen: setup instruction " << std::hex << op << " rejected at " << pc << std::dec << ": " << w << "\n";
+	  exit(1);
+	}
+	return false;
+      }
+    }
     if(s6() and in_handler(ref.pc())) {
       /* S6: the instruction took an exception: the model (the instruction
        * and the exception entry, against the reference at the handler),
@@ -2105,6 +2890,8 @@ int main(int argc, char **argv) {
 	post.pc = ref.pc();
 	post.sr = ref.sr();
 	for(int i = 0; i < UISA_CTL_NUM; i++) post.ctl[i] = ref.ctl(i);
+
+	fp_state(ref, post);
 	std::string bad;
 	if(mm.bad) {
 	  why6 = mm.why;
@@ -2137,6 +2924,9 @@ int main(int argc, char **argv) {
 					: (cont > pc and cont <= pc + static_cast<uint32_t>(ilen + (mc ? MC_XLEN : 0)) and
 					   ((cont - pc) & 1) == 0);
 	if(not okc) why6 = "an exception that returns elsewhere";
+	/* a decode-time exception: the reference's vector must be the one the
+	 * front end raises (both were never compared before seed 96243) */
+	if(why6.empty() and xvec != 0 and vec != xvec) why6 = "a decode-time exception with another vector";
       }
       if(why6.empty()) why6 = machine_gate(op, ext1, ref.sr(), sr0, false);
       if(why6.empty() and (fetch_end0 > cont or mm.load_end > cont)) why6 = "read of the code past the instruction";
@@ -2150,13 +2940,16 @@ int main(int argc, char **argv) {
 	}
 	return false;
       }
+      commit_pend0(bus, nullptr);
       for(auto &kv : bus.pend) {
 	g_mem[kv.first] = kv.second;
 	g_wt[kv.first] = g_t;
       }
       mark_poison(ref);
       ++g_kept;
-      n_hsteps += hsteps;
+      n_hsteps += hsteps + af_steps;
+      n_afault += static_cast<uint64_t>(af_n);
+      n_afault_steps += af_steps;
       {
 	const std::string dis = m68k_ref(saved).disasm(pc);
 	std::string mn = dis.substr(0, dis.find(' '));
@@ -2222,6 +3015,8 @@ int main(int argc, char **argv) {
     post.pc = ref.pc();
     post.sr = ref.sr();
     for(int i = 0; i < UISA_CTL_NUM; i++) post.ctl[i] = ref.ctl(i);
+
+    fp_state(ref, post);
     std::string bad;
     if(mm.bad) {
       bad = mm.why;
@@ -2249,12 +3044,21 @@ int main(int argc, char **argv) {
       }
       return false;
     }
+    commit_pend0(bus, nullptr);
     for(auto &kv : bus.pend) g_mem[kv.first] = kv.second;
     if(s6()) {
       for(auto &kv : bus.pend) g_wt[kv.first] = g_t;
       mark_poison(ref);
     }
     ++g_kept;
+    n_afault += static_cast<uint64_t>(af_n);
+    n_afault_steps += af_steps;
+    n_hsteps += af_steps;
+    if(af_n != 0) {
+      const std::string dis = ref.disasm(pc);
+      exc_made["vector 2 (access fault)" + std::string((pre.sr & 0x2000) ? "" : " (user)") +
+	       (mc ? " millicode" : chunks > 1 ? " long flow" : "")] += static_cast<uint64_t>(af_n);
+    }
     if(cache_op(op)) g_last_cache = g_kept;
     if(not forced) {
       const std::string dis = ref.disasm(pc);
@@ -2281,27 +3085,42 @@ int main(int argc, char **argv) {
   };
 
   auto set_reg = [&](bool addr, int r, uint32_t v) {
+    if(g_misalign and addr and r == 7) v &= ~1u;   /* (an even stack pointer) */
     put16(pc, static_cast<uint16_t>((addr ? 0x207c : 0x203c) | (r << 9)));
     put16(pc + 2, static_cast<uint16_t>(v >> 16));
     put16(pc + 4, static_cast<uint16_t>(v));
     attempt(true);
     ++n_setup;
   };
+  /* (--afault: on pages that could hold the stack: a7 may be set to it) */
   auto data_addr = [&]() -> uint32_t {
-    if(rnd(4) == 0) return R1_LO + 0x400 + 4 * rnd((R1_HI - R1_LO - 0x800) / 4);
-    return R2_LO + 0x1000 + 4 * rnd((R2_HI - R2_LO - 0x2000) / 4);
+    for(;;) {
+      uint32_t a = (rnd(4) == 0) ? R1_LO + 0x400 + 4 * rnd((R1_HI - R1_LO - 0x800) / 4)
+				 : R2_LO + 0x1000 + 4 * rnd((R2_HI - R2_LO - 0x2000) / 4);
+      if(g_misalign) a = mis_addr(a, rng);
+      if(stack_page_ok(a) and stack_page_ok(a - GUARD - 64)) return a;
+    }
   };
   auto ext_word = [&]() -> uint16_t {
     switch(rnd(6)) {
     case 0: return static_cast<uint16_t>(rng());
-    case 1: return static_cast<uint16_t>(static_cast<int16_t>(rnd(512)) - 256) & 0xfffe;
-    case 2: return static_cast<uint16_t>(static_cast<int16_t>(rnd(64)) - 32) & 0xfffc;
+    case 1: return static_cast<uint16_t>(static_cast<int16_t>(rnd(512)) - 256) & (g_misalign ? 0xffff : 0xfffe);
+    case 2: return static_cast<uint16_t>(static_cast<int16_t>(rnd(64)) - 32) & (g_misalign ? 0xffff : 0xfffc);
     case 3: return static_cast<uint16_t>(R1_LO + 0x100 + 4 * rnd((R1_HI - R1_LO - 0x200) / 4));
     case 4: return static_cast<uint16_t>(R2_LO >> 16);
     default: return static_cast<uint16_t>(rnd(16));
     }
   };
 
+  if(g_mmu) {
+    g_mmu_setup = true;
+    for(const auto &w : mmu_prologue()) {
+      for(size_t k = 0; k < w.size(); k++) put16(pc + 2 * static_cast<uint32_t>(k), w[k]);
+      attempt(true);
+      ++n_setup;
+    }
+    g_mmu_setup = false;
+  }
   for(int r = 0; r < 8; r++) set_reg(false, r, static_cast<uint32_t>(rng()));
   for(int r = 0; r < 8; r++) set_reg(true, r, data_addr());
   /* S6: the interrupt mask down (ANDI #$F8FF,SR): interrupts may come from
@@ -2327,6 +3146,10 @@ int main(int argc, char **argv) {
   movem_maker mvm(rng);
   mvm.reg = im.reg;
   mvm.im = &im;
+  fp_maker fpm(rng);
+  fpm.reg = im.reg;
+  fpm.data_addr = data_addr;
+  std::map<std::string, uint64_t> fp_made;
 
   int user_left = 0;
   while(n_random < static_cast<uint64_t>(n)) {
@@ -2368,12 +3191,39 @@ int main(int argc, char **argv) {
     if((n_random % 64) == 63) set_reg(true, static_cast<int>(rnd(8)), data_addr());
     if(s6() and (n_random % 256) == 255 and (ref.sr() & 0x2000) and (ref.sr() & 0x0700) and (ref.a(7) & 1) == 0 and
        (in_range(ref.a(7) - GUARD, static_cast<int>(GUARD), R1_LO, R1_HI) or
-	in_range(ref.a(7) - GUARD, static_cast<int>(GUARD), R2_LO, R2_HI))) {
+	in_range(ref.a(7) - GUARD, static_cast<int>(GUARD), R2_LO, R2_HI)) and irq_safe_at(ref.a(7))) {
       unmask();
+    }
+    /* --afault: break the page an address register points into now and
+     * then (supervisor state, not the interrupt stack's pages) */
+    if(g_afault and (ref.sr() & 0x2000) and n_random > 16 and rnd(BREAK_BIAS) == 0) {
+      std::vector<uint16_t> w;
+      if(break_page(ref, rng, w)) {
+	for(size_t k = 0; k < w.size(); k++) put16(pc + 2 * static_cast<uint32_t>(k), w[k]);
+	g_allow_tbl = true;
+	attempt(true);
+	g_allow_tbl = false;
+	put16(pc, 0xf518);
+	attempt(true);
+	++n_breaks;
+      }
     }
     bool kept = false;
     for(int t = 0; t < 2000 and not kept; t++) {
       ++tries;
+      if(g_fp and rnd(2) == 0) {
+	/* FP1: an FPU instruction, made */
+	std::vector<uint16_t> w;
+	if(not fpm.make(w, (ref.sr() & 0x2000) != 0)) continue;
+	for(size_t k = 0; k < w.size(); k++) put16(pc + 2 * static_cast<uint32_t>(k), w[k]);
+	for(size_t k = w.size(); k < 11; k++) put16(pc + 2 * static_cast<uint32_t>(k), ext_word());
+	kept = attempt(false);
+	if(kept) {
+	  fp_made[fpm.last]++;
+	  fpm.kept();
+	}
+	continue;
+      }
       if(not g_s4 and rnd(MOVEM_BIAS) == 0) {
 	/* S5: a MOVEM, made */
 	std::vector<uint16_t> w;
@@ -2442,6 +3292,11 @@ int main(int argc, char **argv) {
     words(0, VEC_HI, g_mem);
     words(HCODE, (g_hcode_end + 3) & ~3u, g_mem);
   }
+  if(g_mmu) {
+    std::vector<uint8_t> t(MEM_SZ, 0);
+    std::copy(g_tbl0.begin(), g_tbl0.end(), t.begin() + TBL_LO);
+    words(TBL_LO, TBL_HI, t);
+  }
   o << "entry " << std::hex << CODE << std::dec << "\n";
 
   if(not stats_name.empty()) {
@@ -2454,7 +3309,9 @@ int main(int argc, char **argv) {
     for(auto &kv : movem_made) st << "movem " << kv.second << " " << kv.first << "\n";
     for(auto &kv : long_made) st << "longflow " << kv.second << " " << kv.first << "\n";
     for(auto &kv : exc_made) st << "exception " << kv.second << " " << kv.first << "\n";
+    for(auto &kv : fp_made) st << "fp " << kv.second << " " << kv.first << "\n";
     if(s6()) st << "s6 handler_steps " << n_hsteps << " user_segments " << n_user << "\n";
+    if(g_afault) st << "afault faults " << n_afault << " steps " << n_afault_steps << " breaks " << n_breaks << "\n";
     for(auto &kv : rejects) st << "reject " << kv.second << " " << kv.first << "\n";
     for(auto &kv : disagree) st << "disagree " << kv.second << " " << kv.first << " e.g. " << disagree_ex[kv.first] << "\n";
   }

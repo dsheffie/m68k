@@ -18,7 +18,8 @@
  * cas.32, the guest ops with the 68k flags, the cache ops cpush / cinv
  * (serializing cache maintenance, the 68040's CPUSH / CINV), and the
  * millicode predicate u's ops: the probes (U_PROBE, every um form), ld.c.N /
- * st.c.N and b.u / b.nu.  u is the third renamed flag resource (u_src_valid
+ * st.c.N and b.u / b.nu, and tlbflush (W2: a serializing U_CSR that pulses
+ * exec.sv's atc_flush).  u is the third renamed flag resource (u_src_valid
  * / u_dst_valid, as X).  Everything else (guest branches, locked sequences
  * -- ldl.N, stu.N and stu.c.N --, cas.8 / cas.16, the other system ops past
  * the CSRs) decodes as an illegal
@@ -226,6 +227,14 @@ module uisa_uop #(
       end
    endfunction // rstk_reg
 
+   /* FP1: FP register n (uisa fp_regs f0-f15) is FP arch register 2n, the
+    * even index the FP rename's 64-bit pairs use (decode_sparc.sv fidx) */
+   function automatic logic [`LG_PRF_ENTRIES-1:0] fp_reg(input logic [5:0] r);
+      begin
+	 fp_reg = {{(`LG_PRF_ENTRIES-5){1'b0}}, r[3:0], 1'b0};
+      end
+   endfunction // fp_reg
+
    /* the guest register file starts at arch register 32 (d0) */
    function automatic logic [`LG_PRF_ENTRIES-1:0] gidx_reg(input logic [4:0] i);
       begin
@@ -411,6 +420,85 @@ module uisa_uop #(
 	     t_u.br_type = BT_IND;
 	     t_u.srcA = w_rs1;
 	     t_u.srcA_valid = 1'b1;
+	  end
+	else if(t_dec.unit == 3'd6)
+	  begin
+	     /* FP1: the FP ops (spec FP section, uisa_pkg unit 6).  An FP
+	      * register specifier (t_dec.fpregs: bit 0 rd, 1 rs1, 2 rs2) n names
+	      * FP arch register 2n: the FP rename's 64-bit pairs (as SPARC's
+	      * doubles, decode_sparc.sv fidx).  Singles ride the low half of a
+	      * pair (jmp_imm[2:1] / [4:3] FSEL_LO, exec.sv fp_part); a single
+	      * result writes the whole pair, {0, single} (jmp_imm[5] clear).
+	      * Arithmetic and the converts go to the FP queue (is_fp); fmov /
+	      * fneg / fabs are its single-cycle sign ops.  The integer moves go
+	      * through the mem pipe as the MIPS ones did (exec.sv MEM_MOV, no
+	      * memory access): fsethi / fsetlo are MTC1 (data rs1 in srcA, the
+	      * old pair in srcB, jmp_imm[0] the high half), merged into the pair
+	      * at the response; fgethi / fgetlo are MFC1 (the pair in srcB). */
+	     t_u.imm = 'd0;
+	     t_u.jmp_imm = 'd0;
+	     t_u.srcA = fp_reg(t_dec.rs1);
+	     t_u.srcB = fp_reg(t_dec.rs2);
+	     t_u.dst = fp_reg(t_dec.rd);
+	     case(t_dec.op)
+	       UISA_FSETHI, UISA_FSETLO:
+		 begin
+		    t_u.op = MTC1;
+		    t_u.is_mem = 1'b1;
+		    t_u.srcA = w_rs1;
+		    t_u.srcA_valid = 1'b1;
+		    t_u.srcB = fp_reg(t_dec.rd);
+		    t_u.fp_srcB_valid = 1'b1;
+		    t_u.fp_dst_valid = 1'b1;
+		    t_u.jmp_imm[0] = (t_dec.op == UISA_FSETHI);
+		 end
+	       UISA_FGETHI, UISA_FGETLO:
+		 begin
+		    t_u.op = MFC1;
+		    t_u.is_mem = 1'b1;
+		    t_u.srcB = fp_reg(t_dec.rs1);
+		    t_u.fp_srcB_valid = 1'b1;
+		    t_u.dst = w_rd;
+		    t_u.dst_valid = w_wr_rd;
+		    t_u.jmp_imm[0] = (t_dec.op == UISA_FGETHI);
+		    if(!w_wr_rd)
+		      begin
+			 t_u.op = NOP;
+			 t_u.is_mem = 1'b0;
+			 t_u.fp_srcB_valid = 1'b0;
+		      end
+		 end
+	       default:
+		 begin
+		    t_u.is_fp = 1'b1;
+		    t_u.fp_srcA_valid = 1'b1;
+		    t_u.fp_srcB_valid = t_dec.reads_rs2;
+		    t_u.fp_dst_valid = 1'b1;
+		    case(t_dec.op)
+		      UISA_FADD_D: t_u.op = DP_ADD;
+		      UISA_FSUB_D: t_u.op = DP_SUB;
+		      UISA_FMUL_D: t_u.op = DP_MUL;
+		      UISA_FDIV_D: t_u.op = DP_DIV;
+		      UISA_FSQRT_D: t_u.op = DP_SQRT;
+		      UISA_FMUL_S: begin t_u.op = SP_MUL; t_u.jmp_imm[4:1] = 4'b0101; end
+		      UISA_FDIV_S: begin t_u.op = SP_DIV; t_u.jmp_imm[4:1] = 4'b0101; end
+		      UISA_FCVT_S_D: t_u.op = CVT_S_D;
+		      UISA_FCVT_D_S: begin t_u.op = CVT_D_S; t_u.jmp_imm[2:1] = 2'b01; end
+		      UISA_FMOV_D: t_u.op = DP_MOV;
+		      UISA_FNEG_D: t_u.op = DP_NEG;
+		      UISA_FABS_D: t_u.op = DP_ABS;
+		      default:
+			begin
+			   t_u.op = II;
+			   t_u.imm = {8'd0, `UISA_TT_ILLEGAL};
+			   t_u.is_fp = 1'b0;
+			   t_u.fp_srcA_valid = 1'b0;
+			   t_u.fp_srcB_valid = 1'b0;
+			   t_u.fp_dst_valid = 1'b0;
+			end
+		    endcase
+		 end
+	     endcase
 	  end
 	else if(m1_alu(t_dec.op))
 	  begin
@@ -604,12 +692,31 @@ module uisa_uop #(
 		    t_u.srcA_valid = t_dec.reads_rs1;
 		    t_u.dst = w_rd;
 		    t_u.dst_valid = w_wr_rd;
-		    t_u.serializing_op = (t_dec.op != UISA_CSRR);
+		    /* FP1: a read of fflags (CSR 0x23) serializes too, so every
+		     * older FP op has retired and ORed its flags in (core.sv
+		     * core_fcsr_flags5, exec.sv's CSR file) */
+		    t_u.serializing_op = (t_dec.op != UISA_CSRR) || (t_dec.imm[7:0] == 8'h23);
 		    if((t_dec.op == UISA_CSRR) && !w_wr_rd)
 		      begin
 			 t_u.op = NOP;
 			 t_u.is_int = 1'b0;
 		      end
+		 end
+	       UISA_TLBFLUSH:
+		 begin
+		    /* W2: the guest ATC flush (68040 PFLUSH / PFLUSHN / PFLUSHAN /
+		     * PFLUSHA: millicode/mmu.s pflush).  A U_CSR that writes no CSR
+		     * and no register: serializing like csrw, so it executes alone and
+		     * non-speculatively, where exec.sv pulses atc_flush with rs1 (the
+		     * page) and imm[2:0] (bit 0 page vs all, bit 1 non-global only,
+		     * bit 2 user only).  Nothing holds translations yet (no ATC until
+		     * W4): the pulse has no consumer. */
+		    t_u.op = U_CSR;
+		    t_u.is_int = 1'b1;
+		    t_u.srcA = w_rs1;
+		    t_u.srcA_valid = 1'b1;
+		    t_u.dst_valid = 1'b0;
+		    t_u.serializing_op = 1'b1;
 		 end
 	       UISA_CAS_32_H, UISA_CAS_32_GD, UISA_CAS_32_GP, UISA_CAS_32_GA:
 		 begin
@@ -723,7 +830,8 @@ module uisa_uop #(
 				 /* probe.r / probe.w, every um form (um 3 does not
 				  * decode) and space: U_PROBE in the ALU (exec.sv
 				  * w_pr_*), rd = the MMUSR; .us writes u, .ua reads and
-				  * writes it.  Kept with rd = x0 (a walk still stops) */
+				  * writes it.  Kept with rd = x0.  With TC.E set core.sv
+				  * moves it to the LSU (is_mem: a walk, W3) */
 				 t_u.op = U_PROBE;
 				 t_u.is_int = 1'b1;
 				 t_u.cond = {3'd0, probe_w(t_dec.op)};

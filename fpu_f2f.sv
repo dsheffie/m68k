@@ -1,8 +1,10 @@
 // Float <-> float format convert.
 //   to_double : 1 = f32 -> f64 (CVT.D.S, widen, exact)
 //               0 = f64 -> f32 (CVT.S.D, narrow, rounds; rm picks mode)
-// Denormal operand or a narrowing result that underflows -> denorm (punt, R4000
-// E-trap); narrowing overflow -> inf/max by rm (O,I); NaN payload kept, quieted (V on sNaN).
+// FP1: denormals in full (a denormal single widens to a normal double; a
+// narrowing result below the single range rounds to a denormal single, UF when
+// inexact); narrowing overflow -> inf/max by rm (O,I); NaN payload kept, quieted
+// (V on sNaN).
 
 `include "fp_nan.vh"
 
@@ -42,34 +44,69 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
    wire [63:0] 	 wide_zero = {s_sign, 63'd0};
    wire [10:0] 	 wide_exp  = {3'd0, s_exp} + 11'd896;   // bias 1023 - 127
    wire [63:0] 	 wide_norm = {s_sign, wide_exp, s_frac, 29'd0};
+   /* FP1: a denormal single widens to a normal double (exact): its leading one
+    * to the hidden bit, exponent 896 - (leading zeros) */
+   function automatic logic [4:0] lzc23(input logic [22:0] f);
+      logic [4:0] n;
+      logic 	  found;
+      begin
+	 n = 5'd23;
+	 found = 1'b0;
+	 for(integer i = 22; i >= 0; i = i - 1)
+	   begin
+	      if(!found && f[i])
+		begin
+		   n = 5'(22 - i);
+		   found = 1'b1;
+		end
+	   end
+	 lzc23 = n;
+      end
+   endfunction // lzc23
+   wire [4:0] 	 s_lz = lzc23(s_frac);
+   wire [23:0] 	 s_nfrac = {1'b0, s_frac} << (s_lz + 5'd1);
+   wire [63:0] 	 wide_den = {s_sign, 11'd896 - {6'd0, s_lz}, s_nfrac[22:0], 29'd0};
    /* FSR.NS: a denormal single widens to a zero of its sign */
-   wire [63:0] 	 wide_y = s_nan ? wide_nan : s_inf ? wide_inf : (s_zero | (ns & s_den)) ? wide_zero : wide_norm;
+   wire [63:0] 	 wide_y = s_nan ? wide_nan : s_inf ? wide_inf : (s_zero | (ns & s_den)) ? wide_zero :
+			  s_den ? wide_den : wide_norm;
 
    // ===== narrow f64 -> f32 (round 52->23) =====
    wire [31:0] 	 narrow_nan  = {d_sign, 8'hff, 1'b1, d_frac[50:29]};         /* the payload's top, quieted */
    wire [31:0] 	 narrow_inf  = {d_sign, 8'hff, 23'd0};
    wire [31:0] 	 narrow_zero = {d_sign, 31'd0};
 
-   wire signed [12:0] n_e = $signed({2'b0, d_exp}) - 13'sd896;   // f32 biased exp (signed)
-   wire 	 n_g = d_frac[28], n_s = |d_frac[27:0], n_lsb = d_frac[29];
+   /* the single's biased exponent (signed; a denormal double is at the
+    * smallest normal's exponent, 1, with no hidden bit: far below a single's
+    * range).  FP1: a value below the smallest single normal (n_e <= 0, tininess
+    * before rounding) is shifted right to it and rounded there: a denormal
+    * single (exponent field 0, or 1 when rounding carried into the hidden bit) */
+   wire signed [12:0] n_e = $signed({2'b0, (d_exp == 11'd0) ? 11'd1 : d_exp}) - 13'sd896;
+   wire 	 n_tiny = (n_e <= 13'sd0);
+   wire [52:0] 	 n_sig = {(d_exp != 11'd0), d_frac};
+   wire signed [12:0] n_k = 13'sd1 - n_e;
+   wire [5:0] 	 n_sh = !n_tiny ? 6'd0 : (n_k > 13'sd54) ? 6'd54 : 6'(n_k);
+   wire [52:0] 	 n_den = n_sig >> n_sh;
+   wire 	 n_lost = |(n_sig & ~({53{1'b1}} << n_sh));
+   wire 	 n_g = n_den[28], n_s = (|n_den[27:0]) | n_lost, n_lsb = n_den[29];
    wire 	 n_inexact = n_g | n_s;
    wire 	 n_round_up =
 		 (rm == 2'd0) ? (n_g & (n_s | n_lsb)) :
 		 (rm == 2'd1) ? 1'b0 :
 		 (rm == 2'd2) ? (~d_sign & n_inexact) :
 		                ( d_sign & n_inexact);
-   wire [23:0] 	 n_frac_rnd = {1'b0, d_frac[51:29]} + {23'd0, n_round_up};
-   wire 	 n_carry = n_frac_rnd[23];
+   wire [24:0] 	 n_frac_rnd = {1'b0, n_den[52:29]} + {24'd0, n_round_up};
+   wire 	 n_carry = n_frac_rnd[24];
    wire signed [12:0] n_e_f = n_e + {12'd0, n_carry};
-   wire 	 n_overflow  = (n_e_f >= 13'sd255);
-   wire 	 n_underflow = (n_e_f <= 13'sd0);
+   wire 	 n_overflow  = ~n_tiny & (n_e_f >= 13'sd255);
+   wire 	 n_underflow = n_tiny & n_inexact;
    wire 	 n_ovf_inf =
 		 (rm == 2'd0) ? 1'b1 :
 		 (rm == 2'd1) ? 1'b0 :
 		 (rm == 2'd2) ? ~d_sign :
 		                 d_sign;
    wire [31:0] 	 n_ovf_y = n_ovf_inf ? {d_sign, 8'hff, 23'd0} : {d_sign, 8'hfe, 23'h7fffff};
-   wire [31:0] 	 narrow_norm = {d_sign, n_e_f[7:0], n_frac_rnd[22:0]};
+   wire [7:0] 	 n_pack_e = n_tiny ? {7'd0, n_frac_rnd[23]} : n_e_f[7:0];
+   wire [31:0] 	 narrow_norm = {d_sign, n_pack_e, n_frac_rnd[22:0]};
    wire [31:0] 	 narrow_y32 = d_nan  ? narrow_nan :
 		 d_inf  ? narrow_inf  :
 		 d_zero ? narrow_zero :
@@ -78,7 +115,7 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
    wire 	 n_is_special = d_nan | d_inf | d_zero;
    /* the unfinished_FPop punt: a denormal operand, or a value below the smallest
     * single normal before rounding (interpret.cc fp_unfinished) */
-   wire 	 narrow_tiny = ~d_den & ~n_is_special & (n_e <= 13'sd0);
+   wire 	 narrow_tiny = ~d_den & ~n_is_special & n_tiny;
    wire 	 narrow_denorm = d_den | narrow_tiny;
    /* FSR.NS: a denormal operand reads as zero (exact, no flags); a tiny result is
     * a zero of its sign, underflowed and inexact */
@@ -86,12 +123,14 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
 
    // ===== select =====
    assign out = to_double ? wide_y : (ns & narrow_denorm) ? {32'd0, narrow_zero} : {32'd0, narrow_y32};
-   assign denorm = ~ns & (to_double ? s_den : narrow_denorm);
+   /* FP1: no punt */
+   assign denorm = 1'b0;
 
    wire 	 w_invalid  = to_double ? s_snan : d_snan;
    wire 	 w_overflow = ~to_double & ~n_is_special & n_overflow;
+   wire 	 w_underflow = ~to_double & ~n_is_special & ~ns & n_underflow;
    wire 	 w_inexact  = to_double ? 1'b0
-		 : (~n_is_special & ~n_underflow & (n_inexact | n_overflow));
-   assign fflags = {w_invalid, 1'b0, w_overflow, narrow_ftz, w_inexact | narrow_ftz};
+		 : (~n_is_special & ~(ns & narrow_denorm) & (n_inexact | n_overflow));
+   assign fflags = {w_invalid, 1'b0, w_overflow, narrow_ftz | w_underflow, w_inexact | narrow_ftz};
 
 endmodule // fpu_f2f
