@@ -72,6 +72,12 @@ struct stats_t {
    * cannot run (a stop: a misaligned locked access, or the point-of-no-
    * return rule) */
   uint64_t mis_reruns = 0, mis_reruns_mc = 0, mis_insns = 0, mis_mc_words = 0, mis_pieces = 0, mis_stops = 0;
+  /* W6, the I side's MMU: block translations by an ITLB hit / a miss (a
+   * walk asked for), by an ITT or with TC.E clear (untranslated), walks done
+   * (of them faulting), ITLB fills, ITLB flushes (atc_flush), fetch cycles
+   * held for a gsr write, fetch-fault uops delivered */
+  uint64_t itlb_hits = 0, itlb_misses = 0, itlb_untranslated = 0, itlb_walks = 0, itlb_walk_faults = 0;
+  uint64_t itlb_fills = 0, itlb_flushes = 0, ifetch_holds = 0, ifetch_faults = 0;
 };
 const stats_t &stats();
 /* the ICQ instructions the front end delivers the 68k instruction at pc as

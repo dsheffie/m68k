@@ -145,6 +145,20 @@ module fe_cxx(clk,
 	      ic_inv_op,
 	      ic_inv_addr,
 	      ic_inv_ack,
+	      /* W6: the I side's MMU */
+	      g_mmu_regs,
+	      atc_flush,
+	      be_gsr_s,
+	      be_gsr_busy,
+	      be_iwalk_ok,
+	      iwalk_req,
+	      iwalk_va,
+	      iwalk_sup,
+	      iwalk_ack,
+	      iwalk_rsp_valid,
+	      iwalk_rsp_fault,
+	      iwalk_rsp_mmusr,
+	      iwalk_rsp_pa,
 	      /* the retired-branch report (the l1i's in uisa mode) */
 	      branch_pc_valid,
 	      branch_pc,
@@ -208,6 +222,33 @@ module fe_cxx(clk,
    input logic [1:0]  ic_inv_op;
    input logic [31:0] ic_inv_addr;
    output logic	      ic_inv_ack;
+   /* W6: the I side's MMU.  The front end's ITLB (fe68k.cc) matches the ITTs
+    * itself and translates instruction fetch under TC.E (exec.sv's committed
+    * MMU CSRs, g_mmu_regs; every atc_flush pulse empties it).  Fetch runs at
+    * the committed S (be_gsr_s: function code 6 / 2) and waits while a gsr
+    * writer is in the core (be_gsr_busy).  An ITLB miss asks the shared
+    * 68040 walker (core_l1d_l1i.sv arbitrates it with the l1d): iwalk_req is
+    * held (va, sup) until iwalk_ack; the response is one pulse.  The front
+    * end asks only for the block decode waits on, with its own queues empty,
+    * and the walk is granted only with be_iwalk_ok (nothing older in the
+    * core) and the l1d drained, so no unretired store can change a table it
+    * reads.  A faulting walk makes decode deliver one fault uop at the
+    * instruction that needs the page: an II with mmu {fault, FT_GUEST,
+    * GFAULT_WALK, at = the FC} and the faulting word's VA in imm (core.sv's
+    * W5 access-fault assist) */
+   input g_mmu_regs_t g_mmu_regs;
+   input atc_flush_t  atc_flush;
+   input logic	      be_gsr_s;
+   input logic	      be_gsr_busy;
+   input logic	      be_iwalk_ok;
+   output logic	      iwalk_req;
+   output logic [31:0] iwalk_va;
+   output logic	      iwalk_sup;
+   input logic	      iwalk_ack;
+   input logic	      iwalk_rsp_valid;
+   input logic	      iwalk_rsp_fault;
+   input logic [31:0] iwalk_rsp_mmusr;
+   input logic [31:0] iwalk_rsp_pa;
 
    input logic	      branch_pc_valid;
    input logic [`M_WIDTH-1:0] branch_pc;
@@ -235,6 +276,11 @@ module fe_cxx(clk,
 					   input int br_valid, input int br_pc, input int br_target, input int br_took,
 					   input int br_type, input int br_fault, input int br_bpu_idx);
    import "DPI-C" function int fe68k_out(input int idx);
+   /* W6: this cycle's MMU inputs, before fe68k_tick */
+   import "DPI-C" function void fe68k_mmu(input int tc, input int itt0, input int itt1, input int sup,
+					  input int gsr_busy, input int walk_ok, input int flush,
+					  input int ack, input int rsp_valid, input int rsp_fault,
+					  input int rsp_mmusr, input int rsp_pa);
    /* the fetch port's memory side (top.cc): the big-endian word at a */
    import "DPI-C" function int m68k_imem_word(input int a);
 `endif
@@ -245,7 +291,7 @@ module fe_cxx(clk,
      FO_PC = 6, FO_NPC = 7, FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14,
      FO_BWB = 15;
    localparam FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34, FO_REQ_TAG = 35, FO_REQ_ADDR = 36,
-     FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39;
+     FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39, FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42;
 
    /* the model's registered outputs: two field lanes */
    logic       r_l_valid[2];
@@ -261,6 +307,24 @@ module fe_cxx(clk,
    /* MA: a byte piece of a split misaligned access (uop.vh mis; FO_BWB bits
     * 20:17) */
    logic [3:0] 	r_l_mis[2];
+   /* W6: the lane is a fetch-fault uop (FO_BWB bit 21), its FC's S (bit 22) */
+   logic 	r_l_ifault[2];
+   logic 	r_l_isup[2];
+   logic 	r_iwalk_req, r_iwalk_sup;
+   logic [31:0] r_iwalk_va;
+   assign iwalk_req = r_iwalk_req;
+   assign iwalk_va = r_iwalk_va;
+   assign iwalk_sup = r_iwalk_sup;
+   function automatic mmu_fault_t ifault_mmu(input logic sup);
+      mmu_fault_t m;
+      begin
+	 m.fault = 1'b1;
+	 m.ft = FT_GUEST;
+	 m.level = GFAULT_WALK;
+	 m.at = {sup, 2'b10};   /* the FC: 6 supervisor program, 2 user program */
+	 ifault_mmu = m;
+      end
+   endfunction
    /* the pipetrace tag (fe68k.cc fuop.tag), as the uop's raw_insn: a
     * Verilator-only debug word with no hardware counterpart, which the core
     * keeps per ROB entry and top.cc reads back at retire to print the uop
@@ -380,7 +444,7 @@ module fe_cxx(clk,
 
    uop_t t_c0_uop, t_c0_wb, t_c0_c, t_c1_uop, t_c1_wb, t_c1_c;
    wire [2:0] w_dec_csp1 = r_dec_csp + csp_delta(t_c0_uop.op, t_c0_uop.br_type);
-   uisa_uop #(.GUEST_JR(1)) c0 (.xflush(w_xflush0), .xflush_op(be_xflush_op), .iacc_exc(1'b0), .iacc_mmu('0),
+   uisa_uop #(.GUEST_JR(1)) c0 (.xflush(w_xflush0), .xflush_op(be_xflush_op), .iacc_exc(r_l_ifault[0]), .iacc_mmu(ifault_mmu(r_l_isup[0])),
 		.gidx_valid(w_gidx_0), .gidx(r_gidx), .dec(t_dec0), .raw_insn(r_l_tag[0]),
 		.pc(r_l_pc[0]), .npc(r_l_npc[0]), .pred(r_l_pred[0]), .pred_target(r_l_ptgt[0]),
 		.bpu_idx(r_l_bpu[0]), .fold(!no_fold), .bwb(r_l_bwb[0]), .binc(r_l_binc[0]), .csp(r_dec_csp), .crack(r_l_mc[0] ? mc_crack : 6'd0),
@@ -388,7 +452,7 @@ module fe_cxx(clk,
 		.fetch_cycle(64'd0),
 `endif
 		.uop(t_c0_uop), .uop_wb(t_c0_wb), .uop_c(t_c0_c));
-   uisa_uop #(.GUEST_JR(1)) c1 (.xflush(1'b0), .xflush_op(be_xflush_op), .iacc_exc(1'b0), .iacc_mmu('0),
+   uisa_uop #(.GUEST_JR(1)) c1 (.xflush(1'b0), .xflush_op(be_xflush_op), .iacc_exc(r_l_ifault[1]), .iacc_mmu(ifault_mmu(r_l_isup[1])),
 		.gidx_valid(w_gidx_1), .gidx(r_gidx), .dec(t_dec1), .raw_insn(r_l_tag[1]),
 		.pc(r_l_pc[1]), .npc(r_l_npc[1]), .pred(r_l_pred[1]), .pred_target(r_l_ptgt[1]),
 		.bpu_idx(r_l_bpu[1]), .fold(!no_fold), .bwb(r_l_bwb[1]), .binc(r_l_binc[1]), .csp(w_dec_csp1), .crack(r_l_mc[1] ? mc_crack : 6'd0),
@@ -540,6 +604,10 @@ module fe_cxx(clk,
 	r_sof <= reset ? 1'b1 : n_sof;
 	if(m68k_mode)
 	  begin
+	     fe68k_mmu(int'(g_mmu_regs.tc), int'(g_mmu_regs.itt0), int'(g_mmu_regs.itt1), be_gsr_s ? 1 : 0,
+		       be_gsr_busy ? 1 : 0, be_iwalk_ok ? 1 : 0, atc_flush.valid ? 1 : 0,
+		       iwalk_ack ? 1 : 0, iwalk_rsp_valid ? 1 : 0, iwalk_rsp_fault ? 1 : 0,
+		       int'(iwalk_rsp_mmusr), int'(iwalk_rsp_pa));
 	     fe68k_tick(reset ? 1 : 0, w_ack0 ? 1 : 0, w_ack1 ? 1 : 0,
 			be_dq_clear ? 1 : 0, be_dec_active ? 1 : 0, be_dec_hold ? 1 : 0,
 			restart_valid ? 1 : 0, 32'(restart_pc), restart_mc ? 1 : 0,
@@ -570,7 +638,12 @@ module fe_cxx(clk,
 		  r_l_bwb[l] <= ((fe68k_out(16 * l + FO_BWB) >> 16) & 1) != 0;
 		  r_l_binc[l] <= 16'(fe68k_out(16 * l + FO_BWB));
 		  r_l_mis[l] <= 4'(fe68k_out(16 * l + FO_BWB) >> 17);
+		  r_l_ifault[l] <= ((fe68k_out(16 * l + FO_BWB) >> 21) & 1) != 0;
+		  r_l_isup[l] <= ((fe68k_out(16 * l + FO_BWB) >> 22) & 1) != 0;
 	       end
+	     r_iwalk_req <= fe68k_out(FO_IWALK_REQ) != 0;
+	     r_iwalk_va <= fe68k_out(FO_IWALK_VA);
+	     r_iwalk_sup <= fe68k_out(FO_IWALK_SUP) != 0;
 	     r_pair <= fe68k_out(FO_PAIR) != 0;
 	     r_restart_ack <= fe68k_out(FO_RESTART_ACK) != 0;
 	     r_irq_ack <= fe68k_out(FO_IRQ_ACK) != 0;
@@ -602,7 +675,12 @@ module fe_cxx(clk,
 		  r_l_bwb[l] <= 1'b0;
 		  r_l_binc[l] <= 16'd0;
 		  r_l_mis[l] <= 4'd0;
+		  r_l_ifault[l] <= 1'b0;
+		  r_l_isup[l] <= 1'b0;
 	       end
+	     r_iwalk_req <= 1'b0;
+	     r_iwalk_va <= 32'd0;
+	     r_iwalk_sup <= 1'b0;
 	     r_pair <= 1'b0;
 	     r_restart_ack <= 1'b0;
 	     r_irq_ack <= 1'b0;

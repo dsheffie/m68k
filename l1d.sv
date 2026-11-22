@@ -159,6 +159,8 @@ module l1d(clk,
 	   gwalk_req_probe,
 	   gwalk_rsp_valid,
 	   gwalk_stale,
+	   iwalk_busy,
+	   gwalk_drained,
 	   gwalk_rsp_mmusr,
 	   gwalk_rsp_fault,
 	   gwalk_rsp_pa,
@@ -221,6 +223,10 @@ module l1d(clk,
     * fill is dropped; the checker does not hold its U / M writes against the
     * reference's memory, which stores after the restart may have changed) */
    output logic gwalk_stale;
+   /* W6: the walker is the front end's ITLB's (core_l1d_l1i.sv): the D walk
+    * request waits; and the drain rule's condition, for that grant */
+   input logic iwalk_busy;
+   output logic gwalk_drained;
    input logic [31:0] gwalk_rsp_mmusr;
    /* W4: a fill walk's answer for the guest D-ATC (atc040.sv), and the ATC
     * flush (exec.sv atc_flush: any PFLUSH, or a TC / TTR / URP / SRP write) */
@@ -2959,6 +2965,7 @@ endfunction
    wire 		w_gwalk_drained = !lsu_sb.retired_pending & mem_q_empty & !r_got_req &
 			  (r_n_inflight == 'd0) & (r_state == ACTIVE);
    assign gwalk_req_valid = r_gwalk_req;
+   assign gwalk_drained = w_gwalk_drained;
    assign gwalk_req_va = r_walk_va;
    assign gwalk_req_sup = r_gwalk_sup;
    assign gwalk_req_write = r_gwalk_write;
@@ -3011,7 +3018,7 @@ endfunction
 	     n_gwalk_safe = w_gx_safe2;
 	     n_gfill_flushed = gatc_flush;
 	  end
-	else if(r_gwalk_pend && w_gwalk_drained)
+	else if(r_gwalk_pend && w_gwalk_drained && !iwalk_busy)
 	  begin
 	     n_gwalk_pend = 1'b0;
 	     n_gwalk_req = 1'b1;

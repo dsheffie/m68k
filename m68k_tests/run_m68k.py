@@ -2,7 +2,7 @@
 """Run the --m68k tests on ooo_core: the C++ 68k front end (fe_cxx.sv,
 fe68k.cc) feeding the core, checked against q800sim's 68040 (top.cc).
 
-usage: run_m68k.py [-j N] [--seeds A:B] [--n N] [--cf] [--no-mc] [--s4] [--s5] [--mmu] [--afault] [--no-directed] [--no-random]
+usage: run_m68k.py [-j N] [--seeds A:B] [--n N] [--cf] [--no-mc] [--s4] [--s5] [--mmu] [--afault] [--itlb] [--no-directed] [--no-random]
                    [--args "ooo_core options"] [directed test names: only these]
 
   directed   m68k_tests/directed.py (hand-encoded with m68kasm.py), and
@@ -108,6 +108,12 @@ MIS_RE = (r"^M68K MISALIGN: (\d+) misaligned re-runs \((\d+) in millicode, (\d+)
           r"(\d+) instructions split, (\d+) millicode words split, (\d+) byte pieces, (\d+) stops, (\d+) device accesses")
 MIS_KEYS = ["mis_reruns", "mis_reruns_mc", "mis_line", "mis_page", "mis_insns", "mis_mc_words", "mis_pieces", "mis_stops",
             "mis_dev_split"]
+# W6: the front end's ITLB (top.cc's M68K ITLB line)
+ITLB_RE = (r"^M68K ITLB: (\d+) block translations hit, (\d+) untranslated \(ITT / TC.E clear\), (\d+) misses, "
+           r"(\d+) walks \((\d+) faulted\), (\d+) fills, (\d+) flushes, (\d+) fetch cycles held for a gsr write, "
+           r"(\d+) fetch faults")
+ITLB_KEYS = ["itlb_hits", "itlb_untranslated", "itlb_misses", "itlb_walks", "itlb_walk_faults", "itlb_fills",
+             "itlb_flushes", "ifetch_holds", "ifetch_faults"]
 MMU_KEYS = ["ref_walk_writes", "walk_sets", "atc_fills", "atc_bad", "atc_flushes", "walks", "um_checked", "um_bad",
             "um_stale"]
 
@@ -127,7 +133,8 @@ def bp_counts(text):
     if m:
         out.update(zip(LONG_KEYS, map(int, m.groups())))
     for rx, keys in ((EXC_RE, EXC_KEYS), (L1I_RE, L1I_KEYS), (IRQ_RE, IRQ_KEYS), (MMU_RE, MMU_KEYS),
-                     (ACC_RE, ACC_KEYS), (UNC_RE, UNC_KEYS), (Q8_RE, Q8_KEYS), (MIS_RE, MIS_KEYS)):
+                     (ACC_RE, ACC_KEYS), (UNC_RE, UNC_KEYS), (Q8_RE, Q8_KEYS), (MIS_RE, MIS_KEYS),
+                     (ITLB_RE, ITLB_KEYS)):
         m = re.search(rx, text, re.M)
         if m:
             out.update(zip(keys, (int(g or 0) for g in m.groups())))
@@ -299,12 +306,13 @@ S5 = False
 MMU = False
 AFAULT = False
 UNC = False
+ITLB = False   # W6: m68k_gen --itlb (instruction fetch translated; implies --mmu)
 MISALIGN = False
 FP = False
 
 
 def rand_name(seed):
-    pre = ("fp" if FP else "") + ("mis" if MISALIGN else "") + ("unc" if UNC else "") + ("afault" if AFAULT else "mmu" if MMU else "")
+    pre = ("fp" if FP else "") + ("mis" if MISALIGN else "") + ("unc" if UNC else "") + ("itlb" if ITLB else "") + ("afault" if AFAULT else "mmu" if MMU else "")
     # (FP1: --fp alone is fprand_ / fpcf_, not fp_: the directed fp_ tests)
     return pre + (("cf_%d" if CF else ("_%d" if pre and pre != "fp" else "rand_%d")) % seed)
 
@@ -316,7 +324,7 @@ def run_random(seed, n):
     img = os.path.join(wd, name + ".hex")
     st = os.path.join(wd, "stats")
     r = subprocess.run([GEN] + (["--cf"] if CF else []) + (["--no-mc"] if NO_MC else []) + (["--s4"] if S4 else []) + (["--s5"] if S5 else []) + (["--mmu"] if MMU and not AFAULT else []) + (["--afault"] if AFAULT else []) + (["--unc"] if UNC else []) +
-                       (["--misalign"] if MISALIGN else []) + (["--fp"] if FP else []) +
+                       (["--itlb"] if ITLB else []) + (["--misalign"] if MISALIGN else []) + (["--fp"] if FP else []) +
                        ["--seed", str(seed), "--n", str(n), "-o", img, "--stats", st],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -338,7 +346,7 @@ def mc_names():
 
 
 def main():
-    global CF, NO_MC, S4, S5, MMU, AFAULT, UNC, MISALIGN, FP
+    global CF, NO_MC, S4, S5, MMU, AFAULT, UNC, ITLB, MISALIGN, FP
     args = sys.argv[1:]
     jobs = os.cpu_count() or 4
     seeds = (0, 16)
@@ -368,6 +376,8 @@ def main():
             MMU = AFAULT = True
         elif a == "--unc":
             MMU = UNC = True
+        elif a == "--itlb":
+            MMU = ITLB = True
         elif a == "--misalign":
             MISALIGN = True
         elif a == "--fp":

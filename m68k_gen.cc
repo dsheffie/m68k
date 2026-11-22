@@ -32,6 +32,14 @@
  *
  * --unc (B0; implies --mmu): one page in four is noncachable (CM 1x).
  *
+ * --itlb (W6; implies --mmu): ITT0 stays off, so instruction fetch -- the
+ * program, the handlers -- runs translated through the same identity tables
+ * (the front end's ITLB).  With --afault, one page break in three is of the
+ * code page after the frontier's (invalid or supervisor-only): execution
+ * reaches it later, by an opword or by an extension word crossing into it,
+ * takes the fetch fault, and h_acc puts it back (from the frame's FA).  Not
+ * with --cf (its constructs run code out of emission order).
+ *
  * --afault (W5; implies --mmu): the programs take access faults.  Now and
  * then (supervisor state) a page some address register points into is
  * broken -- MOVE.L #d,(slot).L / PFLUSHA: invalid, write-protected or
@@ -158,6 +166,8 @@ bool g_afault = false;
  * serialized re-run, FE68K.md B0).  Without --unc no draw is added: the --mmu
  * and --afault programs are unchanged */
 bool g_unc = false;
+bool g_itlb = false;   /* W6: --itlb */
+bool g_cf = false;     /* --cf (gen_cf): no code-page breaks (W6) */
 /* --misalign (MA, FE68K.md): misaligned data accesses.  The reference and the
  * flow model take them (no "misaligned read / write" rejection), address
  * registers are set to misaligned addresses half the time (mis_addr: an odd
@@ -229,7 +239,8 @@ bool stack_page_ok(uint32_t a) {
 /* the prologue: MOVE.L #v,D0 / MOVEC D0,<ctl> for URP, SRP, ITT0, TC */
 std::vector<std::vector<uint16_t>> mmu_prologue() {
   std::vector<std::vector<uint16_t>> c;
-  const std::pair<uint32_t, uint16_t> regs[] = {{TBL_LO, 0x806}, {TBL_LO, 0x807}, {0x0000c000, 0x004}, {g_mmu_tc, 0x003}};
+  const std::pair<uint32_t, uint16_t> regs[] = {{TBL_LO, 0x806}, {TBL_LO, 0x807}, {g_itlb ? 0u : 0x0000c000u, 0x004},
+						{g_mmu_tc, 0x003}};
   for(const auto &rv : regs) {
     c.push_back({0x203c, static_cast<uint16_t>(rv.first >> 16), static_cast<uint16_t>(rv.first)});
     c.push_back({0x4e7b, rv.second});
@@ -995,7 +1006,7 @@ std::string check_mis(const gen_bus &bus, bool exc, uint32_t sp) {
 /* the reference took an exception in this step (it is in a handler): the
  * handler's steps to its RTE, each a boundary.  The vector (from the frame's
  * format / vector word) and the pc it returns to, or 0 (why) */
-uint32_t run_handler(m68k_ref &ref, gen_bus &bus, uint64_t &steps, int &vec, std::string &why) {
+uint32_t run_handler(m68k_ref &ref, gen_bus &bus, uint64_t &steps, int &vec, std::string &why, bool mis_ok = false) {
   const uint32_t sp = ref.a(7);
   /* the frame was stacked outside memory (a7 wild when the exception hit) */
   if(sp >= MEM_SZ - 8) {
@@ -1019,7 +1030,7 @@ uint32_t run_handler(m68k_ref &ref, gen_bus &bus, uint64_t &steps, int &vec, std
     ++steps;
     /* (RTE's read of the stacked pc) */
     for(const gen_bus::mis_t &m : bus.mis) {
-      if(m.w or m.a != sp0 + 2) {
+      if((m.w or m.a != sp0 + 2) and not mis_ok) {
 	why = "misaligned access in a handler";
       }
     }
@@ -1045,13 +1056,44 @@ uint32_t run_handler(m68k_ref &ref, gen_bus &bus, uint64_t &steps, int &vec, std
  * supervisor-only (1/4); an indirect slot is made invalid.  The PFLUSHA
  * follows (the caller).  False if no register qualifies */
 const uint32_t BREAK_BIAS = 24;
-bool break_page(const m68k_ref &ref, std::mt19937_64 &rng, std::vector<uint16_t> &w) {
+/* W6 (--itlb): page k's descriptor differs from its shadow (broken) */
+bool page_broken(uint32_t k) {
+  if(k * pg_size() >= (1u << 20)) return false;
+  for(int i = 0; i < 4; i++) {
+    if(g_mem[TBL_PGT + 4 * k + i] != g_mem[TBL_SHADOW + 4 * k + i]) return true;
+  }
+  return false;
+}
+bool break_page(const m68k_ref &ref, std::mt19937_64 &rng, std::vector<uint16_t> &w, uint32_t code_pc = 0) {
   const uint32_t pg = pg_size();
   const int r = static_cast<int>(rng() % 7);
   const uint32_t a = ref.a(r);
   const uint32_t sp = isp_of(ref);
+  /* W6 (--itlb): the code page after the frontier's (never the frontier's
+   * own: the fetches before the PFLUSHA may walk it again, where q800sim's
+   * TLB still holds it) */
+  /* (no break -- its store and PFLUSHA are constructs, which cannot be
+   * drawn again -- at or just before a broken code page: they would take
+   * its fetch fault) */
+  if(g_itlb and code_pc >= CODE and
+     (page_broken(code_pc / pg) or (page_broken(code_pc / pg + 1) and code_pc + 32 > (code_pc / pg + 1) * pg))) {
+    return false;
+  }
+  /* (not with --cf: its constructs run code out of emission order, so a
+   * broken code page is reached elsewhere when the program replays) */
+  const bool code = g_itlb and not g_cf and code_pc >= CODE and (rng() % 3 == 0);
+  const uint32_t page = code ? code_pc / pg + 1 : a / pg;
+  if(code) {
+    if(page * pg >= (1u << 20) or page == (sp - 1) / pg or page == sp / pg or page == (sp - GUARD - 64) / pg) return false;
+    const uint32_t slot = TBL_PGT + 4 * page;
+    const uint32_t sh = TBL_SHADOW + 4 * page;
+    const uint32_t good = static_cast<uint32_t>((g_mem[sh] << 24) | (g_mem[sh + 1] << 16) | (g_mem[sh + 2] << 8) | g_mem[sh + 3]);
+    const uint32_t d = ((good & 3) == 2 or rng() % 2 == 0) ? (good & ~3u) : (good | 0x80);
+    w = {0x23fc, static_cast<uint16_t>(d >> 16), static_cast<uint16_t>(d), static_cast<uint16_t>(slot >> 16),
+	 static_cast<uint16_t>(slot)};
+    return true;
+  }
   if(not in_data(a, 4) or a < pg) return false;
-  const uint32_t page = a / pg;
   if(page == (sp - 1) / pg or page == (sp - GUARD - 64) / pg or page == sp / pg) return false;
   const uint32_t slot = TBL_PGT + 4 * page;
   const uint32_t sh = TBL_SHADOW + 4 * page;
@@ -1084,22 +1126,28 @@ std::string afault_rounds(m68k_ref &ref, gen_bus &bus, uint32_t at, uint64_t &st
     if(round >= 3) return "access faults that do not end";
     if(bus.violation) return bus.why;
     if(ref.halted()) return "halted";
-    std::string why = check_mis(bus, true, sp);
-    if(not why.empty()) return why;
-    /* (uisa exception.s stores the format 7 frame's longwords as such: the
-     * core needs them aligned) */
-    if((sp & 3) != 0 and not g_misalign) return "an access fault with the stack pointer not 4-aligned";
     uint64_t hs = 0;
     int v = -1;
     /* (an access outside memory faults on the tables' invalid root before
      * the bus sees it: h_acc cannot map it) */
     const uint32_t fa = static_cast<uint32_t>((bus.byte(sp + 20) << 24) | (bus.byte(sp + 21) << 16) |
 					      (bus.byte(sp + 22) << 8) | bus.byte(sp + 23));
-    if(not in_data(fa, 1)) return "an access fault outside the data regions";
     /* uisa bfwrite writes the CCR before its stores (and byte 4 before the
      * others): a fault on one of them leaves the flags changed where
      * q800sim restores them (FE68K.md W5) */
     const uint16_t ssw = static_cast<uint16_t>((bus.byte(sp + 12) << 8) | bus.byte(sp + 13));
+    /* (W6, --itlb: an instruction fetch fault -- TM program space -- on a
+     * code page break_page broke.  Every instruction at the frontier takes
+     * it, so a stack pointer that is not 4-aligned cannot be avoided by
+     * another draw: its misaligned frame longwords are taken (the core's MA
+     * re-run stores them, as acc_fault's --misalign frames)) */
+    const bool ifetch = g_itlb and (ssw & 3) == 2 and fa >= CODE and fa < (1u << 20);
+    std::string why = ifetch ? std::string() : check_mis(bus, true, sp);
+    if(not why.empty()) return why;
+    /* (uisa exception.s stores the format 7 frame's longwords as such: the
+     * core needs them aligned) */
+    if((sp & 3) != 0 and not g_misalign and not ifetch) return "an access fault with the stack pointer not 4-aligned";
+    if(not in_data(fa, 1) and not ifetch) return "an access fault outside the data regions";
     if(mc_entry == static_cast<int32_t>(fe68k::MC_SYM_bfwrite) and not(ssw & 0x100)) {
       return "a write fault in bfwrite (it writes the CCR first)";
     }
@@ -1113,7 +1161,8 @@ std::string afault_rounds(m68k_ref &ref, gen_bus &bus, uint32_t at, uint64_t &st
        (aext & 7) != 0) {
       return "an access fault in a PLA bitfield with a memory-indirect EA";
     }
-    const uint32_t cont = run_handler(ref, bus, hs, v, why);
+    /* (W6: a fetch fault's handler may run on a stack 2 mod 4: above) */
+    const uint32_t cont = run_handler(ref, bus, hs, v, why, ifetch and (sp & 3) != 0);
     if(not why.empty()) return why;
     if(cont != at) return "an access fault that returns elsewhere";
     steps += 1 + hs;
@@ -2037,7 +2086,7 @@ struct cf_gen {
   bool page_break() {
     if(not g_afault or not(ref.sr() & 0x2000)) return false;
     std::vector<uint16_t> w;
-    if(not break_page(ref, rng, w)) return false;
+    if(not break_page(ref, rng, w, pc)) return false;
     g_allow_tbl = true;
     const bool ok = emit_ctl(w);
     g_allow_tbl = false;
@@ -2722,6 +2771,7 @@ int main(int argc, char **argv) {
     else if(a == "--mmu") g_mmu = true;
     else if(a == "--afault") g_mmu = g_afault = true;
     else if(a == "--unc") g_mmu = g_unc = true;
+    else if(a == "--itlb") g_mmu = g_itlb = true;
     else if(a == "--misalign") g_misalign = true;
     else if(a == "--fp") g_fp = true;
     else if(a == "--seed" and i + 1 < argc) seed = std::stoull(argv[++i]);
@@ -2729,7 +2779,7 @@ int main(int argc, char **argv) {
     else if(a == "-o" and i + 1 < argc) out_name = argv[++i];
     else if(a == "--stats" and i + 1 < argc) stats_name = argv[++i];
     else {
-      std::cerr << "usage: m68k_gen [--cf] [--no-mc] [--s4] [--s5] [--mmu] [--afault] [--unc] [--misalign] --seed S --n N -o prog.hex [--stats stats.txt]\n";
+      std::cerr << "usage: m68k_gen [--cf] [--no-mc] [--s4] [--s5] [--mmu] [--afault] [--unc] [--itlb] [--misalign] --seed S --n N -o prog.hex [--stats stats.txt]\n";
       return 2;
     }
   }
@@ -2749,6 +2799,7 @@ int main(int argc, char **argv) {
    * byte-wise) */
   fe68k::scope_mis() = g_misalign;
   if(cf) {
+    g_cf = true;
     return gen_cf(seed, n, out_name, stats_name);
   }
   std::mt19937_64 rng(seed);
@@ -3200,7 +3251,7 @@ int main(int argc, char **argv) {
      * then (supervisor state, not the interrupt stack's pages) */
     if(g_afault and (ref.sr() & 0x2000) and n_random > 16 and rnd(BREAK_BIAS) == 0) {
       std::vector<uint16_t> w;
-      if(break_page(ref, rng, w)) {
+      if(break_page(ref, rng, w, pc)) {
 	for(size_t k = 0; k < w.size(); k++) put16(pc + 2 * static_cast<uint32_t>(k), w[k]);
 	g_allow_tbl = true;
 	attempt(true);
@@ -3257,6 +3308,7 @@ int main(int argc, char **argv) {
     }
     if(not kept) {
       std::cerr << "m68k_gen: no instruction kept in 2000 tries at " << std::hex << pc << std::dec << "\n";
+      if(getenv("GENDBG")) for(const auto &kv : rejects) std::cerr << "  " << kv.first << ": " << kv.second << "\n";
       return 1;
     }
     ++n_random;

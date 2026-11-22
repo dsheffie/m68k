@@ -117,6 +117,9 @@ module core(clk,
 	    m68k_mode,
 	    m68k_ipl,
 	    be_irq_level,
+	    be_gsr_s,
+	    be_gsr_busy,
+	    be_iwalk_ok,
 	    branch_pc,
 	    branch_target,
 	    branch_is_indirect,
@@ -382,6 +385,17 @@ module core(clk,
    input logic m68k_mode;
    input logic [2:0] m68k_ipl;
    output logic [2:0] be_irq_level;
+   /* W6, for the front end's ITLB (fe_cxx.sv): the committed S bit (gsr bit
+    * 13, the privilege of instruction fetch: function code 6 / 2), and
+    * be_gsr_busy while a gsr writer is allocated or in the ROB -- the
+    * serializing writer restarts the front end before it retires, so guest
+    * fetch waits for the new S to commit.  be_iwalk_ok: nothing older than
+    * the front end's next fetch is in the core (ROB and decode queue empty),
+    * so an instruction-side table walk reads tables no unretired store can
+    * still change (with the l1d's drain rule, core_l1d_l1i.sv) */
+   output logic be_gsr_s;
+   output logic be_gsr_busy;
+   output logic be_iwalk_ok;
    
    
    output logic [(`M_WIDTH-1):0] restart_pc;
@@ -2387,6 +2401,9 @@ module core(clk,
 	  end
      end
    assign be_irq_level = (m68k_mode && !r_gsr_wr_pend && !w_alloc_gsr && (m68k_ipl > r_gsr_i)) ? m68k_ipl : 3'd0;
+   assign be_gsr_s = r_gsr_s;
+   assign be_gsr_busy = r_gsr_wr_pend | w_alloc_gsr;
+   assign be_iwalk_ok = t_rob_empty & t_dq_empty & (r_state == ACTIVE);
 
    always_ff@(posedge clk)
      begin
@@ -4332,7 +4349,12 @@ module core(clk,
 		    begin
 		       t_rob_tail.faulted = 1'b1;
 		       t_rob_tail.is_ii = 1'b1;
-		       t_rob_tail.data = `MEM_WIDTH'(t_uop.imm[7:0]);   /* the decode trap type */
+		       /* (W6: a 68k instruction-fetch fault -- fe_cxx.sv's fault
+			* uop, mmu FT_GUEST -- carries the faulting word's VA in
+			* imm: the access-fault assist's address, as a data
+			* fault's VA in data) */
+		       t_rob_tail.data = (t_uop.mmu.fault && (t_uop.mmu.ft == FT_GUEST)) ? `MEM_WIDTH'({t_uop.jmp_imm, t_uop.imm}) :
+					 `MEM_WIDTH'(t_uop.imm[7:0]);   /* the decode trap type */
 		       t_rob_tail.mmu = t_uop.mmu;   /* an instruction_access_exception's FSR */
 		    end
 		  else if(t_uop.op == IRQ)
@@ -4393,7 +4415,8 @@ module core(clk,
 		    begin
 		       t_rob_next_tail.faulted = 1'b1;
 		       t_rob_next_tail.is_ii = 1'b1;
-		       t_rob_next_tail.data = `MEM_WIDTH'(t_uop2.imm[7:0]);
+		       t_rob_next_tail.data = (t_uop2.mmu.fault && (t_uop2.mmu.ft == FT_GUEST)) ? `MEM_WIDTH'({t_uop2.jmp_imm, t_uop2.imm}) :
+					      `MEM_WIDTH'(t_uop2.imm[7:0]);   /* (W6: as lane 0) */
 		       t_rob_next_tail.mmu = t_uop2.mmu;
 		    end
 		  else if(t_uop2.op == IRQ)
@@ -5827,7 +5850,10 @@ module core(clk,
     * whole access's SIZE, and MA when it is not the access's first byte
     * (q800sim splits a page-crossing access into bytes; a fault on byte i > 0
     * sets MA, cpu.cc mem_read / mem_write) */
-   wire [1:0] w_afault_size = t_rob_head.mis[3] ? t_rob_head.mis[1:0] :
+   /* (W6: an instruction-fetch fault, the fault uop -- an II -- is a word
+    * fetch: q800sim fetch16) */
+   wire [1:0] w_afault_size = t_rob_head.is_ii ? 2'b10 :
+			      t_rob_head.mis[3] ? t_rob_head.mis[1:0] :
 			      ((t_rob_head.opcode == LB) | (t_rob_head.opcode == LBU) | (t_rob_head.opcode == SB)) ? 2'b01 :
 			      ((t_rob_head.opcode == LH) | (t_rob_head.opcode == LHU) | (t_rob_head.opcode == SH)) ? 2'b10 :
 			      2'b00;

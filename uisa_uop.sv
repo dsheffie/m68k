@@ -380,7 +380,13 @@ module uisa_uop #(
 	  end
 	else if(iacc_exc)
 	  begin
-	     t_u.imm = {8'd0, `UISA_TT_IACCESS};
+	     /* (W6: a 68k fetch fault, FT_GUEST from fe_cxx.sv, keeps the
+	      * lane's imm in {jmp_imm, imm}: the faulting word's VA, core.sv's
+	      * fault address) */
+	     if(iacc_mmu.ft != FT_GUEST)
+	       begin
+		  t_u.imm = {8'd0, `UISA_TT_IACCESS};
+	       end
 	     t_u.mmu = iacc_mmu;
 	  end
 	else if(!t_dec.valid)
@@ -889,8 +895,9 @@ module uisa_uop #(
 		 end
 	     endcase // case (t_dec.op)
 	  end // else: !if(m1_alu(t_dec.op))
-	/* a decode stop's imm is just its code */
-	if(t_u.op == II)
+	/* a decode stop's imm is just its code (W6: but a 68k fetch fault's is
+	 * the faulting word's VA) */
+	if((t_u.op == II) && !(iacc_exc && (iacc_mmu.ft == FT_GUEST)))
 	  begin
 	     t_u.imm = {8'd0, t_u.imm[7:0]};
 	     t_u.jmp_imm = 'd0;

@@ -98,6 +98,9 @@
 #include <unordered_map>
 #include <vector>
 
+/* W6: the checker's ATC fill check (top.cc; fc_s bit 1 = the instruction ATC) */
+extern "C" void m68k_atc_fill(int va, int fc_s, int pa, int attrs);
+
 namespace fe68k {
 
 namespace {
@@ -141,6 +144,10 @@ struct fuop {
   /* MA: a byte piece of a split misaligned access (fe68k_scope.hh
    * split_mis; FO_BWB bits 20:17, uop.vh mis) */
   uint8_t mis = 0;
+  /* W6: a fetch-fault uop (FO_BWB bit 21; imm the faulting word's VA) and
+   * its FC's S (bit 22) */
+  bool ifault = false;
+  bool isup = false;
 };
 
 /* S7: base-update folding (top.cc --no-fold turns it off; fe_cxx.sv no_fold
@@ -240,11 +247,16 @@ struct fblock {
   bool filled = false;
   uint8_t b[16] = {0};
   pd_t pd[8];                              /* S6: the line's predecode, with its bytes */
+  /* W6: the line's physical address (the L1I's tag and the fetch port's
+   * address), and a block of a page whose walk faulted (no bytes: decode
+   * raises the fetch fault on the instruction that needs it) */
+  uint32_t pa = 0;
+  bool fault = false;
 };
 
 /* ---- S6: the L1I ----
  * 4 KB, 4-way set associative, 16-byte lines (the 68040's organisation),
- * LRU; physically indexed and tagged (translation is off).  A line holds
+ * LRU; physically indexed and tagged (W6: by the ITLB's translation).  A line holds
  * its bytes and their predecode.  Filled over the fetch port (fe_cxx.sv,
  * FETCH_LAT cycles) on a miss; a hit gives the line to fetch the cycle it is
  * looked up (decode sees it the next cycle).  Not coherent with stores (the
@@ -253,7 +265,7 @@ struct fblock {
 const int L1I_SETS = 64, L1I_WAYS = 4;
 struct l1i_line {
   bool v = false;
-  uint32_t line = 0;                       /* the line's address (its tag and index) */
+  uint32_t line = 0;                       /* the line's physical address (its tag and index) */
   uint32_t lru = 0;
   uint8_t b[16] = {0};
   pd_t pd[8];
@@ -555,6 +567,243 @@ struct model {
    * second slot needs the first's length and route from its predecode) */
   bool slot_end = false;
 
+  /* ---- W6: the I side's MMU ----
+   * The ITLB: 16 entries, fully associative, LRU, tagged {S, VA[31:12]}
+   * (an 8K page fills one entry per 4K half, as the D-ATC), emptied by every
+   * atc_flush pulse (any PFLUSH, a TC / TTR / URP / SRP write: q800sim
+   * flushes everything for every form).  The ITTs are matched here (q800sim
+   * tt_match); with TC.E clear and no ITT match fetch is untranslated.
+   * Fetch translates at the committed S (fe_cxx.sv be_gsr_s) and waits
+   * while a gsr writer is in the core (be_gsr_busy), unless the line's
+   * translation does not depend on S (s_free).  A miss asks the shared walker
+   * (iw_req, held until iw ack) only for the block decode is stalled on
+   * (bytes_wait, every block before it filled, no uop of the front end's
+   * still queued, not in millicode), so nothing older can be decoded while
+   * it runs; the grant waits for the core to hold nothing older and the
+   * l1d to be drained (core_l1d_l1i.sv).  A restart or a flush while the
+   * walk is out drops its answer (iw_drop).  A faulting walk records its
+   * page (ifl: dropped at a restart or flush) and fetch makes a faulted
+   * block there; decode raises the fault uop at the instruction that needs
+   * it (deliver_ifault) */
+  struct itlb_e {
+    bool v = false, s = false;
+    uint32_t vpn = 0, ppn = 0, lru = 0;
+  };
+  static const int ITLB_N = 16;
+  itlb_e itlb[ITLB_N];
+  uint32_t itlb_clock = 0;
+  uint32_t m_tc = 0, m_itt0 = 0, m_itt1 = 0;
+  bool m_sup = true, m_gsr_busy = false, m_walk_ok = false;
+  bool iw_req = false, iw_sup = false, iw_busy = false, iw_drop = false;
+  uint32_t iw_va = 0;
+  bool ifl_v = false, ifl_s = false;
+  uint32_t ifl_vpn = 0;
+  bool bytes_wait = false;    /* decode returned for bytes not fetched yet */
+  bool ifault_out = false;    /* a fault uop went out: decode waits for the restart */
+  bool run_fault_end = false; /* the decode run ends at a faulted block */
+  enum { TR_HIT, TR_MISS, TR_FAULT, TR_HOLD };
+  static bool tt_match(uint32_t tt, uint32_t va, bool sup) {
+    if(not(tt & 0x8000u)) {
+      return false;
+    }
+    const uint32_t base = tt >> 24, mask = (tt >> 16) & 0xffu;
+    if((((va >> 24) & ~mask) & 0xffu) != ((base & ~mask) & 0xffu)) {
+      return false;
+    }
+    const uint32_t sf = (tt >> 13) & 3u;   /* 0 user only, 1 supervisor only, 2 / 3 both */
+    return not((sf == 0 and sup) or (sf == 1 and not sup));
+  }
+  /* the translation of va does not depend on S: an ITT matches it in both
+   * states, or TC.E is clear and none matches in either (the gsr hold is
+   * needed only otherwise: an existing test's interrupt timing after RTE,
+   * unc_irqfault, depends on fetch running on there) */
+  bool s_free(uint32_t va) const {
+    const bool m0 = tt_match(m_itt0, va, false) or tt_match(m_itt1, va, false);
+    const bool m1 = tt_match(m_itt0, va, true) or tt_match(m_itt1, va, true);
+    return (m0 and m1) or (not m0 and not m1 and not(m_tc & 0x8000u));
+  }
+  int itranslate(uint32_t va, uint32_t &pa) {
+    if(m_gsr_busy and not s_free(va)) {
+      return TR_HOLD;
+    }
+    if(tt_match(m_itt0, va, m_sup) or tt_match(m_itt1, va, m_sup) or not(m_tc & 0x8000u)) {
+      pa = va;
+      return TR_HIT;
+    }
+    const uint32_t vpn = va >> 12;
+    for(itlb_e &e : itlb) {
+      if(e.v and e.s == m_sup and e.vpn == vpn) {
+	e.lru = ++itlb_clock;
+	pa = (e.ppn << 12) | (va & 0xfffu);
+	return TR_HIT;
+      }
+    }
+    if(ifl_v and ifl_s == m_sup and ifl_vpn == vpn) {
+      return TR_FAULT;
+    }
+    return TR_MISS;
+  }
+  /* a miss on the block at va: ask for a walk if decode is stalled on it */
+  void want_walk(uint32_t va) {
+    if(iw_req or iw_busy or not bytes_wait or not q.empty() or not seqq.empty() or in_mc or stopped) {
+      return;
+    }
+    for(const fblock &bl : blocks) {
+      if(not bl.filled) {
+	return;
+      }
+    }
+    iw_req = true;
+    iw_va = va & ~0xfffu;
+    iw_sup = m_sup;
+    ++g_stats.itlb_misses;
+    if(trace) {
+      fprintf(stderr, "[fe68k] ITLB miss at %08x (S %d): walk\n", va, m_sup ? 1 : 0);
+    }
+  }
+  void itlb_flush() {
+    for(itlb_e &e : itlb) {
+      e.v = false;
+    }
+    ifl_v = false;
+    iw_req = false;
+    iw_drop |= iw_busy;
+    ++g_stats.itlb_flushes;
+  }
+  /* this cycle's MMU inputs (fe_cxx.sv fe68k_mmu, before tick) */
+  void mmu_in(uint32_t tc, uint32_t itt0, uint32_t itt1, bool sup, bool gsr_busy, bool walk_ok, bool flush, bool ack,
+	      bool rsp_valid, bool rsp_fault, uint32_t rsp_mmusr, uint32_t rsp_pa) {
+    m_tc = tc;
+    m_itt0 = itt0;
+    m_itt1 = itt1;
+    m_sup = sup;
+    m_gsr_busy = gsr_busy;
+    m_walk_ok = walk_ok;
+    if(rsp_valid) {
+      if(not iw_busy) {
+	std::cerr << "fe68k: an instruction walk response with no walk out\n";
+	abort();
+      }
+      iw_busy = false;
+      ++g_stats.itlb_walks;
+      g_stats.itlb_walk_faults += rsp_fault ? 1 : 0;
+      if(trace) {
+	fprintf(stderr, "[fe68k] ITLB walk %08x (S %d): %s pa %08x mmusr %08x%s\n", iw_va, iw_sup ? 1 : 0,
+		rsp_fault ? "fault" : "ok", rsp_pa, rsp_mmusr, iw_drop ? " (dropped)" : "");
+      }
+      if(not iw_drop) {
+	if(rsp_fault) {
+	  ifl_v = true;
+	  ifl_s = iw_sup;
+	  ifl_vpn = iw_va >> 12;
+	}
+	else {
+	  itlb_e *w = &itlb[0];
+	  for(itlb_e &e : itlb) {
+	    if(not e.v) {
+	      w = &e;
+	      break;
+	    }
+	    if(e.lru < w->lru) {
+	      w = &e;
+	    }
+	  }
+	  w->v = true;
+	  w->s = iw_sup;
+	  w->vpn = iw_va >> 12;
+	  w->ppn = rsp_pa >> 12;
+	  w->lru = ++itlb_clock;
+	  ++g_stats.itlb_fills;
+	  m68k_atc_fill(static_cast<int>(iw_va), 2 | (iw_sup ? 1 : 0), static_cast<int>(rsp_pa),
+			static_cast<int>(rsp_mmusr));
+	}
+      }
+      iw_drop = false;
+    }
+    if(ack) {
+      if(trace) {
+	fprintf(stderr, "[fe68k] ITLB walk %08x granted%s\n", iw_va, iw_req ? "" : " (no longer wanted)");
+      }
+      if(not iw_req) {
+	/* (granted on the registered request the cycle the front end
+	 * dropped it: the answer is not wanted) */
+	iw_drop = true;
+      }
+      iw_req = false;
+      iw_busy = true;
+    }
+    if(flush) {
+      itlb_flush();
+    }
+  }
+  /* W6: the fetch-fault uop (fe_cxx.sv makes it an II with the guest
+   * access-fault mmu fields): the 68k instruction at dpc needs a word on a
+   * page whose walk faulted, at fa (dpc for the opword; the faulted page's
+   * first word for an extension word).  The core's access-fault assist
+   * stacks the format 7 frame (SSW: TM = the program FC, SIZE word, RW, ATC,
+   * as q800sim's fetch16 fault) and restarts here */
+  /* W6: an FPU (line F, coprocessor 1) instruction's length as q800sim
+   * fetches it, from the run's bytes (rlen of them: an operand word not here
+   * counts as 2); 0 for any other opword.  cpGEN: the command word, the EA's
+   * extension words (brief format), an immediate (by the command's format;
+   * FMOVEM control registers: 4 each); FScc / FDBcc / FTRAPcc: the
+   * condition word, FDBcc's displacement, FTRAPcc's operand or FScc's EA
+   * words; FBcc.W / .L: 4 / 6; FSAVE / FRESTORE: the EA words */
+  uint32_t fp_len(uint16_t op, uint32_t rlen) const {
+    if((op & 0xfe00) != 0xf200) {
+      return 0;
+    }
+    const uint32_t type = (op >> 6) & 7, mode = (op >> 3) & 7, reg = op & 7;
+    const uint32_t cmd = (rlen >= 4) ? run16(2) : 0;
+    const auto ea_words = [&](uint32_t immsz) -> uint32_t {
+      if(mode == 5 or mode == 6) return 2;
+      if(mode != 7) return 0;
+      if(reg == 0 or reg == 2 or reg == 3) return 2;
+      if(reg == 1) return 4;
+      if(reg == 4) return immsz;
+      return 0;
+    };
+    switch(type) {
+    case 0: {
+      const uint32_t oc = cmd >> 13;
+      uint32_t immsz = 0;
+      if((oc == 0 or oc == 2) and (cmd & 0x4000)) {
+	static const uint32_t fsz[8] = {4, 4, 12, 12, 2, 8, 2, 12};
+	immsz = fsz[(cmd >> 10) & 7];
+	if(oc == 2 and ((cmd >> 10) & 0x3f) == 0x17) return 4;   /* FMOVECR */
+      }
+      else if(oc == 4) {
+	immsz = 4 * ((((cmd >> 12) & 1) ? 1u : 0u) + (((cmd >> 11) & 1) ? 1u : 0u) + (((cmd >> 10) & 1) ? 1u : 0u));
+      }
+      else if(oc == 0 or oc == 2) {
+	return 4;   /* register to register */
+      }
+      return 4 + ea_words(immsz);
+    }
+    case 1:
+      if(mode == 1) return 6;                                  /* FDBcc */
+      if(mode == 7 and reg >= 2 and reg <= 4) return (reg == 2) ? 6 : (reg == 3) ? 8 : 4;   /* FTRAPcc */
+      return 4 + ea_words(2);                                  /* FScc */
+    case 2: return 4;
+    case 3: return 6;
+    case 4: case 5: return 2 + ea_words(0);
+    default: return 0;
+    }
+  }
+  void deliver_ifault(uint32_t fa) {
+    fuop u{uisa::UISA_ILLEGAL, 0, 0, 0, fa, dpc, dpc, true, false, dpc, 0, false};
+    u.end = true;
+    u.ifault = true;
+    u.isup = m_sup;
+    q.push_back(u);
+    ifault_out = true;
+    slot_end = true;
+    ++g_stats.ifetch_faults;
+    if(trace) {
+      fprintf(stderr, "[fe68k] %08x: instruction fetch fault at %08x\n", dpc, fa);
+    }
+  }
+
   model() {
     qm.m = this;
     for(auto &c : pht) {
@@ -659,6 +908,13 @@ struct model {
     q.clear();
     seqq.clear();
     open.clear();
+    /* W6: a walk asked for is withdrawn, one out is not used; a recorded
+     * walk fault goes (the restart may follow a store that mapped the page:
+     * the 68040 needs no PFLUSH for a page that was invalid) */
+    iw_req = false;
+    iw_drop |= iw_busy;
+    ifl_v = false;
+    ifault_out = false;
     spec = ret;
     mspec = mret;
     ers_spec = ers_ret;
@@ -858,10 +1114,35 @@ struct model {
     bl.start = fpc;
     bl.end = bl.line + 16;
     bl.before = spec;
-    l1i_line *h = l1i_find(bl.line);
+    /* W6: the line's translation (an ITT, TC.E clear, the ITLB); a miss
+     * fetches nothing (a walk if decode waits on it); a faulted page gives
+     * a block with no bytes, and fetch goes no further */
+    const int tr = itranslate(bl.line, bl.pa);
+    if(tr == TR_HOLD) {
+      ++g_stats.ifetch_holds;
+      return false;
+    }
+    if(tr == TR_MISS) {
+      want_walk(bl.line);
+      return false;
+    }
+    if(tr == TR_FAULT) {
+      bl.fault = true;
+      blocks.push_back(bl);
+      fpc = bl.line + 16;
+      fstart_known = false;
+      return true;
+    }
+    if((m_tc & 0x8000u) and not(tt_match(m_itt0, bl.line, m_sup) or tt_match(m_itt1, bl.line, m_sup))) {
+      ++g_stats.itlb_hits;
+    }
+    else {
+      ++g_stats.itlb_untranslated;
+    }
+    l1i_line *h = l1i_find(bl.pa);
     bool pending = false;
     for(const fill_rec &fr : fills) {
-      pending |= (fr.line == bl.line and fr.epoch == inv_epoch);
+      pending |= (fr.line == bl.pa and fr.epoch == inv_epoch);
     }
     if(h == nullptr and not pending and outstanding >= FETCH_OUTSTANDING) {
       return false;
@@ -929,8 +1210,8 @@ struct model {
       if(not pending) {
 	req_valid = true;
 	req_tag = tag & 15;
-	req_addr = bl.line;
-	fills.push_back(fill_rec{bl.line, tag, inv_epoch});
+	req_addr = bl.pa;
+	fills.push_back(fill_rec{bl.pa, tag, inv_epoch});
 	++outstanding;
 	++g_stats.fetches;
       }
@@ -976,6 +1257,7 @@ struct model {
     run.clear();
     run_blocks = 0;
     run_taken_end = false;
+    run_fault_end = false;
     uint32_t a = dpc;
     for(size_t i = 0; i < blocks.size() and run.size() < 32; i++) {
       const fblock &bl = blocks[i];
@@ -989,6 +1271,7 @@ struct model {
 	abort();
       }
       if(not bl.filled) {
+	run_fault_end = bl.fault;
 	break;
       }
       ++run_blocks;
@@ -1073,7 +1356,7 @@ struct model {
   /* decode one instruction at dpc; false if it cannot yet */
   bool decode_one() {
     using namespace uisa_model;
-    if(stopped or not seqq.empty()) {
+    if(stopped or not seqq.empty() or ifault_out) {
       return false;
     }
     if(in_mc) {
@@ -1107,13 +1390,17 @@ struct model {
        * bitfield opword on memory the record asks decode_mc to patch the
        * stacked SSW before the routine's gexit (fix_ssw) */
       if(blocks.empty()) {
+	bytes_wait = true;
 	return false;
       }
       make_run();
-      if(run.size() < 2 or (run.size() < 6 and not run_taken_end)) {
+      /* (W6: a fetch fault's restart: the run may end at the faulted page,
+       * with no opword at all) */
+      if(not run_fault_end and (run.size() < 2 or (run.size() < 6 and not run_taken_end))) {
+	bytes_wait = true;
 	return false;
       }
-      const uint16_t aop = run16(0);
+      const uint16_t aop = (run.size() >= 2) ? run16(0) : 0;
       /* (not when the fault is on a memory-indirect EA's pointer, a long
        * read in q800sim too: in millicode that load is ea.s's (the faulting
        * uop's pc, assist_upc); a PLA flow's cannot be told from the field's
@@ -1122,8 +1409,23 @@ struct model {
       const int eam = (aop >> 3) & 7, ear = aop & 7;
       const bool full_ea = (eam == 6 or (eam == 7 and ear == 3)) and run.size() >= 6 and (run16(4) & 0x100) and
 	(run16(4) & 7) != 0;
+      /* (W6: not when the run ends at a faulted page before the bitfield
+       * instruction's end -- opword, extension word, the EA's words: it never
+       * ran, so the fault is the fetch fault, SIZE word in q800sim too) */
+      uint32_t bf_len = 4 + ((eam == 5 or eam == 6) ? 2u : (eam == 7) ? ((ear == 1) ? 4u : (ear <= 3) ? 2u : 0u) : 0u);
+      if((eam == 6 or (eam == 7 and ear == 3)) and run.size() >= 6 and (run16(4) & 0x100)) {
+	const uint32_t xw = run16(4), bds = (xw >> 4) & 3, ods = xw & 3;   /* full format: bd, od */
+	bf_len += ((bds == 2) ? 2u : (bds == 3) ? 4u : 0u) + ((ods == 2) ? 2u : (ods == 3) ? 4u : 0u);
+      }
+      /* (the patch's verdict needs the bitfield's bytes, or the run's end) */
+      if(((aop & 0xf8c0) == 0xe8c0) and ((aop & 0x38) != 0) and run.size() < bf_len and not run_fault_end and
+	 not run_taken_end) {
+	bytes_wait = true;
+	return false;
+      }
+      const bool ifetch_flt = run_fault_end and run.size() < bf_len;
       const bool bf_mem = ((aop & 0xf8c0) == 0xe8c0) and ((aop & 0x38) != 0) and not ea_upc and
-	not(full_ea and not assist_mc);
+	not(full_ea and not assist_mc) and not ifetch_flt;
       if(not enter_exc(2, 0)) {
 	return false;
       }
@@ -1148,10 +1450,20 @@ struct model {
       return enter_exc(0, irq_level);
     }
     if(blocks.empty()) {
+      bytes_wait = true;
       return false;
     }
     make_run();
-    if(run.size() < 2 or (run.size() < 4 and not run_taken_end)) {
+    /* W6: the opword is on a page whose walk faulted */
+    if(run_fault_end and run.size() < 2) {
+      if(q.size() + 1 > UOPQ_MAX) {
+	return false;
+      }
+      deliver_ifault(dpc);
+      return true;
+    }
+    if(run.size() < 2 or (run.size() < 4 and not(run_taken_end or run_fault_end))) {
+      bytes_wait = true;
       return false;
     }
     const uint32_t rlen = static_cast<uint32_t>(run.size());
@@ -1180,7 +1492,8 @@ struct model {
      * line-F opword, MOVEM with an illegal mode: fe68k_scope.hh
      * decode_exc_vector) needs no more than the opword */
     const int dvec = decode_exc_vector(opword, f);
-    if(dvec != 0 and beyond and not run_taken_end) {
+    if(dvec != 0 and beyond and not(run_taken_end or run_fault_end)) {
+      bytes_wait = true;
       return false;   /* the selection read words not here yet */
     }
     if(dvec != 0) {
@@ -1207,8 +1520,52 @@ struct model {
     const bool idx_ok = (f.kind == K_SEQUENCER) ? movem_words(mach, opword, dpc, f, sw, iw)
 						: ((f.kind != K_PLA) or read_idx(mach, f, iw));
     const uint32_t ilen = static_cast<uint32_t>(f.ilen + mach.full_extra);
-    if(ilen > rlen or (beyond and not run_taken_end)) {
+    /* W6: an extension word is on the next page, whose walk faulted (the
+     * selection's reads past the instruction's length are not fetches).  An
+     * FPU instruction's routine reads words past the flow's length (an
+     * FDBcc displacement, an FScc / FTRAPcc operand, an immediate: x2 / x3
+     * or program-space loads), all of which q800sim fetches: its own length
+     * (fp_len) counts */
+    /* (and a millicode instruction's full-format index word: its routine
+     * reads the bd / od words the brief length does not count, which q800sim
+     * fetches -- the index word is the brief length's last) */
+    uint32_t mc_full = 0;
+    if(run_fault_end and f.kind == K_MILLICODE and ilen >= 4 and ilen <= rlen and
+       (((opword >> 3) & 7) == 6 or (opword & 0x3f) == 0x3b)) {
+      const int full0 = mach.full_extra;
+      mach.scan_full(static_cast<int>(ilen) - 2);
+      mc_full = static_cast<uint32_t>(mach.full_extra - full0);
+    }
+    const uint32_t need = std::max(ilen + mc_full, fp_len(opword, rlen));
+    if(run_fault_end and need > rlen) {
+      if(q.size() + EXC_ENTRY_UOPS > UOPQ_MAX) {
+	return false;
+      }
+      /* q800sim checks the privilege of MOVEC, MOVES, MOVE to / from SR and
+       * FSAVE / FRESTORE before it fetches their extension words (ANDI /
+       * ORI / EORI to SR and STOP fetch first): in user state they take the
+       * privilege violation, not the fetch fault.  S is the committed one,
+       * settled once nothing older is queued here and no gsr writer is in
+       * the core */
+      const bool priv_first = ((opword & 0xfffe) == 0x4e7a) or
+			      ((opword & 0xff00) == 0x0e00 and ((opword >> 6) & 3) != 3) or
+			      ((opword & 0xffc0) == 0x40c0) or ((opword & 0xffc0) == 0x46c0) or
+			      ((opword & 0xff80) == 0xf300);
+      if(priv_first) {
+	if(not q.empty() or m_gsr_busy) {
+	  return false;
+	}
+	if(not m_sup) {
+	  slot_end = true;
+	  return enter_exc(8, 0);
+	}
+      }
+      deliver_ifault(dpc + rlen);
+      return true;
+    }
+    if(ilen > rlen or (beyond and not(run_taken_end or run_fault_end))) {
       if(not run_taken_end) {
+	bytes_wait = true;
 	return false;   /* the rest is on its way */
       }
       /* fetch predicted a taken branch ending inside this instruction: drop
@@ -1284,7 +1641,11 @@ struct model {
       if(u.rd == G_XREG2) u.rd = static_cast<uint8_t>(f.xreg2);
       if(u.rs1 == G_XREG2) u.rs1 = static_cast<uint8_t>(f.xreg2);
       if(u.rs2 == G_XREG2) u.rs2 = static_cast<uint8_t>(f.xreg2);
-      const uint32_t imm = (u.op == UISA_PSEUDO_IDX) ? 0 : mach.imm(u);
+      /* (a push of the return address -- JSR / BSR -- is past the full-format
+       * extension words too, as the model's GPUSHR: Machine::full_extra;
+       * found by Linux's syscall dispatch, JSR ([table, d0.l*4]) at 25ee) */
+      const uint32_t imm = (u.op == UISA_PSEUDO_IDX) ? 0 :
+			   mach.imm(u) + ((u.op == uisa::UISA_GPUSHR) ? static_cast<uint32_t>(mach.full_extra) : 0u);
       if(mach.fail != R_MATCH) {
 	std::cerr << "fe68k: immediate of uop " << k << " at pc " << std::hex << dpc << std::dec
 		  << " not resolvable: " << mach.why << "\n";
@@ -1485,8 +1846,12 @@ struct model {
      * instruction: bytes past a predicted-taken end are not this path's, so
      * that prediction is dropped (a correct-path result must not depend on a
      * prediction) */
-    if(rlen < 10) {
+    /* (W6: a run that ends at a faulted page: the instruction fits (decode
+     * checked), the bytes past the page are the next instruction's, which
+     * q800sim never fetches: zeros) */
+    if(rlen < 10 and not run_fault_end) {
       if(not run_taken_end) {
+	bytes_wait = true;
 	return false;
       }
       const size_t bi = run_blocks - 1;
@@ -1502,8 +1867,8 @@ struct model {
       return false;
     }
     const uint32_t npc = dpc + ilen;
-    const uint32_t vals[MC_ENTRY_UOPS] = {opword, (static_cast<uint32_t>(run16(2)) << 16) | run16(4),
-					  (static_cast<uint32_t>(run16(6)) << 16) | run16(8), npc, dpc};
+    const auto w16 = [&](uint32_t off) { return (off + 2 <= rlen) ? static_cast<uint32_t>(run16(off)) : 0u; };
+    const uint32_t vals[MC_ENTRY_UOPS] = {opword, (w16(2) << 16) | w16(4), (w16(6) << 16) | w16(8), npc, dpc};
     const uint8_t regs[MC_ENTRY_UOPS] = {1, 2, 3, 4, MC_GPC};
     for(int k = 0; k < MC_ENTRY_UOPS; k++) {
       q.push_back(fuop{uisa::UISA_ADDI, regs[k], 0, 0, vals[k], dpc, npc, k + 1 == MC_ENTRY_UOPS, false, npc, 0,
@@ -2133,7 +2498,7 @@ struct model {
 	}
 	const l1i_line &ln = l1i_install(fr.line, b);
 	for(fblock &bl : blocks) {
-	  if(not bl.filled and bl.line == fr.line) {
+	  if(not bl.filled and not bl.fault and bl.pa == fr.line) {
 	    for(int k = 0; k < 16; k++) {
 	      bl.b[k] = ln.b[k];
 	    }
@@ -2151,6 +2516,7 @@ struct model {
       if(irq_level > 0 and (in_mc or not seqq.empty())) {
 	++g_stats.irq_waits;
       }
+      bytes_wait = false;
       for(int i = 0; i < DECODE_WIDTH; i++) {
 	const bool was_mc = in_mc;
 	slot_end = false;
@@ -2174,7 +2540,8 @@ struct model {
        * wrap to 0, and the block bounds here are plain 32-bit compares.  Only a
        * wrong path gets there in practice; fetch stalls until the restart.  A
        * correct-path pc there would hang the run (visible, not silent). */
-      if(not stopped and not fetch_hold and ahead < FETCH_AHEAD and (fpc & ~15u) != 0xfffffff0u) {
+      if(not stopped and not fetch_hold and ahead < FETCH_AHEAD and (fpc & ~15u) != 0xfffffff0u and
+	 (blocks.empty() or not blocks.back().fault)) {
 	fetch_block();
       }
     }
@@ -2329,7 +2696,16 @@ std::string bp_summary() {
 /* fe68k_out indices (fe_cxx.sv FO_*) */
 enum { FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5, FO_PC = 6, FO_NPC = 7,
        FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14, FO_BWB = 15, FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34,
-       FO_REQ_TAG = 35, FO_REQ_ADDR = 36, FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39 };
+       FO_REQ_TAG = 35, FO_REQ_ADDR = 36, FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39,
+       FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42 };
+
+/* W6: this cycle's MMU inputs (fe_cxx.sv, before fe68k_tick) */
+extern "C" void fe68k_mmu(int tc, int itt0, int itt1, int sup, int gsr_busy, int walk_ok, int flush, int ack,
+			  int rsp_valid, int rsp_fault, int rsp_mmusr, int rsp_pa) {
+  fe68k::g_model.mmu_in(static_cast<uint32_t>(tc), static_cast<uint32_t>(itt0), static_cast<uint32_t>(itt1), sup != 0,
+			gsr_busy != 0, walk_ok != 0, flush != 0, ack != 0, rsp_valid != 0, rsp_fault != 0,
+			static_cast<uint32_t>(rsp_mmusr), static_cast<uint32_t>(rsp_pa));
+}
 
 extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_active, int dec_hold,
 			   int restart_valid, int restart_pc, int restart_mc, int exc_req, int exc_pc, int exc_upc,
@@ -2374,7 +2750,8 @@ extern "C" int fe68k_out(int idx) {
     case FO_BPU: return u.bpu;
     case FO_MC: return u.mc;
     case FO_END: return u.end;
-    case FO_BWB: return (u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0) | (static_cast<int>(u.mis & 15) << 17);
+    case FO_BWB: return (u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0) | (static_cast<int>(u.mis & 15) << 17) |
+			(u.ifault ? (1 << 21) : 0) | (u.isup ? (1 << 22) : 0);
     case FO_TAG:
       if(u.tag == 0) {
 	u.tag = fe68k::g_next_tag;
@@ -2394,6 +2771,9 @@ extern "C" int fe68k_out(int idx) {
   case FO_IRQ_ACK: return g_model.irq_ack;
   case FO_IRQ_ACK_LEVEL: return g_model.irq_ack_level;
   case FO_INV_ACK: return g_model.inv_ack;
+  case FO_IWALK_REQ: return g_model.iw_req;
+  case FO_IWALK_VA: return static_cast<int>(g_model.iw_va);
+  case FO_IWALK_SUP: return g_model.iw_sup;
   default: return 0;
   }
 }

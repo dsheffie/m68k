@@ -449,6 +449,27 @@ def t_idx_full():
     return c
 
 
+def t_jsr_full():
+    """JSR with a full-format EA (extension words past the brief length):
+    the pushed return address is past them all (the front end's GPUSHR
+    immediate + full_extra; Linux's syscall dispatch, JSR ([table,d0.l*4]),
+    pushed pc + 4 before).  Memory indirect through a table with bd.L and an
+    index (Linux's form), with an od, index suppressed; and (bd.L,An) with
+    no indirection.  Each subroutine counts and returns; the code after
+    each JSR runs only if the return address was right"""
+    TB = BUF + 0x5000
+    c = setup_regs() + [moveq(0, 2), lea_pc("jfs0", 0), move("l", An(0), absl(TB + 0x10)),
+                        lea_pc("jfs1", 0), move("l", An(0), absl(TB + 0x14)), moveq(4, 1)]
+    for k in range(3):
+        c += [jsr(fidx(0, "d1", TB + 0x10, "pre", 0, xl=True, bs=True, bdsz=32)), addq("l", 1, Dn(3)),   # ([TB+0x10,d1.l]) -> jfs1
+              jsr(fidx(0, None, TB + 0x10, "pre", 2, bs=True, bdsz=32)), addq("l", 2, Dn(3)),           # ([TB+0x10],2) -> jfs0 + 2
+              lea_pc("jfs0", 5), jsr(fidx(5, None, 0, bdsz=32)), addq("l", 3, Dn(3)),                   # (0.L,a5) -> jfs0
+              moveq(0, 1), jsr(fidx(0, "d1", TB + 0x10, "pre", 0, xl=True, scale=4, bs=True, bdsz=32)), moveq(4, 1)]
+    c += [bra_l("jfend", "w"), Label("jfs0"), nop(), addq("l", 1, Dn(2)), rts(), Label("jfs1"), addq("l", 4, Dn(2)), rts(),
+          Label("jfend")]
+    return c
+
+
 def t_jtab():
     """jump tables: JMP (d8,PC,Dn.W*4) into a table of BRA.W; JSR
     (d8,An,Dn.L*8) and JSR (d8,PC,Dn.W*8) into a table of 8-byte routines;
@@ -1678,6 +1699,155 @@ def t_acc_fault(p8k=False):
     c += [move("l", absl(va(0, off)), Dn(i % 5)) for i, off in enumerate(range(0, 7 * pg, 0x2c0))]
     c += [movea("l", imm(vb(1), "l"), 4), move("l", d16(0x30, 4), Dn(1)), move("l", absw(CNT + 0x4c), Dn(2)),
           move("l", absw(CNT + 0x50), Dn(3))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
+def t_ifetch(p8k=False):
+    """W6: instruction fetch through the front end's ITLB (its own ITT
+    match, walks by the shared 68040 walker, the L1I tagged by PA).  Data
+    stays under DTT0; region 0x40 holds code: VA page k -> PA page perm[k]
+    (VA != PA; page 4 aliases page 0's PA), copied there at run time and
+    pushed (CPUSHA) for the fetch port.  h_acc (acc_handler) records each
+    fetch fault's format 7 frame (SSW: TM 6 / 2, SIZE word, RW, ATC; FA the
+    faulting word) and maps the page back.  Cases: calls into every page;
+    an instruction whose immediate crosses into the next page; RTS in a
+    page's last word with the next page invalid (no fault: q800sim fetches
+    no further); an opword fault by a call and by falling through into an
+    invalid page; an extension-word fault (FA = the next page's start); an
+    invalid pointer and an invalid root; a user-state fetch of an S page
+    (TM 2); a privileged instruction with its extension word on the next
+    page (supervisor: the fetch fault; user: q800sim's privilege check comes
+    first -- the privilege violation, then a user fetch fault where h_skip
+    resumes); a store mapping an invalid page and a call there at once;
+    URP and SRP mapping a page to different code (supervisor, user, and an
+    RTE straight into the user mapping); a page remapped to other code,
+    PFLUSHA, called again; then ITT0
+    off (all of region 0x00 fetched through identity tables: the handlers
+    and vectors too), ITT0 user-only in supervisor state (an invalid
+    identity page faults), and user state under ITT0.  4K pages, or TC.P 8K (p8k)"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    ROOT, PT0, PT40, PG40 = 0xc0000, 0xc0400, 0xc0a00, 0xc0c00
+    ROOTU, PT40U, PG40U = 0xc0200, 0xc1000, 0xc1200      # URP's (512-B aligned pointer table): page 0 -> page 3's code
+    IDP = 0xc0600 if not p8k else 0xc1600
+    R0P = 0xb0000                                        # a region-0x00 code page (identity)
+    npg = 0x40000 // pg
+    tsz = npg * 4
+    CB = 0x21
+    CV, CODE_PA = 0x40000000, 0xb8000
+    perm = [1, 0, 3, 2, 1]
+    good = {ROOT: PT0 | 2, ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    for k in range(4):
+        good[PT0 + 4 * k] = (IDP + tsz * k) | 2
+    for k in range(5):
+        good[PG40 + 4 * k] = (CODE_PA + perm[k] * pg) | CB
+    good[ROOTU] = PT0 | 2
+    good[ROOTU + 4 * 0x20] = PT40U | 2
+    good[PT40U] = PG40U | 2
+    good[PG40U] = (CODE_PA + perm[3] * pg) | CB
+    good[IDP + 4 * (R0P // pg)] = R0P | CB
+    good[PG40 + 4 * 5] = (R0P + 0x2000) | CB             # page 5 and 6: a bitfield across them
+    good[PG40 + 4 * 6] = (R0P + 0x4000) | CB
+    good[PG40 + 4 * 7] = (R0P + 0x6000) | CB             # page 7: an FDBcc's displacement
+    good[PG40 + 4 * 8] = 0xa0000 | CB                    # page 8: a full-format index word's bd
+    va = lambda k, off=0: CV + pg * k + off
+    pa = lambda k, off=0: CODE_PA + perm[k] * pg + off
+    def pgd(k): return PG40 + 4 * k
+    def brk(addr, v):
+        return [move("l", imm(v, "l"), absl(addr)), pflush("a")]
+    # the code, by physical address
+    code = {}
+    def put(a, ws):
+        for i, w in enumerate(ws):
+            code[a + 2 * i] = w
+    for k in range(4):
+        put(pa(k, 0x100), moveq(k + 1, 0) + add("l", Dn(0), 1) + rts())
+    mv = move("l", imm(0x12345678, "l"), Dn(2))          # 3 words: page 1's last word, page 2's first two
+    put(pa(1, pg - 2), mv[:1])
+    put(pa(2, 0), mv[1:] + rts())
+    put(pa(2, pg - 2), nop())                            # falls through into page 3
+    put(pa(3, 0), add("l", Dn(2), 1) + rts())
+    put(pa(3, pg - 2), rts())                            # the last word; page 4 after it
+    put(pa(0, pg - 2), [0x40e8])                         # move.w sr,(d16,a0): d16 on page 1 ...
+    put(pa(1, 0), moveq(0, 0) + rts())                   # ... 0x7000, which runs as moveq #0,d0
+    put(R0P, moveq(9, 0) + add("l", Dn(0), 1) + rts())
+    bfx = bf("bfextu", ind(0), 4, 12, 5)                 # its extension word on page 6
+    put(R0P + 0x2000 + pg - 2, bfx[:1])
+    put(R0P + 0x4000, bfx[1:] + rts())
+    put(R0P + 0x4000 + pg - 4, [0xf24b, 0x0000])         # fdbf d3,* -- its displacement on page 7 ...
+    put(R0P + 0x6000, [0x0002] + rts())                  # ... to the rts after it (taken or not)
+    bff = bf("bfextu", fidx(0, None, 0x10, bdsz=16), 4, 12, 5)   # brief length 6 in page 7; bd on page 8
+    put(R0P + 0x6000 + pg - 6, bff[:3])
+    put(0xa0000, bff[3:] + rts())
+    c = acc_mmu_on(good, tcv) + _ident_loop(IDP, 0x100000 // pg, pg, CB, "ifid")
+    c += [move("w", imm(w, "w"), absl(a)) for a, w in sorted(code.items())] + [cpush("bc", "all")]
+    # calls into every page (twice: ITLB hits), the alias, the crossing immediate
+    c += [moveq(0, 1)]
+    for rep in range(2):
+        c += [jsr(absl(va(k, 0x100))) for k in range(5)]
+    c += [jsr(absl(va(1, pg - 2))), jsr(absl(va(2, pg - 2)))]
+    # RTS in page 3's last word, page 4 invalid: no fault
+    c += brk(pgd(4), 0) + [jsr(absl(va(3, pg - 2)))] + brk(pgd(4), good[pgd(4)])
+    # fetch faults: an opword by a call, an extension word, an opword by
+    # falling through, an invalid pointer, an invalid root
+    c += brk(pgd(2), 0) + [jsr(absl(va(2, 0x100)))]
+    c += brk(pgd(2), 0) + [jsr(absl(va(1, pg - 2)))]
+    c += brk(pgd(3), 0) + [jsr(absl(va(2, pg - 2)))]
+    c += brk(PT40, 0) + [jsr(absl(va(0, 0x100)))]
+    c += brk(ROOT + 4 * 0x20, 0) + [jsr(absl(va(3, 0x100)))]
+    # user state: remapped code, then an S page (TM 2); TRAP #15 back
+    c += to_user(USTK) + [jsr(absl(va(0, 0x100))), jsr(absl(va(1, pg - 2))), trap(15)]
+    c += brk(pgd(1), good[pgd(1)] | 0x80) + to_user(USTK - 0x40) + [jsr(absl(va(1, 0x100))), trap(15)]
+    # a privileged instruction whose extension word is on the next page:
+    # supervisor, the page invalid -- the fetch fault, then it runs; user,
+    # the page S-only -- q800sim checks the privilege first: the privilege
+    # violation (h_skip resumes at the d16 word), then a user fetch fault
+    c += [movea("l", imm(USTK - 0x200 - 0x7000, "l"), 0)]
+    c += brk(pgd(1), 0) + [jsr(absl(va(0, pg - 2)))]
+    c += brk(pgd(1), good[pgd(1)] | 0x80) + to_user(USTK - 0xc0) + [jsr(absl(va(0, pg - 2))), trap(15)]
+    # a bitfield instruction whose extension word is on an invalid page: the
+    # fetch fault's SSW is SIZE word (the bitfield data faults' byte patch
+    # does not apply: it never ran)
+    c += [movea("l", imm(USTK - 0x300, "l"), 0)] + brk(pgd(6), 0) + [jsr(absl(va(5, pg - 2)))]
+    # an FPU instruction whose last word (FDBcc's displacement, which the
+    # flow's length does not count) is on an invalid page: the fetch fault
+    c += [moveq(5, 3)] + brk(pgd(7), 0) + [jsr(absl(va(6, pg - 4))), jsr(absl(va(6, pg - 4)))]
+    # a millicode instruction (BFEXTU) whose full-format index word's bd is
+    # on an invalid page (the brief length fits before it)
+    c += brk(pgd(8), 0) + [jsr(absl(va(7, pg - 6)))]
+    # a store maps the invalid page 2 (no PFLUSH: the 68040 needs none for a
+    # page that was invalid) and a call runs there at once: the walk must
+    # wait for the store (the empty-core / drain rule)
+    # (the descriptor comes out of a 32-bit divide, so the store waits while
+    # fetch reaches the call's target)
+    c += brk(pgd(2), 0) + [move("l", imm(good[pgd(2)] * 7, "l"), Dn(6)), moveq(7, 5), divl(Dn(5), 6, 6, False, False),
+                           move("l", Dn(6), absl(pgd(2))), jsr(absl(va(2, 0x100)))]
+    # URP maps page 0 to page 3's code (moveq #4), SRP to page 0's (moveq
+    # #1): supervisor, then user (the ITLB is tagged by S); then RTE
+    # straight into user code there, the supervisor's entry in the ITLB (the
+    # return's fetch must wait for the new S)
+    c += [movea("l", imm(ROOTU, "l"), 4), movec_to("a4", "urp"), jsr(absl(va(0, 0x100)))]
+    c += to_user(USTK - 0x100) + [jsr(absl(va(0, 0x100))), trap(15)]
+    c += [jsr(absl(va(0, 0x100))), lea_pc("ifu_ret", 0), movea("l", imm(USTK - 0x140, "l"), 1), move("l", An(0), ind(1)),
+          move_to_usp(1), move("w", imm(0, "w"), pre(7)), pea(absl(va(0, 0x100))), move("w", imm(0, "w"), pre(7)), rte(),
+          Label("ifu_ret"), trap(15)]
+    c += [movea("l", imm(ROOT, "l"), 4), movec_to("a4", "urp")]
+    # page 0 remapped to page 3's code (moveq #4), PFLUSHA, called; back
+    c += brk(pgd(0), pa(3) | CB) + [jsr(absl(va(0, 0x100)))]
+    c += brk(pgd(0), good[pgd(0)]) + [jsr(absl(va(0, 0x100)))]
+    # ITT0 off: region 0x00 fetched through the identity tables
+    c += [moveq(0, 3), movec_to("d3", "itt0")]
+    for k in range(3):
+        c += [addq("l", 1, Dn(3)), add("l", Dn(3), 1), jsr(absl(va(k, 0x100)))]
+    c += brk(pgd(2), 0) + [jsr(absl(va(2, 0x100)))]
+    # ITT0 user-only: supervisor fetch translated (an invalid identity page
+    # in region 0x00 faults), user fetch not
+    c += [move("l", imm(0x00008000, "l"), Dn(3)), movec_to("d3", "itt0"), jsr(absl(va(3, 0x100)))]
+    c += brk(IDP + 4 * (R0P // pg), 0) + [jsr(absl(R0P))]
+    c += to_user(USTK - 0x80) + [jsr(absl(va(2, 0x100))), addq("l", 2, Dn(1)), trap(15)]
+    c += [move("l", imm(0x0000c000, "l"), Dn(3)), movec_to("d3", "itt0")]
+    c += [move("l", absw(CNT + 0x4c), Dn(2)), move("l", absw(CNT + 0x50), Dn(3))]
     c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
     return exc_env_acc(c)
 
@@ -3007,6 +3177,9 @@ TESTS = {
     "mis_fwd": ("halt", t_mis_fwd),
     "mis_mc": ("halt", t_mis_mc, {"mis_reruns_mc": (">=", 20)}),
     "divl_reg": ("halt", t_divl_reg),
+    "jsr_full": ("halt", t_jsr_full),
+    "ifetch": ("halt", t_ifetch, {"ifetch_faults": (">=", 13), "itlb_walks": (">=", 10)}),
+    "ifetch8k": ("halt", lambda: t_ifetch(True), {"ifetch_faults": (">=", 13)}),
     "mis_divl": ("halt", t_mis_divl, {"mis_reruns": (">=", 16)}),
     "mis_mc_crack": ("halt", t_mis_mc, {"_args": "--crack 6", "mis_reruns_mc": (">=", 20)}),
     "mis_irq": ("halt", t_mis_irq, {"_args": "--irq-every 5 --irq-level 0", "irqs_taken": (">=", 50),

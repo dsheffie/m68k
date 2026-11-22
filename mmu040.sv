@@ -72,6 +72,7 @@ module mmu040(clk,
 	      req_sup,
 	      req_write,
 	      req_probe,
+	      req_insn,
 	      busy,
 	      rsp_valid,
 	      stale,
@@ -97,6 +98,9 @@ module mmu040(clk,
    input logic 	      req_sup;
    input logic 	      req_write;
    input logic 	      req_probe;
+   /* W6: the walk is the front end's ITLB's (instruction space: only the
+    * checker hook's function code differs -- the table search is the same) */
+   input logic 	      req_insn;
    output logic       busy;
    output logic       rsp_valid;
    input logic 	      stale;   /* W5: l1d.sv gwalk_stale (the checker hook only) */
@@ -127,6 +131,7 @@ module mmu040(clk,
    logic [31:0] r_ea, n_ea;
    logic [31:0] r_va, n_va;
    logic 	r_sup, n_sup, r_write, n_write, r_probe, n_probe;
+   logic 	r_insn;   /* (W6: the checker hook's FC only) */
    logic 	r_wp, n_wp;
    logic 	r_fault, n_fault;
    logic [31:0] r_mmusr, n_mmusr, r_pa, n_pa;
@@ -317,6 +322,10 @@ module mmu040(clk,
 	r_sup <= n_sup;
 	r_write <= n_write;
 	r_probe <= n_probe;
+	if((r_state == IDLE) && req_valid)
+	  begin
+	     r_insn <= req_insn;
+	  end
 	r_wp <= n_wp;
 	r_fault <= n_fault;
 	r_mmusr <= n_mmusr;
@@ -353,7 +362,7 @@ module mmu040(clk,
 	       begin
 		  c_walks <= c_walks + 1;
 		  if(r_fault) c_faults <= c_faults + 1;
-		  m68k_walk_done(int'(r_va), {31'd0, r_sup}, {31'd0, r_write}, {31'd0, r_probe}, {31'd0, stale});
+		  m68k_walk_done(int'(r_va), {30'd0, r_insn, r_sup}, {31'd0, r_write}, {31'd0, r_probe}, {31'd0, stale});
 	       end
 	  end
      end

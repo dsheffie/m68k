@@ -492,7 +492,7 @@ extern "C" void m68k_walk_done(int va, int fc_s, int write, int probe, int stale
     prewalk_bus pb;
     pb.under = &b;
     uint32_t mmusr = 0, pa = 0;
-    (void)m68k_ref::walk(&pb, g_ref->ctl(4), g_ref->ctl(10), g_ref->ctl(11), (fc_s & 1) ? 5 : 1,
+    (void)m68k_ref::walk(&pb, g_ref->ctl(4), g_ref->ctl(10), g_ref->ctl(11), ((fc_s & 1) ? 4 : 0) | ((fc_s & 2) ? 2 : 1),
 			 static_cast<uint32_t>(va), write != 0, false, mmusr, pa);
     std::map<uint32_t, uint32_t> rtl;
     for(const auto &p : g_walk_pending) {
@@ -522,7 +522,7 @@ extern "C" void m68k_walk_done(int va, int fc_s, int write, int probe, int stale
   if(g_walk_um and g_ref != nullptr and probe == 0) {
     /* the reference's own U / M writes for the walk (--walk-um, --m68k) */
     uint32_t mmusr = 0, pa = 0;
-    (void)m68k_ref::walk(&g_ref_bus, g_ref->ctl(4), g_ref->ctl(10), g_ref->ctl(11), (fc_s & 1) ? 5 : 1,
+    (void)m68k_ref::walk(&g_ref_bus, g_ref->ctl(4), g_ref->ctl(10), g_ref->ctl(11), ((fc_s & 1) ? 4 : 0) | ((fc_s & 2) ? 2 : 1),
 			 static_cast<uint32_t>(va), write != 0, false, mmusr, pa);
   }
 }
@@ -557,6 +557,15 @@ extern "C" void m68k_atc_fill(int va, int fc_s, int pa, int attrs) {
 	      << " | reference " << (untranslated ? "(untranslated) " : "") << "pa " << want_pa << " mmusr " << mmusr
 	      << std::dec << "\n";
   }
+}
+/* W6: the front end's ITLB counts (a halt's summary and a --q800 run's) */
+static void print_m68k_itlb() {
+  const fe68k::stats_t &ifs = fe68k::stats();
+  std::cout << "M68K ITLB: " << ifs.itlb_hits << " block translations hit, " << ifs.itlb_untranslated
+	    << " untranslated (ITT / TC.E clear), " << ifs.itlb_misses << " misses, " << ifs.itlb_walks << " walks ("
+	    << ifs.itlb_walk_faults << " faulted), " << ifs.itlb_fills << " fills, " << ifs.itlb_flushes
+	    << " flushes, " << ifs.ifetch_holds << " fetch cycles held for a gsr write, " << ifs.ifetch_faults
+	    << " fetch faults\n";
 }
 /* fe_cxx.sv's fetch port: the big-endian word at a in the RTL's memory image */
 extern "C" int m68k_imem_word(int a) {
@@ -3171,6 +3180,7 @@ int main(int argc, char **argv) {
 		    << " mismatched, " << g_m68k_atc_flushes << " ATC flushes, " << g_m68k_walks << " walks, "
 		    << g_walk_bus.walk_writes << " ISS walk writes, " << g_m68k_um_checked << " fill walks' U/M checked, "
 		    << g_m68k_um_bad << " mismatched, " << g_m68k_um_stale << " stale (not checked)\n";
+	  print_m68k_itlb();
 	  for(const auto &kv : g_m68k_mc_stats) {
 	    std::cout << "M68K MC: entry " << std::hex << kv.first << std::dec << " instructions " << kv.second.first
 		      << " uops " << kv.second.second << "\n";
@@ -3433,6 +3443,9 @@ int main(int argc, char **argv) {
 	      << " misaligned re-runs, " << g_m68k_dev_nreads
 	      << " device reads (" << g_m68k_dev_buserrs << " bus errors), " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
 	      << g_m68k_fp_insns << " FPU instructions\n";
+    print_m68k_itlb();
+    std::cout << "M68K ATC: " << g_m68k_atc_fills << " ATC fills checked, " << g_m68k_atc_fill_bad << " mismatched, "
+	      << g_m68k_um_checked << " fill walks' U/M checked, " << g_m68k_um_bad << " mismatched\n";
   }
 
   if(!incorrect) {

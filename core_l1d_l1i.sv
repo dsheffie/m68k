@@ -820,6 +820,11 @@ module core_l1d_l1i(clk,
    logic w_be_exc_mis;   /* MA: the misaligned-access re-run (core.sv be_exc_mis) */
    logic [`M_WIDTH-1:0] w_be_exc_pc;
    logic [2:0] w_be_irq_level;
+   /* W6: the I side's MMU (core.sv be_gsr_s / be_gsr_busy / be_iwalk_ok;
+    * fe_cxx.sv's walk request; the walker arbitration below) */
+   logic w_be_gsr_s, w_be_gsr_busy, w_be_iwalk_ok;
+   logic w_cxx_iwalk_req, w_cxx_iwalk_sup;
+   logic [31:0] w_cxx_iwalk_va;
    logic [1:0] w_flush_l1i_scope;
    wire w_cxx_inv_ack;
 
@@ -1170,20 +1175,57 @@ module core_l1d_l1i(clk,
    wire 			  w_gwalk_rsp_valid, w_gwalk_rsp_fault, w_gwalk_busy, w_gwalk_stale;
    wire [31:0] 			  w_gwalk_rsp_mmusr, w_gwalk_rsp_pa;
    wire 			  w_gwalk_rsp_wp, w_gwalk_rsp_m;
+   /* W6: the walker is shared by the l1d (D-ATC fills, walked probes) and
+    * the front end's ITLB (fe_cxx.sv).  One walk at a time: the I side is
+    * granted when the walker and the l1d are idle (no D walk pending or in
+    * flight, no request this cycle), nothing older than the fetch is in the
+    * core (be_iwalk_ok) and the l1d is drained (its walks' drain rule:
+    * every retired store has reached the L1D, whose lines the walker's L2
+    * reads see); while the I side owns the walker (and in the grant cycle)
+    * the l1d holds its request (iwalk_busy).  The response goes to the
+    * owner. */
+   wire 			  w_l1d_gwalk_drained;
+   logic 			  r_iwalk_own, r_iwalk_stale;
+   wire 			  w_iwalk_grant = m68k_mode & w_cxx_iwalk_req & w_be_iwalk_ok & w_l1d_gwalk_drained &
+						  !w_gwalk_busy & !w_tlb_busy & !w_gwalk_req_valid & !r_iwalk_own;
+   wire 			  w_iwalk_busy = r_iwalk_own | w_iwalk_grant;
+   always_ff@(posedge clk)
+     begin
+	if(w_reset)
+	  begin
+	     r_iwalk_own <= 1'b0;
+	     r_iwalk_stale <= 1'b0;
+	  end
+	else if(w_iwalk_grant)
+	  begin
+	     r_iwalk_own <= 1'b1;
+	     r_iwalk_stale <= restart_valid;
+	  end
+	else if(r_iwalk_own & w_gwalk_rsp_valid)
+	  begin
+	     r_iwalk_own <= 1'b0;
+	     r_iwalk_stale <= 1'b0;
+	  end
+	else if(r_iwalk_own & restart_valid)
+	  begin
+	     r_iwalk_stale <= 1'b1;
+	  end
+     end
    mmu040 walk040(
 		  .clk(clk),
 		  .reset(w_reset),
 		  .tc(w_g_mmu_regs.tc),
 		  .urp(w_g_mmu_regs.urp),
 		  .srp(w_g_mmu_regs.srp),
-		  .req_valid(w_gwalk_req_valid),
-		  .req_va(w_gwalk_req_va),
-		  .req_sup(w_gwalk_req_sup),
-		  .req_write(w_gwalk_req_write),
-		  .req_probe(w_gwalk_req_probe),
+		  .req_valid(w_gwalk_req_valid | w_iwalk_grant),
+		  .req_va(w_iwalk_grant ? w_cxx_iwalk_va : w_gwalk_req_va),
+		  .req_sup(w_iwalk_grant ? w_cxx_iwalk_sup : w_gwalk_req_sup),
+		  .req_write(w_gwalk_req_write & !w_iwalk_grant),
+		  .req_probe(w_gwalk_req_probe & !w_iwalk_grant),
+		  .req_insn(w_iwalk_grant),
 		  .busy(w_gwalk_busy),
 		  .rsp_valid(w_gwalk_rsp_valid),
-		  .stale(w_gwalk_stale),
+		  .stale(r_iwalk_own ? (r_iwalk_stale | restart_valid) : w_gwalk_stale),
 		  .rsp_fault(w_gwalk_rsp_fault),
 		  .rsp_mmusr(w_gwalk_rsp_mmusr),
 		  .rsp_pa(w_gwalk_rsp_pa),
@@ -1310,8 +1352,10 @@ module core_l1d_l1i(clk,
 	       .gwalk_req_sup(w_gwalk_req_sup),
 	       .gwalk_req_write(w_gwalk_req_write),
 	       .gwalk_req_probe(w_gwalk_req_probe),
-	       .gwalk_rsp_valid(w_gwalk_rsp_valid),
+	       .gwalk_rsp_valid(w_gwalk_rsp_valid & !r_iwalk_own),
 	       .gwalk_stale(w_gwalk_stale),
+	       .iwalk_busy(w_iwalk_busy),
+	       .gwalk_drained(w_l1d_gwalk_drained),
 	       .gwalk_rsp_mmusr(w_gwalk_rsp_mmusr),
 	       .gwalk_rsp_fault(w_gwalk_rsp_fault),
 	       .gwalk_rsp_pa(w_gwalk_rsp_pa),
@@ -1440,6 +1484,19 @@ module core_l1d_l1i(clk,
 	       .ic_inv_op(w_flush_line_req_l1i ? 2'd0 : w_flush_l1i_scope),
 	       .ic_inv_addr(32'(flush_cl_addr)),
 	       .ic_inv_ack(w_cxx_inv_ack),
+	       .g_mmu_regs(w_g_mmu_regs),
+	       .atc_flush(w_atc_flush),
+	       .be_gsr_s(w_be_gsr_s),
+	       .be_gsr_busy(w_be_gsr_busy),
+	       .be_iwalk_ok(w_be_iwalk_ok),
+	       .iwalk_req(w_cxx_iwalk_req),
+	       .iwalk_va(w_cxx_iwalk_va),
+	       .iwalk_sup(w_cxx_iwalk_sup),
+	       .iwalk_ack(w_iwalk_grant),
+	       .iwalk_rsp_valid(w_gwalk_rsp_valid & r_iwalk_own),
+	       .iwalk_rsp_fault(w_gwalk_rsp_fault),
+	       .iwalk_rsp_mmusr(w_gwalk_rsp_mmusr),
+	       .iwalk_rsp_pa(w_gwalk_rsp_pa),
 	       .branch_pc_valid(t_branch_pc_valid),
 	       .branch_pc(t_branch_pc),
 	       .branch_target(t_branch_target),
@@ -1555,6 +1612,9 @@ module core_l1d_l1i(clk,
 	     .m68k_mode(m68k_mode),
 	     .m68k_ipl(m68k_ipl),
 	     .be_irq_level(w_be_irq_level),
+	     .be_gsr_s(w_be_gsr_s),
+	     .be_gsr_busy(w_be_gsr_busy),
+	     .be_iwalk_ok(w_be_iwalk_ok),
 	     .branch_pc(t_branch_pc),
 	     .branch_target(t_branch_target),
 	     .branch_is_indirect(t_branch_is_indirect),

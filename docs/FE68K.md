@@ -4593,3 +4593,238 @@ has taken an exception (SR 2000, a7 on the kernel stack 1307fc4) while the
 RTL is still in user mode (a7 ef972ed0). The I side has no MMU until W6, so
 the RTL's fetch of user code is untranslated. This is the W6 stop the B8 scan
 predicted (user mode at 818,662,166).
+
+### Status: W6, the I side's MMU (2026-11-21)
+
+**The stop it fixes.** At 818,662,166 the kernel's `rte` (pc 264c) returns to
+`/init`'s first instruction, c00148c8. q800sim's fetch faults there (the
+page is not mapped yet: demand paging), and its next instruction is 24fc,
+Linux's access-fault entry. The RTL, with no I-side translation, fetched
+physical c00148c8, past RAM, read zeros and ran `ori.b #0,d0` (CCR Z: the
+mismatch's CCR 4).
+
+**The design.** It follows the plan's row and keeps the boundary a hardware
+front end would have.
+- *The ITLB* is in the C++ front end (`fe68k.cc`): 16 entries, fully
+  associative, LRU, tagged {S, VA[31:12]}. An 8K page fills one entry per 4K
+  half, as the D-ATC does. Every `atc_flush` pulse empties it (any PFLUSH, or
+  a TC / TTR / URP / SRP write; q800sim flushes everything for every form).
+- *The ITTs* are matched in the front end (q800sim's `tt_match`). With TC.E
+  clear and no ITT match, fetch is untranslated.
+- *What the front end sees* (new `fe_cxx.sv` ports): exec.sv's committed MMU
+  CSRs (`g_mmu_regs`) and the `atc_flush` pulse; core.sv's committed S bit
+  (`be_gsr_s`, which gives the fetch FC, 6 or 2); `be_gsr_busy` while a gsr
+  writer is allocated or in the ROB; `be_iwalk_ok`.
+- *S at fetch.* A gsr write serializes, but its uop restarts the front end
+  before it retires, so the committed S is still the old one. Guest fetch
+  therefore waits while a gsr writer is in the core, unless the line's
+  translation does not depend on S (an ITT matches in both states, or TC.E
+  is clear and none matches in either: `s_free`). A blanket hold changed
+  `unc_irqfault`'s interrupt timing after RTE enough to livelock it: every
+  interrupt re-broke the page before the CMPM could run. q800sim agreed at
+  every step, so this was timing, not a bug. TC and the TTRs are already
+  written when the serializing MOVEC restarts the front end, so they need no
+  hold.
+- *Walks* use the shared 68040 walker (`mmu040.sv`). core_l1d_l1i.sv
+  arbitrates it between the l1d and the front end: one walk at a time, the
+  response to its owner. The l1d's request waits while the I side owns the
+  walker (`iwalk_busy`, which includes the grant cycle). An I walk is
+  granted only when the walker and the l1d are idle, the core holds nothing
+  older than the fetch (`be_iwalk_ok`: ROB and decode queue empty), and the
+  l1d is drained (`gwalk_drained`, the D side's drain rule). So no unretired
+  store can change a descriptor the walk reads. The front end asks only for
+  the block decode is stalled on (`bytes_wait`, every earlier block filled,
+  its own queues empty, not in millicode), so nothing older can be decoded
+  while the walk runs. A restart or a flush while a walk is out drops its
+  answer. `mmu040`'s new `req_insn` input only sets the checker hook's FC.
+  The walk sets U as q800sim's fetch does, mirrored to the checker. Each
+  fill is checked by `m68k_atc_fill` (FC 6 / 2) and each walk's U / M writes
+  by `m68k_walk_done`.
+- *The L1I* is tagged by PA, and the fetch port reads by PA. The predecode
+  keeps only lengths and classes, and VA and PA share the page offset, so
+  it is unaffected. CINV / CPUSH addresses were already physical.
+- *Fetch faults.* A faulting walk records its page (dropped at a restart or
+  a flush: the 68040 needs no PFLUSH to map a page that was invalid). Fetch
+  then makes a faulted block there and fetches no further. Decode treats the
+  faulted block as the end of the byte stream:
+  - An instruction that fits before it decodes normally. RTS in a page's
+    last word with the next page invalid does not fault, as in q800sim,
+    which fetches lazily.
+  - Otherwise decode delivers one fault uop at the instruction, with FA = the
+    pc for the opword, or the faulted page's first word for an extension
+    word. `fe_cxx.sv` makes it an II with mmu {fault, FT_GUEST, GFAULT_WALK,
+    at = the FC} and the VA in {jmp_imm, imm} (`uisa_uop.sv` keeps it). The
+    ROB's data takes the VA, so core.sv's W5 assist writes the fault CSRs
+    unchanged, with SSW SIZE word for an II: SSW = FC | 0x40 | RW | ATC,
+    q800sim's `fetch16` fault. The assist's restart walks again, faults
+    again, and enters `exception` at the pc.
+  - A millicode entry passes the 8 bytes after its opword (x2 / x3). At a
+    faulted page those past the instruction are zeros (the next
+    instruction's bytes, which q800sim never fetches). A missing
+    `bytes_wait` on that path hung `--itlb` at every page crossing.
+  - q800sim checks privilege before fetching the extension words of MOVEC,
+    MOVES, MOVE to / from SR and FSAVE / FRESTORE (ANDI / ORI / EORI to SR
+    and STOP fetch first). So in user state one of those cut off by a faulted
+    page takes the privilege violation, raised at decode (vector 8, as a
+    decode-time exception), not the fetch fault. S is the committed one,
+    settled once the front end's queue is empty and no gsr writer is in the
+    core. Found by `--itlb --afault` (6 seeds: `a7` off by 0x34, a format 7
+    frame against q800sim's format 0).
+  - An FP immediate on a faulted page: q800sim fetches it from the
+    instruction stream (`fetch16`: SIZE word), but uisa `fpd.c` read it with
+    longword program-space loads (SIZE long in the D side's frame). `fpd.c`
+    now reads immediates (and FMOVEM's control-register immediates) as
+    words, and a byte immediate as its whole word. PC-relative operands stay
+    data loads. Found by `--itlb --fp --afault` (the frame's SSW byte: 02
+    against 42).
+  - An FPU instruction's routine reads words the flow's length does not
+    count (FDBcc's displacement, FScc's EA words, FTRAPcc's operand, an
+    immediate), from x2 / x3 or by program-space loads, all of which q800sim
+    fetches. The fault-end check uses the instruction's own length
+    (`fp_len`: cpGEN with its EA words and immediate, FScc / FDBcc /
+    FTRAPcc, FBcc, FSAVE / FRESTORE), so those take the fetch fault instead
+    of running on zeros. Found by `--itlb --fp --afault` (`fdbf`,
+    `fst.b abs.L` at a page's end). Likewise a millicode instruction's
+    full-format index word (its brief length's last word): its bd / od words
+    count (`Machine::scan_full`). Found by `--itlb --unc --afault` (BFFFO with
+    a full-format index at a page's end).
+  - The assist's decode patches a memory bitfield's stacked SSW to SIZE byte
+    (q800sim's bitfields access memory by bytes). Not for a fetch fault: if
+    the run ends at a faulted page before the bitfield's end (with a
+    full-format index word's words), it never ran. The assist's decode now
+    waits for the bitfield's bytes or the run's end before deciding. Found by
+    `--itlb --unc --afault` (an SSW byte 26 against 46).
+
+**A bug the Linux run found (not W6).** JSR with a full-format EA pushed pc +
+the brief length: `GPUSHR`'s lowered immediate lacked `Machine::full_extra`,
+which the model adds. Linux's syscall dispatch, `jsr ([$3c32b4,d0.l*4])` at
+25ee, returned to 25f2 instead of 25f6 (a DESYNC 38k instructions into user
+mode). New directed test `jsr_full` (memory indirect with bd.L and an index,
+with an od, (bd.L,An)); it fails on the old core with the same desync.
+
+**Tests.**
+- New directed tests:
+  - `ifetch` / `ifetch8k` (4K / 8K pages). Code is copied at run time into
+    remapped physical pages (VA page k -> PA page perm[k]; one alias), then
+    pushed. The cases:
+    - calls into every page, and an immediate crossing a page;
+    - RTS in a page's last word with the next page invalid (no fault);
+    - fetch faults on an opword (by a call, and by falling through), on an
+      extension word, and through an invalid pointer and root;
+    - user state on remapped code, and on an S page (TM 2);
+    - `move.w sr,(d16,a0)` in a page's last word: in supervisor state the
+      fetch fault, in user state the privilege violation first;
+    - a store mapping an invalid page, then a call there at once (the
+      store's data from a divide, so the walk must wait for it);
+    - URP and SRP mapping one page to different code: supervisor, user, and
+      an RTE straight into the user mapping;
+    - BFEXTU with its extension word on an invalid page (SIZE word, no
+      bitfield patch); FDBF with its displacement on an invalid page; BFEXTU
+      with a full-format index word whose bd is on an invalid page;
+    - a remap, PFLUSHA, call;
+    - ITT0 off (region 0x00 through identity tables, handlers and vectors
+      too), ITT0 user-only.
+
+    Each has 13 fetch faults; every fill and walk is checked.
+  - `jsr_full`, above.
+- `m68k_gen --itlb` / `run_m68k.py --itlb`: ITT0 stays off, so all fetch
+  (the program and the handlers) runs through the identity tables. With
+  `--afault`, one page break in three is of the code page after the
+  frontier's (invalid or S-only). The frontier's own page is never broken:
+  fetches before the PFLUSHA could re-walk it where q800sim's TLB still hits.
+  Execution reaches the broken page by an opword or by an extension word, and
+  h_acc restores it from the frame's FA (not with `--cf`: its constructs
+  run code out of emission order, so a broken page is reached at another
+  point when the program replays). Because every instruction at that
+  frontier faults, a stack 2 mod 4 cannot be avoided by another draw, so for
+  fetch faults the generator accepts misaligned frame longwords and a
+  misaligned handler (the core's MA re-run stores them). No page break is made at or just
+  before a broken code page: its store and PFLUSHA are constructs, which
+  cannot be drawn again, and would take the fetch fault.
+
+**Regression** (final binaries: ooo_core 316e0188, m68k_gen b4a2fa4d; seeds
+from 410000, one campaign at a time, -j 8):
+
+| Campaign | Result | Checked | Fetch faults |
+|---|---|---|---|
+| uisa plain / `--crack 15` / `--crack 47` | 162/162 each | | |
+| uisa repo `make test` (with the `fpd.c` change) | pass | | |
+| directed (with `ifetch`, `ifetch8k`, `jsr_full`) | 122/122 | | |
+| plain; `--cf` | 64/64; 64/64 | 558,911; 322,294 | |
+| `--mmu`; with `--cf` | 64/64; 64/64 | 558,360; 322,255 | |
+| `--afault`; with `--cf` | 64/64; 64/64 | 732,218; 322,045 | |
+| `--unc`; `--misalign`; `--misalign --afault` | 64/64 each | 561,185; 532,531; 715,473 | |
+| `--fp`; `--fp --afault` | 64/64; 64/64 | 468,141; 627,019 | |
+| irq 5; xflush 97 | 32/32; 32/32 | 378,708; 278,002 | |
+| `--itlb`; with `--cf` | 128/128; 64/64 | 1,115,579; 322,300 | |
+| `--itlb --afault` | 256/256 | 2,296,831 | 108 |
+| `--itlb --afault --cf` | 64/64 | 322,482 | (no code breaks) |
+| `--itlb --unc --afault` | 128/128 | 1,141,221 | 46 |
+| `--itlb --misalign --afault` | 64/64 | 555,585 | 32 |
+| `--itlb --fp --afault` | 256/256 | 1,916,912 | 133 |
+| `--itlb --afault` + irq 5; + xflush 97 | 64/64; 64/64 | 782,248; 572,670 | 28; 48 |
+
+Earlier rounds of the same campaigns found the bugs above (privilege
+order, FP immediates, FP lengths, the bitfield patch, full-format millicode
+words, the generator's page-break guard); each was rerun on fresh seeds
+after its fix. Dhrystone was not run (no image on the Mac mini); W6 changes
+no timing with translation off except the L1I's tag (the same values).
+
+**Mutants** (`~/m68k_work/mutants_w6.py`, each in a fresh APFS clone; the
+directed tests `ifetch`, `ifetch8k`, `jsr_full`, `mc_mmu_xlate` and
+`acc_fault`, and `--itlb --afault` seeds 1-8). All 13 are caught by the
+directed tests. Several were not at first, and `ifetch` gained a case for
+each (URP and SRP mapping a page to different code; an RTE into it; ITT0
+user-only with an invalid identity page; a store mapping an invalid page
+followed by a call there, with the store's data from a divide; a bitfield
+and an FDBcc cut off by an invalid page). The random seeds catch few of them:
+fetch faults are rare there.
+
+| Mutant | Caught by |
+|---|---|
+| ITLB tag ignores S | ifetch, ifetch8k |
+| no ITLB flush on `atc_flush` | ifetch, ifetch8k |
+| extension-word fault FA = the pc | ifetch, ifetch8k; 2 of 8 seeds |
+| fetch-fault SSW SIZE long | ifetch, ifetch8k; 2 of 8 seeds |
+| ITT ignores its S field | ifetch, ifetch8k |
+| no fetch hold for a gsr write | ifetch, ifetch8k |
+| L1I tagged by VA | ifetch, ifetch8k |
+| a fault for an instruction that just fits (`ilen >= rlen`) | ifetch, ifetch8k |
+| JSR's return address without the full-format words | jsr_full |
+| I walk without the empty-core / drain rule | ifetch, ifetch8k |
+| no privilege check before the fetch fault | ifetch, ifetch8k |
+| the bitfield SSW patch on a fetch fault | ifetch, ifetch8k |
+| no FPU instruction length (`fp_len` 0) | ifetch, ifetch8k; seeds 391210, 391218 |
+
+**Linux.** New q800sim checkpoints were taken near the stop
+(`~/m68k_work/ckpt3`: 800M, 815M, 818.5M and 818.65M, restored from 60M in
+12 s; the disk is unchanged since 60M, so a clone of the 60M image is the
+disk).
+
+| From | Checked | Reached | Cycles | IPC | Stop |
+|---|---|---|---|---|---|
+| 818.5M | 4,764,246 | 823,264,111 | 17,675,270 | 0.270 | out of the slice: `cas.l d0,d1,(a2)` at c044c652 (user space, cas.32.gd) |
+| 2M (40M-cycle cap) | 16,178,969 | 18,178,918 | 40,000,000 | 0.404 | the cap (past the bus errors) |
+
+From 818.5M: 2,874,398 block translations hit the ITLB, 10,487 walks (18
+faulted), 9 fetch faults (user-space demand paging taken by Linux and
+re-run), 123,052 ATC fills checked, 0 mismatched. User mode runs: `/init`
+and the dynamic loader execute about 4.6M instructions past 818.66M before
+the next blocker, a CAS that is out of the slice. From 2M (all kernel, TC.E
+on, no ITT): 9.19M translations, 20,194 walks, 0 faults.
+
+**Decisions and limits (open to review).**
+- An ITLB miss costs a pipeline drain (`be_iwalk_ok`): simple and safe. A
+  finer rule ("no unretired store") would cost less.
+- The ITLB keeps no fault entries; a faulted page is walked again after
+  each restart.
+- 16 ITLB entries (the 68040 has 64, 4-way). CM is ignored for fetch: a
+  noncachable code page is still cached in the L1I.
+- Fetch translation holds only for S-dependent lines while a gsr write is
+  pending.
+- A decode-time exception whose selection read bytes past a faulted page
+  takes the exception, not the fetch fault.
+- An instruction whose data access q800sim would perform before fetching a
+  later extension word on a faulted page takes the fetch fault in the RTL
+  (fetch is done before decode), where q800sim may take the data fault.
+  Not seen.
