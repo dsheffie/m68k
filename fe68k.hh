@@ -63,6 +63,7 @@ struct stats_t {
    * that agreed, with incomplete predecode, and disagreeing (a re-decode),
    * and fetch predictions made from the predecode (a BTB miss) */
   uint64_t l1i_hits = 0, l1i_misses = 0, l1i_fills = 0, l1i_evictions = 0, l1i_inv_lines = 0;
+  uint64_t l1i_l2_drops = 0;   /* FETCH-L2: lines the L2's L1I drops took */
   uint64_t pd_inc = 0, pd_dec_ok = 0, pd_dec_inc = 0, pd_mismatch = 0, pd_fetch_preds = 0;
   /* S7: base updates folded into their accesses at decode (fold_bwb) */
   uint64_t fold_post = 0, fold_pre = 0;

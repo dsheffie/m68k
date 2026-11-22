@@ -567,18 +567,6 @@ static void print_m68k_itlb() {
 	    << " flushes, " << ifs.ifetch_holds << " fetch cycles held for a gsr write, " << ifs.ifetch_faults
 	    << " fetch faults\n";
 }
-/* fe_cxx.sv's fetch port: the big-endian word at a in the RTL's memory image */
-extern "C" int m68k_imem_word(int a) {
-  if(s == nullptr) {
-    return 0;
-  }
-  const uint32_t pa = static_cast<uint32_t>(a);
-  uint32_t v = 0;
-  for(uint32_t i = 0; i < 4; i++) {
-    v = (v << 8) | s->mem.mem[static_cast<uint32_t>(pa + i)];
-  }
-  return static_cast<int>(v);
-}
 static std::string m68k_dis(uint32_t pc) {
   return g_ref ? g_ref->disasm(pc) : std::string("?");
 }

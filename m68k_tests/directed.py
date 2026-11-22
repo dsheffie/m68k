@@ -1476,6 +1476,53 @@ def t_smc():
     return exc_env(c)
 
 
+def t_smc_l2(p8k=False):
+    """FETCH-L2: code written by stores, then run, with fetch filling through
+    the L2 (which takes a line dirty in the L1D from the L1D, at the colour it
+    records): TC.E clear -- fresh lines written and called with no CPUSH (an
+    L1I miss); lines rewritten after running, with CPUSH of both caches and
+    with CPUSH of the D-cache then CINV of the I-cache (by line); lines in the
+    L1I rewritten through a noncachable DTT1 with no CINV (the L2 drops the
+    L1I line before an uncached store writes around it).  TC.E set: code in
+    region 0x40 (VA page k -> ACC_PA + k * page: another L1D colour than the
+    PA) written through its translated VA, pushed by PA (CPUSHL, the PA in
+    an address register: it misses the L1D line, which is at the VA's colour;
+    the fill still takes it), and called at the VA; then rewritten and
+    pushed again"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    def routine(k): return moveq(k, 0) + add("l", Dn(0), 1) + rts()
+    def write(base_an, ws): return [move("w", imm(w, "w"), d16(2 * i, base_an)) for i, w in enumerate(ws)]
+    c = setup_regs() + [moveq(0, 1)]
+    S = BUF + 0x4000
+    # fresh lines, no CPUSH
+    for k in range(4):
+        c += [movea("l", imm(S + 0x40 * k, "l"), 2)] + write(2, routine(k + 1)) + [jsr(ind(2))]
+    # rewritten after running: CPUSH of both caches; CPUSH D then CINV I
+    for k, how in enumerate(("bc", "dc+ic", "bc", "dc+ic")):
+        c += [movea("l", imm(S + 0x40 * k, "l"), 0)] + write(0, routine(10 + k))
+        c += [cpush("bc", "line")] if how == "bc" else [cpush("dc", "line"), cinv_ic("line")]
+        c += [jsr(ind(0))]
+    # lines in the L1I rewritten through a noncachable DTT1 (region 0x00, CM
+    # 10), no CINV
+    c += [move("l", imm(0x0000c040, "l"), Dn(3)), movec_to("d3", "dtt1")]
+    for k in range(2):
+        c += [movea("l", imm(S + 0x40 * k, "l"), 2)] + write(2, routine(20 + k)) + [jsr(ind(2))]
+    c += [moveq(0, 3), movec_to("d3", "dtt1")]
+    # TC.E set: region 0x40 translated, another colour than its PA
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    for k in range(4):
+        good[PG40 + 4 * k] = (ACC_PA + k * pg) | 0x21
+    c += acc_mmu_on(good, tcv)
+    for k in range(3):
+        va, pa = ACC_V + k * pg + 0x100, ACC_PA + k * pg + 0x100
+        c += [movea("l", imm(va, "l"), 2), movea("l", imm(pa, "l"), 0)] + write(2, routine(30 + k)) + [jsr(ind(2))]
+        c += write(2, routine(40 + k)) + [cpush("bc", "line"), jsr(ind(2))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return c
+
+
 def t_line_cross():
     """instructions that straddle 16-byte L1I lines (abs.L / #imm.L and
     full-format operands at every parcel offset), in a loop: their predecode
@@ -3296,6 +3343,8 @@ TESTS = {
     "mis_fwd": ("halt", t_mis_fwd),
     "mis_mc": ("halt", t_mis_mc, {"mis_reruns_mc": (">=", 20)}),
     "divl_reg": ("halt", t_divl_reg),
+    "smc_l2": ("halt", t_smc_l2),
+    "smc_l2_8k": ("halt", lambda: t_smc_l2(True)),
     "jsr_full": ("halt", t_jsr_full),
     "ifetch": ("halt", t_ifetch, {"ifetch_faults": (">=", 13), "itlb_walks": (">=", 10)}),
     "ifetch8k": ("halt", lambda: t_ifetch(True), {"ifetch_faults": (">=", 13)}),

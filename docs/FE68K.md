@@ -4942,3 +4942,61 @@ through the L2's L1I port, as uisa mode's l1i does: the L2 already takes a
 line dirty in the L1D for an I-fill. That is the next slice. (A q800sim
 checkpoint at 833.5M reproduces it 81k instructions in:
 `~/m68k_work/ckpt3/ck833`.)
+
+### Status: FETCH-L2, instruction fetch fills through the L2 (2026-11-22)
+
+**The stop it fixes.** Linux from 818.65M stopped at 833,579,226: the core
+fetched a signal trampoline (`moveq #119,d0`, written by the kernel to the
+user stack at ef89b560, PA 5a7560) as the old stack bytes. From the 833.5M
+checkpoint (`~/m68k_work/ckpt3/ck833`, 81k instructions before the stop):
+the kernel's MOVES store put the line in the L1D (an L2 fill of 5a7560 from
+DRAM), then its CPUSHL %bc by PA invalidated the front end's L1I line but
+sent no MEM_WB. The L1D is 64 KB and virtually indexed: the store went to
+the VA's set (ef89b560: 0xb56), the push looked at the PA's (5a7560:
+0x756), found nothing dirty and wrote nothing back. The fetch port read the
+RTL's DRAM image directly (top.cc m68k_imem_word), so it got the old bytes.
+`t_smc` never caught it: it always pushes before running, with TC.E clear
+(VA = PA, the same set), so the push writes the line through to DRAM; it
+never runs code written without a push, nor pushes a line stored at another
+colour.
+
+**The design.**
+- The front end's fills go through the L2's L1I port (core_l1d_l1i.sv: in
+  m68k mode fe_cxx drives it; the uisa l1i is idle there). fe_cxx queues the
+  model's line requests (16 entries) and sends them to the L2 one at a time,
+  in order: a one-cycle request with the physical line address held until
+  the answer, a whole-line cacheable MEM_LW. Each answer goes back to the
+  model with its tag. The L2 makes the fill coherent: a line dirty in the
+  L1D comes from the L1D (the L2 probes it at the colour it records), so
+  code written through any VA is fetched correctly, pushed or not.
+- The model limits its fills in flight to 8 of any stream (a redirected
+  stream's fills stay until answered); without the limit the queue
+  overflowed on Linux.
+- The L1I is inclusive in the L2: the L2's L1I drops (before it replaces or
+  writes around a line the L1I may hold: `l1i_blk_inv_*`) reach the model's
+  L1I as well (`fe68k_l2_drop`: the line or its 128-byte block, no restart,
+  no fetch hold). So an uncached store to code in the L1I drops it, as the
+  L2 does for uisa mode's l1i.
+- `m68k_imem_word` (the harness reading DRAM for the front end) is gone.
+
+**Open (not fixed here): CPUSH / CINV of the D-cache by PA in the
+VA-indexed L1D.** A line or page push or invalidate looks at the PA's set;
+a line stored through a VA of another colour is missed. Fetch is now
+coherent regardless (the fill probes the L1D through the L2), but CINV of
+the D-cache would drop the wrong line (or none), and a push before DMA-out
+would not reach DRAM. The L2 knows each L1D line's colour (pidx), so the
+cache op should go through it (the next fix).
+
+**Tests.** New directed `smc_l2` / `smc_l2_8k`: fresh lines written and run
+with no CPUSH; lines rewritten after running with CPUSH of both caches and
+with CPUSH D + CINV I (line); lines in the L1I rewritten through a
+noncachable DTT1 with no CINV (the L2's drop); TC.E set, code written
+through a translated VA of another colour than its PA, pushed by PA and run
+at the VA. It fails on the old fetch port (48a0bd1) at the first case. No DMA
+path exists in the board yet (SCSI is CPU pseudo-DMA), so there is no DMA
+case.
+
+**Linux** from 833.5M: 12,749,069 instructions clean to 846,248,405 (the
+60M-cycle cap; IPC 0.212), PRESCHK 0 tracking mismatches, 0 not-in-L2.
+The full regression, the cost against the old fetch port and the mutants
+(`~/m68k_work/mutants_fl2.py`) were still running at this commit.

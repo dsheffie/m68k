@@ -71,16 +71,21 @@
  *                           completes the core's flush request:
  *                           core_l1d_l1i.sv)
  *
- * The fetch port is a fixed-latency memory port (FETCH_LAT cycles): a request
- * reads the line from the harness's memory (m68k_imem_word, top.cc: the RTL's
- * memory image) and the response comes back FETCH_LAT cycles later.  S6: the
+ * The fetch port fills through the L2's L1I port (core_l1d_l1i.sv, as uisa
+ * mode's l1i does; the l1i is idle in m68k mode): the model's line requests
+ * queue here (ifq) and go to the L2 one at a time, in order (ifill_req: a
+ * pulse, the physical line address held until the answer; a whole-line
+ * MEM_LW, cacheable), and each answer goes back to the model with its tag.
+ * The L2 makes the fill coherent: a line dirty in the L1D comes from the L1D
+ * (the L2 probes it at the colour it records), one dirty in the L2 from the
+ * L2.  (It read the RTL's DRAM image directly until FETCH-L2, FE68K.md: a
+ * signal trampoline written to the user stack was fetched stale.)  S6: the
  * model's L1I (4 KB, 4-way, 16-byte lines, with predecode: fe68k.cc) is
- * filled through it, so only misses pay the latency.  The L1I is not coherent
- * with stores (the 68040's contract): CPUSH / CINV of the I-cache reach it
- * through the invalidate port.  (The port reads memory, not the L2: a code
- * line dirty in the L2 alone -- written, then evicted from the L1D without a
- * CPUSH -- would be fetched stale; CPUSH of the D-cache writes a line through
- * to memory, so the 68040's SMC sequence is coherent.)
+ * filled through it, so only misses pay the latency.  The L1I is inclusive
+ * in the L2: the L2's L1I drops (l2_drop: a line, or a 128-byte block, before
+ * the L2 replaces or writes around one the L1I may hold) reach the model too.
+ * It is not coherent with stores otherwise (the 68040's contract): CPUSH /
+ * CINV of the I-cache reach it through the invalidate port.
  *
  * Fields -> uop is decode_uisa.sv's uisa_uop on uisa_attrs(op) (uisa_pkg, the
  * spec's attributes of op) plus the fields: one spec drives this path and the
@@ -159,6 +164,14 @@ module fe_cxx(clk,
 	      iwalk_rsp_fault,
 	      iwalk_rsp_mmusr,
 	      iwalk_rsp_pa,
+	      /* FETCH-L2: the L2's L1I port, and its L1I drops */
+	      ifill_req_valid,
+	      ifill_req_addr,
+	      ifill_rsp_valid,
+	      ifill_rsp_data,
+	      l2_drop_req,
+	      l2_drop_addr,
+	      l2_drop_line,
 	      /* the retired-branch report (the l1i's in uisa mode) */
 	      branch_pc_valid,
 	      branch_pc,
@@ -236,6 +249,13 @@ module fe_cxx(clk,
     * instruction that needs the page: an II with mmu {fault, FT_GUEST,
     * GFAULT_WALK, at = the FC} and the faulting word's VA in imm (core.sv's
     * W5 access-fault assist) */
+   output logic       ifill_req_valid;
+   output logic [`PA_WIDTH-1:0] ifill_req_addr;
+   input logic 	      ifill_rsp_valid;
+   input logic [127:0] ifill_rsp_data;
+   input logic 	      l2_drop_req;
+   input logic [`PA_WIDTH-1:0] l2_drop_addr;
+   input logic 	      l2_drop_line;
    input g_mmu_regs_t g_mmu_regs;
    input atc_flush_t  atc_flush;
    input logic	      be_gsr_s;
@@ -281,11 +301,14 @@ module fe_cxx(clk,
 					  input int gsr_busy, input int walk_ok, input int flush,
 					  input int ack, input int rsp_valid, input int rsp_fault,
 					  input int rsp_mmusr, input int rsp_pa);
-   /* the fetch port's memory side (top.cc): the big-endian word at a */
-   import "DPI-C" function int m68k_imem_word(input int a);
+   /* FETCH-L2: an L1I drop from the L2 (a line, or its 128-byte block) */
+   import "DPI-C" function void fe68k_l2_drop(input int addr, input int line);
 `endif
 
-   localparam FETCH_LAT = 4;
+   /* the fetch queue: requests the model made, oldest first, the head's in
+    * flight at the L2 when r_ifq_busy (more than FETCH_OUTSTANDING can be
+    * queued: fills of a redirected stream stay until answered) */
+   localparam IFQ = 16;
    /* fe68k_out indices: lane l's field k is 16 * l + k; then the rest */
    localparam FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5,
      FO_PC = 6, FO_NPC = 7, FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14,
@@ -349,11 +372,62 @@ module fe_cxx(clk,
    logic [3:0] r_req_tag;
    logic [31:0] r_req_addr;
 
-   /* the fetch port: a FETCH_LAT-deep pipe */
-   logic       r_fp_valid[FETCH_LAT];
-   logic [3:0] r_fp_tag[FETCH_LAT];
-   logic [31:0] r_fp_addr[FETCH_LAT];
-   logic [31:0] r_fp_w[FETCH_LAT][4];
+   logic [3:0] r_ifq_tag[IFQ];
+   logic [31:0] r_ifq_addr[IFQ];
+   logic [4:0] r_ifq_n;
+   logic       r_ifq_busy, r_ifq_issue;
+   /* the answer, to the model at its next tick */
+   logic       r_rsp_valid;
+   logic [3:0] r_rsp_tag;
+   logic [31:0] r_rsp_addr;
+   logic [31:0] r_rsp_w[4];
+   /* the fetch queue's next state: an answer pops the head (it goes to the
+    * model at the next tick), the model's new request goes on the tail, and
+    * the head is offered to the L2 (a one-cycle pulse) when none is out */
+   logic [3:0] n_ifq_tag[IFQ];
+   logic [31:0] n_ifq_addr[IFQ];
+   logic [4:0] n_ifq_n;
+   logic       n_ifq_busy, n_ifq_issue, t_ifq_pop, t_ifq_over;
+   always_comb
+     begin
+	t_ifq_pop = m68k_mode & r_ifq_busy & ifill_rsp_valid;
+	n_ifq_n = r_ifq_n;
+	t_ifq_over = 1'b0;
+	for(int i = 0; i < IFQ; i++)
+	  begin
+	     n_ifq_tag[i] = r_ifq_tag[i];
+	     n_ifq_addr[i] = r_ifq_addr[i];
+	  end
+	if(t_ifq_pop)
+	  begin
+	     for(int i = 0; i < IFQ - 1; i++)
+	       begin
+		  n_ifq_tag[i] = r_ifq_tag[i + 1];
+		  n_ifq_addr[i] = r_ifq_addr[i + 1];
+	       end
+	     n_ifq_n = r_ifq_n - 5'd1;
+	  end
+	if(m68k_mode & r_req_valid)
+	  begin
+	     if(n_ifq_n == 5'(IFQ))
+	       begin
+		  t_ifq_over = 1'b1;
+	       end
+	     else
+	       begin
+		  n_ifq_tag[n_ifq_n[3:0]] = r_req_tag;
+		  n_ifq_addr[n_ifq_n[3:0]] = r_req_addr;
+		  n_ifq_n = n_ifq_n + 5'd1;
+	       end
+	  end
+	n_ifq_busy = (r_ifq_busy & !t_ifq_pop) | r_ifq_issue;
+	n_ifq_issue = m68k_mode & !n_ifq_busy & (n_ifq_n != 5'd0);
+     end
+   assign ifill_req_valid = r_ifq_issue;
+   assign ifill_req_addr = `PA_WIDTH'({r_ifq_addr[0][31:4], 4'd0});
+   function automatic logic [31:0] bswap32(input logic [31:0] x);
+      bswap32 = {x[7:0], x[15:8], x[23:16], x[31:24]};
+   endfunction
 
    /* the start of a 68k instruction: the next core uop is one's first (the
     * last one the queue took had eoi, or it was cleared) */
@@ -614,8 +688,8 @@ module fe_cxx(clk,
 			r_exc_mis ? (be_exc_acc[1] ? 5 : 4) :
 			r_exc_req ? (be_exc_acc[0] ? (be_exc_acc[1] ? 3 : 2) : 1) : 0,
 			32'(be_exc_pc), 32'(be_exc_upc), 32'(be_irq_level), r_inv_valid ? 1 : 0, 32'(r_inv_op), r_inv_addr,
-			r_fp_valid[FETCH_LAT-1] ? 1 : 0, 32'(r_fp_tag[FETCH_LAT-1]), r_fp_addr[FETCH_LAT-1],
-			r_fp_w[FETCH_LAT-1][0], r_fp_w[FETCH_LAT-1][1], r_fp_w[FETCH_LAT-1][2], r_fp_w[FETCH_LAT-1][3],
+			r_rsp_valid ? 1 : 0, 32'(r_rsp_tag), r_rsp_addr,
+			r_rsp_w[0], r_rsp_w[1], r_rsp_w[2], r_rsp_w[3],
 			branch_pc_valid ? 1 : 0, 32'(branch_pc), 32'(branch_target), took_branch ? 1 : 0,
 			32'(branch_type), branch_fault ? 1 : 0, 32'(branch_bpu_idx));
 	     for(int l = 0; l < 2; l++)
@@ -690,23 +764,31 @@ module fe_cxx(clk,
 	     r_req_tag <= 4'd0;
 	     r_req_addr <= 32'd0;
 	  end
-	/* the fetch port: the line is read as the request enters the pipe */
-	r_fp_valid[0] <= m68k_mode & !reset & r_req_valid;
-	r_fp_tag[0] <= r_req_tag;
-	r_fp_addr[0] <= r_req_addr;
+	/* FETCH-L2: the L2's L1I drops reach the model's L1I */
+	if(m68k_mode & !reset & l2_drop_req)
+	  begin
+	     fe68k_l2_drop(int'(l2_drop_addr), l2_drop_line ? 1 : 0);
+	  end
+	/* the fetch queue (always_comb below) */
+	r_ifq_n <= reset ? 5'd0 : n_ifq_n;
+	r_ifq_busy <= !reset & n_ifq_busy;
+	r_ifq_issue <= !reset & n_ifq_issue;
+	for(int i = 0; i < IFQ; i++)
+	  begin
+	     r_ifq_tag[i] <= n_ifq_tag[i];
+	     r_ifq_addr[i] <= n_ifq_addr[i];
+	  end
+	r_rsp_valid <= !reset & t_ifq_pop;
+	r_rsp_tag <= r_ifq_tag[0];
+	r_rsp_addr <= r_ifq_addr[0];
 	for(int k = 0; k < 4; k++)
 	  begin
-	     r_fp_w[0][k] <= (m68k_mode & r_req_valid) ? m68k_imem_word({r_req_addr[31:4], 4'd0} + 32'(4 * k)) : 32'd0;
+	     r_rsp_w[k] <= bswap32(ifill_rsp_data[32 * k +: 32]);
 	  end
-	for(int i = 1; i < FETCH_LAT; i++)
+	if(!reset && t_ifq_over)
 	  begin
-	     r_fp_valid[i] <= r_fp_valid[i-1] & !reset;
-	     r_fp_tag[i] <= r_fp_tag[i-1];
-	     r_fp_addr[i] <= r_fp_addr[i-1];
-	     for(int k = 0; k < 4; k++)
-	       begin
-		  r_fp_w[i][k] <= r_fp_w[i-1][k];
-	       end
+	     $display("FETCH QUEUE: overflow (%0d requests)", IFQ);
+	     $stop;
 	  end
      end // always_ff@ (posedge clk)
 `endif

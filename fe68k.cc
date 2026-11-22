@@ -106,6 +106,10 @@ namespace fe68k {
 namespace {
 
 const int FETCH_OUTSTANDING = 4;
+/* FETCH-L2: the fills in flight at the L2 port, of any stream (a redirected
+ * one's stay until answered: the port answers in order), at most this many
+ * (fe_cxx.sv's queue holds IFQ = 16) */
+const size_t FETCH_FILLS_MAX = 8;
 const uint32_t FETCH_AHEAD = 64;
 const int DECODE_WIDTH = 2;
 const size_t UOPQ_MAX = 8;
@@ -892,6 +896,24 @@ struct model {
     }
   }
 
+  /* FETCH-L2: the L2 drops a line (line) or its 128-byte block from the
+   * L1I, which is inclusive in the L2 (before it replaces or writes around a
+   * line the L1I may hold).  The lines go with their predecode; unlike a
+   * CPUSH / CINV no restart follows, so fetch is not held and the blocks
+   * already fetched keep their bytes (the values the line had: the drop is
+   * no write) */
+  void l2_drop(uint32_t addr, bool line) {
+    const uint32_t mask = line ? ~15u : ~127u;
+    for(int st = 0; st < L1I_SETS; st++) {
+      for(l1i_line &e : l1i[st]) {
+	if(e.v and (e.line & mask) == (addr & mask)) {
+	  e.v = false;
+	  ++g_stats.l1i_l2_drops;
+	}
+      }
+    }
+  }
+
   /* a restart: to a 68k pc, or (mc) into the routine of the oldest
    * millicode instruction not yet retired -- the restarting uop's: every
    * older instruction has retired, every younger one is flushed */
@@ -1144,7 +1166,7 @@ struct model {
     for(const fill_rec &fr : fills) {
       pending |= (fr.line == bl.pa and fr.epoch == inv_epoch);
     }
-    if(h == nullptr and not pending and outstanding >= FETCH_OUTSTANDING) {
+    if(h == nullptr and not pending and (outstanding >= FETCH_OUTSTANDING or fills.size() >= FETCH_FILLS_MAX)) {
       return false;
     }
     if(h != nullptr) {
@@ -2698,6 +2720,11 @@ enum { FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5, F
        FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14, FO_BWB = 15, FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34,
        FO_REQ_TAG = 35, FO_REQ_ADDR = 36, FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39,
        FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42 };
+
+/* FETCH-L2: an L1I drop from the L2 (fe_cxx.sv) */
+extern "C" void fe68k_l2_drop(int addr, int line) {
+  fe68k::g_model.l2_drop(static_cast<uint32_t>(addr), line != 0);
+}
 
 /* W6: this cycle's MMU inputs (fe_cxx.sv, before fe68k_tick) */
 extern "C" void fe68k_mmu(int tc, int itt0, int itt1, int sup, int gsr_busy, int walk_ok, int flush, int ack,

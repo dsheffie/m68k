@@ -1375,6 +1375,19 @@ module core_l1d_l1i(clk,
 	       .tlb_flush(w_tlb_flush)
 	       );
 
+   /* FETCH-L2: the L2's L1I port is the uisa l1i's, or in m68k mode fe_cxx's
+    * fetch queue (whole-line cacheable MEM_LW fills; the l1i is idle then) */
+   logic w_uisa_l1i_req_valid, w_uisa_l1i_req_cacheable;
+   logic [15:0] w_uisa_l1i_req_mask;
+   logic [(`PA_WIDTH-1):0] w_uisa_l1i_req_addr;
+   logic [5:0] w_uisa_l1i_req_opcode;
+   logic w_cxx_ifill_req_valid;
+   logic [(`PA_WIDTH-1):0] w_cxx_ifill_req_addr;
+   assign l1i_mem_req_valid = m68k_mode ? w_cxx_ifill_req_valid : w_uisa_l1i_req_valid;
+   assign l1i_mem_req_cacheable = m68k_mode ? 1'b1 : w_uisa_l1i_req_cacheable;
+   assign l1i_mem_req_mask = m68k_mode ? 16'hffff : w_uisa_l1i_req_mask;
+   assign l1i_mem_req_addr = m68k_mode ? w_cxx_ifill_req_addr : w_uisa_l1i_req_addr;
+   assign l1i_mem_req_opcode = m68k_mode ? 6'(MEM_LW) : w_uisa_l1i_req_opcode;
    l1i icache(
 	      .clk(clk),
 	      .reset(w_reset),
@@ -1408,12 +1421,12 @@ module core_l1d_l1i(clk,
 	      .insn_valid_two(insn_valid2),
 	      .insn_ack_two(insn_ack2),
 	      .mem_req_ack(l1i_mem_req_ack),
-	      .mem_req_valid(l1i_mem_req_valid),
-	      .mem_req_cacheable(l1i_mem_req_cacheable),
-	      .mem_req_mask(l1i_mem_req_mask),
-	      .mem_req_addr(l1i_mem_req_addr),
-	      .mem_req_opcode(l1i_mem_req_opcode),
-	      .mem_rsp_valid(l1i_mem_rsp_valid),
+	      .mem_req_valid(w_uisa_l1i_req_valid),
+	      .mem_req_cacheable(w_uisa_l1i_req_cacheable),
+	      .mem_req_mask(w_uisa_l1i_req_mask),
+	      .mem_req_addr(w_uisa_l1i_req_addr),
+	      .mem_req_opcode(w_uisa_l1i_req_opcode),
+	      .mem_rsp_valid(l1i_mem_rsp_valid & !m68k_mode),
 	      .mem_rsp_load_data(w_l1_mem_load_data),
 	      .cache_accesses(l1i_cache_accesses),
 	      .cache_hits(l1i_cache_hits),
@@ -1484,6 +1497,13 @@ module core_l1d_l1i(clk,
 	       .ic_inv_op(w_flush_line_req_l1i ? 2'd0 : w_flush_l1i_scope),
 	       .ic_inv_addr(32'(flush_cl_addr)),
 	       .ic_inv_ack(w_cxx_inv_ack),
+	       .ifill_req_valid(w_cxx_ifill_req_valid),
+	       .ifill_req_addr(w_cxx_ifill_req_addr),
+	       .ifill_rsp_valid(l1i_mem_rsp_valid),
+	       .ifill_rsp_data(w_l1_mem_load_data),
+	       .l2_drop_req(w_l1i_blk_inv_req),
+	       .l2_drop_addr(w_l1i_blk_inv_addr),
+	       .l2_drop_line(w_l1i_blk_inv_line),
 	       .g_mmu_regs(w_g_mmu_regs),
 	       .atc_flush(w_atc_flush),
 	       .be_gsr_s(w_be_gsr_s),
