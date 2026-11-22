@@ -47,6 +47,7 @@
 #ifndef __fe68k_scope_hh__
 #define __fe68k_scope_hh__
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -382,27 +383,53 @@ static inline bool flags_repair(lowered &L) {
     if(reg and (o.reads_rd or nf_op(m.op) == 0)) {
       return false;
     }
+    /* a source a later uop overwrites (DIVSL.L Dr,Dr:Dq: the remainder's
+     * write to the divisor's register, found by the Linux run at 25.0M) is
+     * copied to a free x register where the op stood, and the moved op reads
+     * the copy */
+    std::vector<int> cp;
     for(size_t k = i + 1; k < end; k++) {
       const low_uop &v = L.u[k];
       const opinfo &ov = OPS[v.op];
       for(int r = 1; r < 64; r++) {
-	if(low_writes(v, r) and (low_reads(m, r) or (reg and r == m.rd))) {
+	if(low_writes(v, r) and reg and r == m.rd) {
 	  return false;
+	}
+	if(low_writes(v, r) and low_reads(m, r) and std::find(cp.begin(), cp.end(), r) == cp.end()) {
+	  cp.push_back(r);
 	}
       }
       if((o.writes_nzvc and (ov.reads_nzvc or ov.writes_nzvc)) or (o.writes_x and (ov.reads_x or ov.writes_x))) {
 	return false;
       }
     }
-    if(reg) {
-      int t = -1;
-      for(int c = 1; c <= 26 and t < 0; c++) {
+    auto free_x = [&L]() {
+      for(int c = 1; c <= 26; c++) {
 	bool used = false;
 	for(const low_uop &u : L.u) {
 	  used |= (u.rd == c or u.rs1 == c or u.rs2 == c);
 	}
-	t = used ? -1 : c;
+	if(not used) {
+	  return c;
+	}
       }
+      return -1;
+    };
+    std::vector<low_uop> copies;
+    low_uop mm = m;
+    for(int r : cp) {
+      const int c = free_x();
+      if(c < 0) {
+	return false;
+      }
+      copies.push_back(low_uop{UISA_ADD, static_cast<uint8_t>(c), static_cast<uint8_t>(r), 0, 0});
+      L.u.push_back(copies.back());   /* (reserve c for the next free_x; removed below) */
+      if(o.reads_rs1 and mm.rs1 == r) mm.rs1 = static_cast<uint8_t>(c);
+      if(o.reads_rs2 and mm.rs2 == r) mm.rs2 = static_cast<uint8_t>(c);
+    }
+    if(reg) {
+      const int t = free_x();
+      L.u.resize(L.u.size() - copies.size());
       if(t < 0) {
 	return false;
       }
@@ -418,7 +445,7 @@ static inline bool flags_repair(lowered &L) {
 	if(ov.wb != 0 and v.rs2 == m.rd) v.rs2 = static_cast<uint8_t>(t);
       }
       L.u[i] = tw;
-      L.u.insert(L.u.begin() + static_cast<long>(end), m);
+      L.u.insert(L.u.begin() + static_cast<long>(end), mm);
       if(o.tied) {
 	/* (a tied form -- rd is rs1, the divides -- takes its source in the
 	 * twin's register first) */
@@ -427,9 +454,11 @@ static inline bool flags_repair(lowered &L) {
       }
     }
     else {
+      L.u.resize(L.u.size() - copies.size());
       L.u.erase(L.u.begin() + static_cast<long>(i));
-      L.u.insert(L.u.begin() + static_cast<long>(end) - 1, m);
+      L.u.insert(L.u.begin() + static_cast<long>(end) - 1, mm);
     }
+    L.u.insert(L.u.begin() + static_cast<long>(i), copies.begin(), copies.end());
     L.n_core = 0;
     for(const low_uop &u : L.u) {
       L.n_core += core_uops(u.op);

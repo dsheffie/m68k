@@ -4563,3 +4563,21 @@ uisa_tests 162/162; directed 117/117; `--afault`, `--unc --afault`,
 with 24 bus errors taken; 20,276,835 instructions checked, clean to
 reference instruction 24,296,760, ending at the cycle limit (IPC 0.338,
 224,409 misaligned re-runs, 512 FPU instructions; 306 s).
+
+**Next stop after bus errors: DIVSL.L with the source as Dr.** From the 10M
+checkpoint the run got through the NuBus probe's 24 bus errors to 25,026,319
+(15,026,397 checked, IPC 0.291), then stopped out of the slice at pc 2282d8
+on `4c40 1800`, DIVS.L D0,D0:D1: the 11-uop signed 32-bit flow whose source
+is Dr. `flags_repair` moves the flag-setting `divs.32` to the flow's end, but
+there it would read its divisor after `or {Dr}, ...` has written the remainder
+there, so the repair gave up (P2). Now a source a later uop overwrites is
+copied to a free x register where the divide stood, and the moved divide
+reads the copy. New directed test `divl_reg`: register-source DIVx.L in every
+Dr / Dq / source pairing, with overflow and a zero divisor. Its source-as-Dr
+cases are signed, with divisors that leave a remainder of either sign, because
+the first draft's values did not catch the mutant "the moved divide reads the
+clobbered divisor": a zero remainder traps into the zero-divide assist, which
+re-runs the instruction correctly, and the rest gave the same flags. Now it
+does catch it (CCR mismatch). Directed 119/119; plain, `--cf`, `--misalign`,
+`--afault`, `--mmu --cf` and `--fp` 64/64 each (seeds 360000-). Linux from
+10M is past 278M instructions with no mismatch (still running at commit).

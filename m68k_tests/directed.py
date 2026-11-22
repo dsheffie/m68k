@@ -1837,6 +1837,30 @@ def t_mis_divl():
     return exc_env(c + aregs())
 
 
+def t_divl_reg():
+    """DIVx.L Dn,Dq and Dn,Dr:Dq (32-bit) with a register source: Linux
+    stopped on divs.l d0,d0:d1 (4c40 1800: the source is Dr, an 11-uop PLA
+    flow reading the flags before the divide writes them); Dr / Dq pairings
+    with the source apart, as Dr and as Dq, signed and unsigned, with
+    overflow and a zero divisor"""
+    c = setup_regs()
+    for i in range(8):
+        for dq, dr in ((1, 1), (1, 2), (2, 1), (0, 0)):
+            c += [move("l", imm(0x12345 * (i + 3) - 0x40000 * (i % 3), "l"), Dn(dq)), moveq(-7 + i * 3, 3),
+                  divl(Dn(3), dq, dr, i % 2 == 1, False)]
+        # (the source is Dr or Dq: Linux's divs.l d0,d0:d1, 4c40 1800; the
+        # signed form is the long one; divisors that leave a remainder, of
+        # both signs, so a divide reading the remainder for the divisor is
+        # seen in the flags)
+        for dq, dr in ((1, 0), (0, 1)):
+            k = (5 + 2 * i) * (1 if i % 3 == 0 else -1)
+            c += [move("l", imm((0x7654321 - 0x111111 * i) * (1 if i % 4 < 2 else -1), "l"), Dn(dq)),
+                  move("l", imm(k, "l"), Dn(0 if dr == 0 else 1)), divl(Dn(0), dq, dr, True, False)]
+    c += [move("l", imm(0x80000000, "l"), Dn(1)), moveq(-1, 3), divl(Dn(3), 1, 1, True, False),
+          moveq(0, 3), divl(Dn(3), 1, 1, True, False), divl(Dn(3), 1, 2, False, False)]
+    return exc_env(c)
+
+
 def t_mis_irq():
     """mis_basic's and mis_mc's accesses with interrupts on (run with
     --irq-every): none may land inside a re-run"""
@@ -2982,6 +3006,7 @@ TESTS = {
     "fp_transc": ("not in slice", t_fp_transc),
     "mis_fwd": ("halt", t_mis_fwd),
     "mis_mc": ("halt", t_mis_mc, {"mis_reruns_mc": (">=", 20)}),
+    "divl_reg": ("halt", t_divl_reg),
     "mis_divl": ("halt", t_mis_divl, {"mis_reruns": (">=", 16)}),
     "mis_mc_crack": ("halt", t_mis_mc, {"_args": "--crack 6", "mis_reruns_mc": (">=", 20)}),
     "mis_irq": ("halt", t_mis_irq, {"_args": "--irq-every 5 --irq-level 0", "irqs_taken": (">=", 50),
