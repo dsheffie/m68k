@@ -131,8 +131,9 @@ def t_misc():
 
 def t_not_in_slice():
     c = setup_regs()
-    # TAS is a locked sequence (out); MOVE #imm,CCR (S4) and MOVEM (S5) are in
-    return c + [moveq(1, 0), [0x44fc, 0x0004], [0x48e7, 0xc000], [0x4ad0], moveq(2, 1)]
+    # MOVE16 has no routine (out); MOVE #imm,CCR (S4) and MOVEM (S5) are in
+    # (TAS was the out-of-slice example until CAS put locked sequences in)
+    return c + [moveq(1, 0), [0x44fc, 0x0004], [0x48e7, 0xc000], [0xf620, 0x9000], moveq(2, 1)]
 
 
 # ---- slice S2: guest control flow ----
@@ -1948,7 +1949,11 @@ def t_mis_fault(p8k=False):
 
 def link(an, d): return [0x4e50 | an, d & 0xffff]
 def unlk(an): return [0x4e58 | an]
-def cas(size, dc, du, ea): return [{"w": 0x0cc0, "l": 0x0ec0}[size] | ea6(ea), (du << 6) | dc] + ea[2]
+def cas(size, dc, du, ea): return [{"b": 0x0ac0, "w": 0x0cc0, "l": 0x0ec0}[size] | ea6(ea), (du << 6) | dc] + ea[2]
+def cas2(size, dc1, dc2, du1, du2, rn1, rn2):
+    """CAS2 Dc1:Dc2,Du1:Du2,(Rn1):(Rn2); rn 0-7 Dn, 8-15 An"""
+    return [{"w": 0x0cfc, "l": 0x0efc}[size], (rn1 << 12) | (du1 << 6) | dc1, (rn2 << 12) | (du2 << 6) | dc2]
+def tas(ea): return [0x4ac0 | ea6(ea)] + ea[2]
 
 
 def mis_mc_body():
@@ -2039,10 +2044,124 @@ def t_mis_irq():
                    [move_to_sr(imm(0x2700, "w"))])
 
 
+def cas_cases(a2, a3, ab):
+    """CAS / CAS2 / TAS at a2 / a3 (absolute ab): each size succeeding and
+    failing, in every memory EA mode; Dc's upper bits on a failed .B / .W;
+    Dc = Du; flags from values that set N, V and C; CAS2 with both compares
+    equal, the first or the second unequal, Rn a data and an address
+    register, Dc1 = Dc2; TAS on values 00 / 80 / 7f and on a register.
+    Each case reads the operands back"""
+    c = [movea("l", imm(a2, "l"), 2), movea("l", imm(a3, "l"), 3), move("l", imm(4, "l"), Dn(7))]
+    vals = [(0x12345678, 0x9abcdef0), (0x80000000, 0x7fffffff), (0x00000001, 0xffffffff), (0x7f7f7f80, 0x00000080)]
+    for sz in "bwl":
+        for i, (v, u) in enumerate(vals):
+            # success: Dc = the operand; failure: Dc = the operand + 1 (or its flags' other side)
+            for ok in (True, False):
+                dcv = v if ok else (v ^ (0x80 if sz == "b" else 0x8000 if sz == "w" else 0x80000000)) + i
+                c += [move("l", imm(v, "l"), ind(2)), move("l", imm(v ^ 0x5a5a5a5a, "l"), d16(4, 2)),
+                      move("l", imm(dcv, "l"), Dn(0)), move("l", imm(u, "l"), Dn(1)),
+                      cas(sz, 0, 1, ind(2)), move("l", ind(2), Dn(4)), move("l", Dn(0), Dn(5))]
+        # every memory EA mode (the operand matches, then it does not)
+        n = {"b": 1, "w": 2, "l": 4}[sz]
+        for ok in (True, False):
+            c += [move("l", imm(0x11223344, "l"), d16(0x20, 2)), move("l", imm(0x11223344, "l"), d16(0x24, 2)),
+                  move("l", imm(0x11223344, "l"), absl(ab))]
+            dc = {"b": 0x44, "w": 0x3344, "l": 0x11223344}[sz] if ok else 0
+            c += [move("l", imm(dc, "l"), Dn(0)), move("l", imm(0xcafef00d, "l"), Dn(1)),
+                  lea(d16(0x20, 2), 4), cas(sz, 0, 1, post(4)), move("l", Dn(0), Dn(5)),
+                  lea(d16(0x24 + n, 2), 4), cas(sz, 0, 1, pre(4)), move("l", An(4), Dn(6)),
+                  cas(sz, 0, 1, d16(0x20, 2)), cas(sz, 0, 1, idx(0x20, 2, "d7", True)),
+                  cas(sz, 0, 1, absl(ab)), cas(sz, 0, 1, absw(ab & 0xffff) if ab < 0x8000 else absl(ab)),
+                  move("l", d16(0x20, 2), Dn(4)), move("l", d16(0x24, 2), Dn(5)), move("l", absl(ab), Dn(6))]
+        # Dc = Du
+        c += [move("l", imm(0x55667788, "l"), ind(2)), move("l", imm(0x55667788, "l"), Dn(0)), cas(sz, 0, 0, ind(2)),
+              move("l", imm(0x01020304, "l"), Dn(0)), cas(sz, 0, 0, ind(2)), move("l", ind(2), Dn(4))]
+    for sz in "wl":
+        for k, (e1, e2) in enumerate(((True, True), (False, True), (True, False), (False, False))):
+            c += [move("l", imm(0xa1b2c3d4, "l"), ind(2)), move("l", imm(0x5e6f7081, "l"), ind(3)),
+                  move("l", imm(0xa1b2c3d4 if e1 else 0x00b2c3d4, "l"), Dn(0)),
+                  move("l", imm(0x5e6f7081 if e2 else 0x5e6f0000, "l"), Dn(1)),
+                  move("l", imm(0x11111111 * (k + 1), "l"), Dn(2)), move("l", imm(0x22222222 * (k + 1), "l"), Dn(3)),
+                  cas2(sz, 0, 1, 2, 3, 8 + 2, 8 + 3), move("l", ind(2), Dn(4)), move("l", ind(3), Dn(5))]
+        # Rn a data register; Dc1 = Dc2 (a failure loads both, the second wins)
+        c += [move("l", An(2), Dn(6)), move("l", imm(0xa1b2c3d4, "l"), ind(2)), move("l", imm(0xa1b2c3d4, "l"), Dn(0)),
+              move("l", imm(0x5e6f7081, "l"), ind(3)), move("l", imm(0x5e6f7081, "l"), Dn(1)),
+              cas2(sz, 0, 1, 2, 3, 6, 8 + 3), move("l", ind(2), Dn(4)),
+              move("l", imm(0x13572468, "l"), Dn(0)), cas2(sz, 0, 0, 2, 3, 8 + 2, 8 + 3)]
+    for v in (0x00, 0x80, 0x7f):
+        c += [move("b", imm(v, "b"), ind(2)), tas(ind(2)), move("b", ind(2), Dn(4)), move("l", imm(v, "l"), Dn(5)),
+              tas(Dn(5)), tas(d16(1, 2)), tas(post(2)), tas(pre(2))]
+    return c
+
+
+def t_cas():
+    """CAS.B / .W / .L, CAS2.W / .L and TAS (cas_cases): CAS's PLA flows run
+    as the `cas` routine (fe68k_scope.hh eff_flow), the locked sequences'
+    ldl / stu / unlock are plain accesses and a NOP in the core"""
+    return setup_regs() + cas_cases(BUF + 0x400, BUF + 0x800, BUF + 0xc00) + aregs()
+
+
+def t_cas_fault(p8k=False):
+    """CAS / CAS2 / TAS taking access faults (acc_fault's environment: h_acc
+    records the frame, maps the page back, RTE): a read fault on an invalid
+    page; a write fault on a W page when the compare succeeds (none when it
+    fails: no store); CAS2 with its first operand's page invalid, its second
+    operand's page invalid, and its first operand's page W; TAS read and
+    write faults; user state on an S page.  (CAS2 whose second page alone
+    is W is left out: the routine faults on (Rn2) before writing (Rn1), to
+    keep uisa's faults-before-commits rule, where q800sim writes (Rn1)
+    first: FE68K.md CAS)"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    for k in range(4):
+        good[PG40 + 4 * k] = (ACC_PA + k * pg) | 0x21
+    va = lambda k, off=0: ACC_V + pg * k + off
+    def brk(k, v):
+        return [move("l", imm(v, "l"), absl(PG40 + 4 * k)), pflush("a")]
+    def pgd(k): return good[PG40 + 4 * k]
+    c = acc_mmu_on(good, tcv) + dpat() + [movea("l", imm(va(1, 0x40), "l"), 2), movea("l", imm(va(2, 0x80), "l"), 3)]
+    for sz in "bwl":
+        c += [move(sz, ind(2), Dn(0)), move("l", imm(0x0badcafe, "l"), Dn(1))]
+        c += brk(1, 0) + [cas(sz, 0, 1, ind(2))]                       # read fault, then the compare succeeds
+        c += [move(sz, ind(2), Dn(0))] + brk(1, pgd(1) | 4) + [cas(sz, 0, 1, ind(2))]   # write fault
+        c += [moveq(0, 0)] + brk(1, pgd(1) | 4) + [cas(sz, 0, 1, ind(2))] + brk(1, pgd(1))   # fails: no fault
+    for sz in "wl":
+        c += [move(sz, ind(2), Dn(0)), move(sz, ind(3), Dn(1)), move("l", imm(0x13131313, "l"), Dn(2)),
+              move("l", imm(0x24242424, "l"), Dn(3))]
+        c += brk(1, 0) + [cas2(sz, 0, 1, 2, 3, 10, 11)]
+        c += [move(sz, ind(2), Dn(0)), move(sz, ind(3), Dn(1))] + brk(2, 0) + [cas2(sz, 0, 1, 2, 3, 10, 11)]
+        c += [move(sz, ind(2), Dn(0)), move(sz, ind(3), Dn(1))] + brk(1, pgd(1) | 4) + [cas2(sz, 0, 1, 2, 3, 10, 11)]
+    c += brk(1, 0) + [tas(ind(2))] + brk(1, pgd(1) | 4) + [tas(ind(2))]
+    c += brk(1, pgd(1) | 0x80) + to_user(USTK) + [move("l", ind(2), Dn(0)), trap(15)]
+    c += brk(1, pgd(1) | 0x80) + to_user(USTK - 0x40) + [moveq(0, 0), cas("l", 0, 1, ind(2)), trap(15)]
+    c += brk(1, pgd(1) | 0x80) + to_user(USTK - 0x80) + [tas(d16(1, 2)), trap(15)]
+    c += [move("l", ind(2), Dn(4)), move("l", ind(3), Dn(5)), move("l", absw(CNT + 0x4c), Dn(6))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
 def t_mis_cas():
-    """a misaligned CAS: the core does not split a locked access (out of
-    the slice)"""
-    return mis_regs(2) + [cas("l", 0, 1, ind(0))]
+    """CAS / CAS2 at misaligned addresses (2 mod 4 and odd), a CAS.L across
+    a page: the MA re-run splits ldl / stu into byte pieces, as q800sim
+    splits a crossing access (and makes a misaligned one plainly)"""
+    c = mis_regs(2) + [move("l", imm(0x01020304, "l"), Dn(7))]
+    for off in (2, 1, 3):
+        a = BUF + 0x2000 + off
+        c += [movea("l", imm(a, "l"), 2), movea("l", imm(a + 0x101, "l"), 3), move("l", ind(2), Dn(0)),
+              move("l", imm(0x77665544, "l"), Dn(1)), cas("l", 0, 1, ind(2)), cas("w", 0, 1, ind(2)),
+              cas("l", 0, 1, ind(2)), move("l", ind(2), Dn(0)), move("l", ind(3), Dn(1)),
+              cas2("l", 0, 1, 7, 7, 10, 11), cas2("w", 0, 1, 7, 7, 10, 11), move("l", ind(2), Dn(4))]
+    c += [movea("l", imm(BUF + 0x2ffe, "l"), 2), move("l", ind(2), Dn(0)), cas("l", 0, 7, ind(2)), move("l", ind(2), Dn(5))]
+    return c + aregs()
+
+
+def t_cas_unc():
+    """CAS / CAS2 / TAS on noncachable RAM (DTT1 CM 10): the routine's
+    accesses are uncached (B0's serialized re-run for millicode)"""
+    c = unc_ttr_on() + setup_regs() + cas_cases(UNC_RAM + 0x100, UNC_RAM + 0x200, UNC_RAM + 0x300)
+    return c + [moveq(0, 0), movec_to("d0", "dtt1")] + aregs()
 
 
 def t_mis_unc():
@@ -3186,7 +3305,11 @@ TESTS = {
                                     "mis_reruns": (">=", 150)}),
     "mis_xflush": ("halt", t_mis_basic, {"_args": "--xflush-every 13", "mis_reruns": (">=", 150)}),
     "mis_unc": ("halt", t_mis_unc, {"mis_reruns": (">=", 30), "reruns": (">=", 0)}),
-    "mis_cas": ("not in slice", t_mis_cas),
+    "mis_cas": ("halt", t_mis_cas, {"mis_reruns": (">=", 6)}),
+    "cas": ("halt", t_cas),
+    "cas_fault": ("halt", t_cas_fault, {"acc_faults": (">=", 17)}),
+    "cas_fault8k": ("halt", lambda: t_cas_fault(True), {"acc_faults": (">=", 17)}),
+    "cas_unc": ("halt", t_cas_unc),
     "mis_fault": ("halt", t_mis_fault, {"acc_faults": (">=", 45), "mis_reruns": (">=", 60), "mis_reruns_mc": (">=", 8)}),
     "mis_fault8k": ("halt", lambda: t_mis_fault(True), {"acc_faults": (">=", 45)}),
     "alu_reg": ("halt", t_alu_reg),

@@ -631,20 +631,24 @@ static inline void fold_bwb(lowered &L, int *n_post = nullptr, int *n_pre = null
  * u).  The register is written by the last uop only, after every piece.
  * The temporaries are the reserved specifiers 55-63 (uop.vh: 50-53 the
  * return stack, 54 the crack modes' temporary), which no flow or routine
- * names.  Locked accesses (ldl / stu / cas: CAS, CAS2, TAS) are not split:
- * a misaligned one is outside the slice.  The split flow is cut into ICQ
+ * names.  Locked accesses (ldl / stu: CAS, CAS2, TAS millicode) split as
+ * plain ones (the core has no lock to keep; q800sim splits them the same);
+ * a cas uop is never delivered (eff_flow).  The split flow is cut into ICQ
  * instructions by chunk_flow (the point-of-no-return rule) as any long
  * flow. */
 static const uint8_t MIS_TA = 55, MIS_T0 = 56, MIS_T1 = 57, MIS_T2 = 58;   /* (59-63: mis_sink's) */
 static inline bool mis_splittable(uint16_t op) {
   const uisa::opinfo &o = uisa::OPS[op];
-  return (o.is_load != o.is_store) and o.mem_bytes > 1 and not o.lock_begin and not o.lock_end and
+  return (o.is_load != o.is_store) and o.mem_bytes > 1 and not(o.lock_end and o.reads_u) and
     not o.is_probe and o.cti == uisa::CTI_NONE;
 }
-/* a locked access of more than a byte (ldl / stu / cas) */
+/* a cas uop of more than a byte (CAS's PLA flows: the front end runs the
+ * millicode routine instead, eff_flow; ldl / stu are plain accesses in the
+ * core and split like any other, as q800sim's CAS / CAS2 / TAS are a plain
+ * read and write) */
 static inline bool mis_locked(uint16_t op) {
   const uisa::opinfo &o = uisa::OPS[op];
-  return (o.is_load or o.is_store) and o.mem_bytes > 1 and (o.lock_begin or o.lock_end or (o.is_load and o.is_store));
+  return o.is_load and o.is_store and o.mem_bytes > 1;
 }
 /* the byte op of op's form and space: ld[.c].8u / ld[.c].8s, st[.c].8 */
 static inline uint16_t mis_byte_op(uint16_t op, bool sgn) {
@@ -655,7 +659,10 @@ static inline uint16_t mis_byte_op(uint16_t op, bool sgn) {
       if(not mis_splittable(static_cast<uint16_t>(i))) {
 	continue;
       }
-      const std::string m = uisa::OPS[i].mnem;
+      std::string m = uisa::OPS[i].mnem;
+      /* (CAS: ldl.N / stu.N split into the plain byte pieces) */
+      if(m.compare(0, 4, "ldl.") == 0) m = "ld." + m.substr(4);
+      if(m.compare(0, 4, "stu.") == 0) m = "st." + m.substr(4);
       if(m.compare(0, 3, "ld.") != 0 and m.compare(0, 3, "st.") != 0) {
 	continue;   /* (gpushr: lowered to a st.32.pre before splitting) */
       }
@@ -1605,7 +1612,30 @@ static inline bool sr_dependent(const uisa_model::Flow &f, const uisa_model::Flo
   return f_user.kind != f.kind or f_user.uops != f.uops or f_user.len != f.len or f_user.xreg != f.xreg or
     f_user.xreg2 != f.xreg2 or f_user.mc_entry != f.mc_entry;
 }
-static inline const uisa_model::Flow &eff_flow(const uisa_model::Flow &f, const uisa_model::Flow &f_user) {
+/* CAS: CAS.B / .W / .L's PLA flow (one cas.N uop, flows.yaml cas) runs as the
+ * millicode `cas` routine instead: the core has cas.32 only, and a flow with a
+ * cas must be allocated whole and serialized, which the front end's lanes do
+ * not carry.  The routine's locked sequence (ldl / stu / unlock: plain
+ * accesses and a NOP in the core) is q800sim's read, compare and write; CAS
+ * is rare, so its routine costs nothing that matters.  Its length is the
+ * flow's (the same EA words). */
+static inline bool cas_pla(const uisa_model::Flow &f) {
+  if(f.kind != uisa_model::K_PLA) return false;
+  for(int k = 0; k < f.len; k++) {
+    const uint16_t op = f.uops[k].op;
+    if(op != uisa_model::UISA_PSEUDO_IDX and uisa::OPS[op].is_load and uisa::OPS[op].is_store) return true;
+  }
+  return false;
+}
+static inline uisa_model::Flow eff_flow(const uisa_model::Flow &f, const uisa_model::Flow &f_user) {
+  if(cas_pla(f)) {
+    uisa_model::Flow m = f;
+    m.kind = uisa_model::K_MILLICODE;
+    m.uops = nullptr;
+    m.len = 0;
+    m.mc_entry = static_cast<int32_t>(MC_SYM_cas);
+    return m;
+  }
   return (sr_dependent(f, f_user) and f_user.kind == uisa_model::K_MILLICODE) ? f_user : f;
 }
 /* the core uops of a millicode instruction's entry sequence (fe68k.cc) */
@@ -1671,8 +1701,7 @@ static inline int decode_exc_vector(int op, const uisa_model::Flow &f) {
  * (decode_exc_vector), or 0 */
 /* MA: scope() as for the re-run of a misaligned access (the generator's
  * --misalign, for an instruction the reference made a misaligned access in):
- * the flow split into byte pieces must be deliverable (split_mis), and a
- * millicode CAS / CAS2 (locked accesses) is out */
+ * the flow split into byte pieces must be deliverable (split_mis) */
 static inline bool &scope_mis() {
   static bool b = false;
   return b;
@@ -1741,9 +1770,6 @@ static inline std::string scope(const uisa_model::Flow &f0, const uisa_model::Fl
      * line A -- is in: its gfault enters the exception routine) */
     if(not m.exits and not s6) {
       return "millicode: always an exception (S6)";
-    }
-    if(scope_mis() and op >= 0 and (op & 0xf9c0) == 0x08c0 and (op & 0x0600) != 0 and (op & 0x0600) != 0x0200) {
-      return "a misaligned locked access (CAS / CAS2: the core does not split one)";
     }
     if(n_core) {
       *n_core = MC_ENTRY_UOPS;

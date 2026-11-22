@@ -119,7 +119,10 @@ static inline bool rtl_accepts(const uisa::dec_t &d, std::string *why = nullptr)
   if(d.op >= UISA_BCC_T and d.op <= UISA_BCC_LE) return true;  /* bcc.<c> */
   if((o.is_load or o.is_store or o.is_probe) and d.sp == 0) return no("hidden-space access");
   if(o.is_probe) return true;
-  if(o.lock_begin or o.lock_end) return no("locked sequence");
+  /* CAS: ldl.N / stu.N are plain accesses in the core, unlock a NOP
+   * (uisa_uop.sv mem_op); stu.c is not decoded */
+  if(d.op == UISA_UNLOCK) return true;
+  if(o.lock_end and o.reads_u) return no("stu.c");
   if(o.is_load and o.is_store) return no("cas.8 / cas.16");
   if(o.reads_u and (o.is_load or o.is_store)) return true;        /* ld.c / st.c */
   if(o.is_store and o.wb != 0) return true;                       /* st.N.pre / .post */

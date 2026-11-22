@@ -276,6 +276,17 @@ module uisa_uop #(
 	   UISA_LD_16U_H, UISA_LD_16U_GD, UISA_LD_16U_GP, UISA_LD_16U_GA: mem_op = LHU;
 	   UISA_LD_16S_H, UISA_LD_16S_GD, UISA_LD_16S_GP, UISA_LD_16S_GA: mem_op = LH;
 	   UISA_LD_32_H, UISA_LD_32_GD, UISA_LD_32_GP, UISA_LD_32_GA: mem_op = LW;
+	   /* CAS: the locked sequence (TAS, CAS, CAS2 millicode): ldl.N is the
+	    * plain load, stu.N the plain store, unlock a NOP (below).  The lock
+	    * holds off other bus masters, and the core has none (SCSI is the
+	    * CPU's pseudo-DMA; SONIC DMA, B7, will have to respect it);
+	    * q800sim's CAS / CAS2 / TAS are a plain read and write too */
+	   UISA_LDL_8_H, UISA_LDL_8_GD, UISA_LDL_8_GP, UISA_LDL_8_GA: mem_op = LBU;
+	   UISA_LDL_16_H, UISA_LDL_16_GD, UISA_LDL_16_GP, UISA_LDL_16_GA: mem_op = LHU;
+	   UISA_LDL_32_H, UISA_LDL_32_GD, UISA_LDL_32_GP, UISA_LDL_32_GA: mem_op = LW;
+	   UISA_STU_8_H, UISA_STU_8_GD, UISA_STU_8_GP, UISA_STU_8_GA: mem_op = SB;
+	   UISA_STU_16_H, UISA_STU_16_GD, UISA_STU_16_GP, UISA_STU_16_GA: mem_op = SH;
+	   UISA_STU_32_H, UISA_STU_32_GD, UISA_STU_32_GP, UISA_STU_32_GA: mem_op = SW;
 	   UISA_ST_8_H, UISA_ST_8_GD, UISA_ST_8_GP, UISA_ST_8_GA: mem_op = SB;
 	   UISA_ST_16_H, UISA_ST_16_GD, UISA_ST_16_GP, UISA_ST_16_GA: mem_op = SH;
 	   UISA_ST_32_H, UISA_ST_32_GD, UISA_ST_32_GP, UISA_ST_32_GA: mem_op = SW;
@@ -742,6 +753,12 @@ module uisa_uop #(
 		    t_u.srcD_valid = 1'b1;
 		    t_u.dst = w_rd;
 		    t_u.dst_valid = w_wr_rd;
+		 end
+	       UISA_UNLOCK:
+		 begin
+		    /* CAS: the end of a locked sequence without a store (a failed
+		     * compare): nothing to release (mem_op's ldl / stu) */
+		    t_u.op = NOP;
 		 end
 	       UISA_FENCE:
 		 begin

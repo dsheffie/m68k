@@ -4828,3 +4828,117 @@ on, no ITT): 9.19M translations, 20,194 walks, 0 faults.
   later extension word on a faulted page takes the fetch fault in the RTL
   (fetch is done before decode), where q800sim may take the data fault.
   Not seen.
+
+### Status: CAS, CAS2 and TAS (2026-11-22)
+
+**The stop.** Linux from 818.5M stopped at 823,264,111 on `cas.l d0,d1,(a2)`
+(glibc's atomics in user space, pc c044c652): out of the slice. Every form
+was out: CAS.B / .W / .L's PLA flow holds a `cas.N` uop (the scope rejected
+any cas: the core has only `cas.32`, and a cas flow must be allocated whole
+and serialized, which the front end's lanes do not carry), and CAS2 and TAS
+are millicode whose locked sequence (`ldl` / `stu` / `unlock`) the routine
+scope rejected.
+
+**What q800sim does** (ops.cc `cas`, `cas2`, TAS): a plain read, CMP's
+flags, and the write if equal (else Dc takes the operand, its upper bits
+kept for .B / .W). No lock and no LK bit; a fault on the read or the write
+is the ordinary access-fault frame. CAS2 reads both operands, then writes
+(Rn1) and (Rn2).
+
+**The design.**
+- *Locked accesses are plain accesses in the core* (`uisa_uop.sv` mem_op):
+  `ldl.N` a zero-extending load, `stu.N` a store, `unlock` a NOP. The lock
+  holds off other bus masters, and the core has none: SCSI is the CPU's
+  pseudo-DMA, and SONIC DMA (B7) will have to respect it. `stu.c` stays
+  undecoded (no routine uses it; `illegal_u_stu_c_32_gd` still passes).
+- *CAS.B / .W / .L run as the `cas` millicode routine* (`fe68k_scope.hh`
+  `eff_flow`: a PLA flow with a cas uop becomes the routine, with the same
+  length). This avoids `cas.8` / `cas.16` in the core and a serialized-flow
+  lane bit; CAS is rare.
+- *Misaligned operands.* The MA re-run splits `ldl` / `stu` into byte
+  pieces like any access (`mis_splittable`, `mis_byte_op`), as q800sim
+  splits a page-crossing access. The old "misaligned locked access" stop is
+  gone for millicode CAS / CAS2.
+- *Uncached operands* (a noncachable page, the test device): the routine's
+  accesses go through B0's millicode path as any uncached access.
+
+**A deviation left for review: CAS2 with only (Rn2) write-protected.** uisa's
+`cas2` routine first stores (Rn2)'s old value back, so a write fault on
+either operand comes before any memory changes: uisa's faults-before-commits
+rule, checked by its engine (`test_engine`: "cas2 (rn2) read-only"). q800sim
+writes (Rn1), faults on (Rn2), and restarts the instruction, which reads the
+new (Rn1) and so compares differently. (A 68040 completes the pending write
+at RTE instead of restarting, which gives the routine's outcome.) Removing
+the probe store matches q800sim but breaks the uisa rule and its test. It is
+left as is: the directed test avoids the case, and the generator rejects a
+CAS2 write fault. Linux does not use CAS2.
+
+**Tests.**
+- Directed:
+  - `cas`: CAS.B / .W / .L succeeding and failing; every memory EA mode;
+    flags from values setting N, V and C; Dc's upper bits; Dc = Du;
+    CAS2.W / .L with both compares equal, either unequal, Rn a data and an
+    address register, Dc1 = Dc2; TAS on 00 / 80 / 7f, a register and every
+    mode.
+  - `cas_unc`: the same cases on noncachable RAM.
+  - `cas_fault` / `cas_fault8k` (17 access faults): CAS read faults; write
+    faults on a W page when the compare succeeds (none when it fails); CAS2
+    with its first page invalid, its second page invalid, its first page W;
+    TAS read and write faults; user state on an S page.
+  - `mis_cas` (was "not in slice"): CAS.L / .W and CAS2 at 2 mod 4 and odd
+    addresses, and a CAS.L across a page.
+- `m68k_gen`: one random instruction in 48 is a CAS or CAS2, made on memory
+  an address register points at, half the time with Dc set to the operand
+  first. 20,000 instructions now hold about 260 CAS, 50 CAS2 and 200 TAS
+  (before: 13 CAS, no CAS2).
+
+**Regression** (seeds from 430000, one campaign at a time, -j 8; the
+generator's programs changed with the CAS draws):
+
+| Campaign | Result | Checked |
+|---|---|---|
+| uisa plain / `--crack 15` / `--crack 47` | 162/162 each | |
+| directed (with `cas`, `cas_unc`, `cas_fault`, `cas_fault8k`, `mis_cas`) | 126/126 | |
+| plain; `--cf`; `--mmu` | 128/128; 64/64; 64/64 | 1,091,402; 322,112; 549,292 |
+| `--afault`; with `--cf` | 128/128; 64/64 | 1,436,121; 322,442 |
+| `--unc`; `--unc --afault` | 64/64; 64/64 | 549,632; 717,537 |
+| `--misalign`; `--misalign --afault` | 128/128; 128/128 | 1,043,829; 1,408,183 |
+| `--fp`; irq 5; xflush 97 | 64/64 each | 459,870; 744,638; 549,889 |
+| `--itlb --afault`; `--itlb --misalign --afault`; `--itlb --unc --afault` | 128/128; 64/64; 64/64 | 1,125,896; 538,088; 563,908 |
+
+`not_in_slice` used TAS as its out-of-slice instruction; it is MOVE16 now
+(no routine). A first `--misalign --afault` sample found the CAS2
+write-fault deviation twice (above), before the generator's rejection.
+
+**Mutants** (`~/m68k_work/mutants_cas.py`: `cas`, `cas_fault`, `cas_unc`,
+`mis_cas`, `acc_fault`, `mis_fault`, and `--afault` seeds 1-8). All 6 are
+caught:
+
+| Mutant | Caught by |
+|---|---|
+| `ldl.32` as a byte load | mis_cas, cas, cas_fault, cas_unc; 8 of 8 seeds |
+| `ldl.16` sign-extended | cas, cas_fault, cas_unc; 8 of 8 seeds |
+| `stu.16` as a byte store | cas, cas_fault, cas_unc; 8 of 8 seeds |
+| `unlock` left illegal | mis_cas, cas, cas_fault, cas_unc; 8 of 8 seeds |
+| CAS not routed to millicode | mis_cas, cas, cas_fault, cas_unc |
+| misaligned locked accesses not split | mis_cas |
+
+**Linux** from 818.65M (`~/m68k_work/ckpt3`, the 60M disk image):
+
+| From | Checked | Reached | Cycles | IPC | Stop |
+|---|---|---|---|---|---|
+| 818.65M | 14,929,694 | 833,579,226 | 57,719,431 | 0.259 | MISMATCH: `moveq #$77,d0` at ef89b560 fetched as 0000 |
+
+Past 823.26M through about 10M more user-space instructions (glibc's CAS
+included), with 68 fetch faults, 46,309 instruction walks and 335,979 ATC
+fills, all checked. The stop is not CAS. ef89b560 is a signal trampoline
+(`moveq #119,d0`, sigreturn) the kernel wrote to the user stack and pushed
+(CPUSHL by PA, which the front end's L1I takes: `I-cache invalidate op 0 at
+005a7560`). The refetch reads physical 5a7560 through the fetch port, which
+reads the RTL's DRAM image directly (top.cc `m68k_imem_word`), not through
+the L2. The new code is most likely still dirty in the L2 (a line push goes
+L1D -> L2), so the fetch reads the old bytes. The fetch port should fill
+through the L2's L1I port, as uisa mode's l1i does: the L2 already takes a
+line dirty in the L1D for an I-fill. That is the next slice. (A q800sim
+checkpoint at 833.5M reproduces it 81k instructions in:
+`~/m68k_work/ckpt3/ck833`.)

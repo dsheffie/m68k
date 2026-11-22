@@ -91,6 +91,12 @@ bool s6() { return not g_s5 and not g_s4; }
  * not drawn; in --cf mode one new subroutine in PROLOGUE_BIAS saves and
  * restores registers with a MOVEM prologue / epilogue pair */
 const uint32_t MOVEM_BIAS = 12;
+/* CAS: one random instruction in CAS_BIAS is a CAS (.B / .W / .L) or CAS2
+ * (.W / .L), made: on memory an address register points at, and half the
+ * time with Dc set to the operand first (a MOVE.L #, Dn construct), so the
+ * compare succeeds; drawn freely, CAS2's address-register extension words
+ * and an equal Dc almost never happen */
+const uint32_t CAS_BIAS = 48;
 /* S6: one random instruction in EXC_BIAS is an opword decode raises an
  * exception for (illegal, unimplemented line F, MOVEM's illegal modes: ~7000
  * opwords, a seventh of the slice, drawn freely they would be one in seven) */
@@ -1150,6 +1156,14 @@ std::string afault_rounds(m68k_ref &ref, gen_bus &bus, uint32_t at, uint64_t &st
     if(not in_data(fa, 1) and not ifetch) return "an access fault outside the data regions";
     if(mc_entry == static_cast<int32_t>(fe68k::MC_SYM_bfwrite) and not(ssw & 0x100)) {
       return "a write fault in bfwrite (it writes the CCR first)";
+    }
+    /* CAS: a CAS2 write fault -- q800sim writes (Rn1), then faults on (Rn2)
+     * and restarts the instruction, which reads (Rn1) again; the routine
+     * writes (Rn2)'s old value back first, so it faults before writing
+     * (Rn1) (uisa's faults-before-commits rule; a 68040 completes the
+     * pending write at RTE instead: FE68K.md CAS) */
+    if(mc_entry == static_cast<int32_t>(fe68k::MC_SYM_cas2) and not(ssw & 0x100)) {
+      return "a CAS2 write fault (q800sim's restart against the routine's write order)";
     }
     /* a PLA bitfield flow with a memory-indirect EA: the front end cannot
      * tell a fault on the pointer (q800sim: SIZE long) from one on the
@@ -3287,6 +3301,40 @@ int main(int argc, char **argv) {
 	  movem_made[mvm.last]++;
 	  for(const std::string &k : im.last) idx_made[k]++;
 	}
+	continue;
+      }
+      if(s6() and rnd(CAS_BIAS) == 0) {
+	/* CAS: a CAS / CAS2, made (CAS_BIAS) */
+	const bool two = rnd(3) == 0;
+	const uint32_t szc = two ? 2 + rnd(2) : 1 + rnd(3);   /* 1 B, 2 W, 3 L */
+	const uint32_t nb = (szc == 1) ? 1 : (szc == 2) ? 2 : 4;
+	const uint32_t r1 = rnd(7), r2 = rnd(7), dc1 = rnd(8), dc2 = rnd(8), du1 = rnd(8), du2 = rnd(8);
+	const auto operand = [&](uint32_t a) {
+	  uint32_t v = 0;
+	  for(uint32_t k = 0; k < nb; k++) v = (v << 8) | bus.byte(a + k);
+	  return v;
+	};
+	const auto set_d = [&](uint32_t d, uint32_t v) {
+	  put16(pc, static_cast<uint16_t>(0x203c | (d << 9)));
+	  put16(pc + 2, static_cast<uint16_t>(v >> 16));
+	  put16(pc + 4, static_cast<uint16_t>(v));
+	  attempt(true);
+	};
+	if(rnd(2) == 0) {
+	  set_d(dc1, operand(ref.a(static_cast<int>(r1))));
+	  if(two and dc2 != dc1) set_d(dc2, operand(ref.a(static_cast<int>(r2))));
+	}
+	if(two) {
+	  put16(pc, static_cast<uint16_t>((szc == 2) ? 0x0cfc : 0x0efc));
+	  put16(pc + 2, static_cast<uint16_t>(((8 + r1) << 12) | (du1 << 6) | dc1));
+	  put16(pc + 4, static_cast<uint16_t>(((8 + r2) << 12) | (du2 << 6) | dc2));
+	}
+	else {
+	  put16(pc, static_cast<uint16_t>(0x08d0 | (szc << 9) | r1));   /* CAS.sz Dc,Du,(An) */
+	  put16(pc + 2, static_cast<uint16_t>((du1 << 6) | dc1));
+	}
+	for(int k = two ? 3 : 2; k < 11; k++) put16(pc + 2 * k, ext_word());
+	kept = attempt(false);
 	continue;
       }
       const int l = line_ids[rnd(static_cast<uint32_t>(line_ids.size()))];
