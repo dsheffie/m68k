@@ -4580,4 +4580,16 @@ clobbered divisor": a zero remainder traps into the zero-divide assist, which
 re-runs the instruction correctly, and the rest gave the same flags. Now it
 does catch it (CCR mismatch). Directed 119/119; plain, `--cf`, `--misalign`,
 `--afault`, `--mmu --cf` and `--fp` 64/64 each (seeds 360000-). Linux from
-10M is past 278M instructions with no mismatch (still running at commit).
+10M then ran clean to user mode:
+
+| From | Checked | Reached | Cycles | IPC | Stop |
+|---|---|---|---|---|---|
+| 10M | 808,665,867 | 818,662,534 | 2,944,827,603 | 0.275 | the first user-mode instructions (`/init`, pc c00148c8): W6 |
+
+On the way: 24 bus errors, 25,352,198 misaligned re-runs, 284,757 serialized
+re-runs, 3,306 interrupts, 1,659 FPU instructions, 1,531,255 D-side table
+walks (28,846 faulted). 17,706 s on the Mac mini. At the stop the reference
+has taken an exception (SR 2000, a7 on the kernel stack 1307fc4) while the
+RTL is still in user mode (a7 ef972ed0). The I side has no MMU until W6, so
+the RTL's fetch of user code is untranslated. This is the W6 stop the B8 scan
+predicted (user mode at 818,662,166).
