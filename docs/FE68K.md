@@ -4998,5 +4998,29 @@ case.
 
 **Linux** from 833.5M: 12,749,069 instructions clean to 846,248,405 (the
 60M-cycle cap; IPC 0.212), PRESCHK 0 tracking mismatches, 0 not-in-L2.
-The full regression, the cost against the old fetch port and the mutants
-(`~/m68k_work/mutants_fl2.py`) were still running at this commit.
+**Regression** (seeds from 440000, one campaign at a time, -j 8): uisa
+162/162 plain, `--crack 15`, `--crack 47`; directed 128/128 (the old fetch
+port, 48a0bd1: 126/128, `smc_l2` / `smc_l2_8k`); plain 128/128 (1,090,646
+checked), `--cf`, `--mmu`, `--mmu --cf`, `--unc`, `--unc --afault`,
+`--misalign`, `--misalign --afault`, `--fp`, `--fp --afault`, irq 5, xflush
+97, `--itlb`, `--itlb --unc --afault`, `--itlb --fp --afault`,
+`--itlb --afault` + xflush 97 64/64 each; `--afault` and `--itlb --afault`
+128/128 each. About 12.3M instructions checked, no failure.
+
+**Cost** (no Dhrystone: no m68k compiler on the Mac mini). The directed tests:
+27,209,308 cycles against 27,150,983 with the old fetch port (+0.2% over
+120 tests); the most: `movem_forms` +24%, `movem_base` +18%, `icache_thrash`
++6% (long straight code: an L1I miss now pays the L2's latency, not a fixed
+4 cycles). Linux from 818.65M for 57M cycles: 14,023,329 instructions
+checked (IPC 0.246) against 14,718,171 (0.258), 4.7% fewer; PRESCHK 0 in
+both.
+
+**Mutants** (`~/m68k_work/mutants_fl2.py`: `smc_l2`, `smc_l2_8k`, `smc`,
+`ifetch`, `cas_unc`, `line_cross`, `--itlb --afault` seeds 1-8):
+
+| Mutant | Caught by |
+|---|---|
+| the L2's L1I drops not taken | smc_l2, smc_l2_8k |
+| fill words not byte-swapped | all six tests; 8 of 8 seeds |
+| no fill backpressure | not by these; Linux from 833.5M stops on the queue's overflow check |
+| a drop of a block takes only its line | not caught: block drops come from R10000 block ops only, which 68k code never makes (equivalent here) |
