@@ -5024,3 +5024,15 @@ both.
 | fill words not byte-swapped | all six tests; 8 of 8 seeds |
 | no fill backpressure | not by these; Linux from 833.5M stops on the queue's overflow check |
 | a drop of a block takes only its line | not caught: block drops come from R10000 block ops only, which 68k code never makes (equivalent here) |
+
+**Linux, uncapped, from 833.5M** (FETCH-L2 6ee98f1):
+
+| From | Checked | Reached | Cycles | IPC | Stop |
+|---|---|---|---|---|---|
+| 833.5M | 259,165,405 | 1,092,660,836 | 1,182,519,108 | 0.219 | out of the slice: `stop #$2000` at 29d4 (the kernel's idle loop: B5) |
+
+On the way: 1,102 interrupts, 13,607 device reads, 4,585,978 misaligned
+re-runs, 8,764 FPU instructions, 1,783,389 instruction walks (1,650
+faulted), 825 fetch faults (user demand paging); PRESCHK 0 tracking
+mismatches, 0 not-in-L2. 6,306 s on the Mac mini. The next stop is B5: STOP
+in the core and the idle warp.
