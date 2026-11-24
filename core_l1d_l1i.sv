@@ -1465,7 +1465,11 @@ module core_l1d_l1i(clk,
 	       .clk(clk),
 	       .reset(w_reset),
 	       .m68k_mode(m68k_mode),
+`ifdef ENABLE_FOLD
 	       .no_fold(crack_mode[`CRACK_NOFOLD_M68K]),
+`else
+	       .no_fold(1'b1),   /* (no folding in this build: machine.vh ENABLE_FOLD) */
+`endif
 	       .mc_crack(crack_mode[5:0] & 6'b000110),
 	       .fe_uop0(w_cxx_uop0),
 	       .fe_uop0_valid(w_cxx_uop0_valid),

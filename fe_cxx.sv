@@ -785,12 +785,67 @@ module fe_cxx(clk,
 	  begin
 	     r_rsp_w[k] <= bswap32(ifill_rsp_data[32 * k +: 32]);
 	  end
+`ifndef ENABLE_FOLD
+	/* (the RTL has no folding: machine.vh ENABLE_FOLD; top.cc --no-fold 0 asks
+	 * the model for it) */
+	if(!reset && m68k_mode && ((r_l_valid[0] && r_l_bwb[0]) || (r_l_valid[1] && r_l_bwb[1])))
+	  begin
+	     $display("FOLD: a folded uop, but this RTL has no base-update folding (+define+ENABLE_FOLD)");
+	     $stop;
+	  end
+`endif
 	if(!reset && t_ifq_over)
 	  begin
 	     $display("FETCH QUEUE: overflow (%0d requests)", IFQ);
 	     $stop;
 	  end
      end // always_ff@ (posedge clk)
+`else
+   /* Synthesis (no C++ model, FPGA sizing only, FE68K.md "FPGA fit"): an LFSR
+    * stands in for the model's lane fields, so every path a front end can
+    * drive into the core is kept; the RTL front end (decoder, ITLB, L1I) is
+    * not here and is sized on its own */
+   logic [127:0] r_lfsr;
+   always_ff@(posedge clk)
+     begin
+	r_lfsr <= reset ? 128'h1 : {r_lfsr[126:0], r_lfsr[127] ^ r_lfsr[125] ^ r_lfsr[100] ^ r_lfsr[98]};
+	for(int l = 0; l < 2; l++)
+	  begin
+	     r_l_valid[l] <= r_lfsr[l];
+	     r_l_op[l] <= uisa_op_t'(r_lfsr[64 * l + 2 +: $bits(uisa_op_t)]);
+	     r_l_rd[l] <= r_lfsr[64 * l + 12 +: 6];
+	     r_l_rs1[l] <= r_lfsr[64 * l + 18 +: 6];
+	     r_l_rs2[l] <= r_lfsr[64 * l + 24 +: 6];
+	     r_l_imm[l] <= r_lfsr[64 * l + 30 +: 32];
+	     r_l_pc[l] <= r_lfsr[64 * l + 32 +: 32];
+	     r_l_npc[l] <= r_lfsr[64 * l + 31 +: 32];
+	     r_l_eoi[l] <= r_lfsr[64 * l + 40];
+	     r_l_pred[l] <= r_lfsr[64 * l + 41];
+	     r_l_ptgt[l] <= r_lfsr[64 * l + 1 +: 32];
+	     r_l_bpu[l] <= r_lfsr[64 * l + 42 +: `LG_BPU_TBL_SZ];
+	     r_l_mc[l] <= r_lfsr[64 * l + 50];
+	     r_l_end[l] <= r_lfsr[64 * l + 51];
+	     r_l_tag[l] <= 32'd0;
+	     r_l_bwb[l] <= r_lfsr[64 * l + 52];
+	     r_l_binc[l] <= r_lfsr[64 * l + 44 +: 16];
+	     r_l_mis[l] <= r_lfsr[64 * l + 53 +: 4];
+	     r_l_ifault[l] <= r_lfsr[64 * l + 57];
+	     r_l_isup[l] <= r_lfsr[64 * l + 58];
+	  end
+	r_pair <= r_lfsr[59];
+	r_restart_ack <= r_lfsr[60];
+	r_irq_ack <= r_lfsr[61];
+	r_irq_ack_level <= r_lfsr[62 +: 3];
+	r_inv_ack <= r_lfsr[65];
+	r_req_valid <= 1'b0;
+	r_iwalk_req <= 1'b0;
+	r_iwalk_va <= 32'd0;
+	r_iwalk_sup <= 1'b0;
+	r_ifq_n <= 5'd0;
+	r_ifq_busy <= 1'b0;
+	r_ifq_issue <= 1'b0;
+	r_rsp_valid <= 1'b0;
+     end
 `endif
 
 endmodule // fe_cxx

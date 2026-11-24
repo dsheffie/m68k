@@ -120,10 +120,12 @@ module rf4r2w(clk, reset,
 	       begin
 		  r_ram_mem[wrptr1[LG_DEPTH-2:0]] <= wr1;
 	       end
+`ifdef RF_PORT2
 	     if(wen2 & (wrptr2 != 'd0))
 	       begin
 		  r_ram_alu[wrptr2[LG_DEPTH-2:0]] <= wr2;
 	       end
+`endif
 	  end
 `ifdef VERILATOR
 	/* BANK INVARIANT.  Writes choose the bank by PORT (port0->alu, port1->mem) and

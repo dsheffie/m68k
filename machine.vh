@@ -155,8 +155,24 @@
  * per entry) and completes on its own ROB port (complete_bundle_3).  With it
  * off (+define+DISABLE_ALU1 or comment the line) the core is cycle-identical
  * to the one-ALU core. */
-`ifndef DISABLE_ALU1
-`define ENABLE_ALU1 1
+/* FPGA fit (2026-11-23, FE68K.md "FPGA fit"): off by default.  ALU1's
+ * result and S7's folded base update share the PRF ALU bank's second write
+ * port, and a bank with two write ports synthesizes as flip-flops with wide
+ * read muxes (rf4r2w at 256 entries: 18,100 LUTs, against about 1,000 with
+ * one write port per bank).  +define+ENABLE_ALU1 brings ALU1 back. */
+//`define ENABLE_ALU1 1
+/* S7 base-update folding (uop.vh bdst, exec.sv w_bwb_*, rf4r2w wr2): off by
+ * default for the same reason; +define+ENABLE_FOLD brings it back (with it
+ * the front end folds unless --no-fold 1).  Without it the PRF has one write
+ * port per bank and the front end never folds (fe_cxx.sv forces no_fold) */
+//`define ENABLE_FOLD 1
+/* the PRF ALU bank's second write port (rf4r2w wr2) exists only with one of
+ * them: Vivado infers a RAM per module, before constants cross module
+ * boundaries, so a port tied off in exec.sv still made rf4r2w flip-flops */
+`ifdef ENABLE_FOLD
+ `define RF_PORT2 1
+`elsif ENABLE_ALU1
+ `define RF_PORT2 1
 `endif
 
 /* usable ALU scheduler entries, at most 1 << LG_INT_SCHED_ENTRIES (e.g. 12 of 16);
@@ -196,15 +212,12 @@
 
 /* The RF is banked (core.sv: ALU results allocate only from the low half,
  * loads only from the high half), and any one bank must be able to hold all 64
- * integer arch registers plus in-flight destinations (so TINY_CORE's 256 is too
- * small for uisa). (512 dated from register
- * windows: 136 windowed arch registers per bank; it can shrink now.) */
+ * integer arch registers plus in-flight destinations (a 16-entry ROB: at most
+ * 32), so 256 (two banks of 128) is the smallest power of two.  (512 dated
+ * from SPARC register windows: 136 windowed arch registers per bank.  The
+ * MIPS / RISC-V cores, 32 arch registers, use 64 per bank.) */
 `ifndef LG_PRF_ENTRIES
-`ifdef TINY_CORE
  `define LG_PRF_ENTRIES 8
-`else
- `define LG_PRF_ENTRIES 9
-`endif
 `endif
 
 /* FP physical registers: their own size, not the integer PRF's.  SPARC

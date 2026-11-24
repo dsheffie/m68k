@@ -354,12 +354,14 @@ typedef enum logic [8:0]
 `define CRACK_LD    1   /* load: rd = rs1 + imm; rd = load (rd) */
 `define CRACK_ST    2   /* store: tmp = rs1 + imm; store (tmp) */
 `define CRACK_ALU   3   /* base ALU op: tmp = op; rd = tmp */
-`define CRACK_CASRD 4   /* cas: tmp = rs1 + imm; tmp = ld.32 (tmp); cas -- NOT exact (the
-			 * extra read is not architectural): a read ahead of a uop
-			 * that can fault (uisa_tests icq_dev_replay.s); serialized */
-`define CRACK_CASEA 5   /* cas: tmp = rs1 + imm; [tmp = tmp + 0;] cas (tmp) -- the PLA's
-			 * cas flow shape, cas at uop 3 when imm[2] is clear, else
-			 * uop 2; serialized (the cas) */
+/* CRACK_CASRD -- cas: tmp = rs1 + imm; tmp = ld.32 (tmp); cas -- NOT exact
+ * (the extra read is not architectural): a read ahead of a uop that can fault
+ * (uisa_tests icq_dev_replay.s); serialized.  CRACK_CASEA -- cas: tmp = rs1 +
+ * imm; [tmp = tmp + 0;] cas (tmp) -- the PLA's cas flow shape, cas at uop 3
+ * when imm[2] is clear, else uop 2; serialized (the cas).  (Comments on their
+ * own lines: sv2v takes a block comment begun on a `define line into it.) */
+`define CRACK_CASRD 4
+`define CRACK_CASEA 5
 /* crack_mode bits [9:6] / [13:10] (fe_uisa.sv, top.cc --crack-pre / --crack-post):
  * long flows (FLOW_MAX, slice S3).  An instruction that decodes into one plain
  * ALU uop or one guest load (not serializing, not a branch) becomes

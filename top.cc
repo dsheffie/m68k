@@ -1983,7 +1983,9 @@ int main(int argc, char **argv) {
   uint32_t crack_pre = 0, crack_post = 0;
   /* S7 (docs/FE68K.md): base-update folding (uop.vh bdst), on in m68k mode
    * unless --no-fold, off in uisa mode unless --fold-uisa */
-  bool no_fold = false, fold_uisa = false;
+  /* (default on: the RTL folds only with +define+ENABLE_FOLD, machine.vh;
+   * fe_cxx.sv stops on a folded uop the RTL cannot take) */
+  bool no_fold = true, fold_uisa = false;
   uint64_t xflush_every = 0;
   /* --m68k, S6: the test interrupt source (autovectored) */
   uint64_t m68k_irq_every = 0;
@@ -2024,7 +2026,7 @@ int main(int argc, char **argv) {
       ("starttrace,s", po::value<uint64_t>(&start_trace_at)->default_value(~0UL), "start tracing retired instructions")
       ("crack-pre", po::value<uint32_t>(&crack_pre)->default_value(0), "test-only long flows: pads before the uop of each plain ALU op / guest load (fe_uisa.sv)")
       ("crack-post", po::value<uint32_t>(&crack_post)->default_value(0), "test-only long flows: pads after it (pre + post <= 15)")
-      ("no-fold", po::value<bool>(&no_fold)->default_value(false), "--m68k: no base-update folding (S7): writeback stores and (An)+ / -(An) updates as separate addi uops (takes a value, as uisa_tests/run_tests.py --args wants: --no-fold 1)")
+      ("no-fold", po::value<bool>(&no_fold)->default_value(true), "--m68k: no base-update folding (S7): writeback stores and (An)+ / -(An) updates as separate addi uops (takes a value, as uisa_tests/run_tests.py --args wants: --no-fold 1)")
       ("fold-uisa", po::value<bool>(&fold_uisa)->default_value(false), "uisa mode: fold writeback stores (st.N.pre / .post) into one uop with a base update (S7; --fold-uisa 1)")
       ("crack", po::value<uint32_t>(&crack_mode)->default_value(0), "test-only uop cracking bits (uop.vh CRACK_*: 1 wb store in 3, 2 loads, 4 stores, 8 ALU ops, 16 cas with a read ahead (not exact), 32 cas as the PLA's serialized cas flow)")
       ("xflush-every", po::value<uint64_t>(&xflush_every)->default_value(0), "inject an external page writeback-invalidate every N cycles (0: never)")

@@ -3526,7 +3526,13 @@ module exec(clk,
 `endif
    wire [`M_WIDTH-1:0] w_agu = t_mem_srcA + w_mem_off;
    /* S7: the folded base update, beside the AGU (above) */
+`ifdef ENABLE_FOLD
    assign w_bwb_valid = r_mem_ready & !r_mem_uq_commit & mem_uq.bdst_valid;
+`else
+   /* (no folding: the front end never sets bdst, and the PRF's port 2 is
+    * never written -- one write port per bank, machine.vh) */
+   assign w_bwb_valid = 1'b0;
+`endif
    assign w_bwb_dst = mem_uq.bdst;
    assign w_bwb_data = t_mem_srcA + {{(`M_WIDTH-16){mem_uq.binc[15]}}, mem_uq.binc};
    assign bwb_rob_valid = w_bwb_valid;
