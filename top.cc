@@ -2376,10 +2376,6 @@ int main(int argc, char **argv) {
 	}
       }
       tb->retire_allowed = g_board->cpu_halted ? 0 : 1;
-      tb->irl = ss->irl;
-    }
-    else {
-      tb->irl = 0;
     }
     contextp->timeInc(1);
     snoop_drive(tb.get());
@@ -2456,13 +2452,6 @@ int main(int argc, char **argv) {
       ++m68k_irq_acked;
       m68k_irq_next = m68k_steps_total + m68k_irq_every;
     }
-    if(tb->trap_taken and ((tb->trap_taken_tt & 0xf0) == 0x10) and (tb->trap_taken_tt & 0xf)) {
-      /* an interrupt: its TRAP_L2 retires with the interrupted pc, which the
-       * checker then takes the interrupt at instead of executing */
-      irq_pending = true;
-      irq_pc = tb->trap_taken_pc;
-      irq_level = tb->trap_taken_tt & 0xf;
-    }
 
     if(tb->retire_reg_valid) {
       g_rtl_r[tb->retire_reg_ptr & 63] = tb->retire_reg_data;
@@ -2486,8 +2475,8 @@ int main(int argc, char **argv) {
       partial_insn = true;
     }
     if(tb->core_state == 9) {   /* core.sv ARCH_FAULT */
-      rtl_stop = tb->trap_taken_tt;
-      rtl_stop_pc = tb->trap_taken_pc;
+      rtl_stop = tb->fault_tt;
+      rtl_stop_pc = tb->fault_pc;
     }
     if(tb->branch_pc_valid) {
       ++n_branches;

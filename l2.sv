@@ -839,7 +839,7 @@ module l2(clk,
    int 	        dbg_p_val [1 << LG_L2_LINES];
 `endif
    wire 		w_hit = SEL ? r_hit : (w_valid ? (r_tag == w_tag) : 1'b0);
-   /* a table walk read (source 2, mmu.sv): an ordinary cached read, except that the
+   /* a table walk read (source 2, mmu040.sv): an ordinary cached read, except that the
     * walker keeps no copy -- any L1D copy is probed out first (it may be dirty, and
     * the read may update the line), the L1I copy is dropped, and no presence bit is
     * set.  r_store_data holds the PTE bits to set, in the entry's bus word. */
@@ -875,7 +875,7 @@ module l2(clk,
     * 31:24) if the word read is the kind of descriptor that takes them.  The
     * request's bits 1:0 (descriptor bits 25:24, never a bit to set) carry the
     * kind (mmu040.sv):
-    *   0  SRMMU (mmu.sv): a PTE, ET (bus 25:24) == 2
+    *   0  none (no bits are set)
     *   1  68040 table descriptor (root / pointer): UDT[1] (bus 25) set
     *   2  68040 page descriptor, supervisor access: PDT 1 or 3 (bus 24 set;
     *      never PDT 2, an indirect pointer), and not M requested (bus 28) on
@@ -888,7 +888,7 @@ module l2(clk,
       begin
 	 s = {b[31:2], 2'b00};
 	 case(b[1:0])
-	   2'd0: ok = (w[25:24] == 2'd2);
+	   2'd0: ok = 1'b0;
 	   2'd1: ok = w[25];
 	   2'd2: ok = w[24] & !(s[28] & w[26]);
 	   default: ok = w[24] & !(s[28] & w[26]) & !w[31];

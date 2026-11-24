@@ -135,23 +135,6 @@ module l1d(clk,
 	   mem_rsp_bad,
 	   cache_accesses,
 	   cache_hits,
-	   mmu_ctrl_e,
-	   mmu_ctrl_nf,
-	   mmu_ctrl_de,
-	   mmu_ctrl_ac,
-	   mmu_ctrl_bm,
-	   mmu_ctx,
-	   buserr_valid,
-	   buserr_at,
-	   buserr_asi,
-	   buserr_pa,
-	   page_walk_req_valid,
-	   page_walk_req_va,
-	   page_walk_req_mark,
-	   page_walk_req_probe,
-	   page_walk_rsp_valid,
-	   page_walk_rsp,
-	   page_walk_pte,
 	   gwalk_req_valid,
 	   gwalk_req_va,
 	   gwalk_req_sup,
@@ -167,17 +150,7 @@ module l1d(clk,
 	   gwalk_rsp_wp,
 	   gwalk_rsp_m,
 	   gatc_flush,
-	   tlb_busy,
-	   mmureg_wr,
-	   mmureg_fsr_clr,
-	   mmureg_sel,
-	   mmureg_wdata,
-	   mmureg_ctrl,
-	   mmureg_ctpr,
-	   mmureg_fsr,
-	   mmureg_far,
-	   asi_tlb_flush,
-	   tlb_flush
+	   tlb_busy
 	   );
 
    localparam L1D_NUM_SETS = 1 << `LG_L1D_NUM_SETS;
@@ -186,31 +159,6 @@ module l1d(clk,
    
    input logic clk;
    input logic reset;
-   /* SRMMU: the enable and context (mmu.sv), the dtlb's walk request (a pulse;
-    * the VA is held until the response) and response, and tlb_busy (a walk is
-    * pending: the LSU holds BLK_TLB requests until it drops) */
-   input logic mmu_ctrl_e;
-   input logic mmu_ctrl_nf;
-   input logic mmu_ctrl_de;   /* MCR bit 8: the data cache is enabled */
-   input logic mmu_ctrl_ac;   /* MCR bit 15: MMU-off memory accesses are cacheable */
-   input logic mmu_ctrl_bm;   /* Viking boot mode: MMU-off ASI 8/9 loads read the PROM */
-   /* an uncached load (or ldstub/swap) answered with a bus error: recorded in
-    * the SRMMU fault status/address registers here, at the response (it is
-    * non-speculative: an uncached load reaches memory only from the ROB head),
-    * as interpret.cc mmu_bus_error records it at the access: AT = {store,
-    * 0, S}, bit 16 for an alternate-space access, FAR = the physical address */
-   output logic buserr_valid;
-   output logic [2:0] buserr_at;
-   output logic buserr_asi;
-   output logic [31:0] buserr_pa;
-   input logic [`SRMMU_CTX_BITS-1:0] mmu_ctx;
-   output logic page_walk_req_valid;
-   output logic [31:0] page_walk_req_va;
-   output logic page_walk_req_mark;   /* set M in the PTE (a store, at the ROB head) */
-   output logic page_walk_req_probe;   /* an SRMMU probe (ASI 3 load, at the ROB head) */
-   input logic page_walk_rsp_valid;
-   input page_walk_rsp_t page_walk_rsp;
-   input logic [31:0] page_walk_pte;   /* the raw PTE (a probe's answer) */
    /* W3: the 68040 walker (mmu040.sv) for a walked probe (mem_req_t gwalk): a
     * request pulse (va, the FC S bit, probe.w, probe) and its answer, the MMUSR */
    output logic gwalk_req_valid;
@@ -236,19 +184,6 @@ module l1d(clk,
    input logic gwalk_rsp_m;
    input logic gatc_flush;
    output logic tlb_busy;
-   /* lda/sta to the SRMMU registers (ASI 4, register = VA[10:8]), performed here
-    * at the ROB head: a write (mmu.sv), the fault-status read-clear, and the
-    * registers to read */
-   output logic mmureg_wr;
-   output logic mmureg_fsr_clr;
-   output logic [2:0] mmureg_sel;
-   output logic [31:0] mmureg_wdata;
-   input logic [31:0] mmureg_ctrl;
-   input logic [31:0] mmureg_ctpr;
-   input logic [31:0] mmureg_fsr;
-   input logic [31:0] mmureg_far;
-   output logic asi_tlb_flush;   /* a store to ASI 3 (SRMMU flush): mmu.sv flushes both TLBs */
-   input logic tlb_flush;   /* clear the dtlb (mmu.sv: a ctrl/ctpr write or an ASI 3 flush) */
    
    output logic [3:0] state;
 
@@ -429,21 +364,15 @@ module l1d(clk,
   
    localparam N_MQ_ENTRIES = (1<<`LG_MRQ_ENTRIES);
 
-   /* the SuperSPARC module registers (ASI 2) a load can see: the MBus port
-    * register (interpret.cc asi_load) */
-   function automatic logic [31:0] module_reg(input logic [31:0] a);
-      module_reg = (a == 32'h01c00f04) ? 32'h08000000 : 32'd0;
-   endfunction
-
    function logic [15:0] make_mask(mem_req_t r);
       logic [15:0]		  t_m;
       logic			  b,s,w;
       if(r.op == MEM_LD || r.op == MEM_SD)
 	return 16'hff << {r.addr[DWORD_START], 3'b0};
 
-      b = 	(r.op == MEM_SB | r.op == MEM_LB | r.op == MEM_LBU | r.op == MEM_LDSTUB);
+      b = 	(r.op == MEM_SB | r.op == MEM_LB | r.op == MEM_LBU);
       s = 	(r.op == MEM_SH | r.op == MEM_LH | r.op == MEM_LHU);
-      w = 	(r.op == MEM_SW | r.op == MEM_LW | r.op == MEM_SWAP | r.op == MEM_CAS);
+      w = 	(r.op == MEM_SW | r.op == MEM_LW | r.op == MEM_CAS);
       
       t_m = b ? 16'h0001 :
 	    s ? 16'h0003 :
@@ -598,7 +527,6 @@ endfunction
    
    logic 				  t_hit_cache2;
    logic 				  t_rsp_dst_valid2;
-   logic 				  t_rsp_dst2;   /* the answered request is an ldd */
    logic 				  t_rsp_fp_dst_valid2;
    logic [63:0] 			  t_rsp_data2;
 
@@ -1133,8 +1061,7 @@ endfunction
 `endif
 	/* cacheability from the access's 68040 cache mode (w_req2_cm, below): a
 	 * guest access its TTR's / the default CM under CACR.DE (exec.sv w_g_*); a
-	 * hidden one the Viking rules, as a CM.  w_dtlb_cm and r_xlate2 are
-	 * registered in lockstep with w_mapped_addr, so they line up with r_req2. */
+	 * hidden one copyback if mapped, else its cached bit. */
 `ifdef FORCE_UNCACHED
 	t_remapped_req2.cached = 1'b0;   /* SCIENCE: force ALL data traffic uncached */
 `else
@@ -1530,14 +1457,9 @@ endfunction
 
 `endif
 
-   /* a guest (uisa / 68k) access always takes its bus error: core.sv's
-    * access-fault assist in m68k mode (FE68K.md, bus errors); the SRMMU's
-    * record (buserr_*) is not made for it */
-   wire w_buserr_trap = mem_rsp_bad & ((mmu_ctrl_e & !mmu_ctrl_nf) | r_req.guest);
-   assign buserr_valid = (r_state == INJECT_UNCACHE_LOAD) & mem_rsp_valid & mem_rsp_bad & !r_req.guest;
-   assign buserr_at = {r_req.is_store, 1'b0, (r_req.asi != 8'h0a)};
-   assign buserr_asi = !((r_req.asi == 8'h0a) | (r_req.asi == 8'h0b));
-   assign buserr_pa = r_req.addr[31:0];
+   /* a guest (uisa / 68k) access takes its bus error: core.sv's access-fault
+    * assist in m68k mode (FE68K.md, bus errors); a hidden-space one reads 0 */
+   wire w_buserr_trap = mem_rsp_bad & r_req.guest;
 
 `ifdef SCSI_CLOBBER_TRACE
    // SCSI INQUIRY-clobber debug (address-hardwired to 0x0841d / 0x083dcb). Was under
@@ -2538,25 +2460,6 @@ endfunction
 	       t_array_data = merge_cl64(t_data, bswap64(r_req.data[63:0]), r_req.addr[DWORD_START]);
 	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
 	    end
-	  MEM_LDSTUB:
-	    begin
-	       /* old byte back (as ldub), 0xff into its lane (byte k of the bus word
-		* is bits [8k+7:8k]) */
-	       t_rsp_data = {56'd0, (r_req.addr[1:0] == 2'd0) ? t_w32[7:0] :
-			     (r_req.addr[1:0] == 2'd1) ? t_w32[15:8] :
-			     (r_req.addr[1:0] == 2'd2) ? t_w32[23:16] : t_w32[31:24]};
-	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
-	       t_array_data = merge_cl32(t_data, t_w32 | (32'h000000ff << {r_req.addr[1:0], 3'd0}), r_req.addr[WORD_STOP-1:WORD_START]);
-	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
-	    end
-	  MEM_SWAP:
-	    begin
-	       /* old word back (as ld), rd into the word */
-	       t_rsp_data = {{32{t_bswap_w32[31]}}, t_bswap_w32};
-	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
-	       t_array_data = merge_cl32(t_data, bswap32(r_req.data[31:0]), r_req.addr[WORD_STOP-1:WORD_START]);
-	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
-	    end
 	  MEM_CAS:
 	    begin
 	       /* old word back (as ld); the word is written back either way (the
@@ -2698,81 +2601,15 @@ endfunction
 
 
    
-   /* SRMMU dtlb: looked up with the incoming request, its outputs line up with
-    * r_req2 (registered, like the MIPS dtlb this slot was built for).  A request
-    * through a translated ASI with the MMU on goes through the TLB; anything else
-    * gets PA = VA (the TLB's MMU-off answer), with PA[35:32] = ASI[3:0] for the
-    * bypass ASIs. */
-   wire 		w_dtlb_hit, w_dtlb_m;
-   wire [1:0] 		w_dtlb_cm;   /* tlb.sv: the page's 68040 cache mode */
-   wire [2:0] 		w_dtlb_acc;
-   wire [1:0] 		w_dtlb_level;
-   wire [`PA_WIDTH-1:0] w_dtlb_pa;
-   logic [3:0] 		r_bypass_hi;
-   logic 		r_bmode2;
-   logic 		r_xlate2;
-   logic 		t_dtlb_replace;
-   wire 		w_xlate_in = mmu_ctrl_e & core_mem_req.mapped & !core_mem_req.commit;
-   logic t_mmureg_wr, t_mmureg_fsr_clr, t_asi_tlb_flush;
-   /* ASI 0x4c: the SuperSPARC MMU breakpoint action register (13 bits, as qemu's;
-    * interpret.cc asi_load).  Solaris's bpt_reg writes it and spins until it
-    * reads back. */
-   logic [12:0] r_bpaction, n_bpaction;
-   /* the ASIs that reach memory: 8/9, 0xa/0xb, 0x20-0x2f (interpret.cc asi_is_memory) */
-   wire w_asi_special2 = !((r_req2.asi == 8'h08) | (r_req2.asi == 8'h09) | (r_req2.asi == 8'h0a) |
-			   (r_req2.asi == 8'h0b) | (r_req2.asi[7:4] == 4'h2));
-   assign asi_tlb_flush = t_asi_tlb_flush;
-`ifdef VERILATOR
-   /* the SRMMU flush type is va[11:8]: 0 page, 1 segment, 2 region, 3 context, 4 entire */
-   always_ff@(negedge clk)
-     begin
-	if(!reset && t_asi_tlb_flush)
-	  begin
-	     $display("[TLBFLUSH] va %x type %0d", r_req2.addr[31:0], r_req2.addr[11:8]);
-	  end
-     end
-`endif
-   assign mmureg_wr = t_mmureg_wr;
-   assign mmureg_fsr_clr = t_mmureg_fsr_clr;
-   assign mmureg_sel = r_req2.addr[10:8];
-   assign mmureg_wdata = r_sb_data[r_req2.lsu_idx][31:0];
-   wire [31:0] w_mmureg_rd = (r_req2.addr[10:8] == 3'd0) ? mmureg_ctrl :
-			     (r_req2.addr[10:8] == 3'd1) ? mmureg_ctpr :
-			     (r_req2.addr[10:8] == 3'd2) ? 32'(mmu_ctx) :
-			     (r_req2.addr[10:8] == 3'd3) ? mmureg_fsr :
-			     (r_req2.addr[10:8] == 3'd4) ? mmureg_far : 32'd0;
-
-   tlb #(.N(`N_DTLB_ENTRIES), .ID(0)) dtlb(
-				   .clk(clk),
-				   .reset(reset),
-				   .clear(tlb_flush),
-				   .active(w_xlate_in),
-				   .ctx(mmu_ctx),
-				   .req(1'b1),
-				   .va(core_mem_req.addr[31:0]),
-				   .pa(w_dtlb_pa),
-				   .hit(w_dtlb_hit),
-				   .acc(w_dtlb_acc),
-				   .level(w_dtlb_level),
-				   .cm(w_dtlb_cm),
-				   .m(w_dtlb_m),
-				   .replace(t_dtlb_replace),
-				   .replace_va(page_walk_req_va),
-				   .page_walk_rsp(page_walk_rsp),
-				   .set_m(page_walk_rsp_valid & r_walk_mark),
-				   .set_m_va(r_walk_va)
-				   );
+   /* port 2's hidden-space PA: the VA (no hidden-space translation), registered
+    * to line up with r_req2 */
+   logic [`PA_WIDTH-1:0] r_pa2;
    always_ff@(posedge clk)
      begin
-	r_bypass_hi <= (core_mem_req.asi[7:4] == 4'h2) ? core_mem_req.asi[3:0] : 4'd0;
-	r_xlate2 <= w_xlate_in;
-	/* boot mode: an instruction-space (ASI 8/9) load with the MMU off reads
-	 * the PROM (interpret.cc mmu_xlate) */
-	r_bmode2 <= !mmu_ctrl_e & mmu_ctrl_bm & !core_mem_req.is_store &
-		    ((core_mem_req.asi == 8'h08) | (core_mem_req.asi == 8'h09));
+	r_pa2 <= `PA_WIDTH'(core_mem_req.addr[31:0]);
      end
    /* W4: the guest D-ATC (atc040.sv), looked up with the incoming request as
-    * the dtlb is (its outputs line up with r_req2): a guest access exec.sv
+    * r_pa2 is (its outputs line up with r_req2): a guest access exec.sv
     * found needing translation (gxlate: TC.E, no TTR match).  It gives the
     * PA (w_mapped_addr), the CM (w_req2_cm), and W / M for a store.  A miss,
     * or a store on an entry with M = 0, makes a fill walk (below). */
@@ -2810,79 +2647,30 @@ endfunction
     *     already folded into r_req2.cached.  No physical-address rule: a TTR that
     *     maps a device cachable gets cached accesses to it (the 68040's rule; the
     *     testbench rejects a cached access to its side-effect device, top.cc).
-    *   hidden space: the Viking rules -- a memory-ASI access with the MMU on takes
-    *     the SRMMU page's C (the dtlb entry's CM: 01 / 10), with it off MCR.AC
-    *     (01 / 10); the bypass ASIs and the rest r_req2.cached (01 / 10) -- and
-    *     only RAM (machine.vh SUN4M_RAM_PA) with the data cache on (MCR.DE).
+    *   hidden space: a mapped access copyback, the rest r_req2.cached (01 / 10),
+    *     and only RAM (machine.vh RAM_PA).
     * Both noncachable modes take the uncached path (a load at the non-speculative
     * point after every older store, a store after retirement): right for 10,
     * stricter than the 68040 needs for 11, which may be relaxed later.  Write-
     * through is cached as copyback: the L1D writes back. */
    assign w_req2_cm = r_req2.guest ? (r_req2.gxlate ? w_gatc_cm : r_req2.cm) :
-		      r_req2.mapped ? (r_xlate2 ? w_dtlb_cm : (mmu_ctrl_ac ? 2'b01 : 2'b10)) :
+		      r_req2.mapped ? 2'b01 :
 		      (r_req2.cached ? 2'b01 : 2'b10);
    assign w_req2_cached = !w_req2_cm[1] &
-			  (r_req2.guest ? r_req2.cached : (`SUN4M_RAM_PA(w_mapped_addr) & mmu_ctrl_de));
+			  (r_req2.guest ? r_req2.cached : `RAM_PA(w_mapped_addr));
    always_comb
      begin
-	w_tlb_c = w_dtlb_cm[1] ? 3'd2 : 3'd3;
-	w_mapped_addr = r_req2.gxlate ? `PA_WIDTH'({w_gatc_ppn, r_req2.addr[11:0]}) :
-			r_bmode2 ? (`SUN4M_PROM_PA | `PA_WIDTH'(w_dtlb_pa[18:0])) :
-			{w_dtlb_pa[`PA_WIDTH-1:32] | r_bypass_hi, w_dtlb_pa[31:0]};
+	w_tlb_c = 3'd3;
+	w_mapped_addr = r_req2.gxlate ? `PA_WIDTH'({w_gatc_ppn, r_req2.addr[11:0]}) : r_pa2;
      end
 
-   /* the port-2 request's translation verdict: a TLB miss walks (and blocks the
-    * request in the LSU); a hit is checked against ACC for the access (interpret.cc
-    * mmu_xlate perm tables: bit 0 read, 1 write, 2 execute) */
-   wire 		w_super2 = r_req2.asi[0];   /* 0x9/0xb */
-   wire [2:0] 		w_perm2 = w_super2 ?
-			((w_dtlb_acc == 3'd0) ? 3'd1 : (w_dtlb_acc == 3'd1) ? 3'd3 :
-			 (w_dtlb_acc == 3'd2) ? 3'd5 : (w_dtlb_acc == 3'd3) ? 3'd7 :
-			 (w_dtlb_acc == 3'd4) ? 3'd4 : (w_dtlb_acc == 3'd5) ? 3'd3 :
-			 (w_dtlb_acc == 3'd6) ? 3'd5 : 3'd7) :
-			((w_dtlb_acc == 3'd0) ? 3'd1 : (w_dtlb_acc == 3'd1) ? 3'd3 :
-			 (w_dtlb_acc == 3'd2) ? 3'd5 : (w_dtlb_acc == 3'd3) ? 3'd7 :
-			 (w_dtlb_acc == 3'd4) ? 3'd4 : (w_dtlb_acc == 3'd5) ? 3'd1 : 3'd0);
-   wire 		w_need_r2 = !r_req2.is_store | r_req2.is_atomic;
-   wire 		w_need_w2 = r_req2.is_store;
-   wire 		w_tlb_miss2 = r_xlate2 & !w_dtlb_hit;
-   wire 		w_perm_fault2 = r_xlate2 & w_dtlb_hit &
-			((w_need_r2 & !w_perm2[0]) | (w_need_w2 & !w_perm2[1]));
-   wire [2:0] 		w_at2 = {r_req2.is_store, 1'b0, w_super2};
-   /* a store to a page whose dtlb entry has M = 0: M must be set, and only for a
-    * store that will execute.  Speculative, it goes back to the LSU until it is at
-    * the ROB head (BLK_UNCACHEABLE's release); there, a mark walk sets PTE M (and
-    * the entry's), and the store waits it out (BLK_TLB) and replays with M = 1.
-    * While it is out of the pipe it is an unissued older store, so no younger load
-    * issues past it (and in-flight ones see its slot without a PA). */
-   wire 		w_need_m2 = r_xlate2 & w_dtlb_hit & r_req2.is_store & !w_dtlb_m;
 
-   /* the walk: one at a time.  A faulting walk leaves its verdict in a one-entry
-    * fault cache that the replayed request (the LSU re-issues it once tlb_busy
-    * drops) consumes; it is single-use, so a request after the handler fixed
-    * the PTE walks again. */
+   /* the 68040 walk (mmu040.sv): one at a time; r_walk_va is its VA */
    logic 		r_walk_busy, n_walk_busy;
-   logic 		r_walk_req, n_walk_req;
    logic [31:0] 	r_walk_va, n_walk_va;
-   logic 		r_walk_mark, n_walk_mark;
-   /* a probe walk's answer, held until the replayed ASI 3 load takes it */
-   logic 		r_walk_probe, n_walk_probe;
-   logic 		r_prbres_valid, n_prbres_valid;
-   logic [23:0] 	r_prbres_vpn;   /* va[31:8]: the page and the probe type */
-   logic [31:0] 	r_prbres_pte;
-   logic 		t_walk_probe, t_prbres_use;
-   wire 		w_prbres_hit2 = r_prbres_valid & (r_prbres_vpn == r_req2.addr[31:8]);
-   logic 		r_fc_valid, n_fc_valid;
-   logic [19:0] 	r_fc_vpn;
-   logic [2:0] 		r_fc_ft;
-   logic [1:0] 		r_fc_level;
-   logic 		t_walk_start, t_walk_mark, t_fc_use;
-   logic 		r_walk_stale, n_walk_stale;
-   wire 		w_fc_hit2 = r_fc_valid & (r_fc_vpn == r_req2.addr[31:12]);
    /* W3: a walked probe (r_req2.gwalk, exec.sv w_mp_*): at the ROB head it
     * starts a 68040 walk (mmu040.sv) and goes back to the LSU (BLK_TLB, held
-    * until the walk is done: tlb_busy is r_walk_busy, shared with the SRMMU's
-    * walks, which never run in m68k / uisa mode); the replay takes the MMUSR
+    * until the walk is done: tlb_busy is r_walk_busy); the replay takes the MMUSR
     * from r_gprb_* (single use, matched on the page, S and probe.w).  The
     * walker reads through the L2, which probes the L1D's copy of a line out
     * first, so the request waits (r_gwalk_pend) until every retired store has
@@ -2970,26 +2758,13 @@ endfunction
    assign gwalk_req_sup = r_gwalk_sup;
    assign gwalk_req_write = r_gwalk_write;
    assign gwalk_req_probe = !r_gwalk_fill;
-   assign page_walk_req_valid = r_walk_req;
-   assign page_walk_req_va = r_walk_va;
-   assign page_walk_req_mark = r_walk_mark;
-   assign page_walk_req_probe = r_walk_probe;
    assign tlb_busy = r_walk_busy;
    assign gwalk_stale = r_gwalk_stale | restart_valid;
 
    always_comb
      begin
 	n_walk_busy = r_walk_busy;
-	n_walk_req = 1'b0;
 	n_walk_va = r_walk_va;
-	n_walk_mark = r_walk_mark;
-	n_walk_probe = r_walk_probe;
-	n_prbres_valid = r_prbres_valid & !t_prbres_use & !tlb_flush;
-	/* as the l1i's: a cached walk fault is dropped on a pipeline restart, and a
-	 * walk outstanding across one does not cache its fault */
-	n_fc_valid = r_fc_valid & !t_fc_use & !restart_valid;
-	n_walk_stale = (r_walk_stale | (r_walk_busy & restart_valid)) & r_walk_busy;
-	t_dtlb_replace = 1'b0;
 	n_gwalk_pend = r_gwalk_pend;
 	n_gwalk_req = 1'b0;
 	n_gwalk_sup = r_gwalk_sup;
@@ -3042,38 +2817,12 @@ endfunction
 	  begin
 	     n_gfc_valid = 'd0;
 	  end
-	if(t_walk_start)
-	  begin
-	     n_walk_busy = 1'b1;
-	     n_walk_req = 1'b1;
-	     n_walk_va = r_req2.addr[31:0];
-	     n_walk_mark = t_walk_mark;
-	     n_walk_probe = t_walk_probe;
-	     n_fc_valid = 1'b0;
-	     n_walk_stale = 1'b0;
-	  end
-	if(page_walk_rsp_valid)
-	  begin
-	     n_walk_busy = 1'b0;
-	     /* a mark walk only sets the existing entry's M (set_m; even if the
-	      * PTE has since changed: the stale entry is software's to flush) */
-	     t_dtlb_replace = !page_walk_rsp.fault & !r_walk_mark & !r_walk_probe;
-	     n_fc_valid = page_walk_rsp.fault & !r_walk_mark & !r_walk_probe & !r_walk_stale & !restart_valid;
-	     n_walk_stale = 1'b0;
-	     n_prbres_valid = r_walk_probe;
-	  end
      end // always_comb
 
    always_ff@(posedge clk)
      begin
 	r_walk_busy <= reset ? 1'b0 : n_walk_busy;
-	r_walk_req <= reset ? 1'b0 : n_walk_req;
-	r_fc_valid <= reset ? 1'b0 : n_fc_valid;
-	r_walk_stale <= reset ? 1'b0 : n_walk_stale;
 	r_walk_va <= n_walk_va;
-	r_walk_mark <= reset ? 1'b0 : n_walk_mark;
-	r_walk_probe <= reset ? 1'b0 : n_walk_probe;
-	r_prbres_valid <= reset ? 1'b0 : n_prbres_valid;
 	r_gwalk_pend <= reset ? 1'b0 : n_gwalk_pend;
 	r_gwalk_req <= reset ? 1'b0 : n_gwalk_req;
 	r_gwalk_stale <= reset ? 1'b0 : n_gwalk_stale;
@@ -3099,31 +2848,8 @@ endfunction
 	     r_gprb_write <= r_gwalk_write;
 	     r_gprb_mmusr <= gwalk_rsp_mmusr;
 	  end
-	r_bpaction <= reset ? 13'd0 : n_bpaction;
-	if(page_walk_rsp_valid)
-	  begin
-	     r_prbres_vpn <= r_walk_va[31:8];
-	     r_prbres_pte <= (page_walk_rsp.fault | (r_walk_va[11:8] > 4'd4)) ? 32'd0 : page_walk_pte;   /* types 5-15 answer 0 */
-	     r_fc_vpn <= r_walk_va[31:12];
-	     r_fc_ft <= page_walk_rsp.ft;
-	     r_fc_level <= page_walk_rsp.level;
-	  end
      end // always_ff@ (posedge clk)
 
-`ifdef VERILATOR
-   /* BLK_TLB hands the request back to the LSU, which must still hold it: true
-    * of every op the mem pipe takes today (simple loads, plain stores); an
-    * unheld op (atomics, when they land) needs its own miss path */
-   always_ff@(negedge clk)
-     begin
-	if(!reset && r_got_req2 && w_tlb_miss2 && !r_req2.lsu_hold && !r_req2.commit)
-	  begin
-	     $display("[DTLB] cyc=%0d miss on an op the LSU does not hold: op=%0d pc=%x va=%x",
-		      r_cycle, r_req2.op, r_req2.pc, r_req2.addr);
-	     $stop();
-	  end
-     end
-`endif
    
 
 
@@ -3188,10 +2914,6 @@ endfunction
 	t_got_miss = 1'b0;
 	t_push_miss = 1'b0;
 	t_pf_early = 1'b0;
-	t_mmureg_wr = 1'b0;
-	t_mmureg_fsr_clr = 1'b0;
-	t_asi_tlb_flush = 1'b0;
-	n_bpaction = r_bpaction;
 	
 	n_req = r_req;
 	n_req_idx = r_req_idx;
@@ -3234,8 +2956,6 @@ endfunction
 	n_core_mem_rsp.data = `MEM_WIDTH'(r_req.addr);
 	n_core_mem_rsp.rob_ptr = r_req.rob_ptr;
 	n_core_mem_rsp.dst_ptr = r_req.dst_ptr;
-	n_core_mem_rsp.dst2_ptr = r_req.dst2_ptr;
-	t_rsp_dst2 = r_req.dst2_valid;
 	n_core_mem_rsp.dst_valid = 1'b0;
 	n_core_mem_rsp.fp_dst = r_req.fp_dst;
 	n_core_mem_rsp.fp_merge = r_req.fp_merge;   /* FR=0 lwc1 merge (carried to writeback) */
@@ -3248,15 +2968,10 @@ endfunction
 	n_core_mem_rsp.lsu_idx = r_req.lsu_idx;
 	n_core_mem_rsp.blk = BLK_NONE;
 	n_core_mem_rsp.mmu = '0;
-	t_walk_start = 1'b0;
-	t_walk_mark = 1'b0;
-	t_walk_probe = 1'b0;
-	t_prbres_use = 1'b0;
 	t_gwalk_start = 1'b0;
 	t_gprb_use = 1'b0;
 	t_gfill_start = 1'b0;
 	t_gfc_use = 1'b0;
-	t_fc_use = 1'b0;
 	t_sb_unres_clr = 1'b0;
 	n_core_mem_rsp.blk_st = 'd0;
 	n_core_mem_rsp.restart_id = r_req.restart_id;
@@ -3295,8 +3010,8 @@ endfunction
 		     (r_cache_idx == r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]] );
 	
 	/* store->load forward match is INDEX-ONLY (matches rv64core nu_l1d). The
-	 * incoming load's PHYSICAL tag is not available here: the dtlb pa output is
-	 * registered (tlb.sv), so w_mapped_addr/w_tlb_tag2 still hold the PREVIOUS
+	 * incoming load's PHYSICAL tag is not available here: the PA (r_pa2, the
+	 * D-ATC) is registered, so w_mapped_addr/w_tlb_tag2 still hold the PREVIOUS
 	 * request's translation this cycle -- any tag compare here is wrong. The old
 	 * code compared core_mem_req.addr's high bits (the untranslated VA tag), which
 	 * for a MAPPED access (VA != PA) wrongly fails -> no forward -> the load reads
@@ -3317,7 +3032,7 @@ endfunction
 	 * that write) starts its fill here.  Anything else takes the MQ path. */
 	t_direct_fill = 1'b0;
 	t_direct_fill_ok = (r_state == ACTIVE) && r_got_req2 && !drain_ds_complete &&
-			   !w_tlb_miss2 && !w_perm_fault2 && !w_gx_miss2 && !w_gx_wp2 && !w_gx_flow2 &&
+			   !w_gx_miss2 && !w_gx_wp2 && !w_gx_flow2 &&
 			   r_req2.lsu_hold && !r_req2.is_store && t_remapped_req2.cached &&
 			   !t_port2_hit_cache && !r_hit_busy_addr2 &&
 			   mem_q_empty && !r_got_req && !rr_last_wr && !r_lock_cache &&
@@ -3351,8 +3066,6 @@ endfunction
 		    n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
 		    n_core_mem_rsp.rob_ptr = r_req2.rob_ptr;
 		    n_core_mem_rsp.dst_ptr = r_req2.dst_ptr;
-		    n_core_mem_rsp.dst2_ptr = r_req2.dst2_ptr;
-		    t_rsp_dst2 = r_req2.dst2_valid;
 		    /* port2 response routes to FP-vs-int by THIS port's req (the
 		     * default at the top uses r_req = port1, wrong for a port2 rsp) */
 		    n_core_mem_rsp.fp_dst = r_req2.fp_dst;
@@ -3515,111 +3228,6 @@ endfunction
 			 n_core_mem_rsp.mmu.level = w_gx_wp2 ? GFAULT_WP : GFAULT_FLOW;
 			 n_core_mem_rsp.mmu.at = r_req2.gfc;
 			 n_core_mem_rsp_valid = 1'b1;
-		      end
-		    else if(w_asi_special2 && r_req2.lsu_hold && !w_req2_nonspec)
-		      begin
-			 /* a non-memory ASI, still speculative: back to the LSU */
-			 n_core_mem_blk_valid = 1'b1;
-			 n_core_mem_rsp.blk = BLK_UNCACHEABLE;
-		      end
-		    else if(w_asi_special2 && r_req2.lsu_hold && !r_req2.is_store && (r_req2.asi == 8'h03) && !w_prbres_hit2)
-		      begin
-			 /* an SRMMU probe at the ROB head: a read-only walk of the page
-			  * (no TLB fill), then replay and take its answer below */
-			 t_walk_start = !r_walk_busy;
-			 t_walk_probe = 1'b1;
-			 n_core_mem_blk_valid = 1'b1;
-			 n_core_mem_rsp.blk = BLK_TLB;
-		      end
-		    else if(w_asi_special2 && r_req2.lsu_hold)
-		      begin
-			 /* at the ROB head (interpret.cc asi_load/asi_store):
-			  *   4: the SRMMU registers (reading the fault status clears it)
-			  *   3: a store flushes (all of both TLBs); a probe load reads the
-			  *      PTE its walk found (0 on a fault)
-			  *   2: the module registers (the MBus port register; the MXCC
-			  *      stream ops only ever copy a block onto itself: no-ops)
-			  *   0x4c: the breakpoint action register
-			  *   any other: loads read 0, stores are dropped */
-			 t_mmureg_wr = r_req2.is_store && (r_req2.asi == 8'h04);
-			 t_mmureg_fsr_clr = !r_req2.is_store && (r_req2.asi == 8'h04) && (r_req2.addr[10:8] == 3'd3);
-			 t_asi_tlb_flush = r_req2.is_store && (r_req2.asi == 8'h03);
-			 if(r_req2.is_store && (r_req2.asi == 8'h4c))
-			   begin
-			      n_bpaction = mmureg_wdata[12:0];
-			   end
-			 t_prbres_use = !r_req2.is_store && (r_req2.asi == 8'h03);
-			 /* ASI 2: the MBus port register (0x01c00f04) reads 0x08000000, the
-			  * rest 0; an ldda takes the word at addr into rd (the high half,
-			  * as a memory ldd's) and addr + 4 into rd + 1 */
-			 n_core_mem_rsp.data = (r_req2.asi == 8'h04) ? `MEM_WIDTH'(w_mmureg_rd) :
-					       (r_req2.asi == 8'h03) ? `MEM_WIDTH'(r_prbres_pte) :
-					       (r_req2.asi == 8'h4c) ? `MEM_WIDTH'(r_bpaction) :
-					       ((r_req2.asi == 8'h02) && (r_req2.op == MEM_LD)) ?
-					       `MEM_WIDTH'({module_reg(r_req2.addr[31:0]), module_reg(r_req2.addr[31:0] + 32'd4)}) :
-					       (r_req2.asi == 8'h02) ? `MEM_WIDTH'(module_reg(r_req2.addr[31:0])) :
-					       'd0;
-			 n_core_mem_rsp.dst_valid = r_req2.dst_valid & !r_req2.is_store;
-			 n_core_mem_rsp_valid = 1'b1;
-		      end
-		    else if(w_tlb_miss2 & w_fc_hit2 & !r_walk_busy)
-		      begin
-			 /* the walk for this page faulted: answer with the fault (the
-			  * trap records it if the access retires) */
-			 t_fc_use = 1'b1;
-			 t_sb_unres_clr = r_req2.is_store;
-			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
-			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
-			 n_core_mem_rsp.mmu.fault = 1'b1;
-			 n_core_mem_rsp.mmu.ft = r_fc_ft;
-			 n_core_mem_rsp.mmu.level = r_fc_level;
-			 n_core_mem_rsp.mmu.at = w_at2;
-			 n_core_mem_rsp_valid = 1'b1;
-		      end
-		    else if(w_tlb_miss2)
-		      begin
-			 /* dtlb miss: walk (unless one is pending) and hold the request in
-			  * the LSU until the walk is done.  While a fault is cached only the
-			  * ROB head may start a walk (a walk start drops the cached fault):
-			  * otherwise younger misses to two faulting pages trade the walker
-			  * and each wipes the other's fault before the head replays (a
-			  * window fill straddling two pages under MCR.NF: Kodiak livelock,
-			  * sparc_tests/nf_fill.S).  A blocked younger one re-issues while
-			  * tlb_busy is low, so it waits out the head or takes its own fault. */
-			 t_pt2 = "T";
-			 t_walk_start = !r_walk_busy & (!r_fc_valid | w_req2_nonspec);
-			 t_sb_unres_clr = r_req2.is_store;
-			 n_core_mem_blk_valid = 1'b1;
-			 n_core_mem_rsp.blk = BLK_TLB;
-		      end
-		    else if(w_perm_fault2)
-		      begin
-			 t_sb_unres_clr = r_req2.is_store;
-			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
-			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
-			 n_core_mem_rsp.mmu.fault = 1'b1;
-			 n_core_mem_rsp.mmu.ft = (!w_super2 && (w_dtlb_acc[2:1] == 2'b11)) ? FT_PRIVILEGE : FT_PROTECTION;
-			 n_core_mem_rsp.mmu.level = w_dtlb_level;
-			 n_core_mem_rsp.mmu.at = w_at2;
-			 n_core_mem_rsp_valid = 1'b1;
-		      end
-		    else if(w_need_m2 && !w_req2_nonspec)
-		      begin
-			 /* M = 0, speculative: back to the LSU until at the ROB head */
-			 t_pt2 = "M";
-			 t_sb_unres_clr = 1'b1;
-			 n_core_mem_blk_valid = 1'b1;
-			 n_core_mem_rsp.blk = BLK_UNCACHEABLE;
-		      end
-		    else if(w_need_m2)
-		      begin
-			 /* M = 0 at the ROB head: the mark walk, then replay */
-			 t_pt2 = "M";
-			 t_walk_start = !r_walk_busy;
-			 t_walk_mark = 1'b1;
-			 t_sb_unres_clr = 1'b1;
-			 n_core_mem_blk_valid = 1'b1;
-			 n_core_mem_rsp.blk = BLK_TLB;
 		      end
 		    else if(r_req2.is_atomic && !w_req2_nonspec)
 		      begin
@@ -4257,14 +3865,9 @@ endfunction
 		 begin
 		    //$display("data returns for uncached load");
 		    t_pt1 = "P";
-		    /* a bus error traps (data_access_error at retirement) only with
-		     * the MMU on and not no-fault (qemu sparc_cpu_do_transaction_failed);
-		     * otherwise the load completes reading 0.  Either way it is
-		     * recorded here (buserr_valid). */
 		    /* a guest bus error answers the VA (the frame's FA) and the
 		     * access's FC (mmu.at, the SSW's TM, as a guest fault's) */
-		    n_core_mem_rsp.data = (w_buserr_trap & r_req.guest) ? `MEM_WIDTH'({r_req.gva_hi, r_req.addr[11:0]}) :
-					  w_buserr_trap ? `MEM_WIDTH'(r_req.addr[31:0]) :
+		    n_core_mem_rsp.data = w_buserr_trap ? `MEM_WIDTH'({r_req.gva_hi, r_req.addr[11:0]}) :
 					  mem_rsp_bad ? 'd0 : t_rsp_data[`MEM_WIDTH-1:0];
                     n_core_mem_rsp.dst_valid = r_req.dst_valid & !w_buserr_trap;
 		    n_core_mem_rsp.bad_addr = r_req.bad_addr;		    
@@ -4545,9 +4148,6 @@ endfunction
 		  
 		  n_cache_accesses =  r_cache_accesses + 'd1;
 	  end
-	/* SPARC ldd: its second destination rides with the first (whichever
-	 * port's request this response answers) */
-	n_core_mem_rsp.dst2_valid = n_core_mem_rsp.dst_valid & t_rsp_dst2;
      end // always_comb
 
 `ifdef VERILATOR
@@ -4634,13 +4234,12 @@ endfunction
    always_ff @(negedge clk)
      if(t_wr_array & ((r_req.op == MEM_SB) | (r_req.op == MEM_SH) |
 		      (r_req.op == MEM_SW) | (r_req.op == MEM_SD) |
-		      (r_req.op == MEM_LDSTUB) | (r_req.op == MEM_SWAP) | (r_req.op == MEM_CAS)))
+		      (r_req.op == MEM_CAS)))
        wr_log(64'(r_req.pc), 32'(r_req.rob_ptr), 64'(r_req.addr),
 	      (r_req.op == MEM_SB) ? {56'd0, r_req.data[7:0]}  :
 	      (r_req.op == MEM_SH) ? {48'd0, r_req.data[15:0]} :
-	      (r_req.op == MEM_LDSTUB) ? 64'hff :
 	      (r_req.op == MEM_CAS) ? {32'd0, t_cas_wd} :
-	      ((r_req.op == MEM_SW) | (r_req.op == MEM_SWAP)) ? {32'd0, r_req.data[31:0]} : r_req.data,
+	      (r_req.op == MEM_SW) ? {32'd0, r_req.data[31:0]} : r_req.data,
 	      r_req.is_atomic ? 32'd1 : 32'd0);
    // dirty-set-drop watch: a store's dirty=1 (t_wr_array) is suppressed when a dirty-clear
    // (refill w_cacheable_mem_rsp_valid, or invalidate t_mark_invalid) wins the dc_dirty port.

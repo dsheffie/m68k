@@ -16,8 +16,6 @@
  *   - the rdg/wrg guest register index of a replayed instruction (r_gidx)
  *   - the replacement of the next instruction by an external cache flush op
  *     (xflush) and the fetch-fault (iacc) decode
- *   - the injection of a trap's TRAP_L1/TRAP_L2 pair, or an NF skip's stand-in
- *     NOP, ahead of the handler (r_trap_inj)
  *   - the instruction-side acks to the l1i (insn_ack / insn_ack_two)
  *
  * A front end that delivers uop_t directly (a C++ one through DPI) presents
@@ -59,10 +57,7 @@ module fe_uisa(clk,
 	       be_gidx,
 	       be_gidx_pc,
 	       be_xflush_req,
-	       be_xflush_op,
-	       be_exc_req,
-	       be_exc_nf,
-	       be_exc_pc);
+	       be_xflush_op);
    import uisa_pkg::*;
 
    input logic clk;
@@ -96,9 +91,6 @@ module fe_uisa(clk,
    input logic [`M_WIDTH-1:0] be_gidx_pc;
    input logic	      be_xflush_req;
    input opcode_t     be_xflush_op;
-   input logic	      be_exc_req;
-   input logic	      be_exc_nf;
-   input logic [`M_WIDTH-1:0] be_exc_pc;
 
    uop_t t_dec_uop, t_dec_uop2;
    /* a two-uop instruction (decode_uisa.sv: a writeback store, uop.eoi clear)
@@ -172,74 +164,10 @@ module fe_uisa(clk,
 	  end
      end
 
-   /* trap / NF-skip injection (core.sv w_take_trap / w_nf_skip, at its
-    * ARCH_FAULT): the next uops into the (then empty) decode queue are the
-    * trap's TRAP_L1/TRAP_L2 pair, or an NF skip's NOP stand-in */
-   logic r_trap_inj, n_trap_inj;
-   logic r_nf_inj, n_nf_inj;
-   assign fe_exc_pending = r_trap_inj;
+   /* no exceptions are injected in uisa mode: a fault halts the core */
+   assign fe_exc_pending = 1'b0;
 
-   wire w_dec_ok = be_dec_active && !be_dec_hold && !r_trap_inj;
-
-   /* TRAP_L1 / TRAP_L2: "sethi" the trapped pc / pc + 4 into %l1 / %l2 (r17 / r18),
-    * in place (no register windows), pushed into the empty decode queue ahead of
-    * the handler */
-   function automatic uop_t trap_uop(input opcode_t op, input logic [`LG_PRF_ENTRIES-1:0] dst,
-				     input logic [`M_WIDTH-1:0] v, input logic [`M_WIDTH-1:0] pc);
-      uop_t u;
-      begin
-	 u = '0;
-	 u.op = op;
-	 u.dst = dst;
-	 u.dst_valid = 1'b1;
-	 u.is_int = 1'b1;
-	 u.imm = v[15:0];
-	 u.jmp_imm = v[31:16];
-	 u.pc = pc;
-	 u.npc = pc + 'd4;
-	 u.eoi = (op != TRAP_L1);   /* TRAP_L2 ends the trap's flow */
-	 trap_uop = u;
-      end
-   endfunction // trap_uop
-   wire uop_t w_trap_uop1 = trap_uop(TRAP_L1, `LG_PRF_ENTRIES'(17), be_exc_pc, be_exc_pc);
-   wire uop_t w_trap_uop2 = trap_uop(TRAP_L2, `LG_PRF_ENTRIES'(18), be_exc_pc + 'd4, be_exc_pc);
-   /* an NF skip's stand-in for the skipped instruction: a NOP at its pc, which
-    * retires in its place (so the checker steps it) with no architectural effect */
-   function automatic uop_t nf_uop(input logic [`M_WIDTH-1:0] pc);
-      uop_t u;
-      begin
-	 u = '0;
-	 u.op = NOP;
-	 u.eoi = 1'b1;
-	 u.pc = pc;
-	 u.npc = pc + 'd4;
-	 nf_uop = u;
-      end
-   endfunction // nf_uop
-   wire uop_t w_nf_uop = nf_uop(be_exc_pc);
-   /* the injection goes in the first cycle decode runs (the queue is empty
-    * then: it was cleared by the trap's restart) */
-   wire w_trap_push = r_trap_inj & be_dec_active & !be_dq_clear;
-
-   always_comb
-     begin
-	n_trap_inj = r_trap_inj & !w_trap_push;
-	n_nf_inj = r_nf_inj & !w_trap_push;
-	if(be_exc_req & be_exc_nf)
-	  begin
-	     n_trap_inj = 1'b1;
-	     n_nf_inj = 1'b1;
-	  end
-	else if(be_exc_req)
-	  begin
-	     n_trap_inj = 1'b1;
-	  end
-     end
-   always_ff@(posedge clk)
-     begin
-	r_trap_inj <= reset ? 1'b0 : n_trap_inj;
-	r_nf_inj <= reset ? 1'b0 : n_nf_inj;
-     end
+   wire w_dec_ok = be_dec_active && !be_dec_hold;
 
    /* rdg/wrg (decode_uisa.sv): the U_GIDX first pass retires with the guest
     * register index (be_gidx_valid) and the instruction then replays (it
@@ -354,7 +282,6 @@ module fe_uisa(clk,
     * queue's occupancy: the core's acks do) */
    typedef enum logic [2:0] {
       LANE_NONE,
-      LANE_TRAP,        /* the trap pair / NF-skip NOP */
       LANE_CRACK_LAST,  /* a three-uop instruction's last uop (insn_ack) */
       LANE_CRACK_FIRST, /* a three-uop instruction's first two uops (no insn_ack) */
       LANE_FLOW2,       /* a two-uop instruction: both lanes (insn_ack, not insn_ack_two) */
@@ -371,23 +298,7 @@ module fe_uisa(clk,
 	fe_uop0_valid = 1'b0;
 	fe_uop1_valid = 1'b0;
 	fe_uop_pair = 1'b0;
-	if(r_trap_inj & be_dec_active)
-	  begin
-	     t_lane = LANE_TRAP;
-	     fe_uop0_valid = 1'b1;
-	     if(r_nf_inj)
-	       begin
-		  fe_uop0 = w_nf_uop;
-	       end
-	     else
-	       begin
-		  fe_uop0 = w_trap_uop1;
-		  fe_uop1 = w_trap_uop2;
-		  fe_uop1_valid = 1'b1;
-		  fe_uop_pair = 1'b1;
-	       end
-	  end
-	else if(insn_valid && w_long0 && !r_crack_step && w_dec_ok)
+	if(insn_valid && w_long0 && !r_crack_step && w_dec_ok)
 	  begin
 	     t_lane = LANE_LONG;
 	     fe_uop0 = t_long_uop;
@@ -475,19 +386,6 @@ module fe_uisa(clk,
      begin
 	if(!reset)
 	  begin
-	     /* the trap injection goes into the empty queue: it is always taken */
-	     if(w_trap_push && !(be_dq_ack0 && (r_nf_inj || be_dq_ack1)))
-	       begin
-		  $display("[FE] trap injection not taken by the decode queue");
-		  $finish;
-	       end
-	     /* one exception at a time: the core cannot fault again before the
-	      * injection is in (the ROB is empty until it is) */
-	     if(be_exc_req && r_trap_inj)
-	       begin
-		  $display("[FE] exception request with an injection pending");
-		  $finish;
-	       end
 	     /* a long flow's later pushes are of the same instruction */
 	     if((r_long_step != 4'd0) && insn_valid && be_dec_active && !w_long0)
 	       begin

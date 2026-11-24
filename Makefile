@@ -29,7 +29,7 @@ UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DF
 FE68K_OBJ = fe68k.o uisa_machine.o
 OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
 
-SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv uisa_uop.sv free_fifo.sv mmu.sv mmu040.sv atc040.sv tlb.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -148,7 +148,7 @@ m68k_tests/fe68k_unit: m68k_tests/fe68k_unit.cc fe68k.o uisa_machine.o fe68k_mc.
 	$(CXX) $(UISA_MODEL_FLAGS) -I. m68k_tests/fe68k_unit.cc fe68k.o uisa_machine.o -o $@
 
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
-	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
+	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE $(VFLAGS_EXTRA)
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
 
 $(Q8_SF_LIB):
@@ -184,7 +184,7 @@ gen_html : gen_html.cc pipeline_record.hh
 
 
 clean:
-	rm -rf $(EXE) $(OBJ) $(DEP) fe68k_mcsym.inc m68k_gen m68k_gen.o m68k_tests/fe68k_unit obj_dir obj_dec obj_fpu decode_test tb_decode_sparc.o tb_decode_sparc.d
+	rm -rf $(EXE) $(OBJ) $(DEP) fe68k_mcsym.inc m68k_gen m68k_gen.o m68k_tests/fe68k_unit obj_dir obj_fpu
 
 # standalone SPARC V8 ISS (no verilator)
 ISS_OBJ = iss_main.o interpret.o $(DEV_OBJ) disassemble.o loadelf.o helper.o sparse_mem.o
@@ -192,14 +192,3 @@ sparc_iss : $(ISS_OBJ)
 	$(CXX) -o $@ $(ISS_OBJ) $(LIBS)
 -include $(ISS_OBJ:.o=.d)
 
-# decode_sparc.sv unit test against the ISS (sparc_tests/tb_decode_sparc.cc); the
-# SPARC decoder is no longer in the core (decode_uisa.sv is)
-DEC_OBJ = tb_decode_sparc.o verilated.o interpret.o $(DEV_OBJ) disassemble.o helper.o sparse_mem.o
-obj_dec/Vtb_decode_sparc__ALL.a : sparc_tests/tb_decode_sparc.sv decode_sparc.sv machine.vh uop.vh rob.vh uisa_pkg.sv
-	$(VERILATOR) -cc uisa_pkg.sv sparc_tests/tb_decode_sparc.sv decode_sparc.sv -I. --top-module tb_decode_sparc --Mdir obj_dec
-	$(MAKE) OPT_FAST="-O2" -C obj_dec -f Vtb_decode_sparc.mk
-tb_decode_sparc.o : sparc_tests/tb_decode_sparc.cc obj_dec/Vtb_decode_sparc__ALL.a
-	$(CXX) -MMD $(CXXFLAGS) -I. -Iobj_dec -c $< -o $@
-decode_test : $(DEC_OBJ) obj_dec/Vtb_decode_sparc__ALL.a
-	$(CXX) $(CXXFLAGS) $(DEC_OBJ) obj_dec/*.o $(LIBS) -o $@
--include tb_decode_sparc.d

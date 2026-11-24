@@ -8,7 +8,7 @@
 // compare of the low W-1 bits.  Extract {sign, magnitude} per fmt and the rest
 // is format-independent.  D-deep pipeline (matches fp_compare).
 
-module fpu_compare(clk, a, b, start, cond, fmt, y, fcc, fflags);
+module fpu_compare(clk, a, b, start, cond, fmt, y, fflags);
    parameter D = 4;
 
    input logic 	      clk;
@@ -20,7 +20,6 @@ module fpu_compare(clk, a, b, start, cond, fmt, y, fcc, fflags);
    input logic [3:0]  cond;
    input logic 	      fmt;            // 0 = single, 1 = double
    output logic       y;
-   output logic [1:0] fcc;             // SPARC fcmp: 0 =, 1 <, 2 >, 3 unordered
    output logic [4:0] fflags;          // {V,Z,O,U,I}; a compare only raises V
 
    // ---------------- field extraction (fmt-dependent) ----------------
@@ -71,14 +70,11 @@ module fpu_compare(clk, a, b, start, cond, fmt, y, fcc, fflags);
    wire 	w_ord_eq  = w_eq & ~w_unordered;
    wire 	t_y       = (w_ord_lt & cond[2]) | (w_ord_eq & cond[1]) | (w_unordered & cond[0]);
    wire 	t_invalid = cond[3] ? w_unordered : w_any_snan;
-   wire [1:0] 	t_fcc     = w_unordered ? 2'd3 : w_ord_eq ? 2'd0 : w_ord_lt ? 2'd1 : 2'd2;
 
    // ---------------- D-deep output pipeline ----------------
    logic [D-1:0]      r_d, r_v;
    wire [D-1:0]       w_d, w_v;
-   logic [1:0] 	      r_c[D-1:0];
    assign y = r_d[D-1];
-   assign fcc = r_c[D-1];
    assign fflags = {r_v[D-1], 4'b0};
    generate
       assign w_d[0] = t_y;
@@ -93,11 +89,6 @@ module fpu_compare(clk, a, b, start, cond, fmt, y, fcc, fflags);
      begin
 	r_d <= w_d;
 	r_v <= w_v;
-	r_c[0] <= t_fcc;
-	for(integer i = 1; i < D; i = i + 1)
-	  begin
-	     r_c[i] <= r_c[i-1];
-	  end
      end
 
 endmodule // fpu_compare

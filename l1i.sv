@@ -68,31 +68,10 @@ module l1i(clk,
 	   mem_rsp_valid,
 	   mem_rsp_load_data,
 	   cache_accesses,
-	   cache_hits,
-	   mmu_ctrl_e,
-	   mmu_ctrl_bm,
-	   mmu_ctx,
-	   tlb_flush,
-	   psr_s,
-	   page_walk_req_valid,
-	   page_walk_req_va,
-	   page_walk_rsp_valid,
-	   page_walk_rsp
+	   cache_hits
 	   );
 
    input logic clk;
-   /* SRMMU: enable, context, PSR.S (the fetch ASI 0x8/0x9 for the ACC check), the
-    * itlb's walk request (a pulse; the VA is held until the response) and its
-    * response */
-   input logic mmu_ctrl_e;
-   input logic mmu_ctrl_bm;   /* Viking boot mode: MMU-off fetches come from the PROM */
-   input logic [`SRMMU_CTX_BITS-1:0] mmu_ctx;
-   input logic tlb_flush;   /* clear the itlb (mmu.sv: a ctrl/ctpr write) */
-   input logic psr_s;
-   output logic page_walk_req_valid;
-   output logic [31:0] page_walk_req_va;
-   input logic page_walk_rsp_valid;
-   input page_walk_rsp_t page_walk_rsp;
    output logic [3:0] state;
    
    input logic reset;
@@ -291,13 +270,6 @@ module l1i(clk,
    logic [`LG_FQ_ENTRIES:0] r_fq_next_tail_ptr, n_fq_next_tail_ptr;
    
    logic [`LG_FQ_ENTRIES:0] r_fq_tail_ptr, n_fq_tail_ptr;
-   /* WAIT_FOR_TLB: r_iw_mine = this wait's walk is out (a walk left over from
-    * before a restart is waited out first), r_iw_done = it answered last cycle
-    * (the itlb has the entry this cycle), r_ihold = a faulting fetch was pushed:
-    * fetch nothing more until the restart */
-   logic 		    r_iw_mine, n_iw_mine;
-   logic 		    r_iw_done;
-   logic 		    r_ihold, n_ihold;
    
    
    logic 		    fq_full, fq_next_empty, fq_empty;
@@ -360,8 +332,7 @@ endfunction
 			     RELOAD_TURNAROUND = 'd4,
                              FLUSH_CACHE = 'd5,
 			     WAIT_FOR_NOT_FULL = 'd6,
-			     INIT_PHT = 'd7,
-			     WAIT_FOR_TLB = 'd8
+			     INIT_PHT = 'd7
 			    } state_t;
    
    logic [(`M_WIDTH-1):0] r_miss_pc, n_miss_pc;
@@ -387,6 +358,7 @@ endfunction
 
    wire [`M_WIDTH-1:0]		  w_la_pc;
    wire [`PA_WIDTH-1:0] w_tlb_pc;
+   logic [`PA_WIDTH-1:0] r_tlb_pc;
    
    
    
@@ -782,119 +754,13 @@ endfunction
      end
 
 
-   /* SRMMU itlb: looked up with the next fetch pc, so its (registered) outputs
-    * line up with r_cache_pc.  MMU off: PA = VA, cached. */
-   wire 		w_itlb_hit, w_itlb_m;
-   wire [1:0] 		w_itlb_cm;   /* tlb.sv: the 68040 cache mode, cachable when cm[1] == 0 */
-   wire [2:0] 		w_itlb_acc;
-   wire [1:0] 		w_itlb_level;
-   wire [`PA_WIDTH-1:0] w_itlb_pa;
-   logic 		r_xlate;
-   logic 		r_bmode;
-   logic 		t_itlb_replace;
-   tlb #(.N(`N_ITLB_ENTRIES), .ID(1)) itlb(
-				   .clk(clk),
-				   .reset(reset),
-				   .clear(tlb_flush),
-				   .active(mmu_ctrl_e),
-				   .ctx(mmu_ctx),
-				   .req(1'b1),
-				   .va(n_cache_pc[31:0]),
-				   .pa(w_itlb_pa),
-				   .hit(w_itlb_hit),
-				   .acc(w_itlb_acc),
-				   .level(w_itlb_level),
-				   .cm(w_itlb_cm),
-				   .m(w_itlb_m),
-				   .replace(t_itlb_replace),
-				   .replace_va(r_iwalk_va),
-				   .page_walk_rsp(page_walk_rsp),
-				   .set_m(1'b0),
-				   .set_m_va(32'd0)
-				   );
+   /* the fetch PA: the VA (no translation), registered to line up with
+    * r_cache_pc */
    always_ff@(posedge clk)
      begin
-	r_xlate <= reset ? 1'b0 : mmu_ctrl_e;
-	r_bmode <= reset ? 1'b0 : (!mmu_ctrl_e & mmu_ctrl_bm);
+	r_tlb_pc <= `PA_WIDTH'(n_cache_pc[31:0]);
      end
-   /* boot mode (MCR.E = 0, BM = 1): the fetch reads the PROM, PROM_PA |
-    * va[18:0] (the untranslated itlb pa is the va) */
-   assign w_tlb_pc = r_bmode ? (`SUN4M_PROM_PA | `PA_WIDTH'(w_itlb_pa[18:0])) : w_itlb_pa;
-
-   /* the fetch's verdict: an itlb miss walks; a hit needs execute permission
-    * (interpret.cc mmu_xlate: user ACC 2-4, supervisor ACC 2-4 and 6-7) */
-   wire 		w_ix = psr_s ? ((w_itlb_acc[2:1] == 2'b01) | (w_itlb_acc == 3'd4) | (w_itlb_acc[2:1] == 2'b11)) :
-			((w_itlb_acc[2:1] == 2'b01) | (w_itlb_acc == 3'd4));
-   wire 		w_itlb_miss1 = r_xlate & !w_itlb_hit;
-   wire 		w_iperm_fault = r_xlate & w_itlb_hit & !w_ix;
-   /* no fetch from device space but the PROM (machine.vh SUN4M_IFETCH_PA) */
-   wire 		w_idev_fault = r_xlate & w_itlb_hit & w_ix & !`SUN4M_IFETCH_PA(w_tlb_pc);
-
-   /* the walk, one at a time; a faulting walk leaves its verdict in a one-entry
-    * fault cache the refetch consumes (single use, as in the l1d) */
-   logic 		r_iwalk_busy, n_iwalk_busy;
-   logic 		r_iwalk_req, n_iwalk_req;
-   logic [31:0] 	r_iwalk_va, n_iwalk_va;
-   logic 		r_ifc_valid, n_ifc_valid;
-   /* a walk outstanding across a fetch restart: its fault is not cached (it may
-    * have read a PTE the OS has since made valid -- an invalid PTE needs no TLB
-    * flush on SRMMU, so nothing else would tell us) */
-   logic 		r_iwalk_stale, n_iwalk_stale;
-   logic [19:0] 	r_ifc_vpn;
-   logic [2:0] 		r_ifc_ft;
-   logic [1:0] 		r_ifc_level;
-   logic 		t_iwalk_start, t_ifc_use;
-   wire 		w_ifc_hit = r_ifc_valid & (r_ifc_vpn == r_cache_pc[31:12]);
-   /* this fetch faults: a cached walk fault for its page, no execute permission,
-    * or a device-space page */
-   wire 		w_ifault = r_req & ((w_itlb_miss1 & w_ifc_hit) | w_iperm_fault | w_idev_fault);
-   assign page_walk_req_valid = r_iwalk_req;
-   assign page_walk_req_va = r_iwalk_va;
-
-   always_comb
-     begin
-	n_iwalk_busy = r_iwalk_busy;
-	n_iwalk_req = 1'b0;
-	n_iwalk_va = r_iwalk_va;
-	/* a cached walk fault is only for the fetch that caused the walk: any fetch
-	 * restart (trap, rett, mispredict) drops it, else a fault seen on a
-	 * speculative path -- e.g. fetching a trap handler's return target before
-	 * the handler has fixed the PTE -- traps a later, correct fetch */
-	n_ifc_valid = r_ifc_valid & !t_ifc_use & !restart_valid;
-	n_iwalk_stale = (r_iwalk_stale | (r_iwalk_busy & restart_valid)) & r_iwalk_busy;
-	t_itlb_replace = 1'b0;
-	if(t_iwalk_start)
-	  begin
-	     n_iwalk_busy = 1'b1;
-	     n_iwalk_req = 1'b1;
-	     n_iwalk_va = r_miss_pc[31:0];
-	     n_ifc_valid = 1'b0;
-	     n_iwalk_stale = 1'b0;
-	  end
-	if(page_walk_rsp_valid)
-	  begin
-	     n_iwalk_busy = 1'b0;
-	     t_itlb_replace = !page_walk_rsp.fault;
-	     n_ifc_valid = page_walk_rsp.fault & !r_iwalk_stale & !restart_valid;
-	     n_iwalk_stale = 1'b0;
-	  end
-     end // always_comb
-
-   always_ff@(posedge clk)
-     begin
-	r_iwalk_busy <= reset ? 1'b0 : n_iwalk_busy;
-	r_iwalk_req <= reset ? 1'b0 : n_iwalk_req;
-	r_ifc_valid <= reset ? 1'b0 : n_ifc_valid;
-	r_iwalk_stale <= reset ? 1'b0 : n_iwalk_stale;
-	r_iwalk_va <= n_iwalk_va;
-	r_iw_done <= reset ? 1'b0 : (page_walk_rsp_valid & r_iw_mine);
-	if(page_walk_rsp_valid)
-	  begin
-	     r_ifc_vpn <= r_iwalk_va[31:12];
-	     r_ifc_ft <= page_walk_rsp.ft;
-	     r_ifc_level <= page_walk_rsp.level;
-	  end
-     end // always_ff@ (posedge clk)
+   assign w_tlb_pc = r_tlb_pc;
    
    wire w_hit0 = r_valid_out0 & (r_tag_out0 == w_tlb_pc[(`PA_WIDTH-1):TAG_LSB]);
    wire w_hit1 = r_valid_out1 & (r_tag_out1 == w_tlb_pc[(`PA_WIDTH-1):TAG_LSB]);
@@ -1102,20 +968,8 @@ endfunction
 	n_mem_req_addr = r_mem_req_addr;
 	n_mem_req_cacheable = r_mem_req_cacheable;
 	
-	n_iw_mine = r_iw_mine;
-	n_ihold = r_ihold;
-	t_iwalk_start = 1'b0;
-	t_ifc_use = 1'b0;
 	n_restart_req = restart_valid | r_restart_req;
 
-	/* an itlb miss or fault: no cache hit/miss (WAIT_FOR_TLB walks, or the
-	 * fetch is pushed as an instruction_access_exception) */
-	if(w_itlb_miss1 || w_iperm_fault)
-	  begin
-	     t_miss = 1'b0;
-	     t_hit  = 1'b0;
-	  end
-	else
 	  begin
 	     t_miss = r_req & !(w_hit0 | w_hit1);
 	     t_hit  = r_req & (w_hit0 | w_hit1);
@@ -1194,21 +1048,14 @@ endfunction
 		    n_cache_pc = t_s0_pc;
 		    n_req = t_s0_valid;
 		 end
-	       else if(w_itlb_miss1 && !w_ifc_hit)
-		 begin
-		    /* itlb miss: walk in WAIT_FOR_TLB, then re-present the fetch */
-		    n_miss_pc = r_cache_pc;
-		    n_iw_mine = 1'b0;
-		    n_state = WAIT_FOR_TLB;
-		 end
-	       else if((r_cache_pc[1:0] != 2'b00) || w_ifault)
+	       else if(r_cache_pc[1:0] != 2'b00)
 		 begin
 		    if(fq_full)
 		      begin
 			 n_miss_pc = r_cache_pc;
 			 n_state = WAIT_FOR_NOT_FULL;
 		      end
-		    else if(r_cache_pc[1:0] != 2'b00)
+		    else
 		      begin
 			 /* a misaligned pc is pushed (alone) to fault in the core */
 			 t_push_insn = 1'b1;
@@ -1216,23 +1063,13 @@ endfunction
 			 n_cache_pc = t_fe_done ? t_s1_pc : r_cache_pc + 'd4;
 			 n_req = t_fe_done ? t_s1_valid : 1'b1;
 		      end
-		    else
-		      begin
-			 /* instruction_access_exception: push the faulting fetch alone and
-			  * fetch nothing more until the trap restarts us */
-			 t_push_insn = 1'b1;
-			 t_ifc_use = w_itlb_miss1;
-			 n_miss_pc = r_cache_pc;
-			 n_ihold = 1'b1;
-			 n_state = WAIT_FOR_TLB;
-		      end
 		 end
 	       else if(t_miss)
 		 begin
 		    n_state = INJECT_RELOAD;
 		    n_mem_req_addr = {w_tlb_pc[`PA_WIDTH-1:`LG_L1D_CL_LEN],
 				      {`LG_L1D_CL_LEN{1'b0}}};
-		    n_mem_req_cacheable = !w_itlb_cm[1];
+		    n_mem_req_cacheable = 1'b1;
 		    n_mem_req_valid = 1'b1;
 		    n_miss_pc = r_cache_pc;
 		    /* victim: an invalid way first, else the set's LRU way */
@@ -1351,58 +1188,6 @@ endfunction
 		    t_clear_fq = 1'b1;
 		 end // if (n_restart_req)
 	    end
-	  WAIT_FOR_TLB:
-	    begin
-	       /* an itlb miss: walk for r_miss_pc (after any walk left over from
-		* before a restart has answered), then re-present it the cycle after
-		* the response, when the itlb holds the entry.  Or (r_ihold) a faulting
-		* fetch went out: wait for the restart. */
-	       if(n_flush_req)
-		 begin
-		    n_flush_req = 1'b0;
-		    t_clear_fq = 1'b1;
-		    n_state = FLUSH_CACHE;
-		    t_cache_idx = 0;
-		    n_iw_mine = 1'b0;
-		    n_ihold = 1'b0;
-		 end
-	       else if(n_fline_req)
-		 begin
-		    n_fline_req = 1'b0;
-		    t_clear_fq = 1'b1;
-		    n_state = FLUSH_CACHE;
-		    t_cache_idx = n_fline_idx;
-		    n_fline_one = 1'b1;
-		    n_iw_mine = 1'b0;
-		    n_ihold = 1'b0;
-		 end
-	       else if(n_restart_req)
-		 begin
-		    n_restart_ack = 1'b1;
-		    n_restart_req = 1'b0;
-		    n_state = ACTIVE;
-		    t_clear_fq = 1'b1;
-		    n_iw_mine = 1'b0;
-		    n_ihold = 1'b0;
-		 end
-	       else if(r_ihold)
-		 begin
-		 end
-	       else if(r_iw_done)
-		 begin
-		    t_cache_idx = r_miss_pc[IDX_STOP-1:IDX_START];
-		    t_cache_tag = N_TAG_BITS'(r_miss_pc[(`M_WIDTH-1):TAG_LSB]);
-		    n_cache_pc = r_miss_pc;
-		    n_req = 1'b1;
-		    n_iw_mine = 1'b0;
-		    n_state = ACTIVE;
-		 end
-	       else if(!r_iw_mine && !r_iwalk_busy)
-		 begin
-		    t_iwalk_start = 1'b1;
-		    n_iw_mine = 1'b1;
-		 end
-	    end
 	  default:
 	    begin
 	    end
@@ -1427,13 +1212,9 @@ endfunction
      begin
 	t_insn.data = t_insn_data;
 	t_insn.misaligned  = r_req & (r_cache_pc[1:0] != 2'b00);
-	t_insn.tlb_miss    = w_ifault & (r_cache_pc[1:0] == 2'b00);
+	t_insn.tlb_miss    = 1'b0;
 	t_insn.bad_va      = 1'b0;
-	t_insn.mmu.fault   = w_ifault;
-	t_insn.mmu.ft      = w_itlb_miss1 ? r_ifc_ft :
-			     (!psr_s && (w_itlb_acc[2:1] == 2'b11)) ? FT_PRIVILEGE : FT_PROTECTION;
-	t_insn.mmu.level   = w_itlb_miss1 ? r_ifc_level : w_itlb_level;
-	t_insn.mmu.at      = {1'b0, 1'b1, psr_s};
+	t_insn.mmu         = '0;
 	t_insn.pc = r_cache_pc;
 	/* the block's prediction: its last slot is the predicted-taken transfer */
 	t_insn.pred_target = t_h_next;
@@ -2200,8 +1981,6 @@ endfunction
 	     r_spec_gbl_hist <= 'd0;
 	     r_cache_hits <= 'd0;
 	     r_cache_accesses <= 'd0;
-	     r_iw_mine <= 1'b0;
-	     r_ihold <= 1'b0;
 	  end
 	else
 	  begin
@@ -2234,8 +2013,6 @@ endfunction
 	     r_spec_gbl_hist <= n_spec_gbl_hist;
 	     r_cache_hits <= n_cache_hits;
 	     r_cache_accesses <= n_cache_accesses;
-	     r_iw_mine <= n_iw_mine;
-	     r_ihold <= n_ihold;	     
 	  end
      end
    

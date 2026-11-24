@@ -237,8 +237,8 @@
 `define N_INT_ARCH_REGS 64
 
 
-/* SPARC icc has its own rename (core.sv / exec.sv r_icc_prf), like Y on the
- * HILO one: 16 versions of {N, Z, V, C}.  It used to ride in the integer PRF
+/* the condition codes (uisa NZVC, once SPARC icc) have their own rename
+ * (core.sv / exec.sv r_icc_prf): 16 versions of {N, Z, V, C}.  It used to ride in the integer PRF
  * beside each icc writer's value, which made a register ownable by both a GPR
  * mapping and the flags RAT (reference counts on every physical register). */
 `define LG_ICC_PRF_ENTRIES 4
@@ -253,10 +253,6 @@
  * bit.  Probes .us/.ua write it, probe .ua, ld.c, st.c and b.u/b.nu read it.
  * Never guest-visible (not in the CCR); version 0 is the reset u, clear. */
 `define LG_U_PRF_ENTRIES 3
-
-/* SPARC Y rides the MIPS HILO rename (its own register file, wakeup and
- * forwarding): every umul/smul writes it, so 16 versions, not MIPS's 4 */
-`define LG_HILO_PRF_ENTRIES 4
 
 //queue between decode and alloc
 `define LG_DQ_ENTRIES 2
@@ -500,28 +496,12 @@
  `define ROB_DATA_WIDTH `M_WIDTH
 `endif
 
-/* Physical address width: cache tags, the memory bus, the L2.  sun4m (SRMMU)
- * physical addresses are 36 bits, wider than a VA (M_WIDTH), so a memory request's
- * address field, which carries the VA and then the PA, is REQ_ADDR_WIDTH. */
+/* Physical address width: cache tags, the memory bus, the L2.  A memory
+ * request's address field, which carries the VA and then the PA, is
+ * REQ_ADDR_WIDTH. */
 `define PA_WIDTH 36
-/* the sun4m boot PROM (Viking boot mode, MCR.BM: MMU-off fetches and ASI 8/9
- * loads read it at PROM_PA | va[18:0]; interpret.cc mmu_xlate) */
-`define SUN4M_PROM_PA 36'hff0000000
-/* sun4m memory space is PA[35:32] == 0; SBus (0xE) and on-board I/O + the boot
- * PROM (0xF) are device space */
-`define SUN4M_MEM_PA(pa) ((pa) < `PA_WIDTH'(36'h100000000))
-/* instruction fetch: memory space and the boot PROM (0xF_F000_0000 up, reads
- * have no side effects).  l1i.sv turns a fetch anywhere else into an
- * instruction-fetch fault instead of a bus read: the frontend runs down wrong
- * paths, and a wrong-path fetch during a Solaris 2.5.1 boot line-filled six TCX
- * lines (SBus slot 2, pa 0xe20200170..; the page passed the execute check), side
- * effects and all, desyncing the checker's device replay.  sun4m code runs from
- * RAM and the PROM only, so the fault is only ever squashed; if one retired, the
- * checker would flag it. */
-`define SUN4M_IFETCH_PA(pa) (`SUN4M_MEM_PA(pa) || ((pa) >= `SUN4M_PROM_PA))
 `define REQ_ADDR_WIDTH ((`PA_WIDTH > `M_WIDTH) ? `PA_WIDTH : `M_WIDTH)
 
-/* SRMMU (SPARC V8 reference MMU) */
 /* an SRMMU fault (L1D/L1I -> ROB -> the trap): the fault status register fields
  * the trap records (with the VA: a data fault's rides in the ROB entry's data, an
  * instruction fault's is its pc) */
@@ -574,38 +554,11 @@ typedef struct packed {
 `ifndef N_GATC_ENTRIES
  `define N_GATC_ENTRIES 16
 `endif
-/* context number width: SuperSPARC implements 16 bits (the ISS masks to 0xffff) */
-`define SRMMU_CTX_BITS 16
-/* TLB entries (fully associative CAMs: the size is the FPGA timing knob) */
-`ifndef N_DTLB_ENTRIES
-`ifdef TINY_CORE
- `define N_DTLB_ENTRIES 16
-`else
- `define N_DTLB_ENTRIES 32
-`endif
-`endif
-`ifndef N_ITLB_ENTRIES
-`ifdef TINY_CORE
- `define N_ITLB_ENTRIES 8
-`else
- `define N_ITLB_ENTRIES 32
-`endif
-`endif
-/* mmu.sv's walker caches, behind both L1 TLBs: a direct-mapped second-level TLB of
- * 4KB (level 3) PTEs and a direct-mapped walk cache of level-2 PTDs (a hit goes
- * straight to the level-3 read).  0 disables one. */
-`ifndef LG_L2TLB_ENTRIES
-`define LG_L2TLB_ENTRIES 8
-`endif
-`ifndef LG_WALKC_ENTRIES
-`define LG_WALKC_ENTRIES 5
-`endif
-
 /* Per-structure block-RAM synthesis-attribute guards. Defined as the attribute =
  * force that array into block RAM (frees the LUT/FF fabric, which is the bottleneck
  * on Ultra96); define empty to let Vivado choose (FF/LUTRAM). These apply only to
- * plain INDEXED RAMs -- the associative TLB CAMs (l1i/l1d r_tlb) must stay FFs.
- *   RF_RAM_STYLE         -> the rf4r2w register-file banks (int/FP/hilo PRFs) */
+ * plain INDEXED RAMs -- the associative ATC CAMs must stay FFs.
+ *   RF_RAM_STYLE         -> the rf4r2w register-file banks (int/FP PRFs) */
 /* rw_addr_collision: force Vivado to insert explicit read-during-write BYPASS
  * logic on the register-file banks.  Two reasons:
  *   1. ram_style="block" is NOT being honoured -- 4 read + 2 write ports exceed
@@ -649,12 +602,11 @@ typedef struct packed {
 `define CCA_CACHED(c) ((c) == 3'd3)
 `endif
 
-/* sun4m RAM: an SS-20 holds up to 512 MB at physical 0.  Only RAM is cached
- * (l1d.sv): everything else -- the VSIMM slots, SBus and on-board devices, the
- * boot PROM -- is accessed uncached whatever the MMU says, so it reaches the bus
- * only from the ROB head.  (The out-of-order core issues cached misses
- * speculatively; a wrong-path line fill from a device would have side effects.) */
-`define SUN4M_RAM_PA(pa) ((pa) < `PA_WIDTH'(36'h20000000))
+/* RAM: the low 512 MB of physical space.  A hidden-space access is cached only
+ * there (l1d.sv): anything else is accessed uncached, so it reaches the bus only
+ * from the ROB head.  (The out-of-order core issues cached misses speculatively;
+ * a wrong-path line fill from a device would have side effects.) */
+`define RAM_PA(pa) ((pa) < `PA_WIDTH'(36'h20000000))
 
 `ifdef ENABLE_R10000
 /* IP28: an R10000 rev 2.5 (0x0925, as IRIS and indysim report; the IP28 kernel
@@ -852,13 +804,6 @@ function logic [15:0] bswap16(logic [15:0] in);
 `else
    return in;
 `endif
-endfunction
-
-/* the ASIs that reach memory: 8/9 user/supervisor instruction, 0xa/0xb
- * user/supervisor data (translated), 0x20-0x2f MMU bypass (interpret.cc
- * asi_is_memory) */
-function automatic logic asi_is_memory(input logic [7:0] asi);
-   asi_is_memory = (asi == 8'h08) | (asi == 8'h09) | (asi == 8'h0a) | (asi == 8'h0b) | (asi[7:4] == 4'h2);
 endfunction
 
 function logic sext16(logic [15:0] in);

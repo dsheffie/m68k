@@ -19,11 +19,9 @@ typedef struct packed {
    logic       is_irq;
    logic       is_store;
    logic       valid_dst;
-   logic       valid_hilo_dst;
    logic       valid_fp_dst;   /* dst is an FP physical reg (free into the FP free list at retire) */
    logic       valid_fcr_dst;  /* dst is an FCR (FP cond-code) physical reg; pdst/old_pdst hold the FCR ptr */
    logic       valid_flags_dst;   /* SPARC: writes icc (icc_pdst, the icc rename) */
-   logic       valid_dst2;        /* SPARC ldd: pdst2 is rd+1 (arch ldst+1) */
    logic [(`LG_PRF_ENTRIES-1):0] ldst;   /* int: the flat windowed arch index */
 
    /* Renamed srcA pointer + its architectural name, captured at ALLOC.  With pdst
@@ -44,17 +42,12 @@ typedef struct packed {
    logic       valid_u_dst;                          /* uisa: writes u (the millicode predicate's rename) */
    logic [(`LG_U_PRF_ENTRIES-1):0] u_pdst;
    logic [(`LG_U_PRF_ENTRIES-1):0] old_u_pdst;
-   logic [(`LG_PRF_ENTRIES-1):0] pdst2;
-   logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
    /* S7: a folded base update (uop.vh bdst): arch bldst, physical pbdst, the
     * mapping it displaces old_pbdst */
    logic       valid_bdst;
    logic [(`LG_PRF_ENTRIES-1):0] bldst;
    logic [(`LG_PRF_ENTRIES-1):0] pbdst;
    logic [(`LG_PRF_ENTRIES-1):0] old_pbdst;
-   /* SPARC Y (the HILO rename), its own fields: a multiply writes rd AND Y */
-   logic [(`LG_HILO_PRF_ENTRIES-1):0] hilo_pdst;
-   logic [(`LG_HILO_PRF_ENTRIES-1):0] old_hilo_pdst;
    logic [(`M_WIDTH-1):0] 	 pc;
    logic [(`M_WIDTH-1):0] 	 npc;   /* uop.vh npc: the fall-through */
    logic [(`M_WIDTH-1):0] 	 target_pc;
@@ -116,11 +109,9 @@ typedef struct packed {
    logic is_irq;
    logic is_store;
    logic valid_dst;
-   logic valid_hilo_dst;
    logic valid_fp_dst;
    logic valid_fcr_dst;
    logic valid_flags_dst;
-   logic valid_dst2;
    logic [(`LG_PRF_ENTRIES-1):0] ldst;
    logic [(`LG_PRF_ENTRIES-1):0] srcA_ptr;
    logic [(`LG_PRF_ENTRIES-1):0] srcA_arch;
@@ -134,16 +125,12 @@ typedef struct packed {
    logic       valid_u_dst;                          /* uisa: writes u (the millicode predicate's rename) */
    logic [(`LG_U_PRF_ENTRIES-1):0] u_pdst;
    logic [(`LG_U_PRF_ENTRIES-1):0] old_u_pdst;
-   logic [(`LG_PRF_ENTRIES-1):0] pdst2;
-   logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
    /* S7: a folded base update (uop.vh bdst): arch bldst, physical pbdst, the
     * mapping it displaces old_pbdst */
    logic       valid_bdst;
    logic [(`LG_PRF_ENTRIES-1):0] bldst;
    logic [(`LG_PRF_ENTRIES-1):0] pbdst;
    logic [(`LG_PRF_ENTRIES-1):0] old_pbdst;
-   logic [(`LG_HILO_PRF_ENTRIES-1):0] hilo_pdst;
-   logic [(`LG_HILO_PRF_ENTRIES-1):0] old_hilo_pdst;
    logic [(`M_WIDTH-1):0] pc;
    logic [(`M_WIDTH-1):0] npc;
    logic is_br;
@@ -271,9 +258,8 @@ typedef struct packed {
    logic	is_atomic;
    mem_op_t op;
    logic 	bad_addr;   
-   logic	mapped;     /* SRMMU-translated ASI (0x8-0xb) */
+   logic	mapped;     /* a hidden-space access (copyback cachable) */
    logic	cached;
-   logic [7:0]	asi;
    /* uisa guest-space access (decode_uisa.sv usp != 0): translated in the exec mem
     * pipe (the 68040 TTRs, TC.E; exec.sv w_g_*), PA = VA, mapped = 0.  cm is its
     * 68040 cache mode (l1d.sv: cachable when CACR.DE and cm[1] == 0; cached
@@ -311,8 +297,6 @@ typedef struct packed {
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
-   logic [`LG_PRF_ENTRIES-1:0] dst2_ptr;   /* SPARC ldd: rd+1 takes the low word */
-   logic 		       dst2_valid;
    logic 		       fp_dst;   /* result writes the FP PRF (vs int) — for moves/FP loads */
    /* FR=0 lwc1 merge: write only the fp_hi-selected 32b half of the load result,
     * preserving the other half (fp_pres = the old 32b half read at issue). */
@@ -358,8 +342,6 @@ typedef struct packed {
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
-   logic [`LG_PRF_ENTRIES-1:0] dst2_ptr;   /* SPARC ldd: rd+1 (rd gets data[63:32], rd+1 data[31:0]) */
-   logic 		       dst2_valid;
    logic 		       fp_dst;   /* result writes the FP PRF (vs int) */
    logic 		       fp_merge; /* FR=0 lwc1: merge into the fp_hi half, preserve fp_pres */
    logic 		       fp_hi;
@@ -375,18 +357,6 @@ typedef struct packed {
 } mem_rsp_t;
 
 
-/* SRMMU table-walk result (mmu.sv -> the L1 TLBs).  level: 0 = a context-table
- * PTE (4 GB), 1 = 16 MB, 2 = 256 KB, 3 = 4 KB.  On a fault, ft is the fault type
- * (FT_* below) and level is where the walk stopped. */
-typedef struct packed {
-   logic	fault;
-   logic [2:0]	ft;
-   logic [1:0]	level;
-   logic [23:0] ppn;    /* PTE[31:8] = PA[35:12] */
-   logic	c;      /* cacheable */
-   logic	m;      /* modified */
-   logic [2:0]	acc;
-} page_walk_rsp_t;
 
 /* SRMMU fault types (fault status register FT) */
 localparam logic [2:0] FT_NONE        = 3'd0;

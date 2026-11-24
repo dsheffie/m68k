@@ -137,7 +137,6 @@ module fe_cxx(clk,
 	      be_xflush_req,
 	      be_xflush_op,
 	      be_exc_req,
-	      be_exc_nf,
 	      be_exc_pc,
 	      be_exc_acc,
 	      be_exc_upc,
@@ -220,7 +219,6 @@ module fe_cxx(clk,
    input logic	      be_xflush_req;
    input opcode_t     be_xflush_op;
    input logic	      be_exc_req;
-   input logic	      be_exc_nf;
    input logic [`M_WIDTH-1:0] be_exc_pc;
    input logic [1:0]  be_exc_acc;   /* W5: [0] an access fault (enter vector 2), [1] in millicode */
    input logic [`M_WIDTH-1:0] be_exc_upc;   /* W5: the faulting uop's pc (its millicode address if [1]) */

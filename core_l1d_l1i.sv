@@ -66,8 +66,6 @@ module core_l1d_l1i(clk,
 		    retire_breg_two_ptr,
 		    retire_breg_two_data,
 		    retire_breg_two_valid,
-		    retire_y_valid,
-		    retire_y_data,
 		    retire_valid,
 		    retire_two_valid,
 		    retire_pc,
@@ -92,10 +90,8 @@ module core_l1d_l1i(clk,
 		    l2_cache_accesses,
 		    l2_cache_hits,
 		    got_break,
-		    irl,
-		    trap_taken,
-		    trap_taken_tt,
-		    trap_taken_pc,
+		    fault_tt,
+		    fault_pc,
 		    got_ud,
 		    got_bad_addr,
 		    core_state,
@@ -280,9 +276,6 @@ module core_l1d_l1i(clk,
    output logic [`LG_PRF_ENTRIES-1:0] 	  retire_breg_two_ptr;
    output logic [`M_WIDTH-1:0]		  retire_breg_two_data;
    output logic 			  retire_breg_two_valid;
-   /* SPARC Y (the HILO rename), for the co-sim: ROB data[63:32] of a Y writer */
-   output logic 			  retire_y_valid;
-   output logic [31:0]			  retire_y_data;
    
    output logic 			  retire_valid;
    output logic 			  retire_two_valid;
@@ -312,10 +305,8 @@ module core_l1d_l1i(clk,
 
    
    output logic 			  got_break;
-   input logic [3:0] 			  irl;
-   output logic 			  trap_taken;
-   output logic [7:0] 			  trap_taken_tt;
-   output logic [31:0] 			  trap_taken_pc;
+   output logic [7:0] 			  fault_tt;
+   output logic [31:0] 			  fault_pc;
    output logic 			  got_ud;
    output logic 			  got_bad_addr;
    
@@ -740,23 +731,12 @@ module core_l1d_l1i(clk,
       GNT_L1DP = 'd4   /* the L1D's second miss engine (L1D_MULTI_MISS) */
    } state_t;
 
-   /* the SRMMU walker: a third requester on the L1 -> L2 port (cached line reads;
-    * the L2 sets PTE R/M inside the read, see mmu.sv), ahead of both L1s.  W3:
-    * the 68040 walker (mmu040.sv) shares the port (GNT_MMU, source 2): the
-    * SRMMU never walks in m68k / uisa mode, and each holds its request until
+   /* the 68040 table walker (mmu040.sv): a third requester on the L1 -> L2
+    * port (GNT_MMU, source 2), ahead of both L1s.  It holds its request until
     * the ack and takes the response only while it waits for one */
    wire 				  w_mmu_mem_req_valid;
    wire [`PA_WIDTH-1:0] 		  w_mmu_mem_req_addr;
    wire [127:0] 			  w_mmu_mem_req_data;
-   wire 				  w_srmmu_mem_req_valid;
-   wire [`PA_WIDTH-1:0] 		  w_srmmu_mem_req_addr;
-   wire [127:0] 			  w_srmmu_mem_req_data;
-   wire 				  w_m040_mem_req_valid;
-   wire [`PA_WIDTH-1:0] 		  w_m040_mem_req_addr;
-   wire [127:0] 			  w_m040_mem_req_data;
-   assign w_mmu_mem_req_valid = w_srmmu_mem_req_valid | w_m040_mem_req_valid;
-   assign w_mmu_mem_req_addr = w_srmmu_mem_req_valid ? w_srmmu_mem_req_addr : w_m040_mem_req_addr;
-   assign w_mmu_mem_req_data = w_srmmu_mem_req_valid ? w_srmmu_mem_req_data : w_m040_mem_req_data;
    logic 				  t_mmu_mem_req_ack, t_mmu_mem_rsp_valid;
    
    logic 				  l1d_mem_req_ack;
@@ -814,7 +794,7 @@ module core_l1d_l1i(clk,
    logic [`M_WIDTH-1:0] w_be_gidx_pc;
    logic w_be_xflush_req;
    opcode_t w_be_xflush_op;
-   logic w_be_exc_req, w_be_exc_nf;
+   logic w_be_exc_req;
    logic [1:0] w_be_exc_acc;
    logic [`M_WIDTH-1:0] w_be_exc_upc;   /* W5: the access-fault assist (core.sv be_exc_acc) */
    logic w_be_exc_mis;   /* MA: the misaligned-access re-run (core.sv be_exc_mis) */
@@ -1093,80 +1073,12 @@ module core_l1d_l1i(clk,
 	  end
      end
 
-   /* SRMMU walker + registers: walks for the dtlb, the core records faults at
-    * the trap, and M-marks for the dtlb; walks for the itlb. */
-   wire 			  w_dtlb_walk_req;
-   wire [31:0] 			  w_dtlb_walk_va;
-   wire 			  w_dtlb_walk_mark;
-   wire 			  w_itlb_walk_req;
-   wire [31:0] 			  w_itlb_walk_va;
-   wire 			  w_psr_s;
    wire 			  w_tlb_busy;
    /* W2: the guest (68040) MMU CSRs and the ATC flush from exec.sv, for the
     * 68040 walker (W3, mmu040.sv), the l1d's guest D-ATC (W4: flushed by
     * every pulse) and fe_cxx's I side (W6). */
    g_mmu_regs_t 		  w_g_mmu_regs;
    atc_flush_t 			  w_atc_flush;
-   wire 			  w_mmu_fault_valid;
-   mmu_fault_t 			  w_mmu_fault;
-   wire [31:0] 			  w_mmu_fault_va;
-   wire 			  w_mmu_ctrl_e;
-   wire 			  w_mmu_ctrl_nf;
-   /* the L1D's record of a data bus error (l1d.sv buserr_*) */
-   wire 			  w_buserr_valid;
-   wire [2:0] 			  w_buserr_at;
-   wire 			  w_buserr_asi;
-   wire [31:0] 			  w_buserr_pa;
-   wire 			  w_mmu_ctrl_bm;
-   wire [`SRMMU_CTX_BITS-1:0] 	  w_mmu_ctx;
-   page_walk_rsp_t 		  w_page_walk_rsp;
-   wire 			  w_dtlb_walk_probe;
-   wire [31:0] 			  w_walk_pte;
-   wire 			  w_mmu_l1i_rsp_valid, w_mmu_l1d_rsp_valid;
-   wire w_mmureg_wr, w_mmureg_fsr_clr, w_tlb_flush, w_asi_tlb_flush;
-   wire [2:0] w_mmureg_sel;
-   wire [31:0] w_mmureg_wdata, w_mmureg_ctrl, w_mmureg_ctpr, w_mmureg_fsr, w_mmureg_far;
-   mmu mmu0(
-	    .clk(clk),
-	    .reset(reset),
-	    .sys_reset(sys_reset),
-	    .ctrl_e(w_mmu_ctrl_e),
-	    .ctrl_nf(w_mmu_ctrl_nf),
-	    .ctrl_bm(w_mmu_ctrl_bm),
-	    .ctx(w_mmu_ctx),
-	    .l1i_req(w_itlb_walk_req),
-	    .l1i_va(w_itlb_walk_va),
-	    .l1d_req(w_dtlb_walk_req),
-	    .l1d_va(w_dtlb_walk_va),
-	    .l1d_mark(w_dtlb_walk_mark),
-	    .l1d_probe(w_dtlb_walk_probe),
-	    .page_walk_rsp(w_page_walk_rsp),
-	    .walk_pte(w_walk_pte),
-	    .l1i_rsp_valid(w_mmu_l1i_rsp_valid),
-	    .l1d_rsp_valid(w_mmu_l1d_rsp_valid),
-	    .fault_valid(w_mmu_fault_valid | w_buserr_valid),
-	    .fault_ft(w_mmu_fault_valid ? w_mmu_fault.ft : FT_BUS_ERROR),
-	    .fault_level(w_mmu_fault_valid ? w_mmu_fault.level : 2'd0),
-	    .fault_at(w_mmu_fault_valid ? w_mmu_fault.at : w_buserr_at),
-	    .fault_va(w_mmu_fault_valid ? w_mmu_fault_va : w_buserr_pa),
-	    .fault_asi(!w_mmu_fault_valid & w_buserr_asi),
-	    .mem_req_valid(w_srmmu_mem_req_valid),
-	    .mem_req_addr(w_srmmu_mem_req_addr),
-	    .mem_req_data(w_srmmu_mem_req_data),
-	    .mem_req_ack(t_mmu_mem_req_ack & w_srmmu_mem_req_valid),
-	    .mem_rsp_valid(t_mmu_mem_rsp_valid),
-	    .mem_rsp_data(w_l1_mem_load_data),
-	    .reg_wr(w_mmureg_wr),
-	    .reg_fsr_clr(w_mmureg_fsr_clr),
-	    .reg_sel(w_mmureg_sel),
-	    .reg_wdata(w_mmureg_wdata),
-	    .reg_ctrl(w_mmureg_ctrl),
-	    .reg_ctpr(w_mmureg_ctpr),
-	    .reg_fsr(w_mmureg_fsr),
-	    .reg_far(w_mmureg_far),
-	    .flush_req(w_asi_tlb_flush),
-	    .tlb_flush(w_tlb_flush)
-	    );
 
    /* the 68040 table walker (mmu040.sv): the l1d's walked probes (W3) and
     * D-ATC fills (W4) */
@@ -1231,23 +1143,13 @@ module core_l1d_l1i(clk,
 		  .rsp_pa(w_gwalk_rsp_pa),
 		  .rsp_wp(w_gwalk_rsp_wp),
 		  .rsp_m(w_gwalk_rsp_m),
-		  .mem_req_valid(w_m040_mem_req_valid),
-		  .mem_req_addr(w_m040_mem_req_addr),
-		  .mem_req_data(w_m040_mem_req_data),
-		  .mem_req_ack(t_mmu_mem_req_ack & !w_srmmu_mem_req_valid),
+		  .mem_req_valid(w_mmu_mem_req_valid),
+		  .mem_req_addr(w_mmu_mem_req_addr),
+		  .mem_req_data(w_mmu_mem_req_data),
+		  .mem_req_ack(t_mmu_mem_req_ack),
 		  .mem_rsp_valid(t_mmu_mem_rsp_valid),
 		  .mem_rsp_data(w_l1_mem_load_data)
 		  );
-`ifdef VERILATOR
-   always_ff@(negedge clk)
-     begin
-	if(!reset && w_srmmu_mem_req_valid && w_m040_mem_req_valid)
-	  begin
-	     $display("WALK040: the SRMMU and the 68040 walker both want the L2 port");
-	     $stop;
-	  end
-     end
-`endif
 
    logic 			  drain_ds_complete;
    logic [(1<<`LG_ROB_ENTRIES)-1:0] dead_rob_mask;
@@ -1330,23 +1232,6 @@ module core_l1d_l1i(clk,
 
 	       .cache_accesses(l1d_cache_accesses),
 	       .cache_hits(l1d_cache_hits),
-	       .mmu_ctrl_e(w_mmu_ctrl_e),
-	       .mmu_ctrl_nf(w_mmu_ctrl_nf),
-	       .mmu_ctrl_de(w_mmureg_ctrl[8]),
-	       .mmu_ctrl_ac(w_mmureg_ctrl[15]),
-	       .buserr_valid(w_buserr_valid),
-	       .buserr_at(w_buserr_at),
-	       .buserr_asi(w_buserr_asi),
-	       .buserr_pa(w_buserr_pa),
-	       .mmu_ctrl_bm(w_mmu_ctrl_bm),
-	       .mmu_ctx(w_mmu_ctx),
-	       .page_walk_req_valid(w_dtlb_walk_req),
-	       .page_walk_req_va(w_dtlb_walk_va),
-	       .page_walk_req_mark(w_dtlb_walk_mark),
-	       .page_walk_req_probe(w_dtlb_walk_probe),
-	       .page_walk_rsp_valid(w_mmu_l1d_rsp_valid),
-	       .page_walk_rsp(w_page_walk_rsp),
-	       .page_walk_pte(w_walk_pte),
 	       .gwalk_req_valid(w_gwalk_req_valid),
 	       .gwalk_req_va(w_gwalk_req_va),
 	       .gwalk_req_sup(w_gwalk_req_sup),
@@ -1362,17 +1247,7 @@ module core_l1d_l1i(clk,
 	       .gwalk_rsp_wp(w_gwalk_rsp_wp),
 	       .gwalk_rsp_m(w_gwalk_rsp_m),
 	       .gatc_flush(w_atc_flush.valid),
-	       .tlb_busy(w_tlb_busy),
-	       .mmureg_wr(w_mmureg_wr),
-	       .mmureg_fsr_clr(w_mmureg_fsr_clr),
-	       .mmureg_sel(w_mmureg_sel),
-	       .mmureg_wdata(w_mmureg_wdata),
-	       .mmureg_ctrl(w_mmureg_ctrl),
-	       .mmureg_ctpr(w_mmureg_ctpr),
-	       .mmureg_fsr(w_mmureg_fsr),
-	       .mmureg_far(w_mmureg_far),
-	       .asi_tlb_flush(w_asi_tlb_flush),
-	       .tlb_flush(w_tlb_flush)
+	       .tlb_busy(w_tlb_busy)
 	       );
 
    /* FETCH-L2: the L2's L1I port is the uisa l1i's, or in m68k mode fe_cxx's
@@ -1429,16 +1304,7 @@ module core_l1d_l1i(clk,
 	      .mem_rsp_valid(l1i_mem_rsp_valid & !m68k_mode),
 	      .mem_rsp_load_data(w_l1_mem_load_data),
 	      .cache_accesses(l1i_cache_accesses),
-	      .cache_hits(l1i_cache_hits),
-	      .mmu_ctrl_e(w_mmu_ctrl_e),
-	       .mmu_ctrl_bm(w_mmu_ctrl_bm),
-	      .mmu_ctx(w_mmu_ctx),
-	      .tlb_flush(w_tlb_flush),
-	      .psr_s(w_psr_s),
-	      .page_walk_req_valid(w_itlb_walk_req),
-	      .page_walk_req_va(w_itlb_walk_va),
-	      .page_walk_rsp_valid(w_mmu_l1i_rsp_valid),
-	      .page_walk_rsp(w_page_walk_rsp)
+	      .cache_hits(l1i_cache_hits)
 	      );
 
    /* the front ends: fe_uisa (uisa: l1i instructions -> uops), or with
@@ -1489,7 +1355,6 @@ module core_l1d_l1i(clk,
 	       .be_xflush_req(w_be_xflush_req),
 	       .be_xflush_op(w_be_xflush_op),
 	       .be_exc_req(w_be_exc_req),
-	       .be_exc_nf(w_be_exc_nf),
 	       .be_exc_pc(w_be_exc_pc),
 	       .be_exc_acc(w_be_exc_acc),
 	       .be_exc_upc(w_be_exc_upc),
@@ -1561,10 +1426,7 @@ module core_l1d_l1i(clk,
 	       .be_gidx(w_be_gidx),
 	       .be_gidx_pc(w_be_gidx_pc),
 	       .be_xflush_req(w_be_xflush_req),
-	       .be_xflush_op(w_be_xflush_op),
-	       .be_exc_req(w_be_exc_req & !m68k_mode),
-	       .be_exc_nf(w_be_exc_nf),
-	       .be_exc_pc(w_be_exc_pc)
+	       .be_xflush_op(w_be_xflush_op)
 	       );
 
    core cpu (
@@ -1628,7 +1490,6 @@ module core_l1d_l1i(clk,
 	     .be_xflush_req(w_be_xflush_req),
 	     .be_xflush_op(w_be_xflush_op),
 	     .be_exc_req(w_be_exc_req),
-	     .be_exc_nf(w_be_exc_nf),
 	     .be_exc_pc(w_be_exc_pc),
 	     .be_exc_acc(w_be_exc_acc),
 	     .be_exc_upc(w_be_exc_upc),
@@ -1682,8 +1543,6 @@ module core_l1d_l1i(clk,
 	     .retire_breg_two_ptr(retire_breg_two_ptr),
 	     .retire_breg_two_data(retire_breg_two_data),
 	     .retire_breg_two_valid(retire_breg_two_valid),
-	     .retire_y_valid(retire_y_valid),
-	     .retire_y_data(retire_y_data),
 	     .retire_fp_reg_ptr(retire_fp_reg_ptr),
 	     .retire_fp_reg_data(retire_fp_reg_data),
 	     .retire_fp_reg_valid(retire_fp_reg_valid),
@@ -1717,10 +1576,8 @@ module core_l1d_l1i(clk,
 	     .retired_rob_ptr(retired_rob_ptr),
 	     .retired_rob_ptr_two(retired_rob_ptr_two),
 	     .got_break(got_break),
-	     .irl(irl),
-	     .trap_taken(trap_taken),
-	     .trap_taken_tt(trap_taken_tt),
-	     .trap_taken_pc(trap_taken_pc),
+	     .fault_tt(fault_tt),
+	     .fault_pc(fault_pc),
 	     .got_ud(got_ud),
 	     .got_bad_addr(got_bad_addr),
 	     .core_state(core_state),
@@ -1742,12 +1599,7 @@ module core_l1d_l1i(clk,
 	     .dbg_trace_index(dbg_trace_index),
 	     .dbg_trace_data(w_core_trace_data),
 	     .dbg_trace_wptr(w_core_trace_wptr),
-	     .mmu_ctrl_nf(w_mmu_ctrl_nf),
-	     .mmu_fault_valid(w_mmu_fault_valid),
-	     .mmu_fault(w_mmu_fault),
-	     .mmu_fault_va(w_mmu_fault_va),
 	     .tlb_busy(w_tlb_busy),
-	     .psr_s(w_psr_s),
 	     .g_mmu_regs(w_g_mmu_regs),
 	     .atc_flush(w_atc_flush)
 	     );

@@ -372,9 +372,8 @@ module uisa_uop #(
 	t_u.npc = npc;
 	t_u.br_pred = pred;
 	t_u.bpu_idx = bpu_idx;
-	t_u.asi = 8'h0b;   /* supervisor data: identity-mapped with the MMU off */
 	/* the uisa address space of a memory op (0 for anything else): hidden
-	 * space keeps the SPARC path above (asi, the SRMMU); a guest space is
+	 * space is PA = VA; a guest space is
 	 * translated by the 68040 TTRs in the exec mem pipe (exec.sv w_g_*) */
 	t_u.usp = t_dec.space;
 	t_u.cache_act = CA_NONE;
@@ -979,7 +978,6 @@ module uisa_uop #(
 	t_wb.npc = npc;
 	t_wb.br_pred = pred;
 	t_wb.bpu_idx = bpu_idx;
-	t_wb.asi = 8'h0b;
 	t_wb.cache_act = CA_NONE;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	t_wb.fetch_cycle = fetch_cycle;
