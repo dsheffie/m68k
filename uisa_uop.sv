@@ -340,10 +340,10 @@ module uisa_uop #(
    function automatic opcode_t cmem_op(input uisa_dec_t d);
       begin
 	 if(d.is_load)
-	   cmem_op = (d.mem_bytes == 3'd1) ? (d.load_signed ? LB : LBU) :
-		     (d.mem_bytes == 3'd2) ? (d.load_signed ? LH : LHU) : LW;
+	   cmem_op = (d.mem_bytes == 5'd1) ? (d.load_signed ? LB : LBU) :
+		     (d.mem_bytes == 5'd2) ? (d.load_signed ? LH : LHU) : LW;
 	 else
-	   cmem_op = (d.mem_bytes == 3'd1) ? SB : (d.mem_bytes == 3'd2) ? SH : SW;
+	   cmem_op = (d.mem_bytes == 5'd1) ? SB : (d.mem_bytes == 5'd2) ? SH : SW;
       end
    endfunction // cmem_op
 
@@ -752,6 +752,27 @@ module uisa_uop #(
 		    t_u.srcD_valid = 1'b1;
 		    t_u.dst = w_rd;
 		    t_u.dst_valid = w_wr_rd;
+		 end
+	       UISA_MOV16_H, UISA_MOV16_GD, UISA_MOV16_GP, UISA_MOV16_GA,
+	       UISA_MOV16R_H, UISA_MOV16R_GD, UISA_MOV16R_GP, UISA_MOV16R_GA:
+		 begin
+		    /* MOVE16's line copy: the source line at rs1 + imm (srcA /
+		     * imm), the destination line at rs2 (srcD, read as the write
+		     * pass's address: srcB would make the ROB wait for store data,
+		     * core.sv r_rob_sd_complete); no register is written.  Like
+		     * cas, it is held in the LSU and made non-speculatively by the
+		     * l1d, at the ROB head (exec.sv).  mov16r: the same operands, the
+		     * copy the other way */
+		    t_u.op = ((t_dec.op == UISA_MOV16R_H) | (t_dec.op == UISA_MOV16R_GD) |
+			      (t_dec.op == UISA_MOV16R_GP) | (t_dec.op == UISA_MOV16R_GA)) ? S_MOV16R : S_MOV16;
+		    t_u.is_mem = 1'b1;
+		    t_u.is_store = 1'b0;
+		    t_u.srcA = w_rs1;
+		    t_u.srcA_valid = 1'b1;
+		    t_u.srcB_valid = 1'b0;
+		    t_u.srcD = w_rs2;
+		    t_u.srcD_valid = 1'b1;
+		    t_u.dst_valid = 1'b0;
 		 end
 	       UISA_UNLOCK:
 		 begin

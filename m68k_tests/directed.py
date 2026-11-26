@@ -131,9 +131,10 @@ def t_misc():
 
 def t_not_in_slice():
     c = setup_regs()
-    # MOVE16 has no routine (out); MOVE #imm,CCR (S4) and MOVEM (S5) are in
-    # (TAS was the out-of-slice example until CAS put locked sequences in)
-    return c + [moveq(1, 0), [0x44fc, 0x0004], [0x48e7, 0xc000], [0xf620, 0x9000], moveq(2, 1)]
+    # CMP2 has no routine (out); MOVE #imm,CCR (S4) and MOVEM (S5) are in
+    # (TAS was the out-of-slice example until CAS put locked sequences in,
+    # MOVE16 until the mov16 uop)
+    return c + [moveq(1, 0), [0x44fc, 0x0004], [0x48e7, 0xc000], [0x04d0, 0x1000], moveq(2, 1)]
 
 
 # ---- slice S2: guest control flow ----
@@ -2211,6 +2212,148 @@ def t_cas_unc():
     return c + [moveq(0, 0), movec_to("d0", "dtt1")] + aregs()
 
 
+# ---- MOVE16 (the uisa mov16 uop: one l1d line copy, two passes) ----
+def move16_pp(ax, ay):
+    """MOVE16 (Ax)+,(Ay)+"""
+    return [0xf620 | ax, 0x8000 | (ay << 12)]
+
+
+def move16_abs(k, ay, a):
+    """MOVE16 with an absolute address: k 0 (Ay)+,(xxx).L  1 (xxx).L,(Ay)+
+    2 (Ay),(xxx).L  3 (xxx).L,(Ay)"""
+    return [0xf600 | (k << 3) | ay, (a >> 16) & 0xffff, a & 0xffff]
+
+
+def m16_read(a, an=6):
+    """the 2 lines at a into d0-d7 (MOVEM), for the checker"""
+    return [movea("l", imm(a, "l"), an), movem_ld("l", ind(an), "d0-d7")]
+
+
+def m16_dirty(a, k):
+    """the line at a written by plain stores (dirty in the L1D)"""
+    return [move("l", imm((0x5a5a0000 + 0x111 * k + i) & 0xffffffff, "l"), absl(a + 4 * i)) for i in range(4)]
+
+
+def t_move16():
+    """MOVE16, every form (FE68K.md MOVE16): (Ax)+,(Ay)+ over 4 lines; the low
+    4 address bits set (ignored); (Ax)+,(Ax)+ (the line over itself, one
+    increment); source and destination in the same line; adjacent lines
+    forward (a chain) and backward; the 4 absolute forms; a dirty source
+    line, a dirty destination line, a cold source line; each area read back"""
+    S, D = BUF + 0x2000, BUF + 0x5000
+    c = setup_regs() + m16_dirty(S, 1) + m16_dirty(S + 0x20, 2)
+    c += [movea("l", imm(S, "l"), 0), movea("l", imm(D, "l"), 1)] + [move16_pp(0, 1)] * 4
+    c += [movea("l", imm(S + 0x43, "l"), 0), movea("l", imm(D + 0x4d, "l"), 1)] + [move16_pp(0, 1)] + [move16_pp(1, 0)]
+    c += m16_dirty(S + 0x80, 3) + [movea("l", imm(S + 0x87, "l"), 2)] + [move16_pp(2, 2)] + [move16_pp(2, 2)]
+    c += [movea("l", imm(S + 0xc0, "l"), 0), movea("l", imm(S + 0xc8, "l"), 1)] + [move16_pp(0, 1)]
+    c += [movea("l", imm(D + 0x100, "l"), 0), movea("l", imm(D + 0x110, "l"), 1)] + [move16_pp(0, 1)] * 4
+    c += [movea("l", imm(D + 0x230, "l"), 3), movea("l", imm(D + 0x220, "l"), 4)] + [move16_pp(3, 4)] * 2
+    for k in range(4):
+        c += [movea("l", imm(S + 0x300 + 0x20 * k + k, "l"), 3)] + [move16_abs(k, 3, D + 0x300 + 0x20 * k + 3 * k)]
+    c += m16_dirty(D + 0x400, 4) + [movea("l", imm(D + 0x400, "l"), 3)] + [move16_abs(3, 3, S + 0x20)]
+    c += [movea("l", imm(D + 0x440, "l"), 4)] + [move16_abs(1, 4, BUF + 0x7c00)] + [move16_abs(1, 4, BUF + 0x7c10)]
+    for a in (D, D + 0x20, D + 0x40, S + 0x80, S + 0xc0, D + 0x100, D + 0x120, D + 0x200, D + 0x220, D + 0x300,
+              D + 0x320, D + 0x340, D + 0x360, D + 0x400, D + 0x440):
+        c += m16_read(a)
+    return c + aregs()
+
+
+def t_move16_exec():
+    """code written by MOVE16, then run: routines stored into a staging area
+    (dirty L1D lines), copied by MOVE16 to fresh lines (never fetched: an
+    L1I miss whose fill takes the line from the L1D through the L2), called;
+    then copied again over lines already run, with CPUSH of both caches"""
+    def routine(k): return moveq(k, 0) + add("l", Dn(0), 1) + rts() + [0x4e71] * 4
+    def write(a, ws): return [move("w", imm(w, "w"), absl(a + 2 * i)) for i, w in enumerate(ws)]
+    S, T = BUF + 0x6000, BUF + 0x6400
+    c = setup_regs() + [moveq(0, 1)]
+    for k in range(4):
+        c += write(S + 0x10 * k, routine(k + 1))
+    c += [movea("l", imm(S, "l"), 2), movea("l", imm(T, "l"), 3)] + [move16_pp(2, 3)] * 4
+    for k in range(4):
+        c += [movea("l", imm(T + 0x10 * k, "l"), 4), jsr(ind(4))]
+    for k in range(2):
+        c += write(S + 0x100 + 0x10 * k, routine(20 + k))
+        c += [movea("l", imm(T + 0x10 * k, "l"), 0)] + [move16_abs(3, 0, S + 0x100 + 0x10 * k)]
+        c += [cpush("bc", "line"), jsr(ind(0))]
+    return c + aregs()
+
+
+def t_move16_fault(p8k=False):
+    """MOVE16 taking access faults (acc_fault's environment: h_acc records
+    the frame -- SSW with TT 01 (MOVE16) and SIZE line, RW by the side, FA
+    the side's address -- maps the page back, RTE: the instruction restarts
+    with its registers untouched): the source page invalid (a read fault),
+    the destination page W or invalid (a write fault), for (Ax)+,(Ay)+,
+    (Ax)+,(Ax)+ and the absolute forms; user state on an S page"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    for k in range(4):
+        good[PG40 + 4 * k] = (ACC_PA + k * pg) | 0x21
+    va = lambda k, off=0: ACC_V + pg * k + off
+    def brk(k, v):
+        return [move("l", imm(v, "l"), absl(PG40 + 4 * k)), pflush("a")]
+    def pgd(k): return good[PG40 + 4 * k]
+    def regs(): return [movea("l", imm(va(1, 0x43), "l"), 2), movea("l", imm(va(2, 0x8d), "l"), 3)]
+    c = acc_mmu_on(good, tcv) + dpat()
+    c += regs() + brk(1, 0) + [move16_pp(2, 3)]                       # read fault
+    c += regs() + brk(2, pgd(2) | 4) + [move16_pp(2, 3)]              # write fault: W
+    c += regs() + brk(2, 0) + [move16_pp(2, 3)]                       # write fault: invalid
+    c += regs() + brk(2, pgd(2) | 4) + [move16_pp(2, 3)] * 3          # write faults, each followed by a MOVE16
+    c += regs() + brk(2, 0) + [move16_pp(2, 3), move16_abs(1, 2, va(1, 0x300))]   # (whose read pass issues early)
+    c += regs() + brk(1, 0) + [move16_pp(2, 2)]                       # (Ax)+,(Ax)+, read fault
+    c += regs() + brk(1, pgd(1) | 4) + [move16_pp(2, 2)]              # ... write fault
+    c += regs() + brk(1, 0) + [move16_abs(0, 2, va(3, 0x105))]        # (Ay)+,(xxx).L: read
+    c += regs() + brk(3, pgd(3) | 4) + [move16_abs(2, 2, va(3, 0x105))]   # (Ay),(xxx).L: write
+    c += regs() + brk(1, 0) + [move16_abs(1, 3, va(1, 0x207))]        # (xxx).L,(Ay)+: read
+    c += regs() + brk(2, 0) + [move16_abs(3, 3, va(1, 0x207))]        # (xxx).L,(Ay): write
+    c += regs() + brk(1, pgd(1) | 0x80) + to_user(USTK) + [move16_pp(2, 3)] + [trap(15)]
+    c += regs() + brk(2, pgd(2) | 0x80) + to_user(USTK - 0x40) + [move16_pp(2, 3)] + [trap(15)]
+    c += [movem_ld("l", ind(3), "d0-d3"), move("l", d16(-16, 3), Dn(4)), move("l", absw(CNT + 0x4c), Dn(6))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return exc_env_acc(c)
+
+
+def t_move16_unc():
+    """MOVE16 with noncachable RAM (DTT1 CM 10): uncached to cached, cached
+    to uncached and uncached to uncached, (Ax)+,(Ay)+ (a flow: the serialized
+    re-run) and (xxx).L,(Ay) (one uop); a line of the destination cached
+    before (the alias is pushed out first); read back through both"""
+    U, C = UNC_RAM + 0x800, BUF + 0x3000
+    c = unc_ttr_on() + setup_regs() + m16_dirty(C, 7) + m16_dirty(C + 0x10, 8)
+    c += [movea("l", imm(C, "l"), 0), movea("l", imm(U, "l"), 1)] + [move16_pp(0, 1)] * 2
+    c += [movea("l", imm(U, "l"), 0), movea("l", imm(C + 0x40, "l"), 1)] + [move16_pp(0, 1)] * 2
+    c += [movea("l", imm(U, "l"), 0), movea("l", imm(U + 0x100, "l"), 1)] + [move16_pp(0, 1)] * 2
+    c += [movea("l", imm(U + 0x200, "l"), 2)] + [move16_abs(3, 2, C + 0x10)]
+    c += [movea("l", imm(C + 0x80, "l"), 2)] + [move16_abs(3, 2, U + 0x200)]
+    # the low address bits set (ignored): uncached reads and writes of the whole line
+    c += [movea("l", imm(U + 0x305, "l"), 0), movea("l", imm(C + 0xcb, "l"), 1)] + [move16_pp(0, 1)] + [move16_pp(1, 0)]
+    c += [movea("l", imm(U + 0x40e, "l"), 3)] + [move16_abs(1, 3, C + 0x27)] + [move16_abs(2, 3, U + 0x503)]
+    for a in (U, C + 0x40, U + 0x100, U + 0x200, C + 0x80, U + 0x300, C + 0xc0, U + 0x400, U + 0x500):
+        c += m16_read(a)
+    return c + [moveq(0, 0), movec_to("d0", "dtt1")] + aregs()
+
+
+def t_move16_wrongpath():
+    """MOVE16 on the wrong path only: 48 distinct BNE.S, always taken, each
+    run once (a cold predictor guesses some not taken), each behind a divide
+    (it reaches the ROB head late); the fall-through is a MOVE16 of a marked
+    line over a target line ((Ax)+,(Ay)+ and the absolute forms by turns).
+    No MOVE16 may be made: it waits for the ROB head, which it never
+    reaches; the targets are read back"""
+    M, T = BUF + 0x1000, BUF + 0x1800
+    c = setup_regs() + m16_dirty(M, 9) + [moveq(1, 3), moveq(9, 4), movea("l", imm(T, "l"), 1)]
+    for k in range(48):
+        c += [movea("l", imm(M, "l"), 0), divu(imm(1, "w"), 4), tst("l", Dn(3)), bcc("ne", "mw%d" % k)]
+        c += [[move16_pp(0, 1), move16_abs(1, 1, M), move16_abs(3, 1, M), move16_abs(0, 0, T + 0x10 * k)][k % 4]]
+        c += [Label("mw%d" % k), addq("l", 1, Dn(2)), lea(d16(16, 1), 1)]
+    for k in range(0, 48, 2):
+        c += m16_read(T + 0x10 * k)
+    return c + aregs()
+
+
 def t_mis_unc():
     """MA under B0: misaligned accesses to noncachable RAM (DTT1 CM 10): the
     byte pieces are uncached accesses in a flow, made in program order by
@@ -3359,6 +3502,12 @@ TESTS = {
     "cas_fault": ("halt", t_cas_fault, {"acc_faults": (">=", 17)}),
     "cas_fault8k": ("halt", lambda: t_cas_fault(True), {"acc_faults": (">=", 17)}),
     "cas_unc": ("halt", t_cas_unc),
+    "move16": ("halt", t_move16),
+    "move16_exec": ("halt", t_move16_exec),
+    "move16_fault": ("halt", t_move16_fault, {"acc_faults": (">=", 13)}),
+    "move16_fault8k": ("halt", lambda: t_move16_fault(True), {"acc_faults": (">=", 13)}),
+    "move16_unc": ("halt", t_move16_unc),
+    "move16_wrongpath": ("halt", t_move16_wrongpath),
     "mis_fault": ("halt", t_mis_fault, {"acc_faults": (">=", 45), "mis_reruns": (">=", 60), "mis_reruns_mc": (">=", 8)}),
     "mis_fault8k": ("halt", lambda: t_mis_fault(True), {"acc_faults": (">=", 45)}),
     "alu_reg": ("halt", t_alu_reg),

@@ -648,7 +648,14 @@ static inline bool mis_splittable(uint16_t op) {
  * read and write) */
 static inline bool mis_locked(uint16_t op) {
   const uisa::opinfo &o = uisa::OPS[op];
-  return o.is_load and o.is_store and o.mem_bytes > 1;
+  return o.is_load and o.is_store and o.mem_bytes > 1 and o.mem_bytes != 16;
+}
+/* mov16 (MOVE16's line copy, uisa mem_bytes 16): reads and writes memory
+ * like cas, but is delivered (exec.sv S_MOV16, the l1d's two passes); it
+ * ignores the low 4 address bits, so it is never misaligned */
+static inline bool is_mov16(uint16_t op) {
+  const uisa::opinfo &o = uisa::OPS[op];
+  return o.is_load and o.is_store and o.mem_bytes == 16;
 }
 /* the byte op of op's form and space: ld[.c].8u / ld[.c].8s, st[.c].8 */
 static inline uint16_t mis_byte_op(uint16_t op, bool sgn) {
@@ -1623,7 +1630,8 @@ static inline bool cas_pla(const uisa_model::Flow &f) {
   if(f.kind != uisa_model::K_PLA) return false;
   for(int k = 0; k < f.len; k++) {
     const uint16_t op = f.uops[k].op;
-    if(op != uisa_model::UISA_PSEUDO_IDX and uisa::OPS[op].is_load and uisa::OPS[op].is_store) return true;
+    if(op != uisa_model::UISA_PSEUDO_IDX and uisa::OPS[op].is_load and uisa::OPS[op].is_store and not is_mov16(op))
+      return true;
   }
   return false;
 }
@@ -1793,7 +1801,7 @@ static inline std::string scope(const uisa_model::Flow &f0, const uisa_model::Fl
       if(not cf and is_guest_cf(u.op)) {
 	return std::string("guest control flow (") + o.mnem + ": S2)";
       }
-      if(o.is_load and o.is_store) {
+      if(o.is_load and o.is_store and not is_mov16(u.op)) {
 	return std::string("cas (") + o.mnem + ")";
       }
       const int regs[3] = {u.rd, u.rs1, u.rs2};

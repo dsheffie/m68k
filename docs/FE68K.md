@@ -5036,3 +5036,126 @@ re-runs, 8,764 FPU instructions, 1,783,389 instruction walks (1,650
 faulted), 825 fetch faults (user demand paging); PRESCHK 0 tracking
 mismatches, 0 not-in-L2. 6,306 s on the Mac mini. The next stop is B5: STOP
 in the core and the idle warp.
+
+### Status: MOVE16, the mov16 uop (2026-11-26)
+
+**Before.** MOVE16 was out of the slice (no millicode routine, run natively
+in the uisa model), and q800sim's `lineF` dispatched it only for
+`(op & 0xffe0) == 0xf600`, so (Ax)+,(Ay)+ (f620-f627) took a line-F
+exception and that branch of `move16()` was dead.
+
+**q800sim** (branch `move16`): `lineF` takes f620-f627 too. The 68040 UM
+(section 1, table note 7): "MOVE16 (ax)+,(ay)+ is functionally the same as
+MOVE16 (ax),(ay)+ when ax = ay. The address register is only incremented
+once, and the line is copied over itself", as `move16()` already did. A
+fault is reported as a MOVE16 line transfer: SSW TT = 01, SIZE = line, RW
+set on the read side and clear on the write side, FA = that side's effective
+address (low bits included: the UM's "initial address for the access"; its
+MOVE16 write bus error case warns that bits 1:0 may be set). The frame is
+otherwise q800sim's restartable one (no write-backs, PD0-3 zero), as the RTL
+stacks it.
+
+**uisa.** `mov16 rs2, imm(rs1)` copies the line at rs1 + imm to rs2's line;
+`mov16r rs2, imm(rs1)` copies rs2's line to rs1 + imm's (the CAS major's sz
+3, a new MV format with a dir bit; mem_bytes 16, which widened uisa_dec_t's
+mem_bytes to 5 bits). Every form is one of them, first in its flow, then
+the postincrements:
+
+| Form | Flow |
+|---|---|
+| (xxx).L,(Ay) / (xxx).L,(Ay)+ | `mov16 ay, abs(x0)` [+ `addi ay, ay, 16`] |
+| (Ay),(xxx).L / (Ay)+,(xxx).L | `mov16r ay, abs(x0)` [+ `addi ay, ay, 16`] |
+| (Ax)+,(Ay)+ (XSEL on the extension word, bit 15 set) | `mov16 ay, 0(ax); addi ax, ax, 16; addi ay, ay, 16` |
+| (Ax)+,(Ax)+ (XSEL variant 1) | `mov16 ax, 0(ax); addi ax, ax, 16` |
+
+The mov16 must be the flow's first uop: in m68k mode the non-speculative
+point is the ROB head, and a flow retires whole, so a mov16 behind another
+uop of its own instruction would wait forever (FLOW SPLIT). That is why
+`mov16r` exists: `(Ay),(xxx).L` with `mov16` alone needs the address in a
+temporary first. A fault anywhere restarts the instruction with nothing of
+it committed, so the postincrements' order is not visible beyond that.
+
+**The core.** One LSU entry and one ROB entry, two l1d passes:
+- `uisa_uop.sv`: S_MOV16 / S_MOV16R, the source / destination register in
+  srcA + imm and srcD (srcB would make the ROB wait for store data,
+  `r_rob_sd_complete`); no destination.
+- `exec.sv`: held and issued as cas is (the oldest LSU op, an atomic); at
+  issue the entry goes out as the read pass (S_MOV16) or, once the l1d has
+  answered that with a wakeup (`r_mem_sched_m16w`), the write pass
+  (S_MOV16W), each at its own address (srcA + imm on the mem operand's side,
+  srcD with no displacement on the other). The read pass translates as a load
+  (SFC for .ga), the write pass as a store (DFC, write protection).
+- `l1d.sv`: MEM_M16R / MEM_M16W are atomics: sent back until
+  non-speculative, then queued with the queue empty. The read pass reads the
+  source line into `r_m16_buf` (filling it on a miss) and answers with a
+  wakeup (no ROB completion); the write pass writes the buffer over the
+  destination line and completes. A destination miss fills the line first,
+  like any store: it allocates, and the fill is wasted work (the 68040 does
+  not allocate on MOVE16 and invalidates a write hit; the data is the same).
+  The buffer needs no ownership: the mov16 is alone at the ROB head between
+  its passes, and a restart re-runs the read pass.
+- *Faults.* Either pass takes the ordinary guest faults (walk, write protect,
+  a bus error), each answered for the one ROB entry; the destination is
+  written only by a write pass that succeeds. The W5 assist stacks SSW TT =
+  01, SIZE = line, RW from the pass (`mem_rsp_t.m16w`, kept per ROB entry in
+  `r_rob_m16w`), FA = the pass's address.
+- *Uncached.* An uncached pass is one line read (MEM_LW) or one whole-line
+  write (MEM_SW) through the uncached path, the 68040's burst: RAM takes it.
+  A device that cannot take a line (a 68040 bus answers with TBI and four
+  longword accesses) is out of the slice: the board refuses the access
+  (top.cc `m68k_dev_access`, "a device access the board does not take").
+  Inside a flow an uncached pass is B0's GFAULT_FLOW and runs in the
+  serialized re-run.
+- *Coherence.* The write pass leaves a dirty L1D line like any store, so the
+  L2's fill of an instruction fetch takes it from the L1D (FETCH-L2), and an
+  uncached write pass is an uncached store (the L2 drops the L1I line).
+- *The front end.* `fe68k_scope.hh`: a mov16 is not a cas (`is_mov16`:
+  `cas_pla` would have run the `cas` routine for it) and is never misaligned.
+
+**The fast-path map.** The absolute forms (f600-f61f) are PLA records (map
+kind 1). (Ax)+,(Ay)+ (f620-f627) stays an XSEL flow handed by the C++ model
+(kind 3, as CAS): Ay is in the extension word, and the RTL PLA substitutes
+registers from the opword only -- the same gap as the brief index. A flow
+that needs no Ay = Ax variant exists (`mov16; addi T, ax, 16; addi ay, ay,
+16; add ax, T, x0`), so the one missing piece is an extension-word register
+field in the PLA.
+
+**A bug found on the way.** The fault side was first a flop in exec of the
+last pass issued. After a faulting write pass answers, its LSU entry is free
+and a younger MOVE16's read pass issues (speculatively; the l1d sends it
+back), so the older one's frame said "read". 14 `--afault` seeds caught it
+(the stacked SSW 056d against q800sim's 046d); the side now rides in the
+answer (`m16w`). `move16_fault` has the case: write faults followed by
+MOVE16s.
+
+**Tests.**
+- Directed (`directed.py`): `move16` (every form; 4 lines; the low bits
+  set; (Ax)+,(Ax)+; source and destination in one line; adjacent lines,
+  forward and backward; dirty source and destination lines; a cold
+  source), `move16_exec` (code written by MOVE16 into fresh lines and run;
+  then over lines already run, with CPUSH), `move16_fault` / `_8k` (read
+  faults, write faults on W and invalid pages, every form and (Ax)+,(Ax)+,
+  user state on S pages, write faults followed by MOVE16s: the SSW and FA
+  compared with q800sim's), `move16_unc` (noncachable RAM both ways and to
+  itself, low bits set), `move16_wrongpath` (48 MOVE16s on mispredicted
+  paths). `not_in_slice` now uses CMP2.
+- The generator (`m68k_gen`, both modes): one instruction in 40 a made
+  MOVE16, every form, the addresses other address registers' values (so in
+  the data regions), low bits and all.
+
+**Results.** Gate (uisa x3, directed 134/134, the 19 random campaigns:
+12,046,370 instructions checked, 0 failed). Linux from 818.65M for 57M
+cycles: 13,622,380 instructions checked (0.239 per cycle; 0.2376 before),
+clean -- and 0 MOVE16 passes: this Debian 6.6 kernel is built for every m68k
+CPU, so `copy_page` is memcpy (the MOVE16 loop is only in 040/060-only
+kernels; the kernel's text has no MOVE16 (Ax)+,(Ay)+). Linux exercises
+nothing of MOVE16 here.
+
+**Mutants** (`~/m68k_work/mut16`):
+
+| Mutant | Caught by |
+|---|---|
+| the postincrement before the copy (`addi ax; mov16 ay, -16(ax)`) | every MOVE16 test (FLOW SPLIT); 8 of 8 `--cf` seeds |
+| the low bits not ignored (a misaligned mov16) | `move16`, `move16_fault` / `_8k`, `move16_unc`; 8 of 8 `--cf` seeds |
+| the fault side swapped | `move16_fault` / `_8k` (the SSW) |
+| made speculatively (no wait for the ROB head) | `move16_wrongpath` |

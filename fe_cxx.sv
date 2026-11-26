@@ -1,6 +1,8 @@
 `include "machine.vh"
 `include "rob.vh"
 `include "uop.vh"
+`include "fe_seq.vh"
+`include "pla68k_cf.vh"
 
 /* fe_cxx: the 68k front end as a C++ model (fe68k.cc) behind DPI, with the
  * core-side interface of fe_uisa.sv (core.sv's fe_* / be_* port comment) and
@@ -102,9 +104,11 @@
  * MOVEM, long index and bitfield forms -- arrives as several ICQ
  * instructions, each with its eoi, the last with insn_end; no new signal.)
  *
- * Lane protocol to the core as fe_uisa's: lane 1 only with lane 0; the core's
- * dq_ack0 / dq_ack1 are this cycle's.  The model learns which field lanes
- * were taken (ack0 / ack1) at the edge.
+ * 4-uop decode (dec68k.sv): the raw instruction queue's decode register
+ * gives up to four field lanes a cycle, all of them written: each becomes one
+ * core uop, or two for a writeback store, packed into the core's four write
+ * slots (fe_push, fe_n; the accept reserved the room).  The model learns how
+ * many field uops were written (fe68k_tick ack0) at the edge.
  *
  * Millicode (S4) is decode-side state here, as in fe_uisa, not the model's:
  * the return-stack depth r_dec_csp that call / ret decode with (reloaded from
@@ -116,17 +120,14 @@ module fe_cxx(clk,
 	      reset,
 	      m68k_mode,
 	      no_fold,
+	      pla_only,
 	      mc_crack,
 	      /* front end -> back end (core) */
-	      fe_uop0,
-	      fe_uop0_valid,
-	      fe_uop1,
-	      fe_uop1_valid,
-	      fe_uop_pair,
+	      fe_push,
+	      fe_n,
 	      fe_exc_pending,
 	      /* back end (core) -> front end */
-	      be_dq_ack0,
-	      be_dq_ack1,
+	      be_dq_free,
 	      be_dq_clear,
 	      be_dec_active,
 	      be_dec_hold,
@@ -193,6 +194,8 @@ module fe_cxx(clk,
     * writeback stores cracked into store + addi again.  (The lanes' bwb is the
     * model's, which top.cc's --no-fold turns off too: fe68k::set_fold) */
    input logic no_fold;
+   /* PLA-only mode: no slow path (dec68k.sv) */
+   input logic pla_only;
    /* B0, test-only (top.cc --crack 2 / 4 with --m68k): crack millicode words'
     * guest loads / stores into two uops (uop.vh CRACK_LD / CRACK_ST), so a
     * routine's access through a noncachable page is a flow (GFAULT_FLOW, the
@@ -200,15 +203,12 @@ module fe_cxx(clk,
     * access otherwise.  68k (PLA) uops are never cracked */
    input logic [5:0] mc_crack;
 
-   output uop_t	      fe_uop0;
-   output logic	      fe_uop0_valid;
-   output uop_t	      fe_uop1;
-   output logic	      fe_uop1_valid;
-   output logic	      fe_uop_pair;
+   /* the core's decode queue (core.sv): fe_push[0..fe_n-1] written, no ack */
+   output uop_t	      fe_push[4];
+   output logic [2:0] fe_n;
    output logic	      fe_exc_pending;
 
-   input logic	      be_dq_ack0;
-   input logic	      be_dq_ack1;
+   input logic [`LG_DQ_ENTRIES:0] be_dq_free;
    input logic	      be_dq_clear;
    input logic	      be_dec_active;
    input logic	      be_dec_hold;
@@ -301,6 +301,10 @@ module fe_cxx(clk,
 					  input int rsp_mmusr, input int rsp_pa);
    /* FETCH-L2: an L1I drop from the L2 (a line, or its 128-byte block) */
    import "DPI-C" function void fe68k_l2_drop(input int addr, input int line);
+   /* R1: the uop sequencer's free slots (before fe68k_tick), and the flows
+    * handed to it (after) */
+   import "DPI-C" function void fe68k_seq_in(input int free_slots);
+   import "DPI-C" function int fe68k_hand(input int f, input int k, input int field);
 `endif
 
    /* the fetch queue: requests the model made, oldest first, the head's in
@@ -314,23 +318,42 @@ module fe_cxx(clk,
    localparam FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34, FO_REQ_TAG = 35, FO_REQ_ADDR = 36,
      FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39, FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42;
 
-   /* the model's registered outputs: two field lanes */
-   logic       r_l_valid[2];
-   uisa_op_t   r_l_op[2];
-   logic [5:0] r_l_rd[2], r_l_rs1[2], r_l_rs2[2];
-   logic [31:0] r_l_imm[2], r_l_pc[2], r_l_npc[2], r_l_ptgt[2];
-   logic       r_l_eoi[2], r_l_pred[2];
-   logic       r_l_mc[2], r_l_end[2];   /* uop.vh mc, insn_end */
-   /* S7: the lane's base update (uop.vh bdst): a plain load / store that also
-    * writes rs1 + sext(binc) to rs1 (FO_BWB: bit 16 valid, [15:0] binc) */
-   logic       r_l_bwb[2];
-   logic [15:0] r_l_binc[2];
-   /* MA: a byte piece of a split misaligned access (uop.vh mis; FO_BWB bits
-    * 20:17) */
-   logic [3:0] 	r_l_mis[2];
-   /* W6: the lane is a fetch-fault uop (FO_BWB bit 21), its FC's S (bit 22) */
-   logic 	r_l_ifault[2];
-   logic 	r_l_isup[2];
+   /* the two field lanes: the uop sequencer's (uop_seq.sv, R1), fe_seq.vh's
+    * fields.  bwb / binc: S7, the lane's base update (uop.vh bdst), a plain
+    * load / store that also writes rs1 + sext(binc) to rs1 (FO_BWB: bit 16
+    * valid, [15:0] binc); mis: MA, a byte piece of a split misaligned access
+    * (uop.vh mis; FO_BWB bits 20:17); ifault / isup: W6, a fetch-fault uop
+    * (FO_BWB bit 21) and its FC's S (bit 22); mc / iend: uop.vh mc and
+    * insn_end; tag: the pipetrace tag (fe68k.cc fuop.tag), as the uop's
+    * raw_insn, a Verilator-only debug word with no hardware counterpart,
+    * which the core keeps per ROB entry and top.cc reads back at retire (the
+    * checker reads raw_insn only in uisa mode) */
+   /* the decode register's lanes (dec68k.sv): lane k's core slot w_s[k]
+    * (pla68k_cf.vh), valid in w_lv[k], all written into the core's queue when
+    * w_dwr */
+   fe_cslot_t  w_s[4];
+   logic       w_lv[4];
+   logic       w_dwr;
+   logic [2:0] w_dnfield;
+   /* the decode output register: the queue entries the model handed this
+    * cycle (fe68k_hand), written into the raw instruction queue at the next
+    * edge, and its free entries (fe68k_seq_in) */
+   logic [1:0] r_hand_n;
+   logic [2:0] r_hand_len[2];
+   logic [2:0] r_hand_clen[2];
+   fe_lane_t   r_hand[2][4];
+   /* what dec68k takes: a C++ piece as core slots and its core uop count
+    * (Verilator: r_hand through uisa_uop, below; synthesis: the stub's) */
+   fe_cslot_t  w_hslot[2][4];
+   logic [2:0] w_hclen[2];
+   logic [2:0] w_seq_free;
+   /* PLA slice: a handed flow the sequencer expands from the PLA ROM (its
+    * slot's uops stay zero): the record, base / len from the PLA map */
+   logic       r_hand_pla[2];
+   /* a front-end system piece (fe68k_hand 22: the reset sequence, a decode
+    * stop): PLA-only mode lets it through */
+   logic       r_hand_sys[2];
+   pla_rec_t   r_hand_rec[2];
    logic 	r_iwalk_req, r_iwalk_sup;
    logic [31:0] r_iwalk_va;
    assign iwalk_req = r_iwalk_req;
@@ -346,13 +369,6 @@ module fe_cxx(clk,
 	 ifault_mmu = m;
       end
    endfunction
-   /* the pipetrace tag (fe68k.cc fuop.tag), as the uop's raw_insn: a
-    * Verilator-only debug word with no hardware counterpart, which the core
-    * keeps per ROB entry and top.cc reads back at retire to print the uop
-    * (the checker reads raw_insn only in uisa mode) */
-   logic [31:0] r_l_tag[2];
-   logic [`LG_BPU_TBL_SZ-1:0] r_l_bpu[2];
-   logic       r_pair;
    logic       r_restart_ack;
    logic       r_irq_ack;
    logic [2:0] r_irq_ack_level;
@@ -458,87 +474,362 @@ module fe_cxx(clk,
      end
    assign fe_exc_pending = 1'b0;
 
-   /* a uop from decoded fields: the op's attributes (uisa_attrs) and the fields */
-   function automatic uisa_dec_t fields_dec(input uisa_op_t op, input logic [5:0] rd,
-					    input logic [5:0] rs1, input logic [5:0] rs2,
-					    input logic [31:0] imm);
-      uisa_dec_t d;
-      begin
-	 d = uisa_attrs(op);
-	 d.rd = rd;
-	 d.rs1 = rs1;
-	 d.rs2 = rs2;
-	 d.imm = imm;
-	 d.tie_violation = d.tied & (rs1 != rd);
-	 fields_dec = d;
-      end
-   endfunction
-
-   uisa_dec_t t_dec0, t_dec1;
-   always_comb
-     begin
-	t_dec0 = fields_dec(r_l_op[0], r_l_rd[0], r_l_rs1[0], r_l_rs2[0], r_l_imm[0]);
-	t_dec1 = fields_dec(r_l_op[1], r_l_rd[1], r_l_rs1[1], r_l_rs2[1], r_l_imm[1]);
-     end
 
    /* an external cache flush (core.sv ext_flush_req, test-only: top.cc
     * --xflush-every): as fe_uisa, the next instruction is replaced by the flush
-    * op, at an instruction boundary only (r_sof); it restarts at that
-    * instruction's pc, so the model keeps the instruction (no ack) */
+    * op, at an instruction boundary only (r_sof): it goes in place of the
+    * decode register (dec68k rewinds to it); it restarts at that
+    * instruction's pc, so the model keeps the instruction (nothing written) */
    wire w_xflush0 = be_xflush_req & r_sof;
+   wire w_dec_ok = m68k_mode & be_dec_active & !be_dec_hold;
 
    /* rdg/wrg (uisa_uop.sv) in millicode, as fe_uisa: the U_GIDX first pass
     * retires with the guest register index (be_gidx_valid; its pc is a
     * millicode address) and the core restarts at it (a serializing replay,
     * restart_mc set).  Decode holds while it is at the ROB head (be_dec_hold),
-    * so the index is latched here before the replay is offered; the first
-    * millicode uop offered at that pc takes it, and the lane's ack clears it.
-    * Only millicode has rdg/wrg, so the match includes the lane's mc (68k and
-    * millicode addresses overlap). */
+    * so the index is latched here before the replay is written; a millicode
+    * lane at that pc takes it, and the write clears it.  Only millicode has
+    * rdg/wrg, so the match includes the lane's mc (68k and millicode addresses
+    * overlap). */
    logic r_gidx_valid;
    logic [4:0] r_gidx;
    logic [`M_WIDTH-1:0] r_gidx_pc;
-   wire w_gidx_0 = r_gidx_valid & r_l_mc[0] & (r_l_pc[0] == r_gidx_pc);
-   wire w_gidx_1 = r_gidx_valid & r_l_mc[1] & (r_l_pc[1] == r_gidx_pc);
+   logic w_gidx[4];
 
    /* the millicode return stack depth at decode (uisa_uop.sv: call / ret name
     * the renamed arch registers 50 + csp), as fe_uisa's r_dec_csp: the depth
-    * after every core uop the decode queue takes, reloaded from the retired
-    * depth (be_arch_csp) whenever the queue is cleared (every restart / flush).
-    * Core lane 1 decodes with lane 0's depth after it. */
+    * after every core uop written, reloaded from the retired depth
+    * (be_arch_csp) whenever the queue is cleared (every restart / flush).
+    * Lane k decodes with the depth after the lanes before it. */
    logic [2:0] r_dec_csp;
-   function automatic logic [2:0] csp_delta(input opcode_t op, input br_type_t bt);
+
+   /* the raw instruction queue and its decode register (dec68k.sv) */
+   dec68k dec(.clk(clk), .reset(reset | !m68k_mode), .dq_clear(be_dq_clear), .restart_valid(restart_valid),
+	      .dec_ok(w_dec_ok), .xflush(w_xflush0), .dq_free(be_dq_free), .pla_only(pla_only),
+	      .hand_n(r_hand_n), .hand_len(r_hand_len), .hand_clen(w_hclen), .hand_uop(w_hslot),
+	      .hand_pla(r_hand_pla), .hand_sys(r_hand_sys), .hand_rec(r_hand_rec), .free_entries(w_seq_free),
+	      .d_wr(w_dwr), .d_slot(w_s), .d_lv(w_lv), .d_nfield(w_dnfield));
+
+   /* lane k's depth: the lanes before it (uisa_uop's rule: a call pushes
+    * unless the stack is full, a return pops unless it is empty), so the four
+    * decode in parallel */
+   logic [2:0] w_csp0, w_csp1, w_csp2, w_csp3;
+   function automatic logic [2:0] csp_sdelta(input logic v, input fe_cslot_t s, input logic [2:0] csp);
       begin
-	 csp_delta = ((op == U_BR) && (bt == BT_CALL)) ? 3'd1 :
-		     ((op == U_BR) && (bt == BT_RET)) ? 3'd7 : 3'd0;
+	 csp_sdelta = 3'd0;
+	 if(v && (s.pk == PK_CALL) && (csp != 3'd4))
+	   csp_sdelta = 3'd1;
+	 else if(v && (s.pk == PK_RET) && (csp != 3'd0))
+	   csp_sdelta = 3'd7;
+      end
+   endfunction
+   assign w_csp0 = r_dec_csp;
+   assign w_csp1 = w_csp0 + csp_sdelta(w_lv[0], w_s[0], w_csp0);
+   assign w_csp2 = w_csp1 + csp_sdelta(w_lv[1], w_s[1], w_csp1);
+   assign w_csp3 = w_csp2 + csp_sdelta(w_lv[2], w_s[2], w_csp2);
+   function automatic logic [2:0] csp_of(input int k);
+      csp_of = (k == 0) ? w_csp0 : (k == 1) ? w_csp1 : (k == 2) ? w_csp2 : w_csp3;
+   endfunction
+
+   /* return-stack entry i is arch register 50 + i (uisa_uop.sv rstk_reg) */
+   function automatic logic [`LG_PRF_ENTRIES-1:0] cs_rstk(input logic [1:0] i);
+      cs_rstk = `LG_PRF_ENTRIES'(`UISA_RSTK_REG) + `LG_PRF_ENTRIES'(i);
+   endfunction
+   /* a slot's core uop with what decode knows filled in (pla68k_cf.vh pk):
+    * the call / ret register from the lane's depth, an rdg / wrg replay
+    * (uisa_uop.sv) when the guest register index is latched for it, with
+    * uisa_uop's last rules (a gsr write and a BTB false hit serialize) */
+   function automatic uop_t cs_fill(input fe_cslot_t s, input logic [2:0] csp, input logic gv,
+				    input logic [4:0] gi);
+      uop_t u;
+      logic [`LG_PRF_ENTRIES-1:0] g;
+      begin
+	 u = s.u;
+	 g = {{(`LG_PRF_ENTRIES-6){1'b0}}, 1'b1, gi};
+	 case(s.pk)
+	   PK_CALL:
+	     if(csp == 3'd4)
+	       u = cf_stop(s.u, UISA_CALL, `UISA_TT_RS_OVF);
+	     else
+	       u.dst = cs_rstk(csp[1:0]);
+	   PK_RET:
+	     if(csp == 3'd0)
+	       u = cf_stop(s.u, UISA_RET, `UISA_TT_RS_UNF);
+	     else
+	       u.srcA = cs_rstk(csp[1:0] - 2'd1);
+	   PK_GIDX:
+	     if(gv)
+	       begin
+		  u.op = U_ALU;
+		  u.uisa_op = UISA_ADDI;
+		  u.imm = '0;
+		  u.jmp_imm = '0;
+		  u.is_int = 1'b1;
+		  u.serializing_op = 1'b0;
+		  u.br_type = BT_NONE;
+		  u.srcA = s.rdg ? g : `LG_PRF_ENTRIES'(s.rs2);
+		  u.srcA_valid = 1'b1;
+		  u.dst = s.rdg ? `LG_PRF_ENTRIES'(s.rd) : g;
+		  u.dst_valid = s.rdg ? s.wr_rd : 1'b1;
+		  if(s.rdg && !s.wr_rd)
+		    begin
+		       u.op = NOP;
+		       u.is_int = 1'b0;
+		       u.srcA_valid = 1'b0;
+		    end
+		  if(u.dst_valid && (u.dst == `LG_PRF_ENTRIES'(`UISA_GSR_REG)))
+		    u.serializing_op = 1'b1;
+		  if(u.br_pred && !u.is_br && !u.serializing_op)
+		    begin
+		       u.serializing_op = 1'b1;
+		       u.br_type = BT_NOTBR;
+		    end
+	       end
+	   default:
+	     begin
+	     end
+	 endcase
+	 cs_fill = u;
+      end
+   endfunction
+   /* the external flush op in place of lane 0 (uisa_uop.sv xflush): it
+    * restarts at the lane's pc */
+   function automatic uop_t cs_flush(input uop_t l, input opcode_t op);
+      uop_t x;
+      begin
+	 x = '0;
+	 x.op = op;
+	 x.uisa_op = l.uisa_op;
+	 x.imm = l.imm;
+	 x.jmp_imm = l.jmp_imm;
+	 x.is_int = 1'b1;
+	 x.serializing_op = 1'b1;
+	 x.srcA_valid = 1'b1;
+	 x.pc = l.pc;
+	 x.npc = l.npc;
+	 x.pred_target = l.pred_target;
+	 x.br_pred = l.br_pred;
+	 x.bpu_idx = l.bpu_idx;
+	 x.usp = l.usp;
+	 x.cache_act = CA_NONE;
+`ifdef VERILATOR
+	 x.raw_insn = l.raw_insn;
+`endif
+	 cs_flush = x;
       end
    endfunction
 
-   uop_t t_c0_uop, t_c0_wb, t_c0_c, t_c1_uop, t_c1_wb, t_c1_c;
-   wire [2:0] w_dec_csp1 = r_dec_csp + csp_delta(t_c0_uop.op, t_c0_uop.br_type);
-   uisa_uop #(.GUEST_JR(1)) c0 (.xflush(w_xflush0), .xflush_op(be_xflush_op), .iacc_exc(r_l_ifault[0]), .iacc_mmu(ifault_mmu(r_l_isup[0])),
-		.gidx_valid(w_gidx_0), .gidx(r_gidx), .dec(t_dec0), .raw_insn(r_l_tag[0]),
-		.pc(r_l_pc[0]), .npc(r_l_npc[0]), .pred(r_l_pred[0]), .pred_target(r_l_ptgt[0]),
-		.bpu_idx(r_l_bpu[0]), .fold(!no_fold), .bwb(r_l_bwb[0]), .binc(r_l_binc[0]), .csp(r_dec_csp), .crack(r_l_mc[0] ? mc_crack : 6'd0),
-`ifdef ENABLE_CYCLE_ACCOUNTING
-		.fetch_cycle(64'd0),
-`endif
-		.uop(t_c0_uop), .uop_wb(t_c0_wb), .uop_c(t_c0_c));
-   uisa_uop #(.GUEST_JR(1)) c1 (.xflush(1'b0), .xflush_op(be_xflush_op), .iacc_exc(r_l_ifault[1]), .iacc_mmu(ifault_mmu(r_l_isup[1])),
-		.gidx_valid(w_gidx_1), .gidx(r_gidx), .dec(t_dec1), .raw_insn(r_l_tag[1]),
-		.pc(r_l_pc[1]), .npc(r_l_npc[1]), .pred(r_l_pred[1]), .pred_target(r_l_ptgt[1]),
-		.bpu_idx(r_l_bpu[1]), .fold(!no_fold), .bwb(r_l_bwb[1]), .binc(r_l_binc[1]), .csp(w_dec_csp1), .crack(r_l_mc[1] ? mc_crack : 6'd0),
-`ifdef ENABLE_CYCLE_ACCOUNTING
-		.fetch_cycle(64'd0),
-`endif
-		.uop(t_c1_uop), .uop_wb(t_c1_wb), .uop_c(t_c1_c));
+   uop_t t_core[4];
+   always_comb
+     begin
+	for(int k = 0; k < 4; k++)
+	  begin
+	     w_gidx[k] = r_gidx_valid & w_s[k].mc & (w_s[k].u.pc == r_gidx_pc);
+	     t_core[k] = cs_fill(w_s[k], csp_of(k), w_gidx[k], r_gidx);
+	  end
+     end
 
-   /* a writeback store: two core uops (uisa_uop leaves the first's eoi clear) */
-   wire w_wb0 = !t_c0_uop.eoi;
-   wire w_wb1 = !t_c1_uop.eoi;
-   wire w_dec_ok = m68k_mode & be_dec_active & !be_dec_hold;
-   /* which field lanes the core lanes carry this cycle */
-   logic t_lane1_offered;
+`ifdef VERILATOR
+   /* the checks: every lane's core uop is what uisa_uop makes of its field
+    * uop, with this cycle's depth, guest register index and flush (the
+    * field-form decode this replaces) */
+   uop_t t_cu[4], t_cwb[4];
+   generate
+      for(genvar g = 0; g < 4; g++)
+	begin : cu
+	   uop_t u, wb, cc;
+	   assign t_cu[g] = u;
+	   assign t_cwb[g] = wb;
+	   uisa_uop #(.GUEST_JR(1)) c (.xflush((g == 0) ? w_xflush0 : 1'b0), .xflush_op(be_xflush_op),
+				       .iacc_exc(w_s[g].fl.ifault), .iacc_mmu(ifault_mmu(w_s[g].fl.isup)),
+				       .gidx_valid(w_gidx[g]), .gidx(r_gidx),
+				       .dec(fe_fields_dec(w_s[g].fl.op, w_s[g].fl.rd, w_s[g].fl.rs1, w_s[g].fl.rs2, w_s[g].fl.imm)),
+				       .raw_insn(w_s[g].fl.tag),
+				       .pc(w_s[g].fl.pc), .npc(w_s[g].fl.npc), .pred(w_s[g].fl.pred), .pred_target(w_s[g].fl.ptgt),
+				       .bpu_idx(w_s[g].fl.bpu), .fold(!no_fold), .bwb(w_s[g].fl.bwb), .binc(w_s[g].fl.binc),
+				       .csp((g == 0) ? w_csp0 : (g == 1) ? w_csp1 : (g == 2) ? w_csp2 : w_csp3), .crack(w_s[g].fl.mc ? mc_crack : 6'd0),
+`ifdef ENABLE_CYCLE_ACCOUNTING
+				       .fetch_cycle(64'd0),
+`endif
+				       .uop(u), .uop_wb(wb), .uop_c(cc));
+	end
+   endgenerate
+   function automatic uop_t cf_noflow(input uop_t u);
+      uop_t x;
+      begin
+	 x = u;
+	 x.eoi = 1'b0;
+	 x.in_flow = 1'b0;
+	 x.flow_nf = 1'b0;
+	 x.mc = 1'b0;
+	 x.insn_end = 1'b0;
+	 x.mis = '0;
+	 cf_noflow = x;
+      end
+   endfunction
+   /* (the flush op: its informational uisa op and immediate aside) */
+   function automatic uop_t cf_noinfo(input uop_t u);
+      uop_t x;
+      begin
+	 x = cf_noflow(u);
+	 x.uisa_op = UISA_ILLEGAL;
+	 x.imm = '0;
+	 x.jmp_imm = '0;
+	 cf_noinfo = x;
+      end
+   endfunction
+   always_ff@(negedge clk)
+     begin
+	if(m68k_mode && !reset && !no_fold && (((r_hand_n != 2'd0) && r_hand_pla[0]) || ((r_hand_n == 2'd2) && r_hand_pla[1])))
+	  begin
+	     $display("FE CORE ROW: the core-form PLA rows are built without base-update folding (--no-fold 1)");
+	     $stop;
+	  end
+	if(m68k_mode && !reset && t_xf && (cf_noinfo(cs_flush(w_s[0].u, be_xflush_op)) != cf_noinfo(t_cu[0])))
+	  begin
+	     $display("FE CORE ROW: the flush op differs from uisa_uop's");
+	     $display("  slot %x", cf_noinfo(cs_flush(w_s[0].u, be_xflush_op)));
+	     $display("  uisa %x", cf_noinfo(t_cu[0]));
+	     $stop;
+	  end
+	for(int k = 0; k < 4; k++)
+	  begin
+	     if(m68k_mode && !reset && w_dwr && !be_dq_clear && w_lv[k] && !w_s[k].pstop &&
+		(cf_noflow(t_core[k]) != cf_noflow(w_s[k].part ? t_cwb[k] : t_cu[k])))
+	       begin
+		  $display("FE CORE ROW: lane %0d (pc %x op %0d part %b pk %0d csp %0d gidx %b) differs from uisa_uop's core uop",
+			   k, w_s[k].fl.pc, w_s[k].fl.op, w_s[k].part, w_s[k].pk, csp_of(k), w_gidx[k]);
+		  $display("  slot %x", cf_noflow(t_core[k]));
+		  $display("  uisa %x", cf_noflow(w_s[k].part ? t_cwb[k] : t_cu[k]));
+		  $stop;
+	       end
+	  end
+     end
+
+   /* a C++ piece as core slots: each field uop through uisa_uop as decode
+    * used to (the stand-in for a slow-path ROM's core-form rows): one slot,
+    * or two for a writeback store or a cracked millicode access.  What only
+    * decode knows -- the return stack depth, the guest register index, the
+    * flush -- it fills in (cs_fill); here a call / ret gets depth 1 */
+   uop_t t_hu[2][4], t_hwb[2][4], t_hc[2][4];
+   generate
+      for(genvar g = 0; g < 8; g++)
+	begin : hu
+	   localparam int F = g / 4, K = g % 4;
+	   uop_t u, wb, cc;
+	   assign t_hu[F][K] = u;
+	   assign t_hwb[F][K] = wb;
+	   assign t_hc[F][K] = cc;
+	   uisa_uop #(.GUEST_JR(1)) c (.xflush(1'b0), .xflush_op(be_xflush_op),
+				       .iacc_exc(r_hand[F][K].ifault), .iacc_mmu(ifault_mmu(r_hand[F][K].isup)),
+				       .gidx_valid(1'b0), .gidx(5'd0),
+				       .dec(fe_fields_dec(r_hand[F][K].op, r_hand[F][K].rd, r_hand[F][K].rs1, r_hand[F][K].rs2, r_hand[F][K].imm)),
+				       .raw_insn(r_hand[F][K].tag),
+				       .pc(r_hand[F][K].pc), .npc(r_hand[F][K].npc), .pred(r_hand[F][K].pred),
+				       .pred_target(r_hand[F][K].ptgt), .bpu_idx(r_hand[F][K].bpu), .fold(!no_fold),
+				       .bwb(r_hand[F][K].bwb), .binc(r_hand[F][K].binc),
+				       .csp(3'd1), .crack(r_hand[F][K].mc ? mc_crack : 6'd0),
+`ifdef ENABLE_CYCLE_ACCOUNTING
+				       .fetch_cycle(64'd0),
+`endif
+				       .uop(u), .uop_wb(wb), .uop_c(cc));
+	end
+   endgenerate
+   always_comb
+     begin
+	fe_lane_t l;
+	uisa_dec_t d;
+	logic two;
+	int n;
+	l = '0;
+	d = '0;
+	two = 1'b0;
+	n = 0;
+	for(int f = 0; f < 2; f++)
+	  begin
+	     n = 0;
+	     for(int k = 0; k < 4; k++)
+	       w_hslot[f][k] = '0;
+	     for(int k = 0; k < 4; k++)
+	       begin
+		  l = r_hand[f][k];
+		  if((3'(k) < r_hand_len[f]) && !r_hand_pla[f] && (n < 4))
+		    begin
+		       d = fe_fields_dec(l.op, l.rd, l.rs1, l.rs2, l.imm);
+		       two = !t_hu[f][k].eoi;
+		       w_hslot[f][n].u = t_hu[f][k];
+		       w_hslot[f][n].eoi = two ? 1'b0 : l.eoi;
+		       w_hslot[f][n].iend = two ? 1'b0 : l.iend;
+		       w_hslot[f][n].mc = l.mc;
+		       w_hslot[f][n].mis = l.mis;
+		       w_hslot[f][n].pk = l.ifault ? PK_NONE :
+					  (l.op == UISA_CALL) ? PK_CALL :
+					  (l.op == UISA_RET) ? PK_RET :
+					  ((l.op == UISA_RDG) || (l.op == UISA_WRG)) ? PK_GIDX : PK_NONE;
+		       w_hslot[f][n].rdg = l.op == UISA_RDG;
+		       w_hslot[f][n].rd = l.rd;
+		       w_hslot[f][n].rs2 = l.rs2;
+		       w_hslot[f][n].wr_rd = d.writes_rd & (l.rd != 6'd0);
+		       w_hslot[f][n].fl = l;
+		       w_hslot[f][n].fv = 1'b1;
+		       w_hslot[f][n].part = 1'b0;
+		       n = n + 1;
+		       if(two && (n < 4))
+			 begin
+			    w_hslot[f][n].u = t_hwb[f][k];
+			    w_hslot[f][n].eoi = l.eoi;
+			    w_hslot[f][n].iend = l.iend;
+			    w_hslot[f][n].mc = l.mc;
+			    w_hslot[f][n].mis = l.mis;
+			    w_hslot[f][n].fl = l;
+			    w_hslot[f][n].fv = 1'b0;
+			    w_hslot[f][n].part = 1'b1;
+			    n = n + 1;
+			 end
+		       else if(two)
+			 n = 5;
+		    end
+	       end
+	     w_hclen[f] = r_hand_pla[f] ? r_hand_clen[f] : 3'(n);
+	  end
+     end
+   always_ff@(negedge clk)
+     begin
+	for(int f = 0; f < 2; f++)
+	  begin
+	     if(m68k_mode && !reset && (2'(f) < r_hand_n) && !r_hand_pla[f] &&
+		((w_hclen[f] == 3'd0) || (w_hclen[f] > 3'd4) || (w_hclen[f] > r_hand_clen[f])))
+	       begin
+		  $display("FE SLOTS: piece %0d of %0d field uops is %0d core uops, the model's count %0d", f,
+			   r_hand_len[f], w_hclen[f], r_hand_clen[f]);
+		  $stop;
+	       end
+	     for(int k = 0; k < 4; k++)
+	       begin
+		  if(m68k_mode && !reset && (2'(f) < r_hand_n) && !r_hand_pla[f] && (3'(k) < r_hand_len[f]) &&
+		     !t_hu[f][k].eoi && !t_hwb[f][k].eoi)
+		    begin
+		       $display("FE SLOTS: a three-uop crack (uop_c) in a handed piece");
+		       $stop;
+		    end
+	       end
+	  end
+     end
+`else
+   /* synthesis: the stub's slots (below) */
+   fe_cslot_t r_hslot[2][4];
+   logic [127:0] r_lfsr;
+   wire [575:0] w_rnd = {r_lfsr[63:0], {4{r_lfsr}}};
+   always_comb
+     begin
+	for(int f = 0; f < 2; f++)
+	  begin
+	     w_hclen[f] = r_hand_clen[f];
+	     for(int k = 0; k < 4; k++)
+	       w_hslot[f][k] = r_hslot[f][k];
+	  end
+     end
+`endif
 
    /* the flow bits (uop.vh in_flow, flow_nf) of a core uop: first = it begins
     * its ICQ instruction, last = it ends it (eoi).  No flow is serialized.
@@ -557,52 +848,41 @@ module fe_cxx(clk,
       end
    endfunction
 
+   /* the core uops written: the valid lanes' in order, one each; or the flush
+    * op alone in place of the group */
+   logic t_xf, t_first;
+   logic [2:0] t_n;
    always_comb
      begin
-	fe_uop0 = t_c0_uop;
-	fe_uop1 = t_c1_uop;
-	fe_uop0_valid = 1'b0;
-	fe_uop1_valid = 1'b0;
-	fe_uop_pair = 1'b0;
-	t_lane1_offered = 1'b0;
-	if(w_dec_ok && r_l_valid[0])
+	for(int k = 0; k < 4; k++)
 	  begin
-	     fe_uop0_valid = 1'b1;
-	     if(w_xflush0)
+	     fe_push[k] = t_core[0];
+	  end
+	t_n = 3'd0;
+	t_first = r_sof;
+	t_xf = w_dec_ok & w_lv[0] & w_xflush0 & !be_dq_clear & !restart_valid;
+	if(t_xf)
+	  begin
+	     /* the flush op alone.  It restarts at its own pc, in its uop's space
+	      * (mc), and never ends a 68k instruction */
+	     fe_push[0] = set_flow(cs_flush(w_s[0].u, be_xflush_op), 1'b1, 1'b1, w_s[0].mc, 1'b0);
+	     t_n = 3'd1;
+	  end
+	else if(w_dwr)
+	  begin
+	     for(int k = 0; k < 4; k++)
 	       begin
-		  /* the flush op alone (uisa_uop: eoi set).  It restarts at its own
-		   * pc, in its uop's space (mc), and never ends a 68k instruction */
-		  fe_uop0 = set_flow(t_c0_uop, 1'b1, 1'b1, r_l_mc[0], 1'b0);
-		  fe_uop0.mis = 4'd0;
-	       end
-	     else if(w_wb0)
-	       begin
-		  /* the store, then the base update (the 68k instruction's eoi) */
-		  fe_uop0 = set_flow(t_c0_uop, r_sof, 1'b0, r_l_mc[0], 1'b0);
-		  fe_uop1 = set_flow(t_c0_wb, 1'b0, r_l_eoi[0], r_l_mc[0], r_l_end[0]);
-		  /* (MA: a cracked piece -- --crack's millicode split -- carries
-		   * its mis on both core uops; only the access can fault) */
-		  fe_uop0.mis = r_l_mis[0];
-		  fe_uop1.mis = r_l_mis[0];
-		  fe_uop1_valid = 1'b1;
-		  fe_uop_pair = 1'b1;
-	       end
-	     else
-	       begin
-		  fe_uop0 = set_flow(t_c0_uop, r_sof, r_l_eoi[0], r_l_mc[0], r_l_end[0]);
-		  fe_uop1 = set_flow(t_c1_uop, r_l_eoi[0], r_l_eoi[1], r_l_mc[1], r_l_end[1]);
-		  fe_uop0.mis = r_l_mis[0];
-		  fe_uop1.mis = r_l_mis[1];
-		  t_lane1_offered = r_l_valid[1] & !w_wb1;
-		  fe_uop1_valid = t_lane1_offered;
-		  fe_uop_pair = t_lane1_offered & r_pair;
+		  if(w_lv[k])
+		    begin
+		       fe_push[t_n[1:0]] = set_flow(t_core[k], t_first, w_s[k].eoi, w_s[k].mc, w_s[k].iend);
+		       fe_push[t_n[1:0]].mis = w_s[k].mis;
+		       t_n = t_n + 3'd1;
+		       t_first = w_s[k].eoi;
+		    end
 	       end
 	  end
+	fe_n = t_n;
      end
-
-   /* the field lanes the queue took */
-   wire w_ack0 = fe_uop0_valid & be_dq_ack0 & !be_dq_clear & !w_xflush0;
-   wire w_ack1 = t_lane1_offered & be_dq_ack1 & !be_dq_clear;
 
    always_comb
      begin
@@ -611,13 +891,9 @@ module fe_cxx(clk,
 	  begin
 	     n_sof = 1'b1;
 	  end
-	else if(fe_uop1_valid & be_dq_ack1)
+	else if(t_n != 3'd0)
 	  begin
-	     n_sof = fe_uop1.eoi;
-	  end
-	else if(fe_uop0_valid & be_dq_ack0)
-	  begin
-	     n_sof = fe_uop0.eoi;
+	     n_sof = fe_push[t_n[1:0] - 2'd1].eoi;
 	  end
      end
 
@@ -633,7 +909,8 @@ module fe_cxx(clk,
 	     r_gidx <= be_gidx;
 	     r_gidx_pc <= be_gidx_pc;
 	  end
-	else if((w_ack0 & w_gidx_0) | (w_ack1 & w_gidx_1))
+	else if(!be_dq_clear && ((w_dwr && ((w_lv[0] & w_gidx[0]) | (w_lv[1] & w_gidx[1]) | (w_lv[2] & w_gidx[2]) |
+					      (w_lv[3] & w_gidx[3]))) || (t_xf & w_gidx[0])))
 	  begin
 	     r_gidx_valid <= 1'b0;
 	  end
@@ -649,26 +926,134 @@ module fe_cxx(clk,
 	  begin
 	     r_dec_csp <= be_arch_csp;
 	  end
-	else if(fe_uop1_valid & be_dq_ack1)
+	else if(w_dwr)
 	  begin
-	     r_dec_csp <= r_dec_csp + csp_delta(fe_uop0.op, fe_uop0.br_type) + csp_delta(fe_uop1.op, fe_uop1.br_type);
-	  end
-	else if(fe_uop0_valid & be_dq_ack0)
-	  begin
-	     r_dec_csp <= r_dec_csp + csp_delta(fe_uop0.op, fe_uop0.br_type);
+	     r_dec_csp <= w_csp3 + csp_sdelta(w_lv[3], w_s[3], w_csp3);
 	  end
      end
 
 `ifdef VERILATOR
+   /* R1: a lane from the model's fields: lane l it offers (fe68k_out) */
+   function automatic fe_lane_t fo_lane(input int f0, input int f1, input int f2, input int f3,
+					input int f4, input int f5, input int f6, input int f7,
+					input int f8, input int f9, input int f10, input int f11,
+					input int f12, input int f13, input int f14, input int f15);
+      fe_lane_t x;
+      begin
+	 x.valid = f0 != 0;
+	 x.op = uisa_op_t'(f1);
+	 x.rd = 6'(f2);
+	 x.rs1 = 6'(f3);
+	 x.rs2 = 6'(f4);
+	 x.imm = f5;
+	 x.pc = f6;
+	 x.npc = f7;
+	 x.eoi = f8 != 0;
+	 x.pred = f9 != 0;
+	 x.ptgt = f10;
+	 x.bpu = `LG_BPU_TBL_SZ'(f11);
+	 x.mc = f12 != 0;
+	 x.iend = f13 != 0;
+	 x.tag = f14;
+	 x.bwb = ((f15 >> 16) & 1) != 0;
+	 x.binc = 16'(f15);
+	 x.mis = 4'(f15 >> 17);
+	 x.ifault = ((f15 >> 21) & 1) != 0;
+	 x.isup = ((f15 >> 22) & 1) != 0;
+	 fo_lane = x;
+      end
+   endfunction
+   /* the k-th uop of the f-th flow handed over this cycle */
+   /* PLA slice: the PLA map (pla68k_map.hex), read at decode: the opword's
+    * {kind, len, ilen, base} */
+   pla_map_t pla_map_rom[65536];
+   initial $readmemh(`PLA_MAP_HEX, pla_map_rom);
+
+   /* the record of handed flow f, a PLA record (fe68k_hand 17-20): the
+    * prediction is its last uop's */
+   function automatic pla_rec_t hand_rec(input int f);
+      pla_rec_t r;
+      pla_map_t m;
+      int last;
+      begin
+	 r.op = 16'(fe68k_hand(f, 0, 18));
+	 m = pla_map_rom[r.op];
+	 r.w = {32'(fe68k_hand(f, 0, 20)), 32'(fe68k_hand(f, 0, 19))};
+	 r.pc = fe68k_hand(f, 0, FO_PC);
+	 r.npc = fe68k_hand(f, 0, FO_NPC);
+	 last = fe68k_hand(f, 0, 16) - 1;
+	 r.pred = fe68k_hand(f, last, FO_PRED) != 0;
+	 r.ptgt = fe68k_hand(f, last, FO_PTGT);
+	 r.bpu = `LG_BPU_TBL_SZ'(fe68k_hand(f, last, FO_BPU));
+	 r.tag = fe68k_hand(f, 0, FO_TAG);
+	 r.base = m.base;
+	 r.len = m.len;
+	 if((fe68k_hand(f, 0, 17) != 0) && (4'(fe68k_hand(f, 0, 21)) != m.clen))
+	   begin
+	      $display("FE PLA: opword %04x handed as a PLA record of %0d core uops, the map's %0d", r.op,
+		       fe68k_hand(f, 0, 21), m.clen);
+	      $stop;
+	   end
+	 if((fe68k_hand(f, 0, 17) != 0) && (m.kind != 3'd1))
+	   begin
+	      $display("FE PLA: opword %04x handed as a PLA record, map kind %0d", r.op, m.kind);
+	      $stop;
+	   end
+	 hand_rec = r;
+      end
+   endfunction
+
+   function automatic fe_lane_t hand_uop(input int f, input int k);
+      hand_uop = fo_lane(fe68k_hand(f, k, 0), fe68k_hand(f, k, 1), fe68k_hand(f, k, 2), fe68k_hand(f, k, 3),
+			 fe68k_hand(f, k, 4), fe68k_hand(f, k, 5), fe68k_hand(f, k, 6), fe68k_hand(f, k, 7),
+			 fe68k_hand(f, k, 8), fe68k_hand(f, k, 9), fe68k_hand(f, k, 10), fe68k_hand(f, k, 11),
+			 fe68k_hand(f, k, 12), fe68k_hand(f, k, 13), fe68k_hand(f, k, 14), fe68k_hand(f, k, 15));
+   endfunction
+`ifdef FE_SHADOW
+   /* 4-uop decode shadow (FE_SHADOW): every field uop written must be the
+    * model's next one (fe68k_qf, before this cycle's fe68k_tick pops them) */
+   import "DPI-C" function int fe68k_qf(input int l, input int field);
+   function automatic fe_lane_t model_q(input int l);
+      model_q = fo_lane(fe68k_qf(l, 0), fe68k_qf(l, 1), fe68k_qf(l, 2), fe68k_qf(l, 3),
+			fe68k_qf(l, 4), fe68k_qf(l, 5), fe68k_qf(l, 6), fe68k_qf(l, 7),
+			fe68k_qf(l, 8), fe68k_qf(l, 9), fe68k_qf(l, 10), fe68k_qf(l, 11),
+			fe68k_qf(l, 12), fe68k_qf(l, 13), fe68k_qf(l, 14), fe68k_qf(l, 15));
+   endfunction
+   task automatic shadow_check();
+      int l;
+      fe_lane_t m;
+      begin
+	 l = 0;
+	 for(int k = 0; k < 4; k++)
+	   begin
+	      if(w_dwr && w_lv[k] && w_s[k].fv)
+		begin
+		   m = model_q(l);
+		   if(m != w_s[k].fl)
+		     begin
+			$display("FE_SHADOW: decode lane %0d differs from the model's uop %0d", k, l);
+			$display("  dec   v %b op %0d rd %0d rs1 %0d rs2 %0d imm %x pc %x npc %x eoi %b mc %b end %b tag %0d",
+				 w_s[k].fl.valid, w_s[k].fl.op, w_s[k].fl.rd, w_s[k].fl.rs1, w_s[k].fl.rs2, w_s[k].fl.imm,
+				 w_s[k].fl.pc, w_s[k].fl.npc, w_s[k].fl.eoi, w_s[k].fl.mc, w_s[k].fl.iend, w_s[k].fl.tag);
+			$display("  model v %b op %0d rd %0d rs1 %0d rs2 %0d imm %x pc %x npc %x eoi %b mc %b end %b tag %0d",
+				 m.valid, m.op, m.rd, m.rs1, m.rs2, m.imm, m.pc, m.npc, m.eoi, m.mc, m.iend, m.tag);
+			$stop;
+		     end
+		   l = l + 1;
+		end
+	   end
+      end
+   endtask
+`endif
    /* debug: +fe68k_csp traces the decode-side return stack depth */
    always_ff@(posedge clk)
      begin
 	if(m68k_mode && !reset && ($test$plusargs("fe68k_csp") != 0) &&
-	   (be_dq_clear || (fe_uop0_valid & be_dq_ack0) || restart_valid))
+	   (be_dq_clear || (fe_n != 3'd0) || restart_valid))
 	  begin
-	     $display("[FE68K CSP] csp %d clear %b arch %d ack0 %b pc0 %x op0 %d bt0 %d ack1 %b pc1 %x op1 %d bt1 %d rst %b %x",
-		      r_dec_csp, be_dq_clear, be_arch_csp, fe_uop0_valid & be_dq_ack0, fe_uop0.pc, fe_uop0.op, fe_uop0.br_type,
-		      fe_uop1_valid & be_dq_ack1, fe_uop1.pc, fe_uop1.op, fe_uop1.br_type, restart_valid, restart_pc);
+	     $display("[FE68K CSP] csp %d clear %b arch %d n %0d pc0 %x op0 %d bt0 %d pc1 %x op1 %d bt1 %d rst %b %x",
+		      r_dec_csp, be_dq_clear, be_arch_csp, fe_n, fe_push[0].pc, fe_push[0].op, fe_push[0].br_type,
+		      fe_push[1].pc, fe_push[1].op, fe_push[1].br_type, restart_valid, restart_pc);
 	  end
      end
    always_ff@(posedge clk)
@@ -680,7 +1065,14 @@ module fe_cxx(clk,
 		       be_gsr_busy ? 1 : 0, be_iwalk_ok ? 1 : 0, atc_flush.valid ? 1 : 0,
 		       iwalk_ack ? 1 : 0, iwalk_rsp_valid ? 1 : 0, iwalk_rsp_fault ? 1 : 0,
 		       int'(iwalk_rsp_mmusr), int'(iwalk_rsp_pa));
-	     fe68k_tick(reset ? 1 : 0, w_ack0 ? 1 : 0, w_ack1 ? 1 : 0,
+	     fe68k_seq_in(int'(w_seq_free));
+`ifdef FE_SHADOW
+	     if(!reset)
+	       begin
+		  shadow_check();
+	       end
+`endif
+	     fe68k_tick(reset ? 1 : 0, (w_dwr & !be_dq_clear) ? int'(w_dnfield) : 0, 0,
 			be_dq_clear ? 1 : 0, be_dec_active ? 1 : 0, be_dec_hold ? 1 : 0,
 			restart_valid ? 1 : 0, 32'(restart_pc), restart_mc ? 1 : 0,
 			r_exc_mis ? (be_exc_acc[1] ? 5 : 4) :
@@ -690,33 +1082,26 @@ module fe_cxx(clk,
 			r_rsp_w[0], r_rsp_w[1], r_rsp_w[2], r_rsp_w[3],
 			branch_pc_valid ? 1 : 0, 32'(branch_pc), 32'(branch_target), took_branch ? 1 : 0,
 			32'(branch_type), branch_fault ? 1 : 0, 32'(branch_bpu_idx));
-	     for(int l = 0; l < 2; l++)
+	     /* R1: the flows handed to the uop sequencer: the decode output
+	      * register */
+	     r_hand_n <= 2'(fe68k_hand(-1, 0, 0));
+	     for(int f = 0; f < 2; f++)
 	       begin
-		  r_l_valid[l] <= fe68k_out(16 * l + FO_VALID) != 0;
-		  r_l_op[l] <= uisa_op_t'(fe68k_out(16 * l + FO_OP));
-		  r_l_rd[l] <= 6'(fe68k_out(16 * l + FO_RD));
-		  r_l_rs1[l] <= 6'(fe68k_out(16 * l + FO_RS1));
-		  r_l_rs2[l] <= 6'(fe68k_out(16 * l + FO_RS2));
-		  r_l_imm[l] <= fe68k_out(16 * l + FO_IMM);
-		  r_l_pc[l] <= fe68k_out(16 * l + FO_PC);
-		  r_l_npc[l] <= fe68k_out(16 * l + FO_NPC);
-		  r_l_eoi[l] <= fe68k_out(16 * l + FO_EOI) != 0;
-		  r_l_pred[l] <= fe68k_out(16 * l + FO_PRED) != 0;
-		  r_l_ptgt[l] <= fe68k_out(16 * l + FO_PTGT);
-		  r_l_bpu[l] <= `LG_BPU_TBL_SZ'(fe68k_out(16 * l + FO_BPU));
-		  r_l_mc[l] <= fe68k_out(16 * l + FO_MC) != 0;
-		  r_l_end[l] <= fe68k_out(16 * l + FO_END) != 0;
-		  r_l_tag[l] <= fe68k_out(16 * l + FO_TAG);
-		  r_l_bwb[l] <= ((fe68k_out(16 * l + FO_BWB) >> 16) & 1) != 0;
-		  r_l_binc[l] <= 16'(fe68k_out(16 * l + FO_BWB));
-		  r_l_mis[l] <= 4'(fe68k_out(16 * l + FO_BWB) >> 17);
-		  r_l_ifault[l] <= ((fe68k_out(16 * l + FO_BWB) >> 21) & 1) != 0;
-		  r_l_isup[l] <= ((fe68k_out(16 * l + FO_BWB) >> 22) & 1) != 0;
+		  r_hand_len[f] <= 3'(fe68k_hand(f, 0, 16));
+		  r_hand_pla[f] <= fe68k_hand(f, 0, 17) != 0;
+		  r_hand_sys[f] <= fe68k_hand(f, 0, 22) != 0;
+		  r_hand_rec[f] <= (fe68k_hand(f, 0, 17) != 0) ? hand_rec(f) : '0;
+		  /* a PLA record's core uops are the map's (hand_rec checks the
+		   * model's agree) */
+		  r_hand_clen[f] <= 3'(fe68k_hand(f, 0, 21));
+		  for(int k = 0; k < 4; k++)
+		    begin
+		       r_hand[f][k] <= (k < fe68k_hand(f, 0, 16) && fe68k_hand(f, 0, 17) == 0) ? hand_uop(f, k) : '0;
+		    end
 	       end
 	     r_iwalk_req <= fe68k_out(FO_IWALK_REQ) != 0;
 	     r_iwalk_va <= fe68k_out(FO_IWALK_VA);
 	     r_iwalk_sup <= fe68k_out(FO_IWALK_SUP) != 0;
-	     r_pair <= fe68k_out(FO_PAIR) != 0;
 	     r_restart_ack <= fe68k_out(FO_RESTART_ACK) != 0;
 	     r_irq_ack <= fe68k_out(FO_IRQ_ACK) != 0;
 	     r_irq_ack_level <= 3'(fe68k_out(FO_IRQ_ACK_LEVEL));
@@ -727,33 +1112,10 @@ module fe_cxx(clk,
 	  end
 	else
 	  begin
-	     for(int l = 0; l < 2; l++)
-	       begin
-		  r_l_valid[l] <= 1'b0;
-		  r_l_op[l] <= UISA_ILLEGAL;
-		  r_l_rd[l] <= 6'd0;
-		  r_l_rs1[l] <= 6'd0;
-		  r_l_rs2[l] <= 6'd0;
-		  r_l_imm[l] <= 32'd0;
-		  r_l_pc[l] <= 32'd0;
-		  r_l_npc[l] <= 32'd0;
-		  r_l_eoi[l] <= 1'b1;
-		  r_l_pred[l] <= 1'b0;
-		  r_l_ptgt[l] <= 32'd0;
-		  r_l_bpu[l] <= '0;
-		  r_l_mc[l] <= 1'b0;
-		  r_l_end[l] <= 1'b0;
-		  r_l_tag[l] <= 32'd0;
-		  r_l_bwb[l] <= 1'b0;
-		  r_l_binc[l] <= 16'd0;
-		  r_l_mis[l] <= 4'd0;
-		  r_l_ifault[l] <= 1'b0;
-		  r_l_isup[l] <= 1'b0;
-	       end
+	     r_hand_n <= 2'd0;
 	     r_iwalk_req <= 1'b0;
 	     r_iwalk_va <= 32'd0;
 	     r_iwalk_sup <= 1'b0;
-	     r_pair <= 1'b0;
 	     r_restart_ack <= 1'b0;
 	     r_irq_ack <= 1'b0;
 	     r_irq_ack_level <= 3'd0;
@@ -786,7 +1148,8 @@ module fe_cxx(clk,
 `ifndef ENABLE_FOLD
 	/* (the RTL has no folding: machine.vh ENABLE_FOLD; top.cc --no-fold 0 asks
 	 * the model for it) */
-	if(!reset && m68k_mode && ((r_l_valid[0] && r_l_bwb[0]) || (r_l_valid[1] && r_l_bwb[1])))
+	if(!reset && m68k_mode && ((w_lv[0] && w_s[0].fl.bwb) || (w_lv[1] && w_s[1].fl.bwb) ||
+				   (w_lv[2] && w_s[2].fl.bwb) || (w_lv[3] && w_s[3].fl.bwb)))
 	  begin
 	     $display("FOLD: a folded uop, but this RTL has no base-update folding (+define+ENABLE_FOLD)");
 	     $stop;
@@ -803,34 +1166,25 @@ module fe_cxx(clk,
     * stands in for the model's lane fields, so every path a front end can
     * drive into the core is kept; the RTL front end (decoder, ITLB, L1I) is
     * not here and is sized on its own */
-   logic [127:0] r_lfsr;
    always_ff@(posedge clk)
      begin
 	r_lfsr <= reset ? 128'h1 : {r_lfsr[126:0], r_lfsr[127] ^ r_lfsr[125] ^ r_lfsr[100] ^ r_lfsr[98]};
-	for(int l = 0; l < 2; l++)
+	/* (it stands in for the model's handed pieces and PLA records, so the
+	 * raw instruction queue and decode are sized too) */
+	r_hand_n <= r_lfsr[1:0];
+	for(int f = 0; f < 2; f++)
 	  begin
-	     r_l_valid[l] <= r_lfsr[l];
-	     r_l_op[l] <= uisa_op_t'(r_lfsr[64 * l + 2 +: $bits(uisa_op_t)]);
-	     r_l_rd[l] <= r_lfsr[64 * l + 12 +: 6];
-	     r_l_rs1[l] <= r_lfsr[64 * l + 18 +: 6];
-	     r_l_rs2[l] <= r_lfsr[64 * l + 24 +: 6];
-	     r_l_imm[l] <= r_lfsr[64 * l + 30 +: 32];
-	     r_l_pc[l] <= r_lfsr[64 * l + 32 +: 32];
-	     r_l_npc[l] <= r_lfsr[64 * l + 31 +: 32];
-	     r_l_eoi[l] <= r_lfsr[64 * l + 40];
-	     r_l_pred[l] <= r_lfsr[64 * l + 41];
-	     r_l_ptgt[l] <= r_lfsr[64 * l + 1 +: 32];
-	     r_l_bpu[l] <= r_lfsr[64 * l + 42 +: `LG_BPU_TBL_SZ];
-	     r_l_mc[l] <= r_lfsr[64 * l + 50];
-	     r_l_end[l] <= r_lfsr[64 * l + 51];
-	     r_l_tag[l] <= 32'd0;
-	     r_l_bwb[l] <= r_lfsr[64 * l + 52];
-	     r_l_binc[l] <= r_lfsr[64 * l + 44 +: 16];
-	     r_l_mis[l] <= r_lfsr[64 * l + 53 +: 4];
-	     r_l_ifault[l] <= r_lfsr[64 * l + 57];
-	     r_l_isup[l] <= r_lfsr[64 * l + 58];
+	     r_hand_len[f] <= 3'd1 + {1'b0, r_lfsr[4 * f + 2 +: 2]};
+	     r_hand_clen[f] <= 3'd1 + {1'b0, r_lfsr[4 * f + 4 +: 2]};
+	     r_hand_pla[f] <= r_lfsr[f + 70];
+	     r_hand_sys[f] <= r_lfsr[f + 72];
+	     r_hand_rec[f] <= pla_rec_t'({r_lfsr, r_lfsr} >> (f * 17));
+	     /* a slow-path ROM's core slots (any bits) */
+	     for(int k = 0; k < 4; k++)
+	       begin
+		  r_hslot[f][k] <= fe_cslot_t'(w_rnd[(8 * f + k) % 64 +: $bits(fe_cslot_t)]);
+	       end
 	  end
-	r_pair <= r_lfsr[59];
 	r_restart_ack <= r_lfsr[60];
 	r_irq_ack <= r_lfsr[61];
 	r_irq_ack_level <= r_lfsr[62 +: 3];

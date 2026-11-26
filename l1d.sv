@@ -369,6 +369,9 @@ module l1d(clk,
       logic			  b,s,w;
       if(r.op == MEM_LD || r.op == MEM_SD)
 	return 16'hff << {r.addr[DWORD_START], 3'b0};
+      /* MOVE16: the whole line, whatever the low address bits */
+      if(r.op == MEM_M16R || r.op == MEM_M16W)
+	return 16'hffff;
 
       b = 	(r.op == MEM_SB | r.op == MEM_LB | r.op == MEM_LBU);
       s = 	(r.op == MEM_SH | r.op == MEM_LH | r.op == MEM_LHU);
@@ -509,6 +512,12 @@ endfunction
    logic [31:0] 			  t_array_out_b32[WORDS_PER_CL-1:0];
    logic [31:0] 			  t_w32, t_bswap_w32;
    logic [31:0] 			  t_cas_wd;   /* casa: the word it writes back */
+   /* MOVE16 (machine.vh MEM_M16R / MEM_M16W): the source line, read by the
+    * read pass and written over the destination line by the write pass.  The
+    * mov16 is alone at the ROB head between its passes (the LSU issues it
+    * only as its oldest op, the l1d makes it only non-speculative with the
+    * queue empty), so one buffer serves; a restart re-runs the read pass */
+   logic [L1D_CL_LEN_BITS-1:0] 		  r_m16_buf, n_m16_buf;
    logic [31:0] 			  t_w32_2, t_bswap_w32_2;
 
    logic 				  t_got_rd_retry, t_port2_hit_cache;
@@ -821,7 +830,7 @@ endfunction
     * cycle later, so that slot is always free. */
    wire					 w_fill_bypass = w_cacheable_mem_rsp_valid &
 					 (r_mem_req_opcode == MEM_LW) &
-					 r_req.lsu_hold & !r_req.is_store;
+					 r_req.lsu_hold & !r_req.is_store & !r_req.is_atomic;
    mem_rsp_t				 t_fill_rsp, r_fill_rsp;
    /* start the fill straight from the port-2 miss (no MQ pop + port-1 re-lookup) */
    logic				 t_direct_fill_ok, t_direct_fill;
@@ -1799,6 +1808,7 @@ endfunction
    always_ff@(posedge clk)
      begin
 	r_req <= n_req;
+	r_m16_buf <= n_m16_buf;
 	r_req_idx <= n_req_idx;
 	r_req2 <= n_req2;
 	r_core_mem_rsp <= n_core_mem_rsp;
@@ -2460,6 +2470,13 @@ endfunction
 	       t_array_data = merge_cl64(t_data, bswap64(r_req.data[63:0]), r_req.addr[DWORD_START]);
 	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
 	    end
+	  MEM_M16W:
+	    begin
+	       /* MOVE16's write pass: the whole line, from the read pass's buffer
+		* (a miss fills the line first, like any store: allocate) */
+	       t_array_data = r_m16_buf;
+	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
+	    end
 	  MEM_CAS:
 	    begin
 	       /* old word back (as ld); the word is written back either way (the
@@ -2918,6 +2935,7 @@ endfunction
 	n_req = r_req;
 	n_req_idx = r_req_idx;
 	n_req2 = r_req2;
+	n_m16_buf = r_m16_buf;
 	
 	core_mem_req_ack = 1'b0;
 	
@@ -2966,6 +2984,7 @@ endfunction
 	
 	n_core_mem_rsp.lsu_hold = r_req.lsu_hold;
 	n_core_mem_rsp.lsu_idx = r_req.lsu_idx;
+	n_core_mem_rsp.m16w = (r_req.op == MEM_M16W);
 	n_core_mem_rsp.blk = BLK_NONE;
 	n_core_mem_rsp.mmu = '0;
 	t_gwalk_start = 1'b0;
@@ -3074,6 +3093,7 @@ endfunction
 		    n_core_mem_rsp.fp_pres = r_req2.fp_pres;
 		    n_core_mem_rsp.lsu_hold = r_req2.lsu_hold;
 		    n_core_mem_rsp.lsu_idx = r_req2.lsu_idx;
+		    n_core_mem_rsp.m16w = (r_req2.op == MEM_M16W);
 		    n_core_mem_rsp.restart_id = r_req2.restart_id;
 		    if(r_req2.commit)
 		      begin
@@ -3525,7 +3545,14 @@ endfunction
 			  * t_array_data (0xff in the byte lane, or rd in the word). */
 			 n_state = (r_req.is_store && !r_req.is_atomic) ? INJECT_UNCACHE_STORE : INJECT_UNCACHE_LOAD;
 			 n_mem_req_valid = 1'b1;
-			 n_mem_req_opcode = r_req.is_atomic ? r_req.op : (r_req.is_store ? MEM_SW : MEM_LW);
+			 /* (an uncached MOVE16: its read pass is one line read, its write
+			  * pass one whole-line write -- the 68040's burst -- and both wait
+			  * in INJECT_UNCACHE_LOAD.  RAM takes them; a device that cannot
+			  * take a line, which a 68040 bus would answer with TBI and four
+			  * longword accesses, is out of slice: the board refuses the
+			  * access, top.cc m68k_dev_access) */
+			 n_mem_req_opcode = (r_req.op == MEM_M16R) ? MEM_LW : (r_req.op == MEM_M16W) ? MEM_SW :
+					    r_req.is_atomic ? r_req.op : (r_req.is_store ? MEM_SW : MEM_LW);
 			 n_mem_req_addr = {r_req.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
 			 n_mem_req_idx = r_req_idx;
 			 n_mem_req_store_data = t_array_data;
@@ -3548,6 +3575,15 @@ endfunction
 			   begin
 			      /* unreachable: every store but a CACHE op (own arm) or an atomic
 			       * (answered below; the op case writes the line) is a commit */
+			   end
+			 else if(r_req.op == MEM_M16R)
+			   begin
+			      /* MOVE16's read pass: the source line into the buffer; the
+			       * wakeup sends the LSU entry back for its write pass (no ROB
+			       * completion) */
+			      t_pt1 = "P";
+			      n_m16_buf = t_data;
+			      n_core_mem_wake_valid = 1'b1;
 			   end
 			 else
 			   begin
@@ -3874,7 +3910,15 @@ endfunction
 		    n_core_mem_rsp.bus_err = w_buserr_trap;
 		    if(w_buserr_trap & r_req.guest)
 		      n_core_mem_rsp.mmu.at = r_req.gfc;
-                    n_core_mem_rsp_valid = 1'b1;
+		    if((r_req.op == MEM_M16R) & !mem_rsp_bad)
+		      begin
+			 /* MOVE16's uncached read pass: the line, then the wakeup
+			  * (as its cached hit) */
+			 n_m16_buf = mem_rsp_load_data;
+			 n_core_mem_wake_valid = 1'b1;
+		      end
+		    else
+		      n_core_mem_rsp_valid = 1'b1;
 		    n_state = ACTIVE;		    
 		 end
 	       

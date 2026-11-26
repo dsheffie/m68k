@@ -8,6 +8,7 @@ module core_l1d_l1i(clk,
 		    retire_allowed,
 		    single_step,
 		    crack_mode,
+		    pla_only,
 		    m68k_mode,
 		    m68k_ipl,
 		    m68k_irq_ack,
@@ -149,6 +150,9 @@ module core_l1d_l1i(clk,
    input logic single_step;
    /* test-only uop cracking (decode_uisa.sv crack, uop.vh CRACK_*); 0 in use */
    input logic [15:0] crack_mode;   /* [13:6]: fe_uisa.sv's long-flow pads; [15:14] S7 fold (uop.vh) */
+   /* --m68k: PLA-only mode (dec68k.sv): no slow path; an instruction off the
+    * fast path decodes as a stop (uop.vh UISA_TT_PLAONLY) */
+   input logic pla_only;
    /* ooo_core --m68k: the C++ 68k front end (fe_cxx.sv) feeds the core instead
     * of the l1i and fe_uisa (which then never restart: the l1i stays idle).
     * Held for the whole run; 0 leaves the uisa machine exactly as it was. */
@@ -788,6 +792,10 @@ module core_l1d_l1i(clk,
    uop_t w_fe_uop0, w_fe_uop1;
    logic w_fe_uop0_valid, w_fe_uop1_valid, w_fe_uop_pair, w_fe_exc_pending;
    logic w_be_dq_ack0, w_be_dq_ack1, w_be_dq_clear, w_be_dec_active, w_be_dec_hold;
+   /* the core's decode-queue port (core.sv): up to four uops, no ack */
+   uop_t w_fe_push[4];
+   logic [2:0] w_fe_n;
+   logic [`LG_DQ_ENTRIES:0] w_be_dq_free;
    logic [2:0] w_be_arch_csp;
    logic w_be_gidx_valid;
    logic [4:0] w_be_gidx;
@@ -1314,17 +1322,35 @@ module core_l1d_l1i(clk,
     * retired-branch report trains the l1i's predictor, or in m68k mode
     * fe_cxx's (the l1i then sees none). */
    assign restart_ack = m68k_mode ? w_cxx_restart_ack : w_l1i_restart_ack;
-   uop_t w_uisa_uop0, w_uisa_uop1, w_cxx_uop0, w_cxx_uop1;
+   uop_t w_uisa_uop0, w_uisa_uop1;
    logic w_uisa_uop0_valid, w_uisa_uop1_valid, w_uisa_uop_pair, w_uisa_exc_pending;
-   logic w_cxx_uop0_valid, w_cxx_uop1_valid, w_cxx_uop_pair, w_cxx_exc_pending;
+   logic w_cxx_exc_pending;
+   uop_t w_cxx_push[4];
+   logic [2:0] w_cxx_n;
    always_comb
      begin
-	w_fe_uop0 = m68k_mode ? w_cxx_uop0 : w_uisa_uop0;
-	w_fe_uop1 = m68k_mode ? w_cxx_uop1 : w_uisa_uop1;
-	w_fe_uop0_valid = m68k_mode ? w_cxx_uop0_valid : w_uisa_uop0_valid;
-	w_fe_uop1_valid = m68k_mode ? w_cxx_uop1_valid : w_uisa_uop1_valid;
-	w_fe_uop_pair = m68k_mode ? w_cxx_uop_pair : w_uisa_uop_pair;
+	w_fe_uop0 = w_uisa_uop0;
+	w_fe_uop1 = w_uisa_uop1;
+	w_fe_uop0_valid = w_uisa_uop0_valid & !m68k_mode;
+	w_fe_uop1_valid = w_uisa_uop1_valid & !m68k_mode;
+	w_fe_uop_pair = w_uisa_uop_pair;
 	w_fe_exc_pending = m68k_mode ? w_cxx_exc_pending : w_uisa_exc_pending;
+     end
+
+   /* the two-lane front end's acks (fe_uisa), from the queue's room (the rule
+    * the core applied: lane 0 if it fits, and lane 1 with it when they are a
+    * pair; lane 1 if it fits too), and the uops written; the 68k front end
+    * (fe_cxx) writes up to four itself */
+   always_comb
+     begin
+	w_be_dq_ack0 = w_fe_uop0_valid && (w_be_dq_free != '0) &&
+		       (!w_fe_uop_pair || (w_be_dq_free > (`LG_DQ_ENTRIES+1)'(1)));
+	w_be_dq_ack1 = w_be_dq_ack0 && w_fe_uop1_valid && (w_be_dq_free > (`LG_DQ_ENTRIES+1)'(1));
+	w_fe_n = m68k_mode ? w_cxx_n : {1'b0, w_be_dq_ack1, w_be_dq_ack0 & !w_be_dq_ack1};
+	w_fe_push[0] = m68k_mode ? w_cxx_push[0] : w_fe_uop0;
+	w_fe_push[1] = m68k_mode ? w_cxx_push[1] : w_fe_uop1;
+	w_fe_push[2] = m68k_mode ? w_cxx_push[2] : w_fe_uop1;
+	w_fe_push[3] = m68k_mode ? w_cxx_push[3] : w_fe_uop1;
      end
 
    fe_cxx fe68 (
@@ -1337,14 +1363,11 @@ module core_l1d_l1i(clk,
 	       .no_fold(1'b1),   /* (no folding in this build: machine.vh ENABLE_FOLD) */
 `endif
 	       .mc_crack(crack_mode[5:0] & 6'b000110),
-	       .fe_uop0(w_cxx_uop0),
-	       .fe_uop0_valid(w_cxx_uop0_valid),
-	       .fe_uop1(w_cxx_uop1),
-	       .fe_uop1_valid(w_cxx_uop1_valid),
-	       .fe_uop_pair(w_cxx_uop_pair),
+	       .pla_only(pla_only),
+	       .fe_push(w_cxx_push),
+	       .fe_n(w_cxx_n),
 	       .fe_exc_pending(w_cxx_exc_pending),
-	       .be_dq_ack0(w_be_dq_ack0),
-	       .be_dq_ack1(w_be_dq_ack1),
+	       .be_dq_free(w_be_dq_free),
 	       .be_dq_clear(w_be_dq_clear),
 	       .be_dec_active(w_be_dec_active),
 	       .be_dec_hold(w_be_dec_hold),
@@ -1472,14 +1495,10 @@ module core_l1d_l1i(clk,
 	     .ext_flush_whole(ext_flush_whole),
 	     .ext_flush_drop(ext_flush_drop),
 	     .ext_flush_done(w_core_ext_done),
-	     .fe_uop0(w_fe_uop0),
-	     .fe_uop0_valid(w_fe_uop0_valid),
-	     .fe_uop1(w_fe_uop1),
-	     .fe_uop1_valid(w_fe_uop1_valid),
-	     .fe_uop_pair(w_fe_uop_pair),
+	     .fe_uop(w_fe_push),
+	     .fe_n(w_fe_n),
 	     .fe_exc_pending(w_fe_exc_pending),
-	     .be_dq_ack0(w_be_dq_ack0),
-	     .be_dq_ack1(w_be_dq_ack1),
+	     .be_dq_free(w_be_dq_free),
 	     .be_dq_clear(w_be_dq_clear),
 	     .be_dec_active(w_be_dec_active),
 	     .be_dec_hold(w_be_dec_hold),

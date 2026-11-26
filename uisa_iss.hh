@@ -71,6 +71,7 @@ enum stop_t : int {
   STOP_GACCESS = 0xe6,  /* guest access fault: a write to a TTR W (write-protected) region */
   STOP_GWALK = 0xe7,    /* guest MMU: TC.E set, no TTR match: the table walker is not built */
   STOP_GFLOW = 0xe8,    /* an uncached guest access by an instruction the RTL runs as a flow */
+  STOP_PLAONLY = 0xe9,  /* PLA-only mode: not a fast-path instruction (dec68k.sv) */
 };
 
 static inline const char *stop_name(int s) {
@@ -88,6 +89,7 @@ static inline const char *stop_name(int s) {
   case STOP_GACCESS: return "guest access fault";
   case STOP_GWALK: return "guest MMU: table walk not implemented";
   case STOP_GFLOW: return "uncached access in a flow (millicode assist)";
+  case STOP_PLAONLY: return "PLA-only: not a fast-path instruction";
   default: return "unknown";
   }
 }

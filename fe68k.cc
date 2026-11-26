@@ -113,6 +113,8 @@ const size_t FETCH_FILLS_MAX = 8;
 const uint32_t FETCH_AHEAD = 64;
 const int DECODE_WIDTH = 2;
 const size_t UOPQ_MAX = 8;
+/* R1: a flow slot of the RTL uop sequencer (uop_seq.sv, machine.vh FLOW_MAX) */
+const size_t FLOW_SLOT = 8;
 
 /* the predictor */
 const int LG_BTB_SETS = 8;
@@ -152,7 +154,31 @@ struct fuop {
    * its FC's S (bit 22) */
   bool ifault = false;
   bool isup = false;
+  /* PLA slice: the instruction is handed to the sequencer as a record (its
+   * opword and extension words, the words at pc + 2 .. pc + 9: pw[0] at
+   * pc + 2), the RTL expanding it from the PLA ROM (pla68k_rows.sv); the
+   * same on each uop of the instruction */
+  bool pla = false;
+  uint16_t popw = 0;
+  uint16_t pw[4] = {0, 0, 0, 0};
+  /* a front-end system piece, not slow-path work: the reset sequence (S4,
+   * what a hardware front end's reset logic does) or a decode stop (the end
+   * opword's halt, an out-of-slice stop).  PLA-only mode lets it through
+   * (fe68k_hand 22, dec68k.sv pla_only) */
+  bool sys = false;
 };
+
+static bool g_mc_crack = false;
+/* the core uops a field uop becomes (uisa_uop.sv): a writeback store is two
+ * (wb_op; no base-update folding), and with --crack 2 / 4 a millicode word's
+ * guest access (CRACK_LD / CRACK_ST: counted for any millicode uop, at most);
+ * anything else one */
+static inline size_t core_uops(const fuop &u) {
+  return ((u.op >= uisa::UISA_ST_8_PRE_H and u.op <= uisa::UISA_ST_32_POST_GA) or (g_mc_crack and u.mc)) ? 2 : 1;
+}
+/* 4-uop decode (docs/FE68K_RTL.md): the most core uops one queue entry may
+ * carry (decoder 0's capacity) */
+const size_t ENTRY_CORE_MAX = 4;
 
 /* S7: base-update folding (top.cc --no-fold turns it off; fe_cxx.sv no_fold
  * then cracks writeback stores again) */
@@ -160,7 +186,6 @@ static bool g_fold = true;
 /* MA: top.cc --crack 2 / 4 (fe_cxx.sv mc_crack: a millicode word's guest
  * load or store becomes two core uops): a millicode word's split pieces are
  * then cut four to an ICQ instruction (at most 8 core uops, FLOW_MAX) */
-static bool g_mc_crack = false;
 static uint32_t g_reset_sr = 0x2700;   /* B8: set_reset_sr */
 
 /* the pipetrace's tag table: the fields of the last TAG_TAB uops given a tag,
@@ -169,7 +194,25 @@ const uint32_t TAG_TAB = 1u << 16;
 static std::vector<fuop> g_tag_tab(TAG_TAB);
 static uint32_t g_next_tag = 1;
 
+/* the flow table (uisa build/uisa_flows.inc), for the PLA slice's
+ * eligibility: the opword's own PLA flow, with no second-level decode */
+namespace flows {
+using uisa_model::uisa_fuop;
+using uisa_model::UISA_PSEUDO_IDX;
+#include "uisa_flows.inc"
+}  // namespace flows
+/* PLA slice: hand eligible instructions as records (top.cc --no-pla-hand) */
+static bool g_pla_hand = true;
+
 stop_info g_stop;
+/* the pipetrace tag of a uop, given once */
+static void tag_uop(fuop &u) {
+  if(u.tag == 0) {
+    u.tag = g_next_tag;
+    g_next_tag = (g_next_tag == 0xffffffffu) ? 1 : g_next_tag + 1;
+    g_tag_tab[u.tag % TAG_TAB] = u;
+  }
+}
 stats_t g_stats;
 /* S5: the ICQ instructions of each long flow decoded, by its pc (for the
  * harness: top.cc counts restarts that land inside one) */
@@ -490,6 +533,20 @@ struct model {
    * (MOVEM's: the mask bits left) */
   std::deque<fuop> seqq;
   std::deque<fuop> open;            /* accepted uops of an instruction whose last is not */
+  /* R1 (docs/FE68K_RTL.md): the RTL uop sequencer (uop_seq.sv) offers the
+   * lanes.  Whole flows (eoi-delimited) go to it from q's front: q's first
+   * `handed` uops have gone, at most two flows a cycle and no more than its
+   * free flow slots (seq_free, fe68k_seq_in); a flow handed this cycle sits
+   * in fe_cxx's decode output register and reaches its slots at the next
+   * edge.  4-uop decode: the sequencer is the raw instruction queue
+   * (dec68k.sv), `handed` the uops in it; decode reports the field uops it
+   * wrote into the core's queue each cycle (fe68k_tick ack0), which leave q,
+   * and the shadow compares them with q's (fe68k_qf, FE_SHADOW) */
+  size_t handed = 0;
+  bool hand_open = false;           /* the next entry continues a flow's pieces */
+  int seq_free = 1 << 30;           /* (no sequencer: fe68k_unit) */
+  int hand_n = 0;
+  size_t hand_at[2] = {0, 0}, hand_len[2] = {0, 0}, hand_clen[2] = {0, 0};
   /* S6: exceptions and interrupts.  assist: the back end took a trap on the
    * 68k instruction at assist_pc (be_exc_req: a guest divide's zero divisor,
    * the PLA's trap) and restarts there: decode runs that instruction through
@@ -930,6 +987,8 @@ struct model {
     q.clear();
     seqq.clear();
     open.clear();
+    handed = 0;
+    hand_open = false;
     /* W6: a walk asked for is withdrawn, one out is not used; a recorded
      * walk fault goes (the restart may follow a store that mapped the page:
      * the 68040 needs no PFLUSH for a page that was invalid) */
@@ -969,6 +1028,7 @@ struct model {
 
   void deliver_stop(uint16_t opword, uint16_t op, uint32_t npc, bool halt, const std::string &why) {
     q.push_back(fuop{op, 0, 0, 0, 0, dpc, npc, true, false, npc, 0, false});
+    q.back().sys = true;
     g_stop.valid = true;
     g_stop.halt = halt;
     g_stop.pc = dpc;
@@ -1682,6 +1742,55 @@ struct model {
       std::cerr << "fe68k: lowering at pc " << std::hex << dpc << std::dec << ": " << L.why << L.chunk_why << "\n";
       abort();
     }
+    /* RTL coverage (stats_t cov): what lowering did to the PLA template */
+    int cov_cls = -1;
+    if(f.kind == K_PLA) {
+      bool has_idx = false, has_full = false;
+      for(const uisa_fuop &u : us) {
+	has_idx |= (u.op == UISA_PSEUDO_IDX);
+      }
+      for(const idx_word &I : iw) {
+	has_full |= I.full;
+      }
+      if(has_full) {
+	cov_cls = 5;
+      }
+      else if(has_idx) {
+	cov_cls = 4;
+      }
+      else if(L.u.size() != us.size()) {
+	cov_cls = 3;
+      }
+      else {
+	cov_cls = 0;
+	for(size_t k = 0; k < us.size() and cov_cls != 3; k++) {
+	  const low_uop &l = L.u[k];
+	  if(l.rd != us[k].rd or l.rs1 != us[k].rs1 or l.rs2 != us[k].rs2) {
+	    cov_cls = 3;
+	  }
+	  else if(l.imm != imms[k]) {
+	    cov_cls = 2;
+	  }
+	  else if(l.op != us[k].op and cov_cls < 1) {
+	    cov_cls = 1;
+	  }
+	}
+      }
+    }
+    const bool cov_mis = mis_mode;
+    /* PLA slice: the RTL can expand it from the PLA ROM -- the opword's own
+     * flow (no second-level decode), lowered with at most an opcode rename,
+     * one ICQ instruction, no misaligned split, no fold (checked below) */
+    bool pla_rec = g_pla_hand and cov_cls >= 0 and cov_cls <= 1 and flows::XSEL_INDEX[opword] < 0 and
+		   flows::FLOW_KIND[opword] == K_PLA and L.ends.size() == 1 and not mis_mode and ilen <= 10;
+    if(pla_rec) {
+      /* a decoder takes at most 4 core uops (the map's clen) */
+      size_t cl = 0;
+      for(const auto &x : L.u) {
+	cl += (x.op >= uisa::UISA_ST_8_PRE_H and x.op <= uisa::UISA_ST_32_POST_GA) ? 2 : 1;
+      }
+      pla_rec = cl <= ENTRY_CORE_MAX;
+    }
     /* the predecode's route is the unsplit flow's */
     const bool longf0 = L.ends.size() > 1;
     /* MA: the re-run of a misaligned access: every access split into byte
@@ -1709,9 +1818,12 @@ struct model {
     }
     /* S7: fold the (An)+ / -(An) base updates into their accesses, inside
      * each ICQ instruction */
+    bool cov_fold = false;
     if(g_fold and L.why.empty() and L.chunk_why.empty() and not L.ends.empty()) {
       int np = 0, nq = 0;
       fold_bwb(L, &np, &nq);
+      cov_fold = (np + nq > 0);
+      pla_rec = pla_rec and not cov_fold;
       g_stats.fold_post += static_cast<uint64_t>(np);
       g_stats.fold_pre += static_cast<uint64_t>(nq);
     }
@@ -1804,6 +1916,17 @@ struct model {
       x.bwb = u.bwb;
       x.binc = u.binc;
       x.mis = u.mis;
+      if(pla_rec) {
+	x.pla = true;
+	x.popw = opword;
+	for(int i = 0; i < 4; i++) {
+	  uint32_t v = 0;
+	  if(static_cast<uint32_t>(2 + 2 * i) < ilen) {
+	    qm.ifetch(dpc + 2 + 2 * static_cast<uint32_t>(i), 2, v);
+	  }
+	  x.pw[i] = static_cast<uint16_t>(v);
+	}
+      }
       (longf ? seqq : q).push_back(x);
       chunk += eoi ? 1 : 0;
     }
@@ -1823,7 +1946,7 @@ struct model {
       mis_first = false;
     }
     if(trace) {
-      fprintf(stderr, "[fe68k] %08x %04x ilen %u:", dpc, opword, ilen);
+      fprintf(stderr, "[fe68k] %08x %04x ilen %u%s:", dpc, opword, ilen, pla_rec ? " pla" : "");
       for(size_t k = 0, c = 0; k < L.u.size(); k++) {
 	const low_uop &u = L.u[k];
 	fprintf(stderr, " %s r%d,r%d,r%d,%08x%s%s%s", uisa::OPS[u.op].mnem, u.rd, u.rs1, u.rs2, u.imm,
@@ -1839,6 +1962,12 @@ struct model {
     }
     g_stats.fuops += L.u.size();
     ++g_stats.insns;
+    if(cov_cls >= 0) {
+      ++g_stats.cov[cov_cls];
+      g_stats.cov_long += (L.ends.size() > 1) ? 1 : 0;
+      g_stats.cov_fold += cov_fold ? 1 : 0;
+      g_stats.cov_mis += cov_mis ? 1 : 0;
+    }
     /* the blocks decode is done with */
     if(pred) {
       blocks.erase(blocks.begin(), blocks.begin() + static_cast<long>(bi) + 1);
@@ -2391,7 +2520,7 @@ struct model {
     inv_ack = true;
   }
 
-  void tick(bool rst, bool ack0, bool ack1, bool dq_clear, bool restart_valid, uint32_t restart_pc,
+  void tick(bool rst, int ack0, bool ack1, bool dq_clear, bool restart_valid, uint32_t restart_pc,
 	    bool restart_mc, int exc_req, uint32_t exc_pc, uint32_t exc_upc, int irq_lvl, bool rsp_valid, uint32_t rsp_tag,
 	    uint32_t rsp_addr, const uint32_t w[4],
 	    bool br_valid, uint32_t br_pc, uint32_t br_target, bool br_took, bool br_fault, int br_idx) {
@@ -2436,17 +2565,17 @@ struct model {
       }
     }
     irq_level = irq_lvl & 7;
-    /* the lanes offered this cycle: the queue's head */
-    for(int i = 0; i < 2; i++) {
-      if(not((i == 0) ? ack0 : ack1)) {
-	continue;
-      }
-      if(q.empty()) {
-	std::cerr << "fe68k: an ack with no uop offered\n";
+    hand_n = 0;
+    /* the field uops decode wrote into the core's queue this cycle (the
+     * queue's head; ack0 counts them) */
+    for(int i = 0; i < ack0; i++) {
+      if(handed == 0) {
+	std::cerr << "fe68k: decode wrote a uop never handed over\n";
 	abort();
       }
       const fuop u = q.front();
       q.pop_front();
+      --handed;
       g_stats.rewound_acked += u.rewound ? 1 : 0;
       if(u.eoi) {
 	open.clear();
@@ -2461,6 +2590,7 @@ struct model {
 	q.push_front(open.back());
 	q.front().rewound = true;
 	open.pop_back();
+	++handed;
       }
       ++g_stats.rewinds;
     }
@@ -2495,6 +2625,7 @@ struct model {
 	 * the entry; it is no 68k instruction (no insn_end) */
 	q.push_back(fuop{uisa::UISA_ADDI, MC_GSR, 0, 0, g_reset_sr, restart_pc, restart_pc, true,
 			 false, restart_pc, 0, false});
+	q.back().sys = true;
 	need_reset = false;
       }
     }
@@ -2567,6 +2698,62 @@ struct model {
 	fetch_block();
       }
     }
+    hand_over();
+  }
+
+  /* R1: hand whole flows from q (past those handed) to the sequencer: at
+   * most two, no more than its free slots, each complete (its eoi uop is in
+   * q: a long flow's chunk may still be draining from seqq).  Each uop gets
+   * its pipetrace tag here */
+  void hand_over() {
+    /* 4-uop decode: the raw instruction queue's entries, at most two a
+     * cycle and no more than its free entries.  A PLA record is one entry
+     * (at most 4 core uops); a C++ flow goes in pieces of whole field uops,
+     * at most 4 core uops each, its last piece ending at its eoi uop.  A
+     * flow is handed only once it is all in q */
+    size_t i = handed;
+    while(hand_n < 2 and hand_n < seq_free and i < q.size()) {
+      size_t j = i;
+      while(j < q.size() and not q[j].eoi) {
+	++j;
+      }
+      if(j >= q.size()) {
+	break;
+      }
+      if(not hand_open) {
+	/* the flow's first entry: its stats */
+	size_t cl = 0;
+	for(size_t k = i; k <= j; k++) {
+	  cl += core_uops(q[k]);
+	}
+	g_stats.pla_recs += q[i].pla ? 1 : 0;
+	g_stats.flen[q[i].pla ? 1 : 0][std::min<size_t>(j - i + 1, 8)] += 1;
+	g_stats.fclen[q[i].pla ? 1 : 0][cl < 16 ? cl : 16] += 1;
+      }
+      size_t e = i, cl = 0;
+      if(q[i].pla) {
+	e = j + 1;
+	for(size_t k = i; k <= j; k++) {
+	  cl += core_uops(q[k]);
+	}
+      }
+      else {
+	while(e <= j and cl + core_uops(q[e]) <= ENTRY_CORE_MAX) {
+	  cl += core_uops(q[e]);
+	  ++e;
+	}
+      }
+      for(size_t k = i; k < e; k++) {
+	tag_uop(q[k]);
+      }
+      hand_open = e != j + 1;
+      hand_at[hand_n] = i;
+      hand_len[hand_n] = e - i;
+      hand_clen[hand_n] = cl;
+      ++hand_n;
+      i = e;
+    }
+    handed = i;
   }
 };
 
@@ -2636,6 +2823,7 @@ std::string uop_text(uint32_t tag) {
 }
 
 void set_fold(bool on) { g_fold = on; }
+void set_pla_hand(bool on) { g_pla_hand = on; }
 void set_mc_crack(bool on) { g_mc_crack = on; }
 void set_reset_sr(uint32_t sr) { g_reset_sr = sr & 0xff00u; }
 /* FP1: a millicode entry that is the FPU's (millicode/fpd.c) */
@@ -2705,6 +2893,16 @@ std::string bp_summary() {
     << " cycles an interrupt waited for an instruction's end";
   o << "; access faults: " << g_stats.acc_faults << " entered, " << g_stats.acc_faults_mc << " in millicode, "
     << g_stats.acc_double << " double, " << g_stats.acc_bf << " bitfield SIZE fixups";
+  o << "; pla coverage: " << g_stats.cov[0] << " as-is, " << g_stats.cov[1] << " renamed, " << g_stats.cov[2]
+    << " pc-relative, " << g_stats.cov[3] << " reshaped, " << g_stats.cov[4] << " brief index, " << g_stats.cov[5]
+    << " full index; " << g_stats.cov_long << " long, " << g_stats.cov_fold << " folded, " << g_stats.cov_mis
+    << " split; " << g_stats.pla_recs << " handed as PLA records";
+  for(int p = 0; p < 2; p++) {
+    o << "\nflow lengths (" << (p ? "PLA records" : "C++ uops") << "): field";
+    for(int l = 1; l <= 8; l++) o << " " << l << ":" << g_stats.flen[p][l];
+    o << "; core";
+    for(int l = 1; l <= 16; l++) if(g_stats.fclen[p][l]) o << " " << l << ":" << g_stats.fclen[p][l];
+  }
   o << "; folded base updates: " << g_stats.fold_post << " post, " << g_stats.fold_pre << " pre";
   o << "; l1i: " << g_stats.l1i_hits << " hits, " << g_stats.l1i_misses << " misses, " << g_stats.l1i_fills
     << " fills, " << g_stats.l1i_evictions << " evictions, " << g_stats.l1i_inv_lines
@@ -2746,7 +2944,7 @@ extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_ac
   const uint32_t w[4] = {static_cast<uint32_t>(rsp_w0), static_cast<uint32_t>(rsp_w1),
 			 static_cast<uint32_t>(rsp_w2), static_cast<uint32_t>(rsp_w3)};
   fe68k::g_model.inv_in(inv_valid != 0, inv_op, static_cast<uint32_t>(inv_addr));
-  fe68k::g_model.tick(rst != 0, ack0 != 0, ack1 != 0, dq_clear != 0, restart_valid != 0,
+  fe68k::g_model.tick(rst != 0, ack0, ack1 != 0, dq_clear != 0, restart_valid != 0,
 		      static_cast<uint32_t>(restart_pc), restart_mc != 0, exc_req, static_cast<uint32_t>(exc_pc),
 		      static_cast<uint32_t>(exc_upc),
 		      irq_level, rsp_valid != 0, static_cast<uint32_t>(rsp_tag), static_cast<uint32_t>(rsp_addr), w,
@@ -2754,43 +2952,94 @@ extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_ac
 		      br_fault != 0, br_bpu_idx);
 }
 
+/* a lane field of a uop (FO_VALID..FO_BWB) */
+static int fuop_field(fe68k::fuop &u, int f) {
+  switch(f) {
+  case FO_VALID: return 1;
+  case FO_OP: return u.op;
+  case FO_RD: return u.rd;
+  case FO_RS1: return u.rs1;
+  case FO_RS2: return u.rs2;
+  case FO_IMM: return static_cast<int>(u.imm);
+  case FO_PC: return static_cast<int>(u.pc);
+  case FO_NPC: return static_cast<int>(u.npc);
+  case FO_EOI: return u.eoi;
+  case FO_PRED: return u.pred;
+  case FO_PTGT: return static_cast<int>(u.ptgt);
+  case FO_BPU: return u.bpu;
+  case FO_MC: return u.mc;
+  case FO_END: return u.end;
+  case FO_BWB: return (u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0) | (static_cast<int>(u.mis & 15) << 17) |
+		      (u.ifault ? (1 << 21) : 0) | (u.isup ? (1 << 22) : 0);
+  case FO_TAG:
+    fe68k::tag_uop(u);
+    return static_cast<int>(u.tag);
+  default: return 0;
+  }
+}
+
+/* R1: this cycle's free flow slots of the RTL uop sequencer (fe_cxx.sv, before
+ * fe68k_tick) */
+extern "C" void fe68k_seq_in(int free_slots) {
+  fe68k::g_model.seq_free = free_slots;
+}
+
+/* R1: the flows handed to the sequencer this cycle (after fe68k_tick): f < 0
+ * gives their number; field 16 flow f's length; else field `field` of its
+ * k-th uop */
+extern "C" int fe68k_hand(int f, int k, int field) {
+  using fe68k::g_model;
+  if(f < 0) {
+    return g_model.hand_n;
+  }
+  if(f >= g_model.hand_n) {
+    return 0;
+  }
+  if(field == 16) {
+    return static_cast<int>(g_model.hand_len[f]);
+  }
+  if(field == 21) {
+    return static_cast<int>(g_model.hand_clen[f]);
+  }
+  /* 22: the piece is a front-end system piece (fuop sys) */
+  if(field == 22) {
+    return g_model.q[g_model.hand_at[f]].sys ? 1 : 0;
+  }
+  /* PLA slice: 17 the flow is a PLA record, 18 its opword, 19 / 20 its
+   * extension words (pc + 2 in bits 15:0 of 19 .. pc + 8 in 31:16 of 20) */
+  if(field >= 17 and field <= 20) {
+    const fe68k::fuop &u = g_model.q[g_model.hand_at[f]];
+    switch(field) {
+    case 17: return u.pla;
+    case 18: return u.popw;
+    case 19: return static_cast<int>(u.pw[0] | (static_cast<uint32_t>(u.pw[1]) << 16));
+    default: return static_cast<int>(u.pw[2] | (static_cast<uint32_t>(u.pw[3]) << 16));
+    }
+  }
+  if(k < 0 or static_cast<size_t>(k) >= g_model.hand_len[f]) {
+    return 0;
+  }
+  return fuop_field(g_model.q[g_model.hand_at[f] + static_cast<size_t>(k)], field);
+}
+
+/* 4-uop decode, the shadow reference (fe_cxx.sv FE_SHADOW): field `field` of
+ * the l-th uop handed over and not yet written (q's), before this cycle's
+ * fe68k_tick; a uop not handed reads as an idle one (eoi) */
+extern "C" int fe68k_qf(int l, int field) {
+  using fe68k::g_model;
+  if(l < 0 or static_cast<size_t>(l) >= g_model.handed) {
+    return (field == FO_EOI) ? 1 : 0;
+  }
+  return fuop_field(g_model.q[static_cast<size_t>(l)], field);
+}
+
 extern "C" int fe68k_out(int idx) {
   using fe68k::g_model;
   if(idx < 32) {
-    const size_t l = static_cast<size_t>(idx / 16);
-    if(l >= g_model.q.size()) {
-      return (idx % 16 == FO_EOI) ? 1 : 0;
-    }
-    auto &u = g_model.q[l];
-    switch(idx % 16) {
-    case FO_VALID: return 1;
-    case FO_OP: return u.op;
-    case FO_RD: return u.rd;
-    case FO_RS1: return u.rs1;
-    case FO_RS2: return u.rs2;
-    case FO_IMM: return static_cast<int>(u.imm);
-    case FO_PC: return static_cast<int>(u.pc);
-    case FO_NPC: return static_cast<int>(u.npc);
-    case FO_EOI: return u.eoi;
-    case FO_PRED: return u.pred;
-    case FO_PTGT: return static_cast<int>(u.ptgt);
-    case FO_BPU: return u.bpu;
-    case FO_MC: return u.mc;
-    case FO_END: return u.end;
-    case FO_BWB: return (u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0) | (static_cast<int>(u.mis & 15) << 17) |
-			(u.ifault ? (1 << 21) : 0) | (u.isup ? (1 << 22) : 0);
-    case FO_TAG:
-      if(u.tag == 0) {
-	u.tag = fe68k::g_next_tag;
-	fe68k::g_next_tag = (fe68k::g_next_tag == 0xffffffffu) ? 1 : fe68k::g_next_tag + 1;
-	fe68k::g_tag_tab[u.tag % fe68k::TAG_TAB] = u;
-      }
-      return static_cast<int>(u.tag);
-    default: return 0;
-    }
+    return 0;
   }
   switch(idx) {
-  case FO_PAIR: return g_model.q.size() >= 2 and not g_model.q[0].eoi;
+  case FO_PAIR: return 0;
   case FO_RESTART_ACK: return g_model.restart_ack;
   case FO_REQ_VALID: return g_model.req_valid;
   case FO_REQ_TAG: return static_cast<int>(g_model.req_tag);

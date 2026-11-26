@@ -79,6 +79,18 @@ struct stats_t {
    * held for a gsr write, fetch-fault uops delivered */
   uint64_t itlb_hits = 0, itlb_misses = 0, itlb_untranslated = 0, itlb_walks = 0, itlb_walk_faults = 0;
   uint64_t itlb_fills = 0, itlb_flushes = 0, ifetch_holds = 0, ifetch_faults = 0;
+  /* RTL coverage: PLA decodes by what lowering (fe68k_scope.hh lower) does to
+   * the template uops -- 0 nothing, 1 an opcode rename only, 2 a pc-relative
+   * immediate (1:1 uops, same registers), 3 a reshape (uops added, dropped or
+   * re-registered: GPUSHR, a folded GPCADDI), 4 a brief index word, 5 a
+   * full-format index word; and of them, long flows, folded base updates,
+   * misaligned splits */
+  uint64_t cov[6] = {0};
+  uint64_t cov_long = 0, cov_fold = 0, cov_mis = 0;
+  uint64_t pla_recs = 0;   /* flows handed to the sequencer as PLA records */
+  /* flows handed, by kind (0: C++ uops, 1: PLA record) and length in field
+   * uops, and in core uops (a writeback store counts two) */
+  uint64_t flen[2][9] = {{0}}, fclen[2][17] = {{0}};
 };
 const stats_t &stats();
 /* the ICQ instructions the front end delivers the 68k instruction at pc as
@@ -100,6 +112,8 @@ void set_reset_sr(uint32_t sr);
  * FDBcc / FTRAPcc, FBcc, FSAVE, FRESTORE: millicode/fpd.c) */
 bool fp_entry(uint32_t mpc);
 void set_fold(bool on);
+/* PLA slice: hand eligible instructions to the sequencer as PLA records */
+void set_pla_hand(bool on);
 /* MA: top.cc --crack 2 / 4 cracks millicode guest accesses (fe_cxx.sv
  * mc_crack): the split pieces of a millicode word go four to an ICQ
  * instruction */

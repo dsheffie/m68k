@@ -1985,7 +1985,7 @@ int main(int argc, char **argv) {
    * unless --no-fold, off in uisa mode unless --fold-uisa */
   /* (default on: the RTL folds only with +define+ENABLE_FOLD, machine.vh;
    * fe_cxx.sv stops on a folded uop the RTL cannot take) */
-  bool no_fold = true, fold_uisa = false;
+  bool no_fold = true, fold_uisa = false, no_pla_hand = false, pla_only = false;
   uint64_t xflush_every = 0;
   /* --m68k, S6: the test interrupt source (autovectored) */
   uint64_t m68k_irq_every = 0;
@@ -2026,6 +2026,8 @@ int main(int argc, char **argv) {
       ("starttrace,s", po::value<uint64_t>(&start_trace_at)->default_value(~0UL), "start tracing retired instructions")
       ("crack-pre", po::value<uint32_t>(&crack_pre)->default_value(0), "test-only long flows: pads before the uop of each plain ALU op / guest load (fe_uisa.sv)")
       ("crack-post", po::value<uint32_t>(&crack_post)->default_value(0), "test-only long flows: pads after it (pre + post <= 15)")
+      ("pla-only", po::value<bool>(&pla_only)->default_value(false), "--m68k: PLA-only mode (dec68k.sv): no slow path; the run stops (M68K PLA-ONLY STOP) at the first instruction off the fast path (--pla-only 1)")
+      ("no-pla-hand", po::value<bool>(&no_pla_hand)->default_value(false), "--m68k: hand every instruction to the uop sequencer as uops (no PLA records: the RTL PLA slice off; --no-pla-hand 1)")
       ("no-fold", po::value<bool>(&no_fold)->default_value(true), "--m68k: no base-update folding (S7): writeback stores and (An)+ / -(An) updates as separate addi uops (takes a value, as uisa_tests/run_tests.py --args wants: --no-fold 1)")
       ("fold-uisa", po::value<bool>(&fold_uisa)->default_value(false), "uisa mode: fold writeback stores (st.N.pre / .post) into one uop with a base update (S7; --fold-uisa 1)")
       ("crack", po::value<uint32_t>(&crack_mode)->default_value(0), "test-only uop cracking bits (uop.vh CRACK_*: 1 wb store in 3, 2 loads, 4 stores, 8 ALU ops, 16 cas with a read ahead (not exact), 32 cas as the PLA's serialized cas flow)")
@@ -2291,8 +2293,10 @@ int main(int argc, char **argv) {
   tb->crack_mode = (crack_mode & 63) | ((crack_pre & 15) << 6) | ((crack_post & 15) << 10) |
     ((fold_uisa ? 1u : 0u) << 14) | ((no_fold ? 1u : 0u) << 15);
   fe68k::set_fold(not no_fold);
+  fe68k::set_pla_hand(not no_pla_hand);
   fe68k::set_mc_crack((crack_mode & 6) != 0);
   tb->m68k_mode = g_m68k ? 1 : 0;
+  tb->pla_only = pla_only ? 1 : 0;
   g_iss->crack = crack_mode & 63;
   g_iss->fold = fold_uisa;
   tb->ext_flush_req = 0;
@@ -3113,6 +3117,20 @@ int main(int argc, char **argv) {
 		    << " instructions checked\n";
 	  clean_fault_stop = true;
 	}
+	else if(rtl_stop == uisa_iss::STOP_PLAONLY and rtl_stop_pc == epc) {
+	  /* PLA-only mode: decoder 0 met an instruction off the fast path (or an
+	   * exception's millicode entry) and decoded it as a stop.  Everything
+	   * before it retired and checked: a clean end, unless the reference
+	   * disagrees on where it is */
+	  const bool mc = g_ref->pc() != epc;
+	  std::cout << "M68K PLA-ONLY STOP: pc " << std::hex << g_ref->pc() << std::dec << " ("
+		    << m68k_dis(g_ref->pc()) << ")" << (mc ? " in a millicode routine" : "") << ", " << n_checks
+		    << " instructions checked\n";
+	  const fe68k::stats_t &fs = fe68k::stats();
+	  std::cout << "M68K FE: " << fs.insns << " instructions, " << fs.fuops << " field uops delivered, "
+		    << fs.restarts << " restarts, " << fs.rewinds << " rewinds, " << fs.fetches << " lines fetched\n";
+	  clean_fault_stop = true;
+	}
 	else if(not st.valid or st.pc != epc or rtl_stop_pc != epc or g_ref->pc() != (st.mc ? st.insn_pc : epc)) {
 	  std::cout << "FAIL: the core stopped at pc " << std::hex << epc << " / " << rtl_stop_pc
 		    << ", the front end stopped delivering at " << (st.valid ? st.pc : 0)
@@ -3423,6 +3441,9 @@ int main(int argc, char **argv) {
 	      << " device reads (" << g_m68k_dev_buserrs << " bus errors), " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
 	      << g_m68k_fp_insns << " FPU instructions\n";
     print_m68k_itlb();
+    std::cout << "M68K FE: " << fe68k::stats().insns << " instructions, " << fe68k::stats().fuops
+	      << " field uops delivered\n";
+    std::cout << "M68K BP: " << fe68k::bp_summary() << "\n";
     std::cout << "M68K ATC: " << g_m68k_atc_fills << " ATC fills checked, " << g_m68k_atc_fill_bad << " mismatched, "
 	      << g_m68k_um_checked << " fill walks' U/M checked, " << g_m68k_um_bad << " mismatched\n";
   }

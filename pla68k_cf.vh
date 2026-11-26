@@ -1,0 +1,214 @@
+`ifndef __pla68k_cf_vh__
+`define __pla68k_cf_vh__
+
+/* Core-form PLA rows (docs/FE68K_RTL.md "Core-form rows").  A row of the
+ * core-row ROM (pla68k_crows.sv) is one CORE uop of a PLA template: what
+ * uisa_uop.sv makes of the template's field uop, computed when the ROM is
+ * built (pla_tests/gen_cf.cc runs uisa_uop over every row and every opword of
+ * its class), so decode only fills in what the instruction supplies.  A
+ * writeback store's field uop is two rows (the store, then wb2: its base
+ * update).  Templates are laid end to end, overlapping where they share rows,
+ * and the PLA map's base is the template's first core row.
+ *
+ *   f      the field row (pla68k.vh pla_row_t): the register and immediate
+ *          substitution (pla_sub, pla_resolve), and the field uop for the
+ *          Verilator checks
+ *   t      the core uop with the instruction's parts zeroed (cf_strip)
+ *   r_*    a register field of t from the instruction: 1 rd, 2 rs1, 3 rs2
+ *          (0: t's own, a constant)
+ *   i_*    imm / jmp_imm / binc from the resolved immediate (imm[15:0],
+ *          imm[31:16], imm[15:0])
+ *   pser   a BTB false hit (the prediction on a non-branch) serializes it:
+ *          serializing_op and br_type BT_NOTBR, as uisa_uop's
+ *   wb2    the second uop of a writeback store */
+typedef struct packed {
+   pla_row_t   f;
+   logic       wb2;
+   logic       pser;
+   logic [1:0] r_srcA;
+   logic [1:0] r_srcB;
+   logic [1:0] r_srcC;
+   logic [1:0] r_srcD;
+   logic [1:0] r_dst;
+   logic [1:0] r_bdst;
+   logic       i_imm;
+   logic       i_jmp;
+   logic       i_binc;
+   uop_t       t;
+} pla_crow_t;
+
+/* A core slot: one core uop of a raw-queue entry, as decode writes it into
+ * the core's queue (docs/FE68K_RTL.md "Core-form rows").  Every entry is core
+ * slots: a PLA entry's are filled from its core rows at decode (pla_cfill); a
+ * slow-path piece's (today the C++ model's, which fe_cxx.sv runs through
+ * uisa_uop as it hands them over -- the long-flow and millicode ROMs it
+ * stands in for would hold them core form) are stored.  What only decode
+ * knows is filled in there (fe_cxx.sv cs_fill), by pk:
+ *   1 call   the return-stack register 50 + csp, or the overflow stop
+ *   2 ret    50 + csp - 1, or the underflow stop
+ *   3 rdg / wrg (rdg set)  the replay with the guest register index, when
+ *            it is latched for this uop (gidx): rd / rs2 / wr_rd are its
+ *            operands
+ * u's flow bits are the packer's (set_flow): eoi / iend / mc / mis here.
+ * Verilator only: fl is the field uop the slot came from (part 1: uisa_uop's
+ * uop_wb of it), fv its first slot -- for the model's shadow and the check
+ * that every slot is uisa_uop's core uop. */
+typedef struct packed {
+   uop_t       u;
+   logic       eoi;
+   logic       iend;
+   logic       mc;
+   logic [3:0] mis;
+   logic [1:0] pk;
+   logic       rdg;
+   logic [5:0] rd;
+   logic [5:0] rs2;
+   logic       wr_rd;
+`ifdef VERILATOR
+   fe_lane_t   fl;
+   logic       fv;
+   logic       part;
+   logic       pstop;   /* a PLA-only stop in place of the entry (dec68k.sv) */
+`endif
+} fe_cslot_t;
+
+localparam logic [1:0] PK_NONE = 2'd0, PK_CALL = 2'd1, PK_RET = 2'd2, PK_GIDX = 2'd3;
+
+/* a decode stop (uisa_uop.sv): op II with the stop code tt, nothing read
+ * or written; a call at depth 4 / a ret at depth 0 (fe_cxx.sv), and PLA-only
+ * mode's stop (dec68k.sv) */
+function automatic uop_t cf_stop(input uop_t u, input uisa_pkg::uisa_op_t op, input logic [7:0] tt);
+   uop_t x;
+   begin
+      x = u;
+      x.op = II;
+      x.uisa_op = op;
+      x.imm = {8'd0, tt};
+      x.jmp_imm = '0;
+      x.srcA = '0;
+      x.dst = '0;
+      x.srcA_valid = 1'b0;
+      x.srcB_valid = 1'b0;
+      x.dst_valid = 1'b0;
+      x.srcD_valid = 1'b0;
+      x.flags_src_valid = 1'b0;
+      x.flags_dst_valid = 1'b0;
+      x.x_src_valid = 1'b0;
+      x.x_dst_valid = 1'b0;
+      x.u_src_valid = 1'b0;
+      x.u_dst_valid = 1'b0;
+      x.is_int = 1'b0;
+      x.is_br = 1'b0;
+      x.br_type = BT_NONE;
+      x.serializing_op = 1'b0;
+      x.is_mem = 1'b0;
+      x.is_store = 1'b0;
+      x.bdst_valid = 1'b0;
+      cf_stop = x;
+   end
+endfunction
+
+/* keep: the register / immediate fields that stay (bit 0 srcA .. 5 bdst,
+ * 6 imm, 7 jmp_imm, 8 binc); the instruction's pc, prediction and flow bits
+ * never do */
+function automatic uop_t cf_strip(input uop_t u, input logic [8:0] keep);
+   uop_t x;
+   begin
+      x = u;
+      x.pc = '0;
+      x.npc = '0;
+      x.pred_target = '0;
+      x.br_pred = 1'b0;
+      x.bpu_idx = '0;
+      x.rob_ptr = '0;
+      x.eoi = 1'b0;
+      x.in_flow = 1'b0;
+      x.flow_nf = 1'b0;
+      x.mc = 1'b0;
+      x.insn_end = 1'b0;
+      x.mis = '0;
+`ifdef VERILATOR
+      x.raw_insn = '0;
+      x.clear_id = '0;
+`endif
+`ifdef ENABLE_CYCLE_ACCOUNTING
+      x.fetch_cycle = '0;
+`endif
+      if(!keep[0]) x.srcA = '0;
+      if(!keep[1]) x.srcB = '0;
+      if(!keep[2]) x.srcC = '0;
+      if(!keep[3]) x.srcD = '0;
+      if(!keep[4]) x.dst = '0;
+      if(!keep[5]) x.bdst = '0;
+      if(!keep[6]) x.imm = '0;
+      if(!keep[7]) x.jmp_imm = '0;
+      if(!keep[8]) x.binc = '0;
+      cf_strip = x;
+   end
+endfunction
+
+/* a BTB false hit's serialization (uisa_uop.sv) */
+function automatic uop_t cf_pser(input uop_t u);
+   uop_t x;
+   begin
+      x = u;
+      x.serializing_op = 1'b1;
+      x.br_type = BT_NOTBR;
+      cf_pser = x;
+   end
+endfunction
+
+function automatic logic [`LG_PRF_ENTRIES-1:0] cf_reg(input logic [1:0] r, input logic [`LG_PRF_ENTRIES-1:0] c,
+						      input pla_uop_t s);
+   begin
+      case(r)
+	2'd1: cf_reg = `LG_PRF_ENTRIES'(s.rd);
+	2'd2: cf_reg = `LG_PRF_ENTRIES'(s.rs1);
+	2'd3: cf_reg = `LG_PRF_ENTRIES'(s.rs2);
+	default: cf_reg = c;
+      endcase
+   end
+endfunction
+
+/* the core uop of a core row for an instruction (its record): plast, the row
+ * belongs to the instruction's last field uop (it takes the prediction);
+ * fstep, that field uop's step (the pipetrace tag).  The flow bits (eoi,
+ * in_flow, ...) are the packer's (fe_cxx.sv set_flow). */
+function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, input logic plast,
+				   input logic [2:0] fstep);
+   pla_uop_t s;
+   logic [31:0] imm;
+   logic pred;
+   uop_t u;
+   begin
+      s = pla_sub(c.f, rec.op);
+      imm = pla_resolve(s.ik, s.ioff, s.imm, rec.op, rec.w);
+      pred = plast & rec.pred;
+      u = c.t;
+      u.srcA = cf_reg(c.r_srcA, c.t.srcA, s);
+      u.srcB = cf_reg(c.r_srcB, c.t.srcB, s);
+      u.srcC = cf_reg(c.r_srcC, c.t.srcC, s);
+      u.srcD = cf_reg(c.r_srcD, c.t.srcD, s);
+      u.dst = cf_reg(c.r_dst, c.t.dst, s);
+      u.bdst = cf_reg(c.r_bdst, c.t.bdst, s);
+      if(c.i_imm) u.imm = imm[15:0];
+      if(c.i_jmp) u.jmp_imm = imm[31:16];
+      if(c.i_binc) u.binc = imm[15:0];
+      u.pc = rec.pc;
+      u.npc = rec.npc;
+      u.br_pred = pred;
+      u.pred_target = pred ? rec.ptgt : rec.npc;
+      u.bpu_idx = plast ? rec.bpu : '0;
+      if(pred & c.pser)
+	begin
+	   u.serializing_op = 1'b1;
+	   u.br_type = BT_NOTBR;
+	end
+`ifdef VERILATOR
+      u.raw_insn = rec.tag + {29'd0, fstep};
+`endif
+      pla_cfill = u;
+   end
+endfunction
+
+`endif

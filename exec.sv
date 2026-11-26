@@ -468,8 +468,19 @@ module exec(clk,
    logic [N_ROB_ENTRIES-1:0] 	    r_uq_wait, r_mq_wait, r_fp_uq_wait;
    /* DEBUG mem-op PC shadow, ROB-indexed (see dbg_memop_pc port). */
    logic [31:0] 		    r_memop_pc [N_ROB_ENTRIES-1:0];
-   /* non mem uop queue */
-   uop_t r_uq[N_UQ_ENTRIES];
+   /* non mem uop queue: banked by entry parity into LUTRAM (r9999 f939744).
+    * The two pushes go to tail/tail+1 and the two reads to head/head+1, which
+    * always differ in parity, so each bank needs one write and one read port
+    * (as the ROB's even/odd banks): as flops it was a 2-write-port mux per bit
+    * and an 8:1 read mux. */
+   localparam N_UQ_BANK = N_UQ_ENTRIES/2;
+   (* ram_style = "distributed" *) uop_t r_uq_even[N_UQ_BANK];
+   (* ram_style = "distributed" *) uop_t r_uq_odd[N_UQ_BANK];
+   logic [`LG_UQ_ENTRIES-2:0] r_uq_even_raddr, r_uq_odd_raddr;
+   logic [`LG_UQ_ENTRIES-2:0] t_uq_even_waddr, t_uq_odd_waddr;
+   logic t_uq_even_we, t_uq_odd_we;
+   uop_t t_uq_even_wdata, t_uq_odd_wdata;
+   uop_t t_uq_even_rdata, t_uq_odd_rdata;
    uop_t uq, int_uop;
    /* ENABLE_UQ_DUAL_POP: second uq entry written into a second free entry */
    uop_t uq2;
@@ -505,6 +516,9 @@ module exec(clk,
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_st, n_mem_sched_st;          /* plain store */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ser, n_mem_sched_ser;        /* CACHE hit op: serializing */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_old1, n_mem_sched_old1;      /* ldstub/swap: a held op that issues only when oldest */
+   /* mov16 (S_MOV16): its read pass is done (the l1d's wakeup); it re-issues
+    * as its write pass, S_MOV16W at srcD (t_picked_mem_uop) */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_m16w, n_mem_sched_m16w;
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_mg, n_mem_sched_mg;          /* LWL/LWR/LDL/LDR: needs the old rt (captured) before issue */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_mv, n_mem_sched_mv;          /* MFC1/MTC1/DMFC1/DMTC1: register move, no memory ordering */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_issued, n_mem_sched_issued;  /* address pass issued */
@@ -788,8 +802,10 @@ module exec(clk,
 	t_push_two_int = uq_push && uq_push_two && uq_uop.is_int && uq_uop_two.is_int;
 	t_push_one_int = ((uq_push && uq_uop.is_int) || (uq_push_two && uq_uop_two.is_int)) && !t_push_two_int;
 	
-	uq = r_uq[r_uq_head_ptr[`LG_UQ_ENTRIES-1:0]];
-	uq2 = r_uq[r_uq_next_head_ptr[`LG_UQ_ENTRIES-1:0]];
+	t_uq_even_rdata = r_uq_even[r_uq_even_raddr];
+	t_uq_odd_rdata = r_uq_odd[r_uq_odd_raddr];
+	uq = r_uq_head_ptr[0] ? t_uq_odd_rdata : t_uq_even_rdata;
+	uq2 = r_uq_head_ptr[0] ? t_uq_even_rdata : t_uq_odd_rdata;
 	
 	if(t_push_two_int)
 	  begin	     
@@ -815,19 +831,53 @@ module exec(clk,
 	  end
      end // always_comb
 
+   /* the banks' write ports: a push-two writes uq_uop at tail and uq_uop_two
+    * at tail+1; a push-one writes whichever of the two is the int op at tail */
+   always_comb
+     begin
+	t_uq_even_waddr = r_uq_tail_ptr[0] ? r_uq_next_tail_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_tail_ptr[`LG_UQ_ENTRIES-1:1];
+	t_uq_odd_waddr = r_uq_tail_ptr[0] ? r_uq_tail_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_next_tail_ptr[`LG_UQ_ENTRIES-1:1];
+	t_uq_even_we = t_push_two_int | (t_push_one_int & !r_uq_tail_ptr[0]);
+	t_uq_odd_we = t_push_two_int | (t_push_one_int & r_uq_tail_ptr[0]);
+	t_uq_even_wdata = ((t_push_two_int & r_uq_tail_ptr[0]) | (t_push_one_int & !uq_uop.is_int)) ? uq_uop_two : uq_uop;
+	t_uq_odd_wdata = ((t_push_two_int & !r_uq_tail_ptr[0]) | (t_push_one_int & !uq_uop.is_int)) ? uq_uop_two : uq_uop;
+     end
    always_ff@(posedge clk)
      begin
-	if(t_push_two_int)
+	if(t_uq_even_we)
+	  r_uq_even[t_uq_even_waddr] <= t_uq_even_wdata;
+	if(t_uq_odd_we)
+	  r_uq_odd[t_uq_odd_waddr] <= t_uq_odd_wdata;
+     end
+   /* the banks' read addresses, registered from the next head pointers so the
+    * LUTRAM address comes straight from a flop */
+   always_ff@(posedge clk)
+     begin
+	if(reset || t_flash_clear)
 	  begin
-	     r_uq[r_uq_tail_ptr[`LG_UQ_ENTRIES-1:0]] <= uq_uop;
-	     r_uq[r_uq_next_tail_ptr[`LG_UQ_ENTRIES-1:0]] <= uq_uop_two;	     
+	     r_uq_even_raddr <= 'd0;
+	     r_uq_odd_raddr <= 'd0;
 	  end
-	else if(t_push_one_int)
+	else
 	  begin
-	     r_uq[r_uq_tail_ptr[`LG_UQ_ENTRIES-1:0]] <= uq_uop.is_int ? uq_uop : uq_uop_two;
+	     r_uq_even_raddr <= n_uq_head_ptr[0] ? n_uq_next_head_ptr[`LG_UQ_ENTRIES-1:1] : n_uq_head_ptr[`LG_UQ_ENTRIES-1:1];
+	     r_uq_odd_raddr <= n_uq_head_ptr[0] ? n_uq_head_ptr[`LG_UQ_ENTRIES-1:1] : n_uq_next_head_ptr[`LG_UQ_ENTRIES-1:1];
 	  end
-	
-     end // always_ff@ (posedge clk)
+     end
+`ifdef VERILATOR
+   always_ff@(negedge clk)
+     begin
+	if(!reset && ((r_uq_even_raddr != (r_uq_head_ptr[0] ? r_uq_next_head_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_head_ptr[`LG_UQ_ENTRIES-1:1])) ||
+		      (r_uq_odd_raddr != (r_uq_head_ptr[0] ? r_uq_head_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_next_head_ptr[`LG_UQ_ENTRIES-1:1])) ||
+		      (r_uq_next_head_ptr != (r_uq_head_ptr + (`LG_UQ_ENTRIES+1)'(1))) ||
+		      (r_uq_next_tail_ptr != (r_uq_tail_ptr + (`LG_UQ_ENTRIES+1)'(1)))))
+	  begin
+	     $display("UQ BANKS: the read address registers disagree with the head: head %d next %d tail %d next %d raddr even %d odd %d",
+		      r_uq_head_ptr, r_uq_next_head_ptr, r_uq_tail_ptr, r_uq_next_tail_ptr, r_uq_even_raddr, r_uq_odd_raddr);
+	     $stop;
+	  end
+     end
+`endif
    
    logic [63:0]        r_cycle;
    always_ff@(posedge clk)
@@ -1043,6 +1093,67 @@ module exec(clk,
      begin
 	int_uop <= t_picked_uop;
      end
+
+   /* the wide-field table (r9999 f939744's WIT): the ALU's pc, npc,
+    * pred_target and jmp_imm (a uisa immediate's high half) live in a
+    * ROB-indexed LUTRAM instead of riding in every uop-queue and scheduler
+    * entry.  Written when the uop is pushed to the issue queues; read with the
+    * picked uop's rob_ptr into r_int_*, which line up with int_uop.  The two
+    * uops pushed in a cycle hold adjacent ROB slots, so banking by rob_ptr[0]
+    * gives each bank one write port.  uop_t is unchanged: synthesis drops the
+    * unread bits from r_uq and r_alu_sched_uops.  (ALU1, ENABLE_ALU1, still
+    * reads its uop's own.) */
+   localparam N_WIT_BANK = N_ROB_ENTRIES/2;
+   localparam WIT_W = 3 * `M_WIDTH + (`M_WIDTH - 16);
+   (* ram_style = "distributed" *) logic [WIT_W-1:0] r_wit_even[N_WIT_BANK];
+   (* ram_style = "distributed" *) logic [WIT_W-1:0] r_wit_odd[N_WIT_BANK];
+   logic [`M_WIDTH-1:0] r_int_pc, r_int_npc, r_int_ptgt;
+   logic [`M_WIDTH-17:0] r_int_jmp_imm;
+   logic t_wit_even_we, t_wit_odd_we, t_wit_even_two, t_wit_odd_two;
+   uop_t t_wit_even_uop, t_wit_odd_uop;
+   logic [`LG_ROB_ENTRIES-2:0] t_wit_raddr;
+   always_comb
+     begin
+	t_wit_even_two = uq_push_two & !uq_uop_two.rob_ptr[0];
+	t_wit_odd_two = uq_push_two & uq_uop_two.rob_ptr[0];
+	t_wit_even_we = (uq_push & !uq_uop.rob_ptr[0]) | t_wit_even_two;
+	t_wit_odd_we = (uq_push & uq_uop.rob_ptr[0]) | t_wit_odd_two;
+	t_wit_even_uop = t_wit_even_two ? uq_uop_two : uq_uop;
+	t_wit_odd_uop = t_wit_odd_two ? uq_uop_two : uq_uop;
+	t_wit_raddr = t_picked_uop.rob_ptr[`LG_ROB_ENTRIES-1:1];
+     end
+   always_ff@(posedge clk)
+     begin
+	if(t_wit_even_we)
+	  r_wit_even[t_wit_even_uop.rob_ptr[`LG_ROB_ENTRIES-1:1]] <= {t_wit_even_uop.pc, t_wit_even_uop.npc,
+								     t_wit_even_uop.pred_target, t_wit_even_uop.jmp_imm};
+	if(t_wit_odd_we)
+	  r_wit_odd[t_wit_odd_uop.rob_ptr[`LG_ROB_ENTRIES-1:1]] <= {t_wit_odd_uop.pc, t_wit_odd_uop.npc,
+								   t_wit_odd_uop.pred_target, t_wit_odd_uop.jmp_imm};
+     end
+   always_ff@(posedge clk)
+     begin
+	{r_int_pc, r_int_npc, r_int_ptgt, r_int_jmp_imm} <= t_picked_uop.rob_ptr[0] ? r_wit_odd[t_wit_raddr] :
+							     r_wit_even[t_wit_raddr];
+     end
+`ifdef VERILATOR
+   always_ff@(posedge clk)
+     begin
+	if(!reset && uq_push && uq_push_two && (uq_uop.rob_ptr[0] == uq_uop_two.rob_ptr[0]))
+	  begin
+	     $display("WIT: two pushes to the same bank, rob_ptr %d and %d", uq_uop.rob_ptr, uq_uop_two.rob_ptr);
+	     $stop;
+	  end
+	if(!reset && r_start_int && ((r_int_pc != int_uop.pc) || (r_int_npc != int_uop.npc) ||
+				     (r_int_ptgt != int_uop.pred_target) || (r_int_jmp_imm != int_uop.jmp_imm)))
+	  begin
+	     $display("WIT: table mismatch at rob_ptr %d: pc %x/%x npc %x/%x ptgt %x/%x jmp_imm %x/%x", int_uop.rob_ptr,
+		      r_int_pc, int_uop.pc, r_int_npc, int_uop.npc, r_int_ptgt, int_uop.pred_target,
+		      r_int_jmp_imm, int_uop.jmp_imm);
+	     $stop;
+	  end
+     end
+`endif
 
 `ifdef TOPDOWN
    /* per-uop stage stamps (see core.sv TOPDOWN): 1 = enters the ALU scheduler,
@@ -2573,16 +2684,16 @@ module exec(clk,
 `endif //  `ifdef VERILATOR
 
    /* operand 2: rs2, or the sign-extended immediate in {jmp_imm[15:0], imm} */
-   assign w_s_op2 = int_uop.srcB_valid ? t_srcB[31:0] : {int_uop.jmp_imm[15:0], int_uop.imm};
+   assign w_s_op2 = int_uop.srcB_valid ? t_srcB[31:0] : {r_int_jmp_imm[15:0], int_uop.imm};
 
    /* ---- uisa (the U_* ops, uop.vh / decode_uisa.sv) ---- */
-   wire [31:0] w_u_imm = {int_uop.jmp_imm[15:0], int_uop.imm};
+   wire [31:0] w_u_imm = {r_int_jmp_imm[15:0], int_uop.imm};
    wire [31:0] w_u_alu;
    uisa_alu ualu(.op(int_uop.uisa_op),
 		 .a(t_srcA[31:0]),
 		 .b(w_s_op2),
 		 .imm(w_u_imm),
-		 .pc(int_uop.pc[31:0]),
+		 .pc(r_int_pc[31:0]),
 		 .y(w_u_alu));
 
    /* U_GOP: a guest op from the generated semantics (uisa_gop_pkg, spec/uisa.yaml),
@@ -2647,8 +2758,8 @@ module exec(clk,
    /* bx: next pc = pc + 4 + (field << 2), the field rs1 >> off, wid bits wide
     * (descriptor in imm: off [4:0], wid [9:5], 0 means 32) */
    wire [31:0] w_bx_mask = (w_u_imm[9:5] == 5'd0) ? 32'hffffffff : ~(32'hffffffff << w_u_imm[9:5]);
-   wire [31:0] w_bx_target = int_uop.pc[31:0] + 32'd4 + (((t_srcA[31:0] >> w_u_imm[4:0]) & w_bx_mask) << 2);
-   wire [31:0] w_u_br_target = int_uop.pc[31:0] + w_u_imm;
+   wire [31:0] w_bx_target = r_int_pc[31:0] + 32'd4 + (((t_srcA[31:0] >> w_u_imm[4:0]) & w_bx_mask) << 2);
+   wire [31:0] w_u_br_target = r_int_pc[31:0] + w_u_imm;
 
    /* The CSRs.  Every op that writes them is serializing (csrw/csrs/csrc): it
     * is allocated into an empty ROB and so executes non-speculatively, alone;
@@ -2832,12 +2943,12 @@ module exec(clk,
 	else if(w_u_exec & (int_uop.op == U_BR) & (int_uop.br_type == BT_CALL))
 	  begin
 	     r_call_n <= r_call_n + 'd1;
-	     r_call_ok <= r_call_ok + {63'd0, int_uop.pred_target[31:0] == w_u_br_target};
+	     r_call_ok <= r_call_ok + {63'd0, r_int_ptgt[31:0] == w_u_br_target};
 	  end
 	else if(w_u_exec & (int_uop.op == U_BR) & (int_uop.br_type == BT_RET))
 	  begin
 	     r_ret_n <= r_ret_n + 'd1;
-	     r_ret_ok <= r_ret_ok + {63'd0, int_uop.pred_target[31:0] == (t_srcA[31:0] & ~32'd3)};
+	     r_ret_ok <= r_ret_ok + {63'd0, r_int_ptgt[31:0] == (t_srcA[31:0] & ~32'd3)};
 	  end
      end // always_ff@ (posedge clk)
    final
@@ -2849,10 +2960,10 @@ module exec(clk,
    
    always_comb
      begin
-	t_npc = int_uop.npc;
+	t_npc = r_int_npc;
 	t_pc = t_npc;  /* default restart = the fall-through */
-	t_pc4 = int_uop.pc + zero_extend32(32'd4);
-	t_pc8 = int_uop.pc + zero_extend32(32'd8);
+	t_pc4 = r_int_pc + zero_extend32(32'd4);
+	t_pc8 = r_int_pc + zero_extend32(32'd8);
 	t_result = zero_extend32(32'd0);
 	t_unimp_op = 1'b0;
 	t_fault = 1'b0;
@@ -2861,7 +2972,7 @@ module exec(clk,
 	t_wr_fcsr = 1'b0;
 	t_take_br = 1'b0;
 	t_mispred_br = 1'b0;
-	t_jaddr = {int_uop.jmp_imm[9:0],int_uop.imm,2'd0};
+	t_jaddr = {r_int_jmp_imm[9:0],int_uop.imm,2'd0};
 	t_alu_valid = 1'b0;
 	t_start_mul = 1'b0;
 	t_signed_div = 1'b0;
@@ -2986,7 +3097,7 @@ module exec(clk,
 				 `M_WIDTH'(w_u_br_target) : t_npc;
 	       endcase // case (int_uop.uisa_op)
 	       t_take_br = (t_pc != t_npc);
-	       t_mispred_br = (t_pc != int_uop.pred_target);
+	       t_mispred_br = (t_pc != r_int_ptgt);
 	       t_result = t_npc;
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
@@ -3006,7 +3117,7 @@ module exec(clk,
 	       t_trap = (t_srcA[4:0] > 5'd17);
 	       t_fault = t_trap;
 	       t_result = t_trap ? `M_WIDTH'(`UISA_TT_GREG) : `M_WIDTH'({27'd0, t_srcA[4:0]});
-	       t_pc = int_uop.pc;
+	       t_pc = r_int_pc;
 	       t_alu_valid = 1'b1;
 	    end
 	  U_GOP:
@@ -3363,6 +3474,21 @@ module exec(clk,
 	t_mem_issue = t_mem_issue_cmt | t_mem_issue_addr;
 	t_mem_sched_select_ptr = t_mem_issue_cmt ? t_mem_cmt_ptr : t_mem_sched_pick_ptr;
 	t_picked_mem_uop = r_mem_sched_uops[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
+	/* mov16's passes: the read pass (S_MOV16) at the source line, the write
+	 * pass (S_MOV16W) at the destination line -- srcA + the displacement on
+	 * the mem operand's side, srcD with none on the other (mov16: source
+	 * srcA + imm, destination srcD; mov16r the other way) */
+	if((t_picked_mem_uop.op == S_MOV16) | (t_picked_mem_uop.op == S_MOV16R))
+	  begin
+	     if(r_mem_sched_m16w[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] == (t_picked_mem_uop.op == S_MOV16))
+	       begin
+		  t_picked_mem_uop.srcA = t_picked_mem_uop.srcD;
+		  t_picked_mem_uop.imm = 16'd0;
+		  t_picked_mem_uop.jmp_imm = '0;
+	       end
+	     t_picked_mem_uop.is_store = r_mem_sched_m16w[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
+	     t_picked_mem_uop.op = r_mem_sched_m16w[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] ? S_MOV16W : S_MOV16;
+	  end
 	/* ld.c / st.c with u false (its version is written: the entry was ready):
 	 * no access.  It leaves the LSU here, at issue, and the AGU stage sends the
 	 * l1d a MEM_MOV of 0 instead of the access (r_mem_uq_kill): rd = 0 for a
@@ -3409,7 +3535,9 @@ module exec(clk,
 	 * nothing younger passes it, and performed non-speculatively by the l1d as
 	 * one read-modify-write.  swap's rd (the store data) is captured into its
 	 * store-buffer data slot before issue, as a merging load's old register. */
-	t_mem_uq_atomic = (t_mem_uq.op == S_CASA);
+	/* mov16 is held and issued as cas is: the oldest LSU op, made at the ROB
+	 * head by the l1d (its two passes, MEM_M16R then MEM_M16W) */
+	t_mem_uq_atomic = (t_mem_uq.op == S_CASA) | (t_mem_uq.op == S_MOV16) | (t_mem_uq.op == S_MOV16R);
 	t_mem_uq_generic_load = (t_mem_uq.op == LW) |
 				(t_mem_uq.op == LB) | (t_mem_uq.op == LBU) |
 				(t_mem_uq.op == LH) | (t_mem_uq.op == LHU) |
@@ -3435,6 +3563,7 @@ module exec(clk,
 	n_mem_sched_st = r_mem_sched_st;
 	n_mem_sched_ser = r_mem_sched_ser;
 	n_mem_sched_old1 = r_mem_sched_old1;
+	n_mem_sched_m16w = r_mem_sched_m16w;
 	n_mem_sched_mg = r_mem_sched_mg;
 	n_mem_sched_mv = r_mem_sched_mv;
 	n_mem_sched_issued = r_mem_sched_issued;
@@ -3458,6 +3587,7 @@ module exec(clk,
 	     n_mem_sched_st[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_plain_store;
 	     n_mem_sched_ser[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_serial;
 	     n_mem_sched_old1[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_old1;
+	     n_mem_sched_m16w[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b0;
 	     /* st.c (a plain store reading u) captures its data before it issues,
 	      * so a false one, which leaves at issue, still completes its data */
 	     n_mem_sched_mg[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_merge | (t_mem_uq.op == S_CASA) |
@@ -3494,11 +3624,20 @@ module exec(clk,
 	if(mem_wake_valid)
 	  begin
 	     n_mem_sched_blk[mem_rsp_lsu_idx] = BLK_NONE;
+	     /* mov16: the l1d answers its read pass with a wakeup (machine.vh
+	      * MEM_M16R); the entry issues again, as its write pass */
+	     if(((r_mem_sched_uops[mem_rsp_lsu_idx].op == S_MOV16) | (r_mem_sched_uops[mem_rsp_lsu_idx].op == S_MOV16R)) &
+		!r_mem_sched_m16w[mem_rsp_lsu_idx])
+	       begin
+		  n_mem_sched_m16w[mem_rsp_lsu_idx] = 1'b1;
+		  n_mem_sched_issued[mem_rsp_lsu_idx] = 1'b0;
+	       end
 	  end
 	for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
 	  begin
 	     if(t_mem_free_entry[i])
 	       begin
+		  n_mem_sched_m16w[i] = 1'b0;
 		  n_mem_sched_valid[i] = 1'b0;
 		  n_mem_sched_ld[i] = 1'b0;
 		  n_mem_sched_st[i] = 1'b0;
@@ -3524,6 +3663,7 @@ module exec(clk,
 	     n_mem_sched_ld = 'd0;
 	     n_mem_sched_ser = 'd0;
 	     n_mem_sched_old1 = n_mem_sched_old1 & t_mem_survive;
+	     n_mem_sched_m16w = 'd0;
 	     n_mem_sched_mg = 'd0;
 	     n_mem_sched_st = t_mem_survive;
 	     n_mem_sched_issued = n_mem_sched_issued & t_mem_survive;
@@ -3551,6 +3691,7 @@ module exec(clk,
 	     r_mem_sched_st <= 'd0;
 	     r_mem_sched_ser <= 'd0;
 	     r_mem_sched_old1 <= 'd0;
+	     r_mem_sched_m16w <= 'd0;
 	     r_mem_sched_mg <= 'd0;
 	     r_mem_sched_mv <= 'd0;
 	     r_mem_sched_issued <= 'd0;
@@ -3574,6 +3715,7 @@ module exec(clk,
 	     r_mem_sched_st <= n_mem_sched_st;
 	     r_mem_sched_ser <= n_mem_sched_ser;
 	     r_mem_sched_old1 <= n_mem_sched_old1;
+	     r_mem_sched_m16w <= n_mem_sched_m16w;
 	     r_mem_sched_mg <= n_mem_sched_mg;
 	     r_mem_sched_mv <= n_mem_sched_mv;
 	     r_mem_sched_issued <= n_mem_sched_issued;
@@ -3599,6 +3741,7 @@ module exec(clk,
 	     r_mem_sched_uops[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] <= t_mem_uq;
 	  end
      end // always_ff@ (posedge clk)
+
 
    /* store data capture: read at t (store-data PRF port), write the l1d store
     * buffer at t+1 -- which is also the ROB's store-data-complete (retire gate) */
@@ -3944,6 +4087,18 @@ module exec(clk,
 	       t_mem_tail.dst_valid = 1'b0;
 	       t_mem_tail.bad_addr = (w_agu[2:0] != 3'd0) | w_bad_seg_perms;
 	    end
+	  S_MOV16, S_MOV16W:
+	    begin
+	       /* MOVE16's two passes (machine.vh MEM_M16R / MEM_M16W): the low 4
+		* address bits are ignored, so never misaligned.  The read pass is
+		* a load for the translation (SFC for .ga) and the write pass a
+		* store (DFC, the write-protect check) */
+	       t_mem_tail.op = (mem_uq.op == S_MOV16W) ? MEM_M16W : MEM_M16R;
+	       t_mem_tail.is_store = (mem_uq.op == S_MOV16W);
+	       t_mem_tail.is_atomic = 1'b1;
+	       t_mem_tail.dst_valid = 1'b0;
+	       t_mem_tail.bad_addr = w_bad_seg_perms;
+	    end
 	  S_CASA:
 	    begin
 	       /* the store-buffer slot holds {swap value, compare value} */
@@ -4283,6 +4438,26 @@ module exec(clk,
    final
      begin
 	$display("[GOP] guest zero-divide traps executed %0d", r_gtrap_exec);
+     end
+   /* MOVE16 (mov16 / mov16r): the read and write passes the LSU issued (a
+    * mov16 issues only at the ROB head, so these are made, not speculative;
+    * a pass that faults or is sent back counts again when it re-issues) */
+   logic [63:0] r_m16_rd, r_m16_wr;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_m16_rd <= 'd0;
+	     r_m16_wr <= 'd0;
+	  end
+	else if(t_mem_issue_addr & (t_picked_mem_uop.op == S_MOV16))
+	  r_m16_rd <= r_m16_rd + 'd1;
+	else if(t_mem_issue_addr & (t_picked_mem_uop.op == S_MOV16W))
+	  r_m16_wr <= r_m16_wr + 'd1;
+     end
+   final
+     begin
+	$display("[M16] MOVE16 passes issued: read %0d, write %0d", r_m16_rd, r_m16_wr);
      end
    /* the checker's mirror of the flag versions (top.cc; core.sv flags_rrat_wr
     * names the committed ones) */

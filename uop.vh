@@ -195,6 +195,14 @@ typedef enum logic [8:0]
    /* cas: one l1d RMW; store-buffer data {rd = swap value, rs2 = compare
     * value} */
    S_CASA,
+   /* mov16 (the 68040's MOVE16): the source line at srcA + imm to the
+    * destination line at srcD, one l1d line copy (machine.vh MEM_M16R /
+    * MEM_M16W); mov16r (S_MOV16R) the other way, srcD's line to srcA + imm's.
+    * exec.sv issues the read pass as S_MOV16 and the write pass as S_MOV16W
+    * (never decoded), each at its own address */
+   S_MOV16,
+   S_MOV16R,
+   S_MOV16W,
    /* ---- uisa (decode_uisa.sv).  The uop classes below route and schedule the
     * op; which uisa operation it is rides in uop.uisa_op (uisa_pkg's generated
     * enum), and exec.sv computes it from that.  Operand conventions:
@@ -245,6 +253,10 @@ typedef enum logic [8:0]
  * (CM 10 / 11, or CACR.DE clear): no access is made and the instruction traps,
  * to be re-run by probe-guarded millicode -- not built: a stop (uop.vh eoi) */
 `define UISA_TT_GFLOW     8'he8
+/* PLA-only mode (fe_cxx.sv pla_only, top.cc --pla-only): an instruction that is
+ * not a fast-path PLA record decodes as this stop instead of starting the slow
+ * path (dec68k.sv) */
+`define UISA_TT_PLAONLY   8'he9
 /* the guest SR (system byte in 15:8, S in bit 13) is arch register 49: every uop
  * that writes it serializes (decode_uisa.sv), so core.sv's committed copy of S
  * (r_gsr_s) is the privilege of every guest access in flight */

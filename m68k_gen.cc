@@ -97,6 +97,23 @@ const uint32_t MOVEM_BIAS = 12;
  * compare succeeds; drawn freely, CAS2's address-register extension words
  * and an equal Dc almost never happen */
 const uint32_t CAS_BIAS = 48;
+/* MOVE16: one random instruction in MOVE16_BIAS is a MOVE16, made: one of
+ * the five forms on lines address registers point at (an absolute address is
+ * another address register's value, low bits and all), so the lines are in
+ * the data regions; drawn freely, an absolute address almost never is */
+const uint32_t MOVE16_BIAS = 40;
+/* a MOVE16's words: form r % 6 (0-3 the absolute forms, 4-5 (Ax)+,(Ay)+),
+ * the absolute address abs; the form's name in *what */
+std::vector<uint16_t> move16_words(uint32_t r, uint32_t ax, uint32_t ay, uint32_t abs, std::string *what) {
+  const uint32_t form = r % 6;
+  static const char *const names[6] = {"(Ay)+,abs", "abs,(Ay)+", "(Ay),abs", "abs,(Ay)", "(Ax)+,(Ay)+", "(Ax)+,(Ay)+"};
+  *what = names[form];
+  if(form >= 4) {
+    if(ax == ay) *what = "(Ax)+,(Ax)+";
+    return {static_cast<uint16_t>(0xf620 | ax), static_cast<uint16_t>(0x8000 | (ay << 12))};
+  }
+  return {static_cast<uint16_t>(0xf600 | (form << 3) | ay), static_cast<uint16_t>(abs >> 16), static_cast<uint16_t>(abs)};
+}
 /* S6: one random instruction in EXC_BIAS is an opword decode raises an
  * exception for (illegal, unimplemented line F, MOVEM's illegal modes: ~7000
  * opwords, a seventh of the slice, drawn freely they would be one in seven) */
@@ -1693,7 +1710,7 @@ struct cf_gen {
   int depth = 0;                 /* call depth */
   int loops = 0;                 /* loop nesting */
   std::vector<uint32_t> subs;    /* finished subroutines */
-  std::map<std::string, uint64_t> rejects, disagree, built, mc_made, long_made, movem_made, exc_made;
+  std::map<std::string, uint64_t> rejects, disagree, built, mc_made, long_made, movem_made, exc_made, move16_made;
   std::map<std::string, std::string> disagree_ex;
   std::vector<uint16_t> exc_cand;   /* S6: opwords decode raises an exception for, drawn 1 in EXC_BIAS */
   uint64_t rollbacks = 0;
@@ -2170,6 +2187,21 @@ struct cf_gen {
 	  built["random"]++;
 	  movem_made[mvm.last]++;
 	  for(const std::string &k : im.last) idx_made[k]++;
+	  return;
+	}
+	continue;
+      }
+      if(s6() and rnd(MOVE16_BIAS) == 0) {
+	/* MOVE16, made (MOVE16_BIAS) */
+	const uint32_t form = rnd(6), ax = rnd(7), ay = (rnd(4) == 0) ? ax : rnd(7);
+	std::string what;
+	std::vector<uint16_t> w = move16_words(form, ax, ay, ref.a(static_cast<int>(rnd(7))), &what);
+	for(size_t k = w.size(); k < 11; k++) w.push_back(ext_word());
+	put(pc, w);
+	if(exec_one(false)) {
+	  pc = ref.pc();
+	  built["random"]++;
+	  move16_made[what]++;
 	  return;
 	}
 	continue;
@@ -2759,6 +2791,7 @@ int gen_cf(uint64_t seed, int n, const std::string &out_name, const std::string 
     for(auto &kv : g.idx_made) st << "index " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.mc_made) st << "millicode " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.movem_made) st << "movem " << kv.second << " " << kv.first << "\n";
+    for(auto &kv : g.move16_made) st << "move16 " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.fp_made) st << "fp " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.long_made) st << "longflow " << kv.second << " " << kv.first << "\n";
     for(auto &kv : g.exc_made) st << "exception " << kv.second << " " << kv.first << "\n";
@@ -2868,7 +2901,7 @@ int main(int argc, char **argv) {
   g_probe_ref = &ref;
   uint32_t pc = CODE;
   uint64_t n_afault = 0, n_afault_steps = 0, n_breaks = 0;
-  std::map<std::string, uint64_t> rejects, disagree, mnem, eas, mc_made, long_made, movem_made, exc_made;
+  std::map<std::string, uint64_t> rejects, disagree, mnem, eas, mc_made, long_made, movem_made, exc_made, move16_made;
   std::map<std::string, std::string> disagree_ex;
   uint64_t n_random = 0, n_setup = 0, tries = 0, n_hsteps = 0, n_user = 0;
 
@@ -3337,6 +3370,17 @@ int main(int argc, char **argv) {
 	kept = attempt(false);
 	continue;
       }
+      if(s6() and rnd(MOVE16_BIAS) == 0) {
+	/* MOVE16: (Ax)+,(Ay)+ (Ay = Ax one time in four) or an absolute form */
+	const uint32_t form = rnd(6), ax = rnd(7), ay = (rnd(4) == 0) ? ax : rnd(7);
+	std::string what;
+	const std::vector<uint16_t> w = move16_words(form, ax, ay, ref.a(static_cast<int>(rnd(7))), &what);
+	for(size_t k = 0; k < w.size(); k++) put16(pc + 2 * static_cast<uint32_t>(k), w[k]);
+	for(size_t k = w.size(); k < 11; k++) put16(pc + 2 * static_cast<uint32_t>(k), ext_word());
+	kept = attempt(false);
+	if(kept) move16_made[what]++;
+	continue;
+      }
       const int l = line_ids[rnd(static_cast<uint32_t>(line_ids.size()))];
       if(s6() and not exc_cands.empty() and rnd(EXC_BIAS) == 0) {
 	put16(pc, exc_cands[rnd(static_cast<uint32_t>(exc_cands.size()))]);
@@ -3409,6 +3453,7 @@ int main(int argc, char **argv) {
     for(auto &kv : idx_made) st << "index " << kv.second << " " << kv.first << "\n";
     for(auto &kv : mc_made) st << "millicode " << kv.second << " " << kv.first << "\n";
     for(auto &kv : movem_made) st << "movem " << kv.second << " " << kv.first << "\n";
+    for(auto &kv : move16_made) st << "move16 " << kv.second << " " << kv.first << "\n";
     for(auto &kv : long_made) st << "longflow " << kv.second << " " << kv.first << "\n";
     for(auto &kv : exc_made) st << "exception " << kv.second << " " << kv.first << "\n";
     for(auto &kv : fp_made) st << "fp " << kv.second << " " << kv.first << "\n";

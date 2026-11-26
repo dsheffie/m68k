@@ -354,6 +354,7 @@ typedef struct packed {
    blk_code_t		       blk;        /* valid with core_mem_blk_valid */
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] blk_st;  /* BLK_SB_*: the overlapping store slots */
    logic 		       restart_id; /* echo of the request's color */
+   logic 		       m16w;       /* the answer is a MOVE16 write pass's (machine.vh MEM_M16W): a fault is on the write side */
 } mem_rsp_t;
 
 

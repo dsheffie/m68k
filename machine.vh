@@ -255,7 +255,9 @@
 `define LG_U_PRF_ENTRIES 3
 
 //queue between decode and alloc
-`define LG_DQ_ENTRIES 2
+/* 8: the 68k decode (dec68k.sv) reserves a whole instruction, up to 4 core
+ * uops, a cycle ahead of writing it */
+`define LG_DQ_ENTRIES 3
 
 //queue between fetch and decode
 `define LG_FQ_ENTRIES 3
@@ -705,7 +707,14 @@ typedef enum logic [5:0] {
     * stays 5 bits and never carries these. */
    MEM_BLK_WBINV = 6'd32,  /* Hit WB-Inv S (0x17) */
    MEM_BLK_INV   = 6'd33,  /* Hit Inv S (0x13): drop, no writeback */
-   MEM_BLK_IDX   = 6'd34   /* Index WB-Inv S (0x03): the sets the address indexes */
+   MEM_BLK_IDX   = 6'd34,  /* Index WB-Inv S (0x03): the sets the address indexes */
+   /* the 68040's MOVE16 (uisa mov16, exec.sv S_MOV16): one LSU entry, two
+    * passes.  MEM_M16R reads the source line into the l1d's line buffer
+    * (r_m16_buf) and answers with a wakeup (no ROB completion); the LSU then
+    * re-issues the entry as MEM_M16W, which writes the buffer over the whole
+    * destination line and completes.  L1 only: the L2 sees MEM_LW / MEM_SW. */
+   MEM_M16R      = 6'd35,
+   MEM_M16W      = 6'd36
 } mem_op_t;
 
 /* What a MIPS CACHE instruction does to this core's caches.  The encodings

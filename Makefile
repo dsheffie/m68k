@@ -29,7 +29,7 @@ UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DF
 FE68K_OBJ = fe68k.o uisa_machine.o
 OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
 
-SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv dec68k.sv fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -85,6 +85,15 @@ ifeq ($(STORE_CHECK),1)
 CXXFLAGS += -DSTORE_CHECK
 VFLAGS_EXTRA += +define+ENABLE_STORE_CHECK
 endif
+
+# R1 (docs/FE68K_RTL.md): the uop sequencer's lanes are checked against the
+# C++ model's every cycle (fe_cxx.sv FE_SHADOW); FE_SHADOW=0 turns it off
+ifneq ($(FE_SHADOW),0)
+VFLAGS_EXTRA += +define+FE_SHADOW
+endif
+
+# the PLA slice's ROM images ($readmemh): absolute, as runs start elsewhere
+VFLAGS_EXTRA += +define+PLA_MAP_HEX=\"$(abspath pla68k_map.hex)\" +define+PLA_CROWS_HEX=\"$(abspath pla68k_crows.hex)\"
 
 DEP = $(OBJ:.o=.d)
 
@@ -164,6 +173,29 @@ uisa-gen :
 	$(MAKE) -C $(UISA_DIR) gen gen-sv
 	cp $(UISA_DIR)/build/uisa_pkg.sv $(UISA_DIR)/build/uisa_gop.sv $(UISA_DIR)/build/uisa.h $(UISA_DIR)/build/uisa_sem.inc .
 	python3 gen_uisa_csr.py uisa.h uisa_csr.vh
+
+# the generated 68k PLA (gen_pla68k.py: pla68k.vh, pla68k_map.sv, pla68k_rows.sv)
+# from the uisa tree's flow table, and its exhaustive check against that table
+# (pla_tests/tb_pla68k.{sv,cc}): make pla-gen; make pla-unit && obj_pla/tb_pla68k
+.PHONY : pla-gen pla-unit
+# pla-gen: the field rows (gen_pla68k.py), then the core rows and the map the
+# RTL reads (pla_tests/gen_cf.cc: every row through uisa_uop.sv)
+pla-gen :
+	python3 gen_pla68k.py $(UISA_DIR)/build .
+	rm -rf obj_cf
+	$(MAKE) obj_cf/gen_cf
+	obj_cf/gen_cf
+obj_cf/gen_cf : pla_tests/cf_probe.sv pla_tests/gen_cf.cc pla68k.vh pla68k_cf.vh pla68k_imm.vh fe_seq.vh uisa_uop.sv uisa_pkg.sv uisa_gop.sv machine.vh uop.vh rob.vh
+	$(VERILATOR) -cc -Wno-fatal -Wno-lint -I. uisa_pkg.sv uisa_gop.sv pla_tests/cf_probe.sv uisa_uop.sv \
+		--top-module cf_probe --Mdir obj_cf --exe pla_tests/gen_cf.cc -CFLAGS "-O1 -std=c++17" -o gen_cf
+	$(MAKE) -C obj_cf -f Vcf_probe.mk
+pla-unit : obj_pla/tb_pla68k
+obj_pla/tb_pla68k : pla_tests/tb_pla68k.sv pla_tests/tb_pla68k.cc pla68k.vh pla68k_imm.vh pla68k_map.sv pla68k_rows.sv uisa_machine.o
+	$(VERILATOR) -cc -Wno-fatal -Wno-lint -I. +define+PLA_MAP_HEX=\"pla68k_fmap.hex\" pla_tests/tb_pla68k.sv pla68k_map.sv pla68k_rows.sv \
+		--top-module tb_pla68k --Mdir obj_pla --exe pla_tests/tb_pla68k.cc \
+		-CFLAGS "-O1 -std=c++17 -I$(abspath .) -I$(abspath $(UISA_DIR)/build) -I$(abspath $(UISA_DIR)/model)" \
+		-LDFLAGS "$(abspath uisa_machine.o)" -o tb_pla68k
+	$(MAKE) -C obj_pla -f Vtb_pla68k.mk
 
 # FP1: the FP datapath units against the host's double arithmetic (an AArch64
 # host: q800sim's), fp_tests/tb_fpu.{sv,cc}: make fp-unit && obj_fpu/tb_fpu 400000
