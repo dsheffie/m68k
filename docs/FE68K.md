@@ -5159,3 +5159,46 @@ nothing of MOVE16 here.
 | the low bits not ignored (a misaligned mov16) | `move16`, `move16_fault` / `_8k`, `move16_unc`; 8 of 8 `--cf` seeds |
 | the fault side swapped | `move16_fault` / `_8k` (the SSW) |
 | made speculatively (no wait for the ROB head) | `move16_wrongpath` |
+
+### Status: A7 flows the z3 PLA proofs found (2026-11-26)
+
+The z3 PLA proofs (m68k-formal-spec `pla/`, `EXAMPLES.md`) prove each PLA
+flow against Boyer and Yu's MC68020 spec for every register, CCR and memory
+value. A sweep of every opword where A7 is both an operand and moved by the
+instruction (`gen_a7.py`: 35,511 instructions, A7 in either EA, A7 as the
+index, LINK / UNLK / PEA / JSR / BSR / RTS) found two flow bugs, both in
+uisa `spec/flows.yaml`, where q800sim agrees with the spec:
+
+- **UNLK A7**: the flow loaded A7 from (A7) and then added 4, leaving the
+  long + 4. The spec sets SP <- A7 + 4 first and then A7 <- (old A7): the
+  load is the last write. Fix: `add a7, {A}, x0; addi a7, a7, 4;
+  ld.32.gd {A}, -4(a7)` (right for every An).
+- **JSR (A7) / JSR d16(A7)**: `gpushr` ran before `gjr a7, d`, so the target
+  was 4 below the spec's (the EA comes from A7 before the push). Fix: an
+  `a7base` template (tools/flows.py picks it when {base} is a7) computes the
+  target into x27 first. The indexed forms already computed their address
+  into a temp before the push; every other JSR keeps its 2-uop flow.
+
+Everything else in the sweep proved or was not comparable: LINK A7 (pushes
+the old A7, as the spec and q800sim), PEA (A7) / d16(A7), MOVE with A7 in
+both EAs, A7 as an index. After the fix all 132 comparable JSR / UNLK
+instances prove.
+
+Why co-sim missed them: UNLK A7 loads A7 from a random long, which the
+generator rejects (the stack pointer must stay in data); JSR (A7) needs code
+at the stack address, and the generator keeps code and data apart. Neither
+appears in compiled code (frames unlink with A6).
+
+Tests: directed `a7_unlk`, `a7_jsr_ind`, `a7_jsr_d16` (each fails on the old
+core: A7 off by 4 / a retire at the target - 4) and `a7_jsr_idx` (the
+indexed forms, right before and after). The --cf generator builds the forms
+on purpose: `a7_stack` (MOVE.L A7,-(A7) + UNLK A7; LINK A7,#0 + UNLK A7;
+PEA (A7) / d16(A7) + ADDQ.L #4,A7) and `a7_jsr` (JSR (A7) / d16(A7) into a
+routine in the code, the return address pushed into junk words before it:
+a window both the bus and the model allow; in supervisor state under
+interrupt mask 7, since A7 is then the interrupt stack). 32 --cf seeds built
+667 JSR-via-A7 and 647 stack constructs, all clean.
+
+Mutants (built in tree copies): `unlk_order` (the old UNLK flow) fails
+`a7_unlk` and 16/16 --cf seeds; `jsr_push_first` (no a7base) fails
+`a7_jsr_ind`, `a7_jsr_d16` and 16/16 --cf seeds.

@@ -314,6 +314,10 @@ bool in_range(uint32_t a, int n, uint32_t lo, uint32_t hi) {
 bool in_data(uint32_t a, int n) {
   return in_range(a, n, R1_LO, R1_HI) or in_range(a, n, R2_LO, R2_HI);
 }
+/* --cf: JSR (A7) / d16(A7) (cf_gen::a7_jsr): the junk words before the
+ * routine, where the return address is pushed (code, never executed) */
+uint32_t g_jw_lo = 0, g_jw_hi = 0;
+bool in_jw(uint32_t a, int n) { return in_range(a, n, g_jw_lo, g_jw_hi); }
 /* --cf: constant pools in the code, readable by d16(PC) loads */
 std::vector<std::pair<uint32_t, uint32_t>> g_pools;
 bool in_pool(uint32_t a, int n) {
@@ -389,7 +393,8 @@ struct gen_bus : m68k_bus {
       const bool s6x = s6() and (in_range(pa, size, 0, VEC_HI) or (in_hnd and in_range(pa, size, HCNT, HCNT_HI)));
       /* data reads only from the data regions: code bytes past the pc are
        * not final while the program is generated */
-      if(not in_data(pa, size) and not in_pool(pa, size) and not s6x and not (g_mmu and in_tbl(pa, size))) {
+      if(not in_data(pa, size) and not in_pool(pa, size) and not s6x and not (g_mmu and in_tbl(pa, size)) and
+	 not in_jw(pa, size)) {
 	/* flagged, not a bus error: the reference then takes no double fault
 	 * (--mmu: the tables are read by the reference's walks) */
 	violation = true;
@@ -416,6 +421,7 @@ struct gen_bus : m68k_bus {
   }
   bool write(uint32_t pa, int size, uint32_t v) override {
     if(not in_data(pa, size) and not (s6() and in_hnd and in_range(pa, size, HCNT, HCNT_HI)) and
+       not in_jw(pa, size) and
        not (g_afault and (in_hnd or g_allow_tbl) and in_range(pa, size, TBL_PGT, TBL_SHADOW))) {
       violation = true;
       why = "write outside the data regions";
@@ -488,7 +494,7 @@ struct model_mem : Mem {
   }
   bool load(int, uint32_t addr, int n, uint32_t &v) override {
     v = 0;
-    if((not in_data(addr, n) and not in_pool(addr, n) and not in_range(addr, n, ilo, ihi) and
+    if((not in_data(addr, n) and not in_pool(addr, n) and not in_range(addr, n, ilo, ihi) and not in_jw(addr, n) and
 	not (s6() and in_range(addr, n, 0, VEC_HI))) or (not aligned(addr, n) and not g_misalign)) {
       bad = true;
       why = "model load outside memory or misaligned";
@@ -503,7 +509,7 @@ struct model_mem : Mem {
     return true;
   }
   void store(int, uint32_t addr, int n, uint32_t v) override {
-    if((not in_data(addr, n) and not (g_allow_tbl and in_range(addr, n, TBL_PGT, TBL_SHADOW))) or
+    if((not in_data(addr, n) and not in_jw(addr, n) and not (g_allow_tbl and in_range(addr, n, TBL_PGT, TBL_SHADOW))) or
        (not aligned(addr, n) and not g_misalign)) {
       bad = true;
       why = "model store outside the data regions or misaligned";
@@ -2522,6 +2528,93 @@ struct cf_gen {
     return true;
   }
 
+  /* A7 both the address and moved by the instruction (the z3 PLA proofs'
+   * counterexamples were UNLK A7 and JSR (A7) / d16(A7)), at depth 0:
+   *   unlk   MOVE.L A7,-(A7) + UNLK A7, or LINK A7,#0 + UNLK A7: A7 ends
+   *          where it started (or 4 below, by MOVE's choice of the stored A7)
+   *   pea    PEA (A7) / PEA d16(A7), then ADDQ.L #4,A7 */
+  bool a7_stack() {
+    if(depth != 0 or prot[15]) return false;
+    const snap s0 = save();
+    enter_stack();
+    const int kind = static_cast<int>(rnd(3));
+    bool ok;
+    if(kind == 0) ok = emit_ctl({0x2f0f}) and emit_ctl({0x4e5f});
+    else if(kind == 1) ok = emit_ctl({0x4e57, 0x0000}) and emit_ctl({0x4e5f});
+    else {
+      const bool d = rnd(2);
+      const uint16_t dd = static_cast<uint16_t>(2 * (static_cast<int>(rnd(64)) - 32));
+      ok = (d ? emit_ctl({0x486f, dd}) : emit_ctl({0x4857})) and emit_ctl({0x588f});
+    }
+    leave_stack();
+    if(not ok) {
+      restore(s0);
+      return false;
+    }
+    built[kind == 0 ? "a7 move/unlk" : kind == 1 ? "a7 link/unlk" : "a7 pea"]++;
+    return true;
+  }
+
+  /* JSR (A7) / JSR d16(A7): A7 saved in a free An, pointed at a routine in
+   * the code; the push lands in junk words just before the routine (the
+   * bus allows that window), and A7 is restored after the return (in
+   * supervisor state under interrupt mask 7):
+   *   movea.l a7,An; movea.l #entry-d,a7; jsr d(a7); bra.w f; [junk d+4]
+   *   entry: rts; f: movea.l An,a7 */
+  bool a7_jsr() {
+    if(depth != 0 or prot[15] or g_mmu) return false;
+    const int an = free_areg();
+    if(an < 0) return false;
+    const snap s0 = save();
+    /* in supervisor state A7 is the interrupt stack: the mask goes to 7 while
+     * it points at code (no interrupt frame lands there), then back */
+    const bool sup = ref.sr() & 0x2000;
+    const uint16_t mask0 = ref.sr() & 0x0700;
+    if(sup and mask0 != 0x0700 and not emit_ctl({0x007c, 0x0700})) {
+      restore(s0);
+      return false;
+    }
+    const bool dk = rnd(2);
+    const uint32_t d = dk ? 2 * (1 + rnd(8)) : 0;
+    if(not emit_ctl({static_cast<uint16_t>(0x204f | (an << 9))})) {
+      restore(s0);
+      return false;
+    }
+    prot[8 + an]++;
+    const uint32_t call_at = pc + 6, ret = call_at + (dk ? 4 : 2);
+    uint32_t entry = ret + 4 + d + 4;
+    if((entry - d) & 3) entry += 2;   /* A7 (entry - d) long-aligned: the push is aligned */
+    bool ok = emit_ctl(movel_imm(true, 7, entry - d));
+    if(ok) {
+      g_jw_lo = ret + 4;
+      g_jw_hi = entry;
+      ok = emit_ctl(dk ? std::vector<uint16_t>{0x4eaf, static_cast<uint16_t>(d)} : std::vector<uint16_t>{0x4e97}) and
+	   ref.pc() == entry;
+    }
+    if(ok) {
+      pc = entry;
+      ok = emit_ctl({0x4e75}) and ref.pc() == ret;
+    }
+    if(ok) {
+      const uint32_t f = pc;
+      put(ret, {0x6000, static_cast<uint16_t>(f - (ret + 2))});
+      ctl.insert(ret);
+      for(uint32_t a = ret + 4; a < entry; a += 2)   /* junk, past the pushed long */
+	if(a + 2 <= entry - d - 4 or a >= entry - d) put(a, {0x4afc});
+      ok = exec_one(true) and ref.pc() == f;
+    }
+    g_jw_lo = g_jw_hi = 0;
+    if(ok) ok = emit_ctl({static_cast<uint16_t>(0x2e48 | an)});
+    if(ok and sup and mask0 != 0x0700) ok = emit_ctl({0x027c, static_cast<uint16_t>(0xf8ff | mask0)});
+    prot[8 + an]--;
+    if(not ok) {
+      restore(s0);
+      return false;
+    }
+    built[dk ? "a7 jsr d16(a7)" : "a7 jsr (a7)"]++;
+    return true;
+  }
+
   /* a jump over junk */
   bool jmp_over() {
     const snap s0 = save();
@@ -2622,7 +2715,9 @@ struct cf_gen {
 bool cf_gen::item(int nest) {
   const uint32_t r = rnd(100);
   bool ok = false;
-  if(r < 52) ok = false;
+  if(r < 2) ok = a7_stack();
+  else if(r < 4) ok = a7_jsr();
+  else if(r < 52) ok = false;
   else if(r < 61) ok = fwd_branch();
   else if(r < 68) ok = loop();
   else if(r < 76) ok = call_new((depth == 0 and rnd(6) == 0) ? 9 + static_cast<int>(rnd(4)) : 0);

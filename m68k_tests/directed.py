@@ -2279,6 +2279,62 @@ def t_move16_exec():
     return c + aregs()
 
 
+def t_a7_unlk():
+    """UNLK A7 (the z3 PLA proofs' counterexample): SP <- A7 + 4, then A7 <-
+    the long at the old A7, so A7 ends as that long; the flow used to load
+    first and add 4 after, leaving the long + 4"""
+    F = BUF + 0x6c00
+    c = setup_regs() + [movea("l", An(7), 5)]
+    for k, v in enumerate([F + 0x100, F + 0x80, 0x00012344, 0x7ffffffc, 0xfffffffc]):
+        p = F + 0x10 * k
+        c += [move("l", imm(v, "l"), absl(p)), movea("l", imm(p, "l"), 7), unlk(7), move("l", An(7), Dn(k))]
+    return c + [movea("l", An(5), 7)]
+
+
+def _a7_routines(base, n):
+    """n routines (addq.l #k+1,d1; rts) written into fresh buffer lines (never
+    fetched: the L1I miss takes them from the L1D through the L2)"""
+    c = []
+    for k in range(n):
+        ws = addq("l", k + 1, Dn(1)) + rts()
+        c += [move("w", imm(w, "w"), absl(base + 0x40 * k + 2 * i)) for i, w in enumerate(ws)]
+    return c
+
+
+def t_a7_jsr_ind():
+    """JSR (A7) (a z3 counterexample): the target is A7 before the push; the
+    flow pushed first and jumped to A7 - 4, into the return address"""
+    R = BUF + 0x7000
+    c = setup_regs() + [movea("l", An(7), 5), moveq(0, 1)] + _a7_routines(R, 3)
+    for k in range(3):
+        c += [movea("l", imm(R + 0x40 * k, "l"), 7), jsr(ind(7))]
+    return c + [movea("l", An(5), 7)]
+
+
+def t_a7_jsr_d16():
+    """JSR d16(A7), positive and negative d16 (a z3 counterexample): as
+    JSR (A7), the flow jumped 4 bytes below the target"""
+    R = BUF + 0x7400
+    c = setup_regs() + [movea("l", An(7), 5), moveq(0, 1)] + _a7_routines(R, 3)
+    for k, d in enumerate([8, -0x20, 0x7ffe]):
+        c += [movea("l", imm(R + 0x40 * k - d, "l"), 7), jsr(d16(d, 7))]
+    return c + [movea("l", An(5), 7)]
+
+
+def t_a7_jsr_idx():
+    """JSR (d8,A7,Xn) and JSR (d8,An,A7.L): the index forms compute the
+    address before the push, so these were right; kept beside the fixed forms
+    (each A7 is clear of the routines: the push lands 4 below it)"""
+    R = BUF + 0x7800
+    X = BUF + 0x7c00
+    c = setup_regs() + [movea("l", An(7), 5), moveq(0, 1)] + _a7_routines(R, 3)
+    c += [move("l", imm(4, "l"), Dn(2)), movea("l", imm(R - 0x10, "l"), 7), jsr(idx(0xc, 7, "d2", xl=True))]
+    c += [move("l", imm(-2, "l"), Dn(2)), movea("l", imm(R + 0x40 + 0x16, "l"), 7), jsr(idx(-0x14, 7, "d2"))]
+    c += [movea("l", imm(X, "l"), 7), movea("l", imm((R + 0x80 - X - 8) & 0xffffffff, "l"), 0),
+          jsr(idx(8, 0, "a7", xl=True))]
+    return c + [movea("l", An(5), 7)]
+
+
 def t_move16_fault(p8k=False):
     """MOVE16 taking access faults (acc_fault's environment: h_acc records
     the frame -- SSW with TT 01 (MOVE16) and SIZE line, RW by the side, FA
@@ -3504,6 +3560,10 @@ TESTS = {
     "cas_unc": ("halt", t_cas_unc),
     "move16": ("halt", t_move16),
     "move16_exec": ("halt", t_move16_exec),
+    "a7_unlk": ("halt", t_a7_unlk),
+    "a7_jsr_ind": ("halt", t_a7_jsr_ind),
+    "a7_jsr_d16": ("halt", t_a7_jsr_d16),
+    "a7_jsr_idx": ("halt", t_a7_jsr_idx),
     "move16_fault": ("halt", t_move16_fault, {"acc_faults": (">=", 13)}),
     "move16_fault8k": ("halt", lambda: t_move16_fault(True), {"acc_faults": (">=", 13)}),
     "move16_unc": ("halt", t_move16_unc),
