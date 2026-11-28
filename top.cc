@@ -825,6 +825,7 @@ struct dma_line_t {
   uint64_t line;
   uint8_t data[16];
   uint16_t mask;
+  bool skip = false;   /* B7, --dma-skip (test-only): written with no snoop */
 };
 static std::deque<dma_line_t> g_dma_lines;
 static sun4m_t *g_board = nullptr;
@@ -838,6 +839,8 @@ static bool rtl_dma_busy(void *ctx) {
   (void)ctx;
   return not g_dma_lines.empty();
 }
+static uint64_t g_dma_skip = 0, g_dma_lines_queued = 0;
+static uint32_t g_dma_slow = 0, g_dma_slow_wait = 0;   /* B7, --dma-slow (test-only) */
 static void rtl_dma_hook(void *ctx, uint64_t pa, const uint8_t *buf, uint32_t len) {
   (void)ctx;
   for(uint32_t i = 0; i < len; ) {
@@ -851,13 +854,32 @@ static void rtl_dma_hook(void *ctx, uint64_t pa, const uint8_t *buf, uint32_t le
       l.data[off + k] = buf[i + k];
       l.mask |= static_cast<uint16_t>(1u << (off + k));
     }
+    l.skip = (g_dma_skip != 0) and (++g_dma_lines_queued == g_dma_skip);
     g_dma_lines.push_back(l);
     i += n;
   }
 }
 /* before the clock edge: offer the next line's snoop */
 template <typename T> static void snoop_drive(T *tb) {
+  /* --dma-skip: the line lands in the RTL's image with no snoop (a stale
+   * cached copy survives: the checker must catch it) */
+  while(not g_snoop_req and not g_snoop_busy and not g_dma_lines.empty() and g_dma_lines.front().skip) {
+    const dma_line_t &l = g_dma_lines.front();
+    for(uint32_t k = 0; k < 16; k++) {
+      if((l.mask >> k) & 1) {
+	s->mem.set<uint8_t>(l.line + k, l.data[k]);
+      }
+    }
+    g_dma_lines.pop_front();
+  }
+  /* --dma-slow N: each line's snoop is offered N cycles late (the holds
+   * below must keep the RTL from seeing the DMA early) */
+  if(not g_snoop_req and not g_snoop_busy and not g_dma_lines.empty() and g_dma_slow_wait < g_dma_slow) {
+    ++g_dma_slow_wait;
+    return;
+  }
   if(not g_snoop_req and not g_snoop_busy and not g_dma_lines.empty()) {
+    g_dma_slow_wait = 0;
     tb->snoop_req_valid = 1;
     tb->snoop_req_addr = g_dma_lines.front().line;
     tb->snoop_req_wbinv = 1;
@@ -884,6 +906,50 @@ template <typename T> static void snoop_sample(T *tb) {
     if(g_dma_lines.empty() and g_board != nullptr) {
       g_board->dma_drained();
     }
+  }
+}
+
+/* B7, the SONIC's DMA (q800sim sonic.dma: descriptors, the CAM, the receive
+ * resources and transmit buffers read; receive buffers and descriptor status
+ * written).  q800sim's DMA reads and writes the CPU's memory at the
+ * reference's instruction count, so here it is the reference's memory (sm1:
+ * as of the instruction the reference last stepped, every older store in
+ * it) -- a coherent bus.  A write also goes to the RTL's image behind L2
+ * snoops (rtl_dma_hook: per line, WBINV, then the bytes), and until every
+ * queued line has landed the RTL sees no device read's answer and no IPL
+ * (the memory port's hold and the pins, below: sun4m_t::dma_busy's rule), so
+ * a driver that learns of the DMA from the device or an interrupt reads the
+ * new bytes.  (Not covered: the RTL's loads that ran speculatively, past a
+ * held device read, from a line still queued -- the L1D squashes no load on
+ * an invalidate.  Linux reads SONIC descriptors uncached and CINVs its
+ * receive buffers, both after the device read) */
+static uint64_t g_m68k_dma_rd = 0, g_m68k_dma_wr = 0, g_m68k_dma_hold = 0;
+static void m68k_sonic_dma(uint32_t pa, void *buf, uint32_t len, bool to_mem) {
+  uint8_t *b = static_cast<uint8_t *>(buf);
+  const uint32_t ram = g_m68k_board->ram_size();
+  for(uint32_t i = 0; i < len; i++) {
+    const uint32_t a = pa + i;
+    if(a >= ram) {
+      if(not to_mem) {
+	b[i] = 0;
+      }
+      continue;
+    }
+    if(to_mem) {
+      g_ref_bus.m->mem[a] = b[i];
+    }
+    else {
+      b[i] = g_ref_bus.m->mem[a];
+    }
+  }
+  if(to_mem) {
+    g_m68k_dma_wr += len;
+    if(pa < ram) {
+      rtl_dma_hook(nullptr, pa, b, std::min(len, ram - pa));
+    }
+  }
+  else {
+    g_m68k_dma_rd += len;
   }
 }
 
@@ -2090,6 +2156,8 @@ int main(int argc, char **argv) {
       ("scsi-disk", po::value<std::vector<std::string>>(&q8_scsi_disks), "--q800: ID:FILE, a disk image at SCSI ID (q800sim's --scsi-disk; with --q800-restore an APFS clone of the checkpoint's F.scsiN: writes go straight to it)")
       ("console-script", po::value<std::string>(&q8_console_script), "--q800 (B3): drive the console as q800sim's --console-script does (expect / send / wait / on TEXT => KEYS / ondelay / quit), keyed on the reference's instruction count")
       ("console-out", po::value<std::string>(&q8_console_out), "--q800 (B3): also write the SCC's console output (channel A) to this file")
+      ("dma-slow", po::value<uint32_t>(&g_dma_slow)->default_value(0), "--q800, test-only (B7): offer each DMA line's snoop N cycles late")
+      ("dma-skip", po::value<uint64_t>(&g_dma_skip)->default_value(0), "--q800, test-only (B7): the Nth DMA line written into the RTL's memory with no snoop of its caches (the checker must catch the stale copy)")
       ("replay-skip", po::value<uint64_t>(&g_m68k_replay_skip)->default_value(0), "--q800, test-only (B2): the reference never sees the RTL's Nth device read (the checker must catch it)")
       ;
     po::variables_map vm;
@@ -2257,6 +2325,7 @@ int main(int argc, char **argv) {
 	}
       }
       g_m68k_board->set_on_tx([](uint8_t ch) { g_m68k_con.tx(ch); });
+      g_m68k_board->set_dma(m68k_sonic_dma);   /* B7 */
       m68k_board_after_step();   /* (q800sim's poll before its first step; B5: a stopped checkpoint's warp) */
     }
   }
@@ -2455,7 +2524,8 @@ int main(int argc, char **argv) {
       m68k_irq_pending = static_cast<uint32_t>(g_m68k_board_ipl);
       m68k_ipl_seen |= 1u << (g_m68k_board_ipl & 7);
     }
-    tb->m68k_ipl = m68k_irq_pending;
+    /* B7: no level while the board's DMA writes are still landing */
+    tb->m68k_ipl = (g_m68k_board != nullptr and not g_dma_lines.empty()) ? 0 : m68k_irq_pending;
     /* m68k: a flush restarts the 68k instruction it lands in from its first
      * uop (a long flow too: docs/FE68K.md S5).  Flushes on a fixed cycle
      * period can phase-lock with a long flow and restart it forever, so after
@@ -3364,7 +3434,21 @@ int main(int argc, char **argv) {
     if(tb->mem_req_valid && (mem_reply_cycle == -1)) {
       mem_reply_cycle = globals::cycle + (tb->mem_req_opcode == 4 ? 1 : 2)*mem_lat;
     }
-    if(mem_reply_cycle == static_cast<int64_t>(globals::cycle)) {
+    /* B7: a device read waits for the board's DMA writes to land.  Not by
+     * stalling the answer (the L2 takes a snoop only in IDLE, so it would never
+     * take the queued ones): the read is NACKed (mem_rsp_retry, l2.sv's MBus
+     * relinquish-and-retry), the L2 serves the snoops and re-issues it */
+    tb->mem_rsp_retry = 0;
+    if(mem_reply_cycle == static_cast<int64_t>(globals::cycle) and g_m68k_board != nullptr and
+       not g_dma_lines.empty() and tb->mem_req_opcode == 4 and m68k_board::is_device(static_cast<uint32_t>(tb->mem_req_addr))) {
+      mem_reply_cycle = -1;
+      last_retire = 0;
+      tb->mem_rsp_valid = 1;
+      tb->mem_rsp_retry = 1;
+      tb->mem_rsp_bad = 0;
+      ++g_m68k_dma_hold;
+    }
+    else if(mem_reply_cycle == static_cast<int64_t>(globals::cycle)) {
       uint16_t m = tb->mem_req_mask;
       last_retire = 0;
       mem_reply_cycle = -1;
@@ -3491,6 +3575,9 @@ int main(int argc, char **argv) {
 	      << " device reads (" << g_m68k_dev_buserrs << " bus errors), " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
 	      << g_m68k_fp_insns << " FPU instructions, " << g_m68k_xpass << " line crossers in two l1d passes, "
 	      << g_m68k_stops << " stops (" << g_m68k_idle_warps << " idle warps)\n";
+    std::cout << "M68K Q800 DMA: " << g_m68k_dma_rd << " bytes read, " << g_m68k_dma_wr << " bytes written, "
+	      << g_snoops << " lines snooped, " << g_dma_lines.size() << " still queued, " << g_m68k_dma_hold
+	      << " device reads retried\n";
     print_m68k_itlb();
     std::cout << "M68K FE: " << fe68k::stats().insns << " instructions, " << fe68k::stats().fuops
 	      << " field uops delivered\n";

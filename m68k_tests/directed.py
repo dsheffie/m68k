@@ -3201,6 +3201,85 @@ def t_q8_scsi_odd(bi=0):
     return q8_prog(c)
 
 
+# ---- B7: the SONIC's DMA (loopback: no network) ----
+SONIC = 0x5000a000                          # registers at SONIC + 4 * reg (the low half of a longword)
+SN_RRA, SN_RDA, SN_TDA, SN_TXB, SN_RXB = 0x5000, 0x5100, 0x5200, 0x5400, 0x6000
+
+
+def sn_w(reg, v): return move("l", imm(v & 0xffff, "l"), absw_l(SONIC + 4 * reg))
+def sn_r(reg, dn): return move("l", absw_l(SONIC + 4 * reg), Dn(dn))
+def absw_l(a): return (7, 1, [(a >> 16) & 0xffff, a & 0xffff])   # (xxx).L
+def dw(a, off, v): return move("l", imm(v & 0xffff, "l"), absw(a + 4 * off))   # a 32-bit descriptor word
+
+
+def sonic_sum(data):
+    """the program's checksum of the received bytes: s = rol(s, 1) + each byte"""
+    s = 0
+    for b in data:
+        s = (((s << 1) | (s >> 31)) & 0xffffffff)
+        s = (s + b) & 0xffffffff
+    return s
+
+
+def sn_frame(n):
+    """an n-byte frame: unicast to 02:00:00:00:00:01, type 0x0800, a pattern"""
+    return bytes([2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0]) + bytes((5 * i + 3) & 0xff for i in range(n - 14))
+
+
+def t_q8_sonic(bi=0, warm=False, n=60):
+    """B7: the SONIC in MAC loopback (RCR LB0, promiscuous), 32-bit
+    descriptors (DCR.DW, as Linux's macsonic): one receive resource (RRA: a
+    2 KB buffer at SN_RXB, read by RRRA), two receive descriptors, one
+    transmit descriptor for the 60-byte frame at SN_TXB.  TXP sends it: the
+    SONIC reads the descriptor and the frame (DMA reads), loops it to its
+    receiver, which writes the frame and its FCS into the buffer and the
+    descriptor's status, count, pointer and in-use word, then the transmit
+    status (DMA writes).  The program polls ISR for PKTRX, serializes (a
+    MOVE to SR: no younger load ran early), and prints the receive status,
+    the byte count, the in-use word, the transmit status and a checksum of
+    the 64 received bytes: q800sim's.  warm: the buffer's lines are read
+    into the cache first (the --dma-skip test: a snoop skipped leaves them
+    stale).  n: the frame's length (1514: about 95 lines written, so the
+    snoops are still running when the ISR poll reads)"""
+    fr = sn_frame(n)
+    c = scc_init() + [move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr")]
+    # the frame, the descriptors and the resource area in RAM
+    c += [movea("l", imm(SN_TXB, "l"), 3)]
+    for k in range(0, len(fr), 4):
+        c += [move("l", imm(int.from_bytes(fr[k:k + 4].ljust(4, b"\0"), "big"), "l"), post(3))]
+    c += [dw(SN_RRA, 0, SN_RXB), dw(SN_RRA, 1, 0), dw(SN_RRA, 2, 0x400), dw(SN_RRA, 3, 0)]
+    for base, link in ((SN_RDA, SN_RDA + 0x20), (SN_RDA + 0x20, SN_RDA | 1)):
+        c += [dw(base, k, 0) for k in range(5)] + [dw(base, 5, link), dw(base, 6, 0xffff)]
+    c += [dw(SN_TDA, 0, 0), dw(SN_TDA, 1, 0), dw(SN_TDA, 2, n), dw(SN_TDA, 3, 1), dw(SN_TDA, 4, SN_TXB),
+          dw(SN_TDA, 5, 0), dw(SN_TDA, 6, n), dw(SN_TDA, 7, 1)]
+    if warm:
+        c += [movea("l", imm(SN_RXB, "l"), 3), move("l", imm(15, "l"), Dn(2)), Label("sn_w"),
+              move("l", post(3), Dn(5)), dbcc("f", 2, "sn_w")]
+    # the chip: out of reset with DW, the areas, loopback, receive on, transmit
+    c += [sn_w(0, 0x80), sn_w(1, 0x20), sn_w(0, 0x00), sn_w(4, 0), sn_w(2, 0x1200),
+          sn_w(0x14, 0), sn_w(0x15, SN_RRA), sn_w(0x16, SN_RRA + 0x10), sn_w(0x17, SN_RRA), sn_w(0x18, SN_RRA + 0x10),
+          sn_w(0, 0x100), sn_w(0x0d, 0), sn_w(0x0e, SN_RDA), sn_w(0x06, 0), sn_w(0x07, SN_TDA),
+          sn_w(0, 0x08), sn_w(0, 0x02),
+          Label("sn_p"), sn_r(5, 7), andi("l", 0x0400, Dn(7)), bcc("eq", "sn_p"),
+          move_to_sr(imm(0x2700, "w"))]
+    c += puts("rx st=") + [moveq(0, 3), move("w", absw(SN_RDA + 2), Dn(3)), bsr("puthex", "w")]
+    c += puts(" n=") + [moveq(0, 3), move("w", absw(SN_RDA + 6), Dn(3)), bsr("puthex", "w")]
+    c += puts(" use=") + [moveq(0, 3), move("w", absw(SN_RDA + 26), Dn(3)), bsr("puthex", "w")]
+    c += puts(" tx st=") + [moveq(0, 3), move("w", absw(SN_TDA + 2), Dn(3)), bsr("puthex", "w")]
+    c += [movea("l", imm(SN_RXB, "l"), 3), moveq(0, 4), move("l", imm(n + 4 - 1, "l"), Dn(2)),
+          Label("sn_s"), shift_i("ro", True, "l", 1, 4), moveq(0, 5), move("b", post(3), Dn(5)), add("l", Dn(5), 4),
+          dbcc("f", 2, "sn_s"), move("l", Dn(4), Dn(3))]
+    c += puts(" sum=") + [bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c)
+
+
+def sonic_rx(n=60):
+    """the bytes the SONIC writes: the frame and its FCS (little-endian)"""
+    import zlib
+    fr = sn_frame(n)
+    return fr + (zlib.crc32(fr) & 0xffffffff).to_bytes(4, "little")
+
+
 # ---- B8: --q800-restore (a q800sim checkpoint of the same ELF) ----
 RS_CKPT = 150000   # q800sim's instruction count at the checkpoint (in the loop)
 
@@ -3909,6 +3988,20 @@ TESTS = {
                                             "_console": r"odd rd3=%08X st=00000000\r" % scsi_sum(scsi_disk()[3 * 512:4 * 512]),
                                             "mis_reruns": 0, "mis_xpass": (">=", 32),
                                             "_q800sim": {"re": r"odd rd3=(\w+) st=(\w+)", "until": "DONE"}}),
+    # B7: the SONIC's DMA in loopback, against q800sim; with a snoop of the
+    # RTL's caches skipped (--dma-skip 1: the first received line, cached
+    # beforehand), the checker must catch the stale copy
+    "q8_sonic": ("halt", t_q8_sonic, {"_q800": "sonic",
+                                      "_console": r"rx st=0000\w+ n=00000040 use=00000000 tx st=0000\w+ sum=%08X\r" % sonic_sum(sonic_rx()),
+                                      "_q800sim": {"re": r"rx st=(\w+) n=(\w+) use=(\w+) tx st=(\w+) sum=(\w+)",
+                                                   "until": "DONE"}}),
+    "q8_sonic_big": ("halt", lambda bi=0: t_q8_sonic(bi, n=1514), {"_q800": "sonicbig",
+                     "_console": r"rx st=0000\w+ n=000005EE use=00000000 tx st=0000\w+ sum=%08X\r" % sonic_sum(sonic_rx(1514)),
+                     "_q800sim": {"re": r"rx st=(\w+) n=(\w+) use=(\w+) tx st=(\w+) sum=(\w+)", "until": "DONE"}}),
+    # (--dma-slow: the snoops run late, so the ISR poll's read waits for them)
+    "q8_sonic_slow": ("halt", lambda bi=0: t_q8_sonic(bi, n=1514), {"_q800": "sonicslow", "_args": "--dma-slow 40",
+                      "_console": r"rx st=0000\w+ n=000005EE use=00000000 tx st=0000\w+ sum=%08X\r" % sonic_sum(sonic_rx(1514))}),
+    "q8_sonic_skip": ("desync", lambda bi=0: t_q8_sonic(bi, warm=True), {"_q800": "sonicskip", "_args": "--dma-skip 1"}),
     "q8_via_race": ("halt", t_q8_via_race, {"_q800": "race", "_console": r"T1 entries=", "irqs_taken": (">=", 10)}),
     # B8: started from q800sim's checkpoint of the same ELF (_restore: its
     # instruction count) and compared with q800sim's run without one

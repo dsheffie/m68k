@@ -3814,6 +3814,69 @@ to theirs; `scsi_disk()`: 128 blocks, byte i = 7i + 13(i >> 9)):
 **Linux.** B5's run from 1,092.79M passes the ESP's first pseudo-DMA access
 (1,093,328,477) clean. The benchmark windows run with three disks attached.
 
+### Status: B7, SONIC DMA coherence (2026-11-28)
+
+**Before.** q800sim's SONIC reads and writes memory through `sonic.dma`,
+which in q800sim is the CPU's RAM. Hosted in ooo_core, that was `q800_t`'s own
+RAM: a third copy, which neither the RTL (sm0) nor the reference (sm1) uses.
+The SONIC's descriptors, CAM and frames came from stale memory, and its
+writes reached no one.
+
+**Now (`top.cc`, `m68k_board::set_dma`).**
+- **Reads** (descriptors, the CAM, the receive resource area, transmit
+  frames) come from the reference's memory: architectural memory as of the
+  instruction the reference last stepped, which is the memory q800sim's SONIC
+  reads at that instruction count. This models a coherent bus.
+- **Writes** (received frames and their FCS, receive and transmit status)
+  land in the reference's memory at once, and in the RTL's image through the
+  SPARC board's `rtl_dma_hook`. That queues 16-byte lines; each is snooped
+  out of the RTL's caches (l2.sv `snoop_req`, WBINV) before its bytes are
+  written, so a CPU-dirty part of a line is written back first and the DMA's
+  bytes win.
+- **Completion** (`sun4m_t::dma_busy`'s rule). While lines are queued, the
+  RTL gets no device-read answer and no IPL. A device read is NACKed
+  (`mem_rsp_retry`, the L2's MBus relinquish-and-retry); the L2 serves the
+  snoops from IDLE and re-issues it. The first version stalled the answer
+  instead, and deadlocked: the L2 takes a snoop only in IDLE, and it was
+  waiting for the read. A driver that learns of the DMA from the device or an
+  interrupt therefore reads the new bytes.
+- **Not covered:** an RTL load that ran speculatively from a line still
+  queued, past a held device read. The L1D squashes no load on an
+  invalidate. Linux reads its SONIC descriptors uncached and CINVs receive
+  buffers, both after the device read; the tests serialize (a MOVE to SR)
+  before they read what was received.
+- New line: `M68K Q800 DMA: N bytes read, N bytes written, N lines snooped,
+  N still queued, N device reads retried`. Test-only options: `--dma-skip N`
+  (the Nth line lands with no snoop) and `--dma-slow N` (each snoop is
+  offered N cycles late).
+
+**Tests** (directed, 147 of 147 with the rest). The SONIC runs in MAC
+loopback, with no network: RCR LB0 and promiscuous, 32-bit descriptors as
+Linux's macsonic sets them, one receive resource, two receive descriptors
+and one transmit descriptor. TXP sends the frame; the receiver writes it back
+into RAM.
+- `q8_sonic`: a 60-byte frame, 12 lines snooped. The receive status (1203),
+  the count (64), the cleared in-use word, the transmit status (81) and the
+  checksum of the received bytes equal q800sim's.
+- `q8_sonic_big`: 1514 bytes, 104 lines; the same checks.
+- `q8_sonic_slow`: `q8_sonic_big` with `--dma-slow 40`, so the ISR poll's
+  device read comes while lines are queued: 724 retries, then clean.
+- `q8_sonic_skip`: the received buffer is read into the cache first, and
+  `--dma-skip 1` drops the first line's snoop. Caught: `M68K MISMATCH` on the
+  load of the stale received byte.
+
+**Mutants** (reverted): the device-read hold removed. `q8_sonic_slow`
+fails with `M68K MISMATCH: d3 ... rtl 0 reference 1203` (the received
+status read stale). The other SONIC tests pass, since without the slowdown
+the snoops finish before the poll's read gets out.
+
+**Linux:** from q800sim's checkpoint at 1,026.7M through the macsonic probe
+(its first register access at 1,026,737,872), 10,417,539 instructions clean
+to 1,037,117,403. The probe makes no DMA (0 bytes): it reads registers and
+the PROM. The CAM load and the receive resources come when eth0 is opened,
+and this boot does not configure it. The DMA path is so far proven by the
+directed tests only.
+
 ### Status: MA, unaligned accesses in the L1D (2026-11-28)
 
 **Decision (user, 2026-11-28).** Handle unaligned accesses the way rv64core

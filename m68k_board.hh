@@ -73,6 +73,10 @@ public:
    * device event (q800_t::idle_until_event, as q800sim's main loop does
    * before each stopped step) */
   void idle_until_event();
+  /* B7: the SONIC's DMA (q800sim's sonic.dma reads and writes q800_t's own
+   * RAM, which here is no one's memory) goes to f instead: pa, the bytes, and
+   * the direction (to_mem: a write into RAM) */
+  void set_dma(std::function<void(uint32_t pa, void *buf, uint32_t len, bool to_mem)> f);
   /* q800sim's bus-error log (stderr) */
   void set_trace_unmapped(bool on);
   /* B3, the console: the SCC's channel A (Linux's ttyS0).  The board prints
