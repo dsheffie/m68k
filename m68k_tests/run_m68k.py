@@ -110,6 +110,11 @@ MIS_RE = (r"^M68K MISALIGN: (\d+) misaligned re-runs \((\d+) in millicode, (\d+)
 MIS_KEYS = ["mis_reruns", "mis_reruns_mc", "mis_line", "mis_page", "mis_insns", "mis_mc_words", "mis_pieces", "mis_stops",
             "mis_dev_split", "mis_xpass"]
 # W6: the front end's ITLB (top.cc's M68K ITLB line)
+# B5: the Q800 RUN line's STOPs (reference steps left stopped) and idle warps
+STOP_RE = r"^M68K Q800 RUN: .*, (\d+) stops \((\d+) idle warps\)"
+STOP_KEYS = ["q8_stops", "q8_warps"]
+FE_STOP_RE = r"stop: (\d+) decoded, (\d+) woken by an interrupt, (\d+) re-armed by a restart"
+FE_STOP_KEYS = ["stops_dec", "stop_wakes", "stop_rearms"]
 ITLB_RE = (r"^M68K ITLB: (\d+) block translations hit, (\d+) untranslated \(ITT / TC.E clear\), (\d+) misses, "
            r"(\d+) walks \((\d+) faulted\), (\d+) fills, (\d+) flushes, (\d+) fetch cycles held for a gsr write, "
            r"(\d+) fetch faults")
@@ -135,7 +140,7 @@ def bp_counts(text):
         out.update(zip(LONG_KEYS, map(int, m.groups())))
     for rx, keys in ((EXC_RE, EXC_KEYS), (L1I_RE, L1I_KEYS), (IRQ_RE, IRQ_KEYS), (MMU_RE, MMU_KEYS),
                      (ACC_RE, ACC_KEYS), (UNC_RE, UNC_KEYS), (Q8_RE, Q8_KEYS), (MIS_RE, MIS_KEYS),
-                     (ITLB_RE, ITLB_KEYS)):
+                     (ITLB_RE, ITLB_KEYS), (STOP_RE, STOP_KEYS), (FE_STOP_RE, FE_STOP_KEYS)):
         m = re.search(rx, text, re.M)
         if m:
             out.update(zip(keys, (int(g or 0) for g in m.groups())))

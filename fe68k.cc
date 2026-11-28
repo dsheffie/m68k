@@ -205,6 +205,7 @@ static bool g_fold = true;
  * load or store becomes two core uops): a millicode word's split pieces are
  * then cut four to an ICQ instruction (at most 8 core uops, FLOW_MAX) */
 static uint32_t g_reset_sr = 0x2700;   /* B8: set_reset_sr */
+static bool g_reset_stopped = false;    /* B5: set_reset_stopped */
 
 /* the pipetrace's tag table: the fields of the last TAG_TAB uops given a tag,
  * by tag (far more than the ROB and queues hold) */
@@ -430,6 +431,14 @@ static uint8_t pd_class(uint16_t op, int route, int32_t mc_entry, int cls) {
   }
 }
 
+/* B5: STOP #imm runs as MOVE #imm,SR (millicode to_sr: the privilege check,
+ * set_sr from the extension word, the same 4-byte length), then the front end
+ * holds decode until it can enter an interrupt (model::stop_dec).  q800sim's
+ * STOP fetches its extension word before the privilege check (decode_one's
+ * priv_first keeps the real opword for that) */
+static const uint16_t STOP_OPWORD = 0x4e72;
+static inline uint16_t stop_as_move_sr(uint16_t op) { return (op == STOP_OPWORD) ? 0x46fc : op; }
+
 /* the predecode of the instruction that would start at parcel k of the line
  * at addr (bytes b): the same selection, length decoder and scope as decode
  * (select_flow, scope_at, decode_exc_vector), on the line's bytes alone */
@@ -437,7 +446,7 @@ static pd_t predecode_one(uint32_t addr, const uint8_t b[16], int k) {
   using namespace uisa_model;
   pd_t p;
   const uint32_t pc = addr + 2 * static_cast<uint32_t>(k);
-  const uint16_t op = static_cast<uint16_t>((b[2 * k] << 8) | b[2 * k + 1]);
+  const uint16_t op = stop_as_move_sr(static_cast<uint16_t>((b[2 * k] << 8) | b[2 * k + 1]));
   if(op == HALT_OPWORD) {
     p.len = 2;
     p.inc = false;
@@ -499,6 +508,7 @@ struct mc_rec {
    * into the routine sends it again: it is idempotent) */
   bool fix_ssw = false;
   bool fix_out = false;
+  bool stop = false;     /* B5: the instruction is a STOP (its routine is to_sr) */
 };
 
 /* the decoder's view of instruction bytes: the run of block bytes from the
@@ -530,6 +540,15 @@ struct model {
   uint32_t dpc = 0;
   bool running = false;             /* a restart gave a pc */
   bool stopped = false;             /* an out-of-slice instruction or the end opword went out */
+  /* B5, STOP: stop_dec, decode decoded a STOP's routine to its gexit and
+   * decodes nothing more until it enters an interrupt at dpc (the pc after
+   * the STOP, the one the interrupt stacks).  stop_ret / stop_ret_pc: the
+   * newest gexit to retire was a STOP's, whose next pc that is; a restart at
+   * that 68k pc (an xflush, or the reset sequence's of a checkpoint taken
+   * during STOP: g_reset_stopped) waits again instead of decoding there */
+  bool stop_dec = false;
+  bool stop_ret = false;
+  uint32_t stop_ret_pc = 0;
   /* millicode (S4): decode is in the routine at mpc (the ROM, fe68k_mc.hh)
    * instead of the 68k stream at dpc (where gexit is predicted to resume) */
   bool in_mc = false;
@@ -1069,6 +1088,7 @@ struct model {
     fetch_hold = false;
     running = true;
     stopped = false;
+    stop_dec = false;
     ++g_stats.restarts;
     if(mc) {
       if(recs.empty()) {
@@ -1092,6 +1112,11 @@ struct model {
       dpc = pc;
       flush_fetch(pc);
       irq_hold = true;
+      if(stop_ret and pc == stop_ret_pc) {
+	stop_dec = true;
+	irq_hold = false;
+	++g_stats.stop_rearms;
+      }
     }
   }
 
@@ -1506,6 +1531,15 @@ struct model {
     slot_end = (route != PDR_PLA);
   }
 
+  /* B5: a STOP's routine record (enter_mc pushed it) */
+  bool mark_stop(bool entered, uint16_t opword0) {
+    if(entered and opword0 == STOP_OPWORD) {
+      recs.back().stop = true;
+      ++g_stats.stops;
+    }
+    return entered;
+  }
+
   /* decode one instruction at dpc; false if it cannot yet */
   bool decode_one() {
     using namespace uisa_model;
@@ -1514,6 +1548,21 @@ struct model {
     }
     if(in_mc) {
       return decode_mc();
+    }
+    /* B5: after a STOP only an interrupt is decoded (be_irq_level is 0 until
+     * the STOP's SR write has committed, and then the pins above its mask) */
+    if(stop_dec) {
+      ++g_stats.stop_cycles;
+      if(irq_level == 0) {
+	return false;
+      }
+      slot_end = true;
+      if(not enter_exc(0, irq_level)) {
+	return false;
+      }
+      stop_dec = false;
+      ++g_stats.stop_wakes;
+      return true;
     }
     /* W5: the access-fault assist: the back end took a guest access fault in
      * the instruction at dpc and restarted here.  Nothing of it committed
@@ -1620,7 +1669,8 @@ struct model {
       return false;
     }
     const uint32_t rlen = static_cast<uint32_t>(run.size());
-    const uint16_t opword = run16(0);
+    const uint16_t opword0 = run16(0);
+    const uint16_t opword = stop_as_move_sr(opword0);
     /* (an odd decode pc -- only a wrong path decodes one -- has no parcel) */
     pd0_valid = not blocks.empty() and blocks.front().start <= dpc and dpc < blocks.front().end and
 		blocks.front().filled and (dpc & 1) == 0;
@@ -1700,10 +1750,10 @@ struct model {
        * privilege violation, not the fetch fault.  S is the committed one,
        * settled once nothing older is queued here and no gsr writer is in
        * the core */
-      const bool priv_first = ((opword & 0xfffe) == 0x4e7a) or
-			      ((opword & 0xff00) == 0x0e00 and ((opword >> 6) & 3) != 3) or
-			      ((opword & 0xffc0) == 0x40c0) or ((opword & 0xffc0) == 0x46c0) or
-			      ((opword & 0xff80) == 0xf300);
+      const bool priv_first = ((opword0 & 0xfffe) == 0x4e7a) or
+			      ((opword0 & 0xff00) == 0x0e00 and ((opword0 >> 6) & 3) != 3) or
+			      ((opword0 & 0xffc0) == 0x40c0) or ((opword0 & 0xffc0) == 0x46c0) or
+			      ((opword0 & 0xff80) == 0xf300);
       if(priv_first) {
 	if(not q.empty() or m_gsr_busy) {
 	  return false;
@@ -1777,10 +1827,10 @@ struct model {
     }
     if(f.kind == K_MILLICODE) {
       if(rlen < 10 or q.size() + MC_ENTRY_UOPS > UOPQ_MAX) {
-	return enter_mc(opword, f, ilen);   /* (it waits, or drops a fetch prediction: no decode yet) */
+	return mark_stop(enter_mc(opword, f, ilen), opword0);   /* (it waits, or drops a fetch prediction: no decode yet) */
       }
       pd_check(ilen, PDR_MC, pd_class(opword, PDR_MC, f.mc_entry, BC_NONE));
-      return enter_mc(opword, f, ilen);
+      return mark_stop(enter_mc(opword, f, ilen), opword0);
     }
     /* the immediates: Machine::imm against the extension words */
     const uint32_t npc = dpc + ilen;
@@ -2465,6 +2515,9 @@ struct model {
     ++g_stats.mc_uops;
     if(d.op == UISA_GEXIT) {
       in_mc = false;   /* the 68k stream resumes at dpc, the predicted target */
+      if(not recs.empty() and recs.back().stop) {
+	stop_dec = true;   /* B5 */
+      }
       if(mis_mode) {
 	++g_stats.mis_insns;
 	mis_mode = false;
@@ -2504,6 +2557,9 @@ struct model {
 	abort();
       }
       ++g_mc_ent_retired[recs.front().entry];
+      /* B5: a STOP retired (the reference is stopped at its next pc) */
+      stop_ret = recs.front().stop;
+      stop_ret_pc = recs.front().npc;
       recs.pop_front();
       /* W5: the first gexit to retire after an access-fault assist is its
        * exception routine's (every older instruction had retired) */
@@ -2708,6 +2764,12 @@ struct model {
 			 false, restart_pc, 0, false});
 	q.back().sys = true;
 	need_reset = false;
+	/* B5: a checkpoint taken during STOP starts stopped at its pc (the
+	 * reset sequence's restart there waits) */
+	if(g_reset_stopped) {
+	  stop_ret = true;
+	  stop_ret_pc = restart_pc;
+	}
       }
     }
     /* a fill (S6): the fetch port answers in request order.  A fill
@@ -2912,6 +2974,7 @@ void set_mc_lat(int start, int taken) {
   g_mc_taken = taken;
 }
 void set_reset_sr(uint32_t sr) { g_reset_sr = sr & 0xff00u; }
+void set_reset_stopped(bool on) { g_reset_stopped = on; }
 /* FP1: a millicode entry that is the FPU's (millicode/fpd.c) */
 bool fp_entry(uint32_t mpc) {
   return mpc == MC_SYM_fpd_gen or mpc == MC_SYM_fpd_cc or mpc == MC_SYM_fpd_bcc or mpc == MC_SYM_fpd_save or
@@ -2995,6 +3058,8 @@ std::string bp_summary() {
     << g_stats.assists << " assists, " << g_stats.irqs << " interrupts entered, " << g_stats.irq_acks
     << " acknowledged, " << g_stats.ic_invals << " I-cache invalidates, " << g_stats.irq_waits
     << " cycles an interrupt waited for an instruction's end";
+  o << "; stop: " << g_stats.stops << " decoded, " << g_stats.stop_wakes << " woken by an interrupt, "
+    << g_stats.stop_rearms << " re-armed by a restart, " << g_stats.stop_cycles << " decode cycles stopped";
   o << "; access faults: " << g_stats.acc_faults << " entered, " << g_stats.acc_faults_mc << " in millicode, "
     << g_stats.acc_double << " double, " << g_stats.acc_bf << " bitfield SIZE fixups";
   o << "; pla coverage: " << g_stats.cov[0] << " as-is, " << g_stats.cov[1] << " renamed, " << g_stats.cov[2]

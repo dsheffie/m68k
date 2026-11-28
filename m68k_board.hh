@@ -69,6 +69,10 @@ public:
   const uint8_t *vram() const;
   /* the interrupt level the glue presents (q800_t::irq_level) */
   int irq_level();
+  /* B5: while the CPU is stopped, advance the board's time to its next
+   * device event (q800_t::idle_until_event, as q800sim's main loop does
+   * before each stopped step) */
+  void idle_until_event();
   /* q800sim's bus-error log (stderr) */
   void set_trace_unmapped(bool on);
   /* B3, the console: the SCC's channel A (Linux's ttyS0).  The board prints

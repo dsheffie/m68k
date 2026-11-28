@@ -220,6 +220,40 @@ static void m68k_board_step() {
   g_m68k_board_ipl = g_m68k_board->irq_level();
 }
 
+/* B5, STOP and the idle warp.  q800sim's main loop, while the CPU is stopped:
+ * idle_until_event (the board's time jumps to its next device event), then a
+ * step, whose service_interrupt calls irq_level and takes a level above the
+ * mask.  Here: after a reference step leaves it stopped, warp and present the
+ * level (m68k_board_step) until one is above the mask (or 7), and hold it on
+ * the pins with the board's time frozen: the core enters the interrupt at the
+ * pc after the STOP and its gexit's step takes it (the interrupt step below).
+ * A warp that finds no interrupt (an event with nothing enabled) goes on, a
+ * bounded number per cycle */
+static bool g_m68k_idle_wait = false;
+static uint64_t g_m68k_idle_warps = 0, g_m68k_stops = 0;
+static void m68k_board_idle() {
+  for(int k = 0; k < 4096; k++) {
+    g_m68k_board->idle_until_event();
+    ++g_m68k_idle_warps;
+    m68k_board_step();
+    const int mask = (g_ref->sr() >> 8) & 7;
+    if(g_m68k_board_ipl == 7 or g_m68k_board_ipl > mask) {
+      g_m68k_idle_wait = false;
+      return;
+    }
+  }
+  g_m68k_idle_wait = true;
+}
+/* the board's work after a reference step (not an interrupt's) */
+static void m68k_board_after_step() {
+  if(g_m68k_board != nullptr and g_ref->stopped()) {
+    ++g_m68k_stops;
+    m68k_board_idle();
+    return;
+  }
+  m68k_board_step();
+}
+
 /* B0: the reference's side-effect test device (uisa_iss.hh testdev) in
  * --m68k mode without a board: its reads and writes, against the RTL's
  * (g_rtl_dev, below), at the end of the run */
@@ -2186,10 +2220,9 @@ int main(int argc, char **argv) {
        * reset sequence writes gsr) and control registers (CSR preload,
        * below) */
       g_m68k_board->copy_cpu_to(g_ref);
-      if(g_ref->stopped()) {
-	std::cerr << "--q800-restore: the checkpoint was taken during STOP (B5: not yet)\n";
-	return -1;
-      }
+      /* B5: a checkpoint taken during STOP: the core starts stopped at its
+       * pc and the board warps first (q800sim's next loop iteration) */
+      fe68k::set_reset_stopped(g_ref->stopped());
       entry = g_ref->pc();
       s->pc = ss->pc = entry;
       g_m68k_preload_on = true;
@@ -2224,7 +2257,7 @@ int main(int argc, char **argv) {
 	}
       }
       g_m68k_board->set_on_tx([](uint8_t ch) { g_m68k_con.tx(ch); });
-      m68k_board_step();   /* (q800sim's poll before its first step) */
+      m68k_board_after_step();   /* (q800sim's poll before its first step; B5: a stopped checkpoint's warp) */
     }
   }
   g_iss = new uisa_iss::machine(*sm1);
@@ -2411,6 +2444,9 @@ int main(int argc, char **argv) {
      * a level-sensitive source: the level may drop or change before the core
      * acknowledges, so the checks below accept any level the board presented
      * since the last acknowledge (g_m68k_ipl_seen) */
+    if(g_m68k_board != nullptr and g_m68k_idle_wait) {
+      m68k_board_idle();
+    }
     if(g_m68k_board != nullptr) {
       if(g_m68k_board_ipl != 0 and m68k_board_ipl_last == 0) {
 	++m68k_irq_raised;
@@ -2812,7 +2848,7 @@ int main(int argc, char **argv) {
 	  }
 	  else {
 	    g_ref->step();
-	    m68k_board_step();
+	    m68k_board_after_step();
 	  }
 	  ++n_checks;
 	  last_check = 0;
@@ -3011,6 +3047,10 @@ int main(int argc, char **argv) {
     }
     ++last_retire;
     if(g_board and g_board->cpu_halted) {
+      last_retire = 0;
+    }
+    /* B5: the core waits for an interrupt (the reference is stopped) */
+    if(g_m68k and g_ref != nullptr and g_ref->stopped()) {
       last_retire = 0;
     }
     /* FLUSH_FOR_HALT (core state 0) walks the whole L2 before got_break: with a
@@ -3449,7 +3489,8 @@ int main(int argc, char **argv) {
 	      << g_ref->icnt() << ", " << g_m68k_gflow_reruns << " serialized re-runs, " << g_m68k_misal_reruns
 	      << " misaligned re-runs, " << g_m68k_dev_nreads
 	      << " device reads (" << g_m68k_dev_buserrs << " bus errors), " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
-	      << g_m68k_fp_insns << " FPU instructions, " << g_m68k_xpass << " line crossers in two l1d passes\n";
+	      << g_m68k_fp_insns << " FPU instructions, " << g_m68k_xpass << " line crossers in two l1d passes, "
+	      << g_m68k_stops << " stops (" << g_m68k_idle_warps << " idle warps)\n";
     print_m68k_itlb();
     std::cout << "M68K FE: " << fe68k::stats().insns << " instructions, " << fe68k::stats().fuops
 	      << " field uops delivered\n";

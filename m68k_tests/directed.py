@@ -3053,6 +3053,49 @@ def t_q8_via_race(bi=0):
     return q8_prog(c, h)
 
 
+# ---- B5: STOP ----
+PV_CNT, T2_VAL, STOP_LOOPS = 0x300c, 0x3010, 40
+
+
+def stop_i(sr): return [0x4e72, sr & 0xffff]
+
+
+def t_q8_stop(bi=0):
+    """B5: STOP #$2000 woken by VIA1 T1 (the q8_via_t1 setup), STOP_LOOPS
+    times, the mask back to 7 after each; then a STOP with the level already
+    pending (the T1 flag polled with the mask at 7: q800sim still warps to the
+    next event first); then the timer's interrupt off and a STOP in user mode
+    (a privilege violation, whose handler steps the stacked pc past it; TRAP
+    #0 back to supervisor).  The tick and violation counts, T1's counter and
+    VIA1 T2's (one-shot from $ffff across the STOPs, so it counts the
+    elapsed board time, where T1's free-running counter repeats every period:
+    the idle warps must be q800sim's) are printed and must be q800sim's"""
+    h = {30: ["h_t1", [move("b", d16(VR(4), 2), Dn(7)), addq("l", 1, absw(T1_CNT)), rte()]],
+         8: ["h_pv", [addq("l", 1, absw(PV_CNT)), addq("l", 4, d16(2, 7)), rte()]],
+         32: ["h_tr0", [move("w", imm(0x2700, "w"), ind(7)), rte()]]}
+    c = scc_init() + [clr("l", absw(T1_CNT)), clr("l", absw(PV_CNT)), movea("l", imm(VIA1, "l"), 2),
+                      move("b", imm(0x7f, "b"), d16(VR(14), 2)), move("b", imm(0x7f, "b"), d16(VR(13), 2)),
+                      move("b", imm(0x40, "b"), d16(VR(11), 2)), move("b", imm(T1_LATCH & 0xff, "b"), d16(VR(6), 2)),
+                      move("b", imm(T1_LATCH >> 8, "b"), d16(VR(5), 2)), move("b", imm(0xc0, "b"), d16(VR(14), 2)),
+                      move("b", imm(0xff, "b"), d16(VR(8), 2)), move("b", imm(0xff, "b"), d16(VR(9), 2)),
+                      move("l", imm(STOP_LOOPS, "l"), Dn(1)),
+                      Label("st_l"), stop_i(0x2000), move_to_sr(imm(0x2700, "w")), subq("l", 1, Dn(1)),
+                      bcc("ne", "st_l"),
+                      Label("st_p"), move("b", d16(VR(13), 2), Dn(7)), bit_i("btst", 6, Dn(7)), bcc("eq", "st_p"),
+                      stop_i(0x2000), move_to_sr(imm(0x2700, "w")),
+                      clr("l", absw(T2_VAL)), move("b", d16(VR(9), 2), absw(T2_VAL + 2)),
+                      move("b", d16(VR(8), 2), absw(T2_VAL + 3)),
+                      move("b", imm(0x7f, "b"), d16(VR(14), 2)),
+                      movea("l", imm(0x6000, "l"), 3), move_to_usp(3), move_to_sr(imm(0x0000, "w")),
+                      stop_i(0x2000), trap(0)]
+    c += puts("T1 ticks=") + [move("l", absw(T1_CNT), Dn(3)), bsr("puthex", "w")]
+    c += puts(" pv=") + [move("l", absw(PV_CNT), Dn(3)), bsr("puthex", "w")]
+    c += puts(" t1c=") + [moveq(0, 3), move("b", d16(VR(5), 2), Dn(3)), bsr("puthex", "w"), moveq(0, 3),
+                          move("b", d16(VR(4), 2), Dn(3)), bsr("puthex", "w")]
+    c += puts(" t2=") + [move("l", absw(T2_VAL), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
+
 # ---- B8: --q800-restore (a q800sim checkpoint of the same ELF) ----
 RS_CKPT = 150000   # q800sim's instruction count at the checkpoint (in the loop)
 
@@ -3736,6 +3779,21 @@ TESTS = {
     "q8_scc_rx": ("halt", t_q8_scc_rx, {"_q800": "rx", "_console": r"ready> xyz\r\r\ngot 00000004",
                                         "_script": "expect ready>\nsend xyz\\r\n", "irqs_taken": 4,
                                         "_q800sim": {"re": r"ready> (xyz\r)\r\ngot (\w+)", "until": "DONE"}}),
+    # B5: STOP woken by the board's interrupts, against q800sim (the ticks
+    # and T1's counter: the idle warps)
+    "q8_stop": ("halt", t_q8_stop, {"_q800": "stop", "_console": r"T1 ticks=00000029 pv=00000001 t1c=",
+                                    "irqs_taken": STOP_LOOPS + 1, "q8_stops": STOP_LOOPS + 1,
+                                    "stop_wakes": STOP_LOOPS + 1,
+                                    "_q800sim": {"re": r"T1 ticks=(\w+) pv=(\w+) t1c=(\w+) t2=(\w+)", "until": "DONE"}}),
+    # B5 + B8: q800sim's checkpoint taken during the 21st STOP (its
+    # instruction count after it: 33 + 7 * 20; an interrupt is no
+    # instruction): the core starts stopped and the board warps first
+    "q8_stop_restore": ("halt", t_q8_stop, {"_q800": "stoprs", "_restore": 173,
+                                            "_console": r"T1 ticks=00000029 pv=00000001 t1c=",
+                                            "irqs_taken": STOP_LOOPS + 1 - 20, "q8_stops": STOP_LOOPS + 1 - 20,
+                                            "stop_wakes": STOP_LOOPS + 1 - 20,
+                                            "_q800sim": {"re": r"T1 ticks=(\w+) pv=(\w+) t1c=(\w+) t2=(\w+)",
+                                                         "until": "DONE"}}),
     "q8_via_race": ("halt", t_q8_via_race, {"_q800": "race", "_console": r"T1 entries=", "irqs_taken": (">=", 10)}),
     # B8: started from q800sim's checkpoint of the same ELF (_restore: its
     # instruction count) and compared with q800sim's run without one

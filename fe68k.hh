@@ -61,6 +61,9 @@ struct stats_t {
    * instruction (a millicode routine, or a long flow's sequencer), so it
    * waited for the boundary */
   uint64_t irq_waits = 0;
+  /* B5: STOPs decoded, interrupts entered from the stop wait, restarts that
+   * re-armed it, decode cycles spent in it */
+  uint64_t stops = 0, stop_wakes = 0, stop_rearms = 0, stop_cycles = 0;
   /* W5: access-fault assists entered (vector 2), of them faults in millicode; double faults stopped */
   uint64_t acc_faults = 0, acc_faults_mc = 0, acc_double = 0, acc_bf = 0;
   /* S6, the L1I: block lookups that hit / missed, lines filled (requests:
@@ -114,6 +117,9 @@ std::string uop_text(uint32_t tag);
 /* B8 (--q800-restore): the SR system byte the reset sequence writes to gsr
  * (default 0x2700, the 68040's reset SR) */
 void set_reset_sr(uint32_t sr);
+/* B5 (--q800-restore): the checkpoint was taken during STOP: the core starts
+ * stopped at its pc (only an interrupt is decoded there) */
+void set_reset_stopped(bool on);
 /* FP1: whether a millicode address is an FPU routine's entry (FPU-gen, FScc /
  * FDBcc / FTRAPcc, FBcc, FSAVE, FRESTORE: millicode/fpd.c) */
 bool fp_entry(uint32_t mpc);

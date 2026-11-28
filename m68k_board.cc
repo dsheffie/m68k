@@ -46,6 +46,7 @@ bool m68k_board::bytewise(uint32_t pa) {
 bool m68k_board::read(uint32_t pa, int size, uint32_t &v) { return p->m.read(pa, size, v); }
 bool m68k_board::write(uint32_t pa, int size, uint32_t v) { return p->m.write(pa, size, v); }
 int m68k_board::irq_level() { return p->m.irq_level(); }
+void m68k_board::idle_until_event() { p->m.idle_until_event(); }
 void m68k_board::set_trace_unmapped(bool on) { p->m.trace_unmapped = on; }
 void m68k_board::set_on_tx(std::function<void(uint8_t)> f) { p->m.scc.on_tx = std::move(f); }
 void m68k_board::console_in(const std::string &keys) {

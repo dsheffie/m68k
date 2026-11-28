@@ -1294,7 +1294,7 @@ hold `r_gsr_wr_pend`; in uisa mode none of it moves (`m68k_mode` = 0).
 | line F, coprocessor id 0 and 4-7 | in (decode, vector 11, format 0, as q800sim) | |
 | line F, the FPU (1), cache / MMU (2), MOVE16 (3) opwords that trap | out | q800sim implements the whole FPU natively where a 68040 traps unimplemented operations to the FPSP (vector 11 with a format 4 frame, which `exception.s` does not build), and the core has no FPU |
 | MOVEM, illegal modes | in (decode, vector 4) | |
-| privilege violations | in (gfault 8 from every SR-dependent routine) | STOP and RESET have no routine: out |
+| privilege violations | in (gfault 8 from every SR-dependent routine) | RESET has no routine: out (STOP: in since B5, as MOVE #imm,SR's routine) |
 | MOVEC with an unknown control register | out (stop) | gfault inside a call: the return stack is not empty |
 | RTE formats 0, 2, 3, 4, 7, format error | in | format 1 (throwaway) and continued traces: `brk` stops |
 | CHK, CHK2 | out | neither a flow nor a routine (they run natively in the uisa model only) |
@@ -3682,6 +3682,95 @@ from 220000 up, one campaign at a time, -j 8:
 - `--unc` + `--crack 6`: 32/32, 10,356 millicode re-runs.
 - 0 bad ATC fills and 0 bad U / M checks everywhere.
 - Dhrystone 1100: 778,899 cycles, unchanged.
+
+### Status: B5, STOP and the idle warp (2026-11-28)
+
+STOP is not a NOP. `stop #imm` (q800sim `ops.cc`) is privileged (vector 8 in
+user state, after its extension word is fetched), loads SR from the
+immediate, and then executes nothing until an interrupt above the new mask;
+that interrupt stacks the pc after the STOP. Linux's idle loop needs the SR
+load: `stop #$2000` is what unmasks interrupts there. In lockstep the wait
+matters too: q800sim retires nothing while stopped, and its board time
+(`(icnt + idle) * ns_per_insn`) jumps to the next device event
+(`idle_until_event`) instead of passing an instruction at a time.
+
+**The core (the C++ front end only; no RTL change).**
+- Decode and predecode select STOP's flow as MOVE #imm,SR's (`0x4e72` ->
+  `0x46fc`: millicode `to_sr`, the same 4-byte length, the extension word as
+  x2). The routine does the privilege check and `set_sr`; its gsr write
+  serializes and holds `be_irq_level` at 0 until it commits, as every SR
+  writer's does. `priv_first` (a fetch fault on the extension word) keeps the
+  real opword: STOP fetches first, as in q800sim.
+- `stop_dec`: decoding the STOP routine's gexit sets it. While it is set,
+  decode delivers nothing but an interrupt entry at dpc (the pc after the
+  STOP), once `be_irq_level` (the pins above the committed mask) is non-zero.
+  The ROB drains and nothing retires meanwhile.
+- Restarts: every restart clears `stop_dec`; a restart into the STOP's
+  routine decodes its gexit again and sets it. `stop_ret` / `stop_ret_pc`
+  record that the newest gexit to retire was a STOP's. A 68k restart at that
+  pc (an xflush; the reset sequence's restart for a checkpoint taken during
+  STOP: `fe68k::set_reset_stopped`) waits again instead of decoding there,
+  with no `irq_hold`. Any later gexit to retire (the interrupt's) clears
+  `stop_ret`.
+
+**The harness (`top.cc`).** q800sim's main loop while stopped:
+`idle_until_event()`, then a step whose `service_interrupt` calls
+`irq_level()` and takes a level above the mask. `m68k_board_after_step`
+replaces `m68k_board_step` after a reference step. If the reference is
+stopped, it warps (`m68k_board::idle_until_event`), presents the level
+(`m68k_board_step`), and repeats until the level is above the mask (or 7),
+at most 4096 times per cycle (`g_m68k_idle_wait` carries the rest over). The
+level then stays on the pins with the board's time frozen until the core's
+interrupt gexit retires, and the existing interrupt step takes it in the
+reference (which clears `stopped`). The no-retire watchdog is off while the
+reference is stopped. `--q800-restore` of a checkpoint taken during STOP no
+longer refuses: the core starts stopped at the checkpoint's pc and the board
+warps first (q800sim's next loop iteration). New counts: `M68K Q800 RUN`
+ends `..., N stops (M idle warps)`; `M68K BP` has `stop: N decoded, N woken
+by an interrupt, N re-armed by a restart, N decode cycles stopped`
+(`run_m68k.py` keys `q8_stops`, `q8_warps`, `stops_dec`, `stop_wakes`,
+`stop_rearms`).
+
+**Tests** (directed, both against q800sim's console):
+- `q8_stop`: VIA1 T1 free-running as in `q8_via_t1`, `stop #$2000` 40 times
+  (the mask back to 7 after each wake); a STOP with the level already
+  pending (the T1 flag polled at mask 7: q800sim still warps first); a STOP
+  in user state (the privilege violation; the handler steps the stacked pc
+  past it). It prints the tick count (41), the violation count (1), T1's
+  counter and VIA1 T2's. T2 runs one-shot from $ffff across the STOPs, so it
+  measures elapsed board time; T1's free-running counter repeats every
+  period and cannot. 41 stops, 41 idle warps, 41 interrupts, all equal to
+  q800sim's.
+- `q8_stop_restore`: the same ELF from q800sim's checkpoint at instruction
+  173, taken while stopped on the 21st STOP (STOPs at 33 + 7k; an interrupt
+  is no instruction). 21 stops, 1 re-armed by the reset sequence's restart,
+  the same console as q800sim's run without a checkpoint.
+
+**Mutants** (each reverted):
+
+| Mutant | Result |
+|---|---|
+| decode does not hold after the STOP (`stop_dec` never set) | both tests: `M68K MISMATCH: SR system byte` after the instruction past the STOP |
+| a restart at the STOP's next pc does not re-arm | `q8_stop_restore` (the same mismatch) |
+| a level already pending at the STOP taken without q800sim's first warp | both tests: T2 `F04E` against q800sim's `EFEC` |
+| two warps per stopped step | not caught, and equivalent: the second warp finds no new event (the VIA's next event moves only at its update) and adds one instruction's time, which the next warp absorbs (it jumps to an absolute event time) |
+
+**Regression:** the directed set, 141 of 141 (139 and the two above).
+
+**Linux** (a q800sim
+checkpoint at 1,092,790,000, from the 818.65M base, 10,422 instructions
+before the first STOP), 200M cycles, lockstep:
+
+| From | Checked | Reached | Cycles | IPC | Stop |
+|---|---|---|---|---|---|
+| 1,092.79M | 53,863,452 | 1,146,652,306 | 200,000,000 | 0.269 | the cycle limit, clean |
+
+On the way: 114 STOPs, 182 idle warps, 114 woken by an interrupt, 488
+interrupts, 188,847 device reads, 620,313 line crossers. q800sim's whole 3.0B
+boot has 114 STOPs and 182 idle steps (the B8 blocker table), so every STOP of
+the boot is in this window and the warp count equals q800sim's. The window
+also passes the ESP's first pseudo-DMA access (1,093,328,477 in that table)
+with no mismatch, as plain device reads. 1,079 s on the Mac mini.
 
 ### Status: MA, unaligned accesses in the L1D (2026-11-28)
 
