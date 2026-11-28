@@ -1017,6 +1017,10 @@ extern "C" void m68k_gflow_rerun(int pc, int mc) {
  * page (by the faulting uop's address and the largest access, 4 bytes: an
  * estimate for the line) */
 static uint64_t g_m68k_misal_reruns = 0, g_m68k_misal_mc = 0, g_m68k_misal_line = 0, g_m68k_misal_page = 0;
+/* MA: line crossers the l1d made in two port-1 passes (l1d.sv t_xre: the
+ * second pass of a guest access across two lines of a page) */
+static uint64_t g_m68k_xpass = 0;
+extern "C" void l1d_xpass() { ++g_m68k_xpass; }
 static void m68k_misal_devread_check();
 extern "C" void m68k_misal_rerun(int pc, int mc, int va) {
   (void)pc;
@@ -3148,7 +3152,7 @@ int main(int argc, char **argv) {
 		    << " instructions checked\n";
 	  std::cout << "M68K FE: " << fs.insns << " instructions, " << fs.fuops << " field uops delivered, "
 		    << fs.restarts << " restarts, " << fs.rewinds << " rewinds, " << fs.fetches << " lines fetched\n";
-	  std::cout << "M68K BP: " << fe68k::bp_summary() << "\n";
+	  std::cout << "M68K BP: " << fe68k::bp_summary() << "\n" << fe68k::mcent_lines();
 	  std::cout << "M68K IRQ: " << m68k_irq_raised << " interrupt requests raised, " << m68k_irq_taken
 		    << " taken, " << m68k_irq_acked << " acknowledged, " << fe68k::stats().exc_decode
 		    << " exceptions raised at decode, " << fe68k::stats().exc_gfault << " by millicode, "
@@ -3170,7 +3174,8 @@ int main(int argc, char **argv) {
 		      << " in millicode, " << g_m68k_misal_line << " across a line, " << g_m68k_misal_page
 		      << " across a page), " << mfs.mis_insns << " instructions split, " << mfs.mis_mc_words
 		      << " millicode words split, " << mfs.mis_pieces << " byte pieces, " << mfs.mis_stops
-		      << " stops, " << g_m68k_dev_split << " device accesses as byte pieces\n";
+		      << " stops, " << g_m68k_dev_split << " device accesses as byte pieces, " << g_m68k_xpass
+		      << " line crossers in two l1d passes\n";
 	  }
 	  std::cout << "M68K FPU: " << g_m68k_fp_insns << " FPU instructions retired (" << g_m68k_fp_uops
 		    << " millicode uops)\n";
@@ -3444,11 +3449,11 @@ int main(int argc, char **argv) {
 	      << g_ref->icnt() << ", " << g_m68k_gflow_reruns << " serialized re-runs, " << g_m68k_misal_reruns
 	      << " misaligned re-runs, " << g_m68k_dev_nreads
 	      << " device reads (" << g_m68k_dev_buserrs << " bus errors), " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
-	      << g_m68k_fp_insns << " FPU instructions\n";
+	      << g_m68k_fp_insns << " FPU instructions, " << g_m68k_xpass << " line crossers in two l1d passes\n";
     print_m68k_itlb();
     std::cout << "M68K FE: " << fe68k::stats().insns << " instructions, " << fe68k::stats().fuops
 	      << " field uops delivered\n";
-    std::cout << "M68K BP: " << fe68k::bp_summary() << "\n";
+    std::cout << "M68K BP: " << fe68k::bp_summary() << "\n" << fe68k::mcent_lines();
     std::cout << "M68K ATC: " << g_m68k_atc_fills << " ATC fills checked, " << g_m68k_atc_fill_bad << " mismatched, "
 	      << g_m68k_um_checked << " fill walks' U/M checked, " << g_m68k_um_bad << " mismatched\n";
   }

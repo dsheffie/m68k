@@ -3969,6 +3969,22 @@ module exec(clk,
    wire [31:0] w_mp_mmusr = w_mp_hit ? {w_agu[31:12], 2'b00, w_mp_tt[9:8], 1'b0, w_mp_tt[6:5], 2'b00, w_mp_tt[2], 2'b11} :
 			    32'd0;
 
+   /* Unaligned guest accesses: the L1D makes one at any alignment -- in its
+    * line by a byte shift, across two lines of a page in two port-1 passes
+    * (l1d.sv w_x1, rv64core's in-line rule plus a second pass).  Only one
+    * that crosses a 4K page faults (bad_addr: two translations; the MA re-run
+    * of core.sv w_m68k_misal splits it into bytes, the second page's fault
+    * with SSW.MA).  An unaligned guest access the l1d finds uncached faults
+    * there too (l1d.sv w_unal2).  Hidden-space accesses (uisa mode, millicode
+    * temporaries) and locked ones (CAS) still need natural alignment. */
+   wire        w_pgend = &w_agu[11:4];   /* the last line of a 4K page */
+   wire        w_x16 = &w_agu[3:0];
+   wire        w_x32 = (&w_agu[3:2]) & (|w_agu[1:0]);
+   wire        w_x64 = w_agu[3] & (|w_agu[2:0]);
+   wire        w_bad16 = w_g_guest ? (w_x16 & w_pgend) : w_agu[0];
+   wire        w_bad32 = w_g_guest ? (w_x32 & w_pgend) : (w_agu[1:0] != 2'd0);
+   wire        w_bad64 = w_g_guest ? (w_x64 & w_pgend) : (w_agu[2:0] != 3'd0);
+
    always_comb
      begin
 	t_mem_simm = {{E_BITS{mem_uq.imm[15]}},mem_uq.imm};
@@ -4035,20 +4051,20 @@ module exec(clk,
 	       t_mem_tail.op = MEM_SH;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = w_agu[0] | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad16 | w_bad_seg_perms;
 	    end // case: SW
 	  SW:
 	    begin
 	       t_mem_tail.op = MEM_SW;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad32 | w_bad_seg_perms;
 	    end // case: SW
 	  LW:
 	    begin
 	       t_mem_tail.op = MEM_LW;
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
-	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad32 | w_bad_seg_perms;
 	    end // case: LW
 	  LB:
 	    begin
@@ -4066,26 +4082,26 @@ module exec(clk,
 	    begin
 	       t_mem_tail.op = MEM_LHU;
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
-	       t_mem_tail.bad_addr = w_agu[0] | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad16 | w_bad_seg_perms;
 	    end // case: LBU
 	  LH:
 	    begin
 	       t_mem_tail.op = MEM_LH;
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
-	       t_mem_tail.bad_addr = w_agu[0] | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad16 | w_bad_seg_perms;
 	    end // case: LH
 	  LD:
 	    begin
 	       t_mem_tail.op = MEM_LD;
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
-	       t_mem_tail.bad_addr = (w_agu[2:0] != 3'd0) | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad64 | w_bad_seg_perms;
 	    end
 	  SD:
 	    begin
 	       t_mem_tail.op = MEM_SD;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = (w_agu[2:0] != 3'd0) | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad64 | w_bad_seg_perms;
 	    end
 	  S_MOV16, S_MOV16W:
 	    begin
@@ -4120,7 +4136,7 @@ module exec(clk,
 	       t_mem_tail.fp_merge = mem_uq.fp_srcB_valid;
 	       t_mem_tail.fp_hi = mem_uq.jmp_imm[0];
 	       t_mem_tail.fp_pres = mem_uq.jmp_imm[0] ? r_fp_rd_srcB[31:0] : r_fp_rd_srcB[63:32];
-	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad32 | w_bad_seg_perms;
 	    end
 	  LDC1:
 	    begin
@@ -4128,7 +4144,7 @@ module exec(clk,
 	       t_mem_tail.op = MEM_LD;
 	       t_mem_tail.dst_valid = 1'b1;
 	       t_mem_tail.fp_dst = 1'b1;
-	       t_mem_tail.bad_addr = (w_agu[2:0] != 3'd0) | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad64 | w_bad_seg_perms;
 	    end
 	  SWC1:
 	    begin
@@ -4136,7 +4152,7 @@ module exec(clk,
 	       t_mem_tail.op = MEM_SW;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad32 | w_bad_seg_perms;
 	    end
 	  SDC1:
 	    begin
@@ -4144,7 +4160,7 @@ module exec(clk,
 	       t_mem_tail.op = MEM_SD;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = (w_agu[2:0] != 3'd0) | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad64 | w_bad_seg_perms;
 	    end
 	  MTC1:
 	    begin

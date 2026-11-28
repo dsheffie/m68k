@@ -11,7 +11,7 @@ for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'fe
     if m: sym.setdefault(int(m.group(2), 16), []).append(m.group(1))
 c = {}
 for l in open(sys.argv[1], errors='replace'):
-    m = re.match(r'MCENT (-?\d+) (\d+)', l)
+    m = re.search(r'MCENT (-?\d+) (\d+)', l)   # (anywhere: an older log glued its first one onto a stderr line)
     if m: c[int(m.group(1))] = int(m.group(2))
 tot = sum(c.values()); n = int(sys.argv[2]) if len(sys.argv) > 2 else 10
 for e, k in sorted(c.items(), key=lambda kv: -kv[1])[:n]:

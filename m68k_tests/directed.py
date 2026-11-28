@@ -3155,6 +3155,41 @@ def t_mis_basic():
     return c
 
 
+def t_mis_cross():
+    """line crossers (an access across two 16-byte lines of a page: the l1d's
+    two port-1 passes): a crossing store, then loads of its bytes in the first
+    line only, the second line only, and both; a crossing load over older
+    plain stores to either line; back-to-back crossers into the same and the
+    next lines; cold lines (each pass a miss, the second a dirty victim's set
+    too); read-modify-writes, CMPM, MOVEM; word, longword and every crossing
+    offset; a crosser at the end of a page's last-but-one line"""
+    c = setup_regs()
+    for k, off in enumerate((0xd, 0xe, 0xf, 0x1d, 0x2e, 0x3f)):
+        base = BUF + 0x2000 + 0x100 * k + off          # (cold lines: nothing touched them)
+        c += [movea("l", imm(base, "l"), 0), movea("l", imm(base - 0x40, "l"), 1),
+              movea("l", imm(BUF + 0x3000 + 0x40 * k + off, "l"), 2)]
+        for sz in "wl":
+            if sz == "w" and off % 16 != 15:
+                continue
+            c += [move(sz, Dn(1), ind(0)), move("b", ind(0), Dn(2)), move("b", d16(16 - off % 16, 0), Dn(3)),
+                  move(sz, ind(0), Dn(4)),
+                  move("b", Dn(5), d16(16 - off % 16, 0)), move(sz, ind(0), Dn(6)),
+                  move("b", Dn(7), ind(0)), move(sz, ind(0), Dn(2)),
+                  move(sz, Dn(3), ind(0)), move(sz, Dn(4), d16(0x10, 0)), move(sz, d16(0x10, 0), Dn(5)),
+                  move(sz, ind(0), ind(1)), move(sz, ind(1), d16(0x20, 0)),
+                  add_m(sz, 6, ind(0)), not_(sz, d16(0x10, 0)), add_m(sz, 7, ind(1)),
+                  move(sz, ind(0), Dn(1)), move(sz, d16(0x10, 0), Dn(3)), move(sz, ind(1), Dn(5)),
+                  cmpm(sz, 0, 1), cmpm(sz, 2, 2),
+                  move(sz, Dn(1), post(2)), move(sz, Dn(2), post(2)), move(sz, pre(2), Dn(3))]
+        if off % 16 == 0xe:
+            c += [movem_st("l", "d0-d3", ind(0)), movem_ld("l", ind(0), "d4-d7"),
+                  movem_st("w", "d0-d7", d16(0x20, 0)), movem_ld("w", d16(0x20, 0), "d0-d7")]
+    c += [movea("l", imm(BUF + 0x4fee, "l"), 3), move("l", Dn(1), ind(3)), move("l", ind(3), Dn(2)),
+          move("w", d16(2, 3), Dn(4))]
+    c += aregs()
+    return c
+
+
 def t_mis_fwd():
     """a misaligned read-modify-write across a page (each re-run split into
     bytes), then a misaligned word load of bytes it stored (forwarding from
@@ -3540,20 +3575,21 @@ TESTS = {
     "fp_movem_round": ("halt", t_fp_movem_round),
     "fp_transc": ("not in slice", t_fp_transc),
     "mis_fwd": ("halt", t_mis_fwd),
-    "mis_mc": ("halt", t_mis_mc, {"mis_reruns_mc": (">=", 20)}),
+    "mis_cross": ("halt", t_mis_cross, {"mis_xpass": (">=", 120), "mis_reruns": 0}),
+    "mis_mc": ("halt", t_mis_mc, {"mis_reruns_mc": (">=", 2), "mis_xpass": (">=", 2)}),   # (only page crossers re-run)
     "divl_reg": ("halt", t_divl_reg),
     "smc_l2": ("halt", t_smc_l2),
     "smc_l2_8k": ("halt", lambda: t_smc_l2(True)),
     "jsr_full": ("halt", t_jsr_full),
     "ifetch": ("halt", t_ifetch, {"ifetch_faults": (">=", 13), "itlb_walks": (">=", 10)}),
     "ifetch8k": ("halt", lambda: t_ifetch(True), {"ifetch_faults": (">=", 13)}),
-    "mis_divl": ("halt", t_mis_divl, {"mis_reruns": (">=", 16)}),
-    "mis_mc_crack": ("halt", t_mis_mc, {"_args": "--crack 6", "mis_reruns_mc": (">=", 20)}),
-    "mis_irq": ("halt", t_mis_irq, {"_args": "--irq-every 5 --irq-level 0", "irqs_taken": (">=", 50),
-                                    "mis_reruns": (">=", 150)}),
-    "mis_xflush": ("halt", t_mis_basic, {"_args": "--xflush-every 13", "mis_reruns": (">=", 150)}),
+    "mis_divl": ("halt", t_mis_divl, {"mis_xpass": (">=", 16)}),
+    "mis_mc_crack": ("halt", t_mis_mc, {"_args": "--crack 6", "mis_reruns_mc": (">=", 2), "mis_xpass": (">=", 2)}),
+    "mis_irq": ("halt", t_mis_irq, {"_args": "--irq-every 5 --irq-level 0", "irqs_taken": (">=", 30),
+                                    "mis_reruns": (">=", 25), "mis_xpass": (">=", 60)}),
+    "mis_xflush": ("halt", t_mis_basic, {"_args": "--xflush-every 13", "mis_xpass": (">=", 50)}),
     "mis_unc": ("halt", t_mis_unc, {"mis_reruns": (">=", 30), "reruns": (">=", 0)}),
-    "mis_cas": ("halt", t_mis_cas, {"mis_reruns": (">=", 6)}),
+    "mis_cas": ("halt", t_mis_cas, {"mis_reruns": (">=", 3)}),
     "cas": ("halt", t_cas),
     "cas_fault": ("halt", t_cas_fault, {"acc_faults": (">=", 17)}),
     "cas_fault8k": ("halt", lambda: t_cas_fault(True), {"acc_faults": (">=", 17)}),

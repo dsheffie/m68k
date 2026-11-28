@@ -3683,6 +3683,70 @@ from 220000 up, one campaign at a time, -j 8:
 - 0 bad ATC fills and 0 bad U / M checks everywhere.
 - Dhrystone 1100: 778,899 cycles, unchanged.
 
+### Status: MA, unaligned accesses in the L1D (2026-11-28)
+
+**Decision (user, 2026-11-28).** Handle unaligned accesses the way rv64core
+does, with line crossers in the L1D's state machine too:
+- an access that stays in its 16-byte line is one access at any byte
+  offset;
+- one that crosses into the next line of the same page is made in two
+  port-1 passes;
+- only a page crosser (two translations) or an uncached unaligned access
+  takes the flush and re-run.
+
+benchmark showed the re-run on every misaligned access was the largest
+user-code cost (up to 94 re-runs per 1K instructions in bench E, from m68k GCC's
+2-byte alignment of ints and pointers in structures).
+
+- **exec.sv.** A guest access's `bad_addr` is now a page crosser only
+  (`w_bad16` / `w_bad32` / `w_bad64` with `w_pgend`: its line is the last
+  of a 4K page). Hidden-space accesses (uisa mode, millicode temporaries)
+  and CAS keep natural alignment.
+- **In-line accesses (l1d.sv).** The line is already bytes in address
+  order (byte k at 8k+7:8k), so:
+  - loads shift the line right by the byte offset (`t_sh2`, `t_sh`) and
+    byte-swap the low N bytes;
+  - port 1's SB / SH / SW / SD write the store's bytes under its byte mask;
+  - LD / SD's mask is `0xff << addr[3:0]`.
+- **Line crossers (`xcross`: the access's mask runs past the line,
+  `make_mask_hi`).**
+  - Port 2 never fast-hits, forwards or direct-fills one: it goes to the MQ
+    (a load with a cache-owned block, answered by port 1).
+  - Port 1's first pass is the ordinary hit / miss / reload on its line.
+    When it hits, a load keeps the line (`r_xlo`), and a store writes its
+    first-line bytes (the low half of `t_st_place` / `t_st_mask32`).
+  - The same request is then re-injected (`t_xre`: addr + 16, set + 1; no
+    MQ pop that cycle) as the second pass (`r_xhalf`). That pass again hits
+    or misses and reloads as usual. When it hits, a load answers from
+    `{line, r_xlo} >> offset`, and a store writes the rest and frees its
+    slot.
+  - The fill bypass is off for crossers.
+- **Ordering.**
+  - The store buffer keeps a crosser's next-line mask (`r_sb_mask_hi`) and
+    matches loads line by line; a crosser never forwards, so the load waits
+    for the drain.
+  - The MQ keeps a crosser store's next-line mask (`r_mq_mask_hi`) for port
+    2's busy check of set + 1.
+- **Uncached accesses.** An unaligned guest access the translation makes
+  uncached (`w_unal2 && !cached`, port 2, once the ATC answer is in) faults
+  with `bad_addr` and takes the MA re-run below, so a device still sees
+  naturally aligned byte pieces.
+- **Faults match q800sim.** An access within a page has one translation:
+  FA is its address, MA clear, SIZE its own.
+- **Counting and tests.**
+  - `M68K MISALIGN` adds "N line crossers in two l1d passes" (DPI
+    `l1d_xpass`; run_m68k.py `mis_xpass`).
+  - `mis_cross` tests crossing stores followed by loads of either line's
+    bytes, crossing loads over pending stores, cold lines, RMW, CMPM and
+    MOVEM.
+  - Two mutants are caught: a second-pass store that writes nothing, and a
+    store-buffer match that ignores the next line.
+  - The re-run predictors moved to `mis_xpass` where the test no longer
+    re-runs (`mis_divl`, `mis_xflush`).
+- **Timing (not checked on the FPGA).** The port-2 load path goes from a
+  4:1 word select to a 16-position byte shift; port 1 has a 32-byte window
+  shift and the store buffer three line compares per slot.
+
 ### Status: MA, misaligned data accesses (2026-11-20)
 
 **Decision (user, 2026-11-20).** A misaligned guest data access faults when

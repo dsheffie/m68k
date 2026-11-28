@@ -368,7 +368,7 @@ module l1d(clk,
       logic [15:0]		  t_m;
       logic			  b,s,w;
       if(r.op == MEM_LD || r.op == MEM_SD)
-	return 16'hff << {r.addr[DWORD_START], 3'b0};
+	return 16'hff << r.addr[3:0];   /* any offset: an access never crosses the line (exec.sv) */
       /* MOVE16: the whole line, whatever the low address bits */
       if(r.op == MEM_M16R || r.op == MEM_M16W)
 	return 16'hffff;
@@ -383,6 +383,25 @@ module l1d(clk,
 	    16'hffff;
       
       return t_m << r.addr[3:0];
+   endfunction
+
+   /* Line crossers (exec.sv w_bad16/32/64: a guest access across two lines of
+    * one page).  The access's bytes in the next line: make_mask's bits past
+    * the line (0 for one that stays in its line) */
+   function logic [15:0] make_mask_hi(mem_req_t r);
+      logic [31:0] t_m;
+      t_m = 32'(raw_mask(r.op)) << r.addr[3:0];
+      return t_m[31:16];
+   endfunction
+   function logic [15:0] raw_mask(mem_op_t op);
+      return (op == MEM_SB | op == MEM_LB | op == MEM_LBU) ? 16'h0001 :
+	     (op == MEM_SH | op == MEM_LH | op == MEM_LHU) ? 16'h0003 :
+	     (op == MEM_SW | op == MEM_LW) ? 16'h000f :
+	     (op == MEM_SD | op == MEM_LD) ? 16'h00ff : 16'h0000;
+   endfunction
+   /* the access crosses into the next line (two port-1 passes, w_x1) */
+   function logic xcross(mem_req_t r);
+      return make_mask_hi(r) != 16'd0;
    endfunction
          
 function logic [L1D_CL_LEN_BITS-1:0] merge_cl32(logic [L1D_CL_LEN_BITS-1:0] cl, logic [31:0] w32, logic[LG_WORDS_PER_CL-1:0] pos);
@@ -519,6 +538,10 @@ endfunction
     * queue empty), so one buffer serves; a restart re-runs the read pass */
    logic [L1D_CL_LEN_BITS-1:0] 		  r_m16_buf, n_m16_buf;
    logic [31:0] 			  t_w32_2, t_bswap_w32_2;
+   logic [L1D_CL_LEN_BITS-1:0] 	  t_sh2, t_st_bytes, t_st_line;
+   /* port 1's two-line window: {next line, line}, shifted by the byte offset */
+   logic [2*L1D_CL_LEN_BITS-1:0] 	  t_sh, t_st_place;
+   logic [31:0] 			  t_st_mask32;
 
    logic 				  t_got_rd_retry, t_port2_hit_cache;
 `ifdef L1D_PORT2_ALWAYS_MISS
@@ -575,6 +598,12 @@ endfunction
 
       
    mem_req_t n_req, r_req, t_req;
+   /* a line crosser (xcross) in port 1: r_xhalf = r_req is its second pass (the
+    * next line: addr + 16, set + 1); r_xlo = the first pass's line (a load's
+    * low bytes).  t_xre: the first pass hit, re-inject the second this cycle */
+   logic 				  n_xhalf, r_xhalf, t_xre;
+   logic [L1D_CL_LEN_BITS-1:0] 		  n_xlo, r_xlo;
+   wire 				  w_x1 = xcross(r_req);
    mem_req_t n_req2, r_req2;
 
    mem_req_t r_mem_q[N_MQ_ENTRIES-1:0];
@@ -589,6 +618,7 @@ endfunction
     * loads store 0.  Used to refine the port-2 same-set hazard from set-index-only
     * to set-index AND byte-overlap so disjoint-byte accesses no longer serialize. */
    logic [15:0] 		 r_mq_mask[N_MQ_ENTRIES-1:0];
+   logic [15:0] 		 r_mq_mask_hi[N_MQ_ENTRIES-1:0];   /* a crosser store's next-line bytes */
   
    
    mem_req_t t_mem_tail, t_mem_head;
@@ -830,7 +860,8 @@ endfunction
     * cycle later, so that slot is always free. */
    wire					 w_fill_bypass = w_cacheable_mem_rsp_valid &
 					 (r_mem_req_opcode == MEM_LW) &
-					 r_req.lsu_hold & !r_req.is_store & !r_req.is_atomic;
+					 r_req.lsu_hold & !r_req.is_store & !r_req.is_atomic &
+					 !xcross(r_req);   /* a crosser answers from its second pass's hit */
    mem_rsp_t				 t_fill_rsp, r_fill_rsp;
    /* start the fill straight from the port-2 miss (no MQ pop + port-1 re-lookup) */
    logic				 t_direct_fill_ok, t_direct_fill;
@@ -1055,6 +1086,12 @@ endfunction
 	  end
      end
 
+   /* port 2's access is not naturally aligned (a guest access: exec.sv lets
+    * one through when it stays in its line) */
+   wire w_unal2 = r_req2.guest &
+		  ((((r_req2.op == MEM_SH) | (r_req2.op == MEM_LH) | (r_req2.op == MEM_LHU)) & r_req2.addr[0]) |
+		   (((r_req2.op == MEM_SW) | (r_req2.op == MEM_LW)) & (r_req2.addr[1:0] != 2'd0)) |
+		   (((r_req2.op == MEM_SD) | (r_req2.op == MEM_LD)) & (r_req2.addr[2:0] != 3'd0)));
    mem_req_t t_remapped_req2;
    always_comb
      begin
@@ -1092,6 +1129,7 @@ endfunction
    logic [`PA_WIDTH-1:0] r_sb_pa[N_LSU-1:0];
    logic [`LG_L1D_NUM_SETS-1:0] r_sb_idx[N_LSU-1:0];   /* the store's L1D set (C2) */
    logic [15:0] 	 r_sb_mask[N_LSU-1:0];
+   logic [15:0] 	 r_sb_mask_hi[N_LSU-1:0];   /* a line crosser's bytes in the next line */
    mem_op_t		 r_sb_op[N_LSU-1:0];
    logic [N_LSU-1:0] 	 r_sb_cached;
    logic [63:0] 	 r_sb_data[N_LSU-1:0];
@@ -1109,6 +1147,7 @@ endfunction
 	     r_sb_pa[r_req2.lsu_idx] <= w_mapped_addr;
 	     r_sb_idx[r_req2.lsu_idx] <= t_req2_idx;
 	     r_sb_mask[r_req2.lsu_idx] <= make_mask(r_req2);
+	     r_sb_mask_hi[r_req2.lsu_idx] <= make_mask_hi(r_req2);
 	     r_sb_op[r_req2.lsu_idx] <= r_req2.op;
 	     r_sb_cached[r_req2.lsu_idx] <= t_remapped_req2.cached;
 	  end
@@ -1145,7 +1184,8 @@ endfunction
     * after that store bounced; it must not read past it. */
    logic [N_LSU-1:0] r_sb_pa_ok;
    logic 	     t_sb_unres_clr;
-   logic [15:0] 	 t_ld_mask2;
+   logic [15:0] 	 t_ld_mask2, t_ld_mask2_hi;
+   logic [`PA_WIDTH-1:`LG_L1D_CL_LEN] t_ld_line2;
    logic [`LG_MEM_SCHED_ENTRIES-1:0] t_sb_y;
    logic 				   t_sb_fwd, t_sb_blk;
    blk_code_t				   t_sb_code;
@@ -1156,13 +1196,19 @@ endfunction
    always_comb
      begin
 	t_ld_mask2 = make_mask(r_req2);
+	t_ld_mask2_hi = make_mask_hi(r_req2);
+	t_ld_line2 = w_mapped_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN];
 	t_sb_y = 'd0;
 	for(integer j = 0; j < N_LSU; j = j + 1)
 	  begin
 	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & (lsu_sb.epoch[j] == r_req2.lsu_older_ep[j]);
+	     /* byte overlap line by line: a line crosser (load or store) has bytes in
+	      * its line + 1 too (the _hi masks); two crossers that overlap in the
+	      * second line overlap in the first (both hold its last byte) */
 	     t_sb_match[j] = t_sb_older[j] &
-			     (r_sb_pa[j][`PA_WIDTH-1:`LG_L1D_CL_LEN] == w_mapped_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN]) &
-			     (|(r_sb_mask[j] & t_ld_mask2));
+			     (((r_sb_pa[j][`PA_WIDTH-1:`LG_L1D_CL_LEN] == t_ld_line2) & (|(r_sb_mask[j] & t_ld_mask2))) |
+			      ((r_sb_pa[j][`PA_WIDTH-1:`LG_L1D_CL_LEN] + 'd1 == t_ld_line2) & (|(r_sb_mask_hi[j] & t_ld_mask2))) |
+			      ((r_sb_pa[j][`PA_WIDTH-1:`LG_L1D_CL_LEN] == t_ld_line2 + 'd1) & (|(r_sb_mask[j] & t_ld_mask2_hi))));
 	  end
 	/* the youngest overlapping older store: no other match is younger than it */
 	for(integer j = 0; j < N_LSU; j = j + 1)
@@ -1176,8 +1222,10 @@ endfunction
 	  end
 	/* the youngest overlapping store is a whole-access store sb_line can place
 	 * (partial stores and SC never forward: the load waits for their drain) */
-	w_sb_fwd_op = (r_sb_op[t_sb_y] == MEM_SB) | (r_sb_op[t_sb_y] == MEM_SH) |
-		      (r_sb_op[t_sb_y] == MEM_SW) | (r_sb_op[t_sb_y] == MEM_SD);
+	w_sb_fwd_op = ((r_sb_op[t_sb_y] == MEM_SB) | (r_sb_op[t_sb_y] == MEM_SH) |
+		       (r_sb_op[t_sb_y] == MEM_SW) | (r_sb_op[t_sb_y] == MEM_SD)) &
+		      /* line crossers never forward (the load waits for the drain) */
+		      (r_sb_mask_hi[t_sb_y] == 16'd0) & (t_ld_mask2_hi == 16'd0);
 	t_sb_line = sb_line(r_sb_op[t_sb_y], r_sb_pa[t_sb_y][3:0], r_sb_data[t_sb_y]);
 	t_sb_bytes = expand_mask(r_sb_mask[t_sb_y]);
 	/* forward when the youngest overlapping older store covers every load byte */
@@ -1566,6 +1614,7 @@ endfunction
 	     for(integer i = 0; i < N_MQ_ENTRIES; i = i + 1)
 	       begin
 		  r_mq_mask[i] <= 16'd0;
+		  r_mq_mask_hi[i] <= 16'd0;
 	       end
 	  end
 	else if(t_push_miss)
@@ -1574,6 +1623,7 @@ endfunction
 	     r_mq_addr[r_mq_tail_ptr[`LG_MRQ_ENTRIES-1:0]] <= t_mq_push_idx;
 	     /* only stores carry a mask; loads store 0 (mirror nu_l1d:924) */
 	     r_mq_mask[r_mq_tail_ptr[`LG_MRQ_ENTRIES-1:0]] <= t_mq_mask & {16{r_req2.is_store}};
+	     r_mq_mask_hi[r_mq_tail_ptr[`LG_MRQ_ENTRIES-1:0]] <= make_mask_hi(t_mq_push_req) & {16{r_req2.is_store}};
 	  end
      end
 
@@ -1616,8 +1666,12 @@ endfunction
 	    * an in-flight store's bytes still intersects (stays a hazard); only genuinely
 	    * disjoint-byte accesses to the same set are released to hit.  Mirrors nu_l1d. */
 	   assign w_addr_intersect[i] = (|(r_mq_mask[i] & t_req_mask));
+	   /* a crosser store in the MQ also holds bytes of its next set (line + 1; a
+	    * crosser load goes to the MQ itself, behind it, so needs no check) */
 	   assign w_hit_busy_addrs2[i] = //(t_pop_mq && r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0] == i) ? 1'b0 :
-					 r_mq_addr_valid[i] ? (((r_mq_addr[i] & IDX_PG_MASK) == (t_cache_idx2 & IDX_PG_MASK)) & w_addr_intersect[i]) : 1'b0;
+					 r_mq_addr_valid[i] ? ((((r_mq_addr[i] & IDX_PG_MASK) == (t_cache_idx2 & IDX_PG_MASK)) & w_addr_intersect[i]) |
+							       ((((r_mq_addr[i] + 'd1) & IDX_PG_MASK) == (t_cache_idx2 & IDX_PG_MASK)) &
+								(|(r_mq_mask_hi[i] & t_req_mask)))) : 1'b0;
 	end
    endgenerate
    
@@ -1808,6 +1862,8 @@ endfunction
    always_ff@(posedge clk)
      begin
 	r_req <= n_req;
+	r_xhalf <= reset ? 1'b0 : n_xhalf;
+	r_xlo <= n_xlo;
 	r_m16_buf <= n_m16_buf;
 	r_req_idx <= n_req_idx;
 	r_req2 <= n_req2;
@@ -2241,6 +2297,9 @@ endfunction
 	  end
 	t_w32_2 = (select_cl32(t_data2, r_req2.addr[WORD_STOP-1:WORD_START]));
 	t_bswap_w32_2 = bswap32(t_w32_2);
+	/* the line as bytes in address order (byte k at 8k+7:8k): shift the
+	 * access's first byte to bit 0, at any offset (rv64core's l1d) */
+	t_sh2 = t_data2 >> {r_req2.addr[3:0], 3'd0};
 
 	t_hit_cache2 = r_valid_out2 && (r_tag_out2 == w_tlb_tag2) && r_got_req2 && !r_fill_conflict2 &&
 		      ((r_state == ACTIVE) || (r_state == INJECT_RELOAD));
@@ -2251,75 +2310,32 @@ endfunction
 	case(r_req2.op)
 	  MEM_LB:
 	    begin
-	       case(r_req2.addr[1:0])
-		 2'd0:
-		   begin
-		      t_rsp_data2 = {{56{t_w32_2[7]}}, t_w32_2[7:0]};
-		   end
-		 2'd1:
-		   begin
-		      t_rsp_data2 = {{56{t_w32_2[15]}}, t_w32_2[15:8]};
-		   end
-		 2'd2:
-		   begin
-		      t_rsp_data2 = {{56{t_w32_2[23]}}, t_w32_2[23:16]};
-		   end
-		 2'd3:
-		   begin
-		      t_rsp_data2 = {{56{t_w32_2[31]}}, t_w32_2[31:24]};
-		   end
-	       endcase
+	       t_rsp_data2 = {{56{t_sh2[7]}}, t_sh2[7:0]};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LBU:
 	    begin
-	       case(r_req2.addr[1:0])
-		 2'd0:
-		   begin
-		      t_rsp_data2 = {56'd0, t_w32_2[7:0]};
-		   end
-		 2'd1:
-		   begin
-		      t_rsp_data2 = {56'd0, t_w32_2[15:8]};
-		   end
-		 2'd2:
-		   begin
-		      t_rsp_data2 = {56'd0, t_w32_2[23:16]};
-		   end
-		 2'd3:
-		   begin
-		      t_rsp_data2 = {56'd0, t_w32_2[31:24]};
-		   end
-	       endcase 
-	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;	       
+	       t_rsp_data2 = {56'd0, t_sh2[7:0]};
+	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LH:
 	    begin
-	       case(r_req2.addr[1])
-		 1'b0:
-		   begin
-		      t_rsp_data2 = {{48{sext16(t_w32_2[15:0])}}, bswap16(t_w32_2[15:0])};
-		   end
-		 1'b1:
-		   begin
-		      t_rsp_data2 = {{48{sext16(t_w32_2[31:16])}}, bswap16(t_w32_2[31:16])};	     
-		   end
-	       endcase 
+	       t_rsp_data2 = {{48{t_sh2[7]}}, bswap16(t_sh2[15:0])};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LHU:
 	    begin
-	       t_rsp_data2 = {48'd0, bswap16(r_req2.addr[1] ? t_w32_2[31:16] : t_w32_2[15:0])};
-	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;	       
+	       t_rsp_data2 = {48'd0, bswap16(t_sh2[15:0])};
+	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LW:
 	    begin
-	       t_rsp_data2 = {{32{t_bswap_w32_2[31]}}, t_bswap_w32_2};
+	       t_rsp_data2 = {{32{t_sh2[7]}}, bswap32(t_sh2[31:0])};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LD:
 	    begin
-	       t_rsp_data2 = bswap64(select_cl64(t_data2, r_req2.addr[DWORD_START]));
+	       t_rsp_data2 = bswap64(t_sh2[63:0]);
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  default:
@@ -2335,6 +2351,15 @@ endfunction
 	
 	t_w32 = (select_cl32(t_data, r_req.addr[WORD_STOP-1:WORD_START]));
 	t_bswap_w32 = bswap32(t_w32);
+	/* a crosser's second pass sees {this line, the first pass's line}: its
+	 * bytes run from the offset in the first into this one */
+	t_sh = (r_xhalf ? {t_data, r_xlo} : {{L1D_CL_LEN_BITS{1'b0}}, t_data}) >> {r_req.addr[3:0], 3'd0};
+	/* a store's bytes over two lines (sb_line at offset 0, then shifted): the
+	 * first line's part on the first pass, the rest on a crosser's second */
+	t_st_place = {{L1D_CL_LEN_BITS{1'b0}}, sb_line(r_req.op, 4'd0, r_req.data)} << {r_req.addr[3:0], 3'd0};
+	t_st_mask32 = 32'(raw_mask(r_req.op)) << r_req.addr[3:0];
+	t_st_line = r_xhalf ? t_st_place[2*L1D_CL_LEN_BITS-1:L1D_CL_LEN_BITS] : t_st_place[L1D_CL_LEN_BITS-1:0];
+	t_st_bytes = expand_mask(r_xhalf ? t_st_mask32[31:16] : t_st_mask32[15:0]);
 	/* casa: the swap value (data[63:32]) if the old word equals the compare
 	 * value (data[31:0]), else the old word again */
 	t_cas_wd = (t_bswap_w32 == r_req.data[31:0]) ? r_req.data[63:32] : t_bswap_w32;
@@ -2349,125 +2374,40 @@ endfunction
 	case(r_req.op)
 	  MEM_LB:
 	    begin
-	       case(r_req.addr[1:0])
-		 2'd0:
-		   begin
-		      t_rsp_data = {{56{t_w32[7]}}, t_w32[7:0]};
-		   end
-		 2'd1:
-		   begin
-		      t_rsp_data = {{56{t_w32[15]}}, t_w32[15:8]};
-		   end
-		 2'd2:
-		   begin
-		      t_rsp_data = {{56{t_w32[23]}}, t_w32[23:16]};
-		   end
-		 2'd3:
-		   begin
-		      t_rsp_data = {{56{t_w32[31]}}, t_w32[31:24]};
-		   end
-	       endcase
+	       t_rsp_data = {{56{t_sh[7]}}, t_sh[7:0]};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LBU:
 	    begin
-	       case(r_req.addr[1:0])
-		 2'd0:
-		   begin
-		      t_rsp_data = {56'd0, t_w32[7:0]};
-		   end
-		 2'd1:
-		   begin
-		      t_rsp_data = {56'd0, t_w32[15:8]};
-		   end
-		 2'd2:
-		   begin
-		      t_rsp_data = {56'd0, t_w32[23:16]};
-		   end
-		 2'd3:
-		   begin
-		      t_rsp_data = {56'd0, t_w32[31:24]};
-		   end
-	       endcase // case (r_req.addr[1:0])
-	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;	       
+	       t_rsp_data = {56'd0, t_sh[7:0]};
+	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LH:
 	    begin
-	       case(r_req.addr[1])
-		 1'b0:
-		   begin
-		      t_rsp_data = {{48{sext16(t_w32[15:0])}}, bswap16(t_w32[15:0])};
-		   end
-		 1'b1:
-		   begin
-		      t_rsp_data = {{48{sext16(t_w32[31:16])}}, bswap16(t_w32[31:16])};	     
-		   end
-	       endcase // case (r_req.addr[1])
+	       t_rsp_data = {{48{t_sh[7]}}, bswap16(t_sh[15:0])};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LHU:
 	    begin
-	       t_rsp_data = {48'd0, bswap16(r_req.addr[1] ? t_w32[31:16] : t_w32[15:0])};
-	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;	       
+	       t_rsp_data = {48'd0, bswap16(t_sh[15:0])};
+	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LW:
 	    begin
-	       t_rsp_data = {{32{t_bswap_w32[31]}}, t_bswap_w32};
+	       t_rsp_data = {{32{t_sh[7]}}, bswap32(t_sh[31:0])};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LD:
 	    begin
-	       /* High word at addr, low word at addr+4 (big-endian doubleword). */
-	       t_rsp_data = bswap64(select_cl64(t_data, r_req.addr[DWORD_START]));
+	       /* high word at addr, low word at addr+4 (big-endian doubleword) */
+	       t_rsp_data = bswap64(t_sh[63:0]);
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
-	  MEM_SB:
+	  MEM_SB, MEM_SH, MEM_SW, MEM_SD:
 	    begin
-	       case(r_req.addr[1:0])
-		 2'd0:
-		   begin
-		      t_array_data = merge_cl32(t_data, {t_w32[31:8], r_req.data[7:0]}, r_req.addr[WORD_STOP-1:WORD_START]);
-		   end
-		 2'd1:
-		   begin
-		      t_array_data = merge_cl32(t_data, {t_w32[31:16], r_req.data[7:0], t_w32[7:0]}, r_req.addr[WORD_STOP-1:WORD_START]);				     				     
-		   end
-		 2'd2:
-		   begin
-		      t_array_data = merge_cl32(t_data, {t_w32[31:24], r_req.data[7:0], t_w32[15:0]}, r_req.addr[WORD_STOP-1:WORD_START]);				     
-		   end
-		 2'd3:
-		   begin
-		      t_array_data = merge_cl32(t_data, {r_req.data[7:0], t_w32[23:0]}, r_req.addr[WORD_STOP-1:WORD_START]);
-		   end
-	       endcase // case (r_req.addr[1:0])
-	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
-	    end
-	  MEM_SH:
-	    begin
-	       case(r_req.addr[1])
-		 1'b0:
-		   begin
-		      t_array_data = merge_cl32(t_data, {t_w32[31:16], bswap16(r_req.data[15:0])}, r_req.addr[WORD_STOP-1:WORD_START]);
-		   end
-		 1'b1:
-		   begin
-		      t_array_data = merge_cl32(t_data, {bswap16(r_req.data[15:0]), t_w32[15:0]}, r_req.addr[WORD_STOP-1:WORD_START]);				     
-		   end
-	       endcase
-	       //t_wr_array = t_hit_cache && t_can_release_store;
-	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
-	    end
-	  MEM_SW:
-	    begin
-	       t_array_data = merge_cl32(t_data, bswap32(r_req.data[31:0]), r_req.addr[WORD_STOP-1:WORD_START]);
-	       //t_wr_array = t_hit_cache && t_can_release_store;
-	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
-	    end
-	  MEM_SD:
-	    begin
-	       /* High word at addr, low word at addr+4 (big-endian doubleword). */
-	       t_array_data = merge_cl64(t_data, bswap64(r_req.data[63:0]), r_req.addr[DWORD_START]);
+	       /* the store's bytes (sb_line: in address order, at its offset) over
+	        * the line, under its byte mask: any offset in the line */
+	       t_array_data = (t_data & ~t_st_bytes) | (t_st_line & t_st_bytes);
 	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
 	    end
 	  MEM_M16W:
@@ -2934,6 +2874,9 @@ endfunction
 	
 	n_req = r_req;
 	n_req_idx = r_req_idx;
+	n_xhalf = r_xhalf;
+	n_xlo = r_xlo;
+	t_xre = 1'b0;
 	n_req2 = r_req2;
 	n_m16_buf = r_m16_buf;
 	
@@ -3052,7 +2995,7 @@ endfunction
 	t_direct_fill = 1'b0;
 	t_direct_fill_ok = (r_state == ACTIVE) && r_got_req2 && !drain_ds_complete &&
 			   !w_gx_miss2 && !w_gx_wp2 && !w_gx_flow2 &&
-			   r_req2.lsu_hold && !r_req2.is_store && t_remapped_req2.cached &&
+			   r_req2.lsu_hold && !r_req2.is_store && t_remapped_req2.cached && !xcross(r_req2) &&
 			   !t_port2_hit_cache && !r_hit_busy_addr2 &&
 			   mem_q_empty && !r_got_req && !rr_last_wr && !r_lock_cache &&
 			   !n_flush_req && !n_flush_cl_req && !r_fill_rsp_pend &&
@@ -3249,6 +3192,18 @@ endfunction
 			 n_core_mem_rsp.mmu.at = r_req2.gfc;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
+		    else if(w_unal2 && !t_remapped_req2.cached)
+		      begin
+			 /* an unaligned guest access the translation made uncached:
+			  * the bus makes naturally aligned accesses only, so it faults
+			  * as a line-crossing one does (exec.sv w_bad16/32/64: core.sv's
+			  * MA re-run splits it into bytes).  No access is made */
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
+			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
+			 n_core_mem_rsp.bad_addr = 1'b1;
+			 n_core_mem_rsp_valid = 1'b1;
+		      end
 		    else if(r_req2.is_atomic && !w_req2_nonspec)
 		      begin
 			 /* ldstub/swap, still speculative: back to the LSU until it is at
@@ -3317,7 +3272,8 @@ endfunction
 		     * field) must not fast-hit: w_uncachable_req only saw the segment's
 		     * cacheability, and user segments (kuseg/xkuseg) are "cached" there.
 		     * It falls to the miss queue, where it waits for the ROB head. */
-		    else if(t_port2_hit_cache && !r_hit_busy_addr2 && !w_p2_force_miss && !r_fill_conflict2 && t_remapped_req2.cached)
+		    else if(t_port2_hit_cache && !r_hit_busy_addr2 && !w_p2_force_miss && !r_fill_conflict2 && t_remapped_req2.cached &&
+			    !xcross(r_req2))   /* a line crosser takes the MQ: two port-1 passes */
 		      begin
 `ifdef P2_FASTHIT_PROBE
 			 $display("[P2FH] port2 fast-hit reply");
@@ -3346,6 +3302,7 @@ endfunction
 			      t_direct_fill = 1'b1;
 			      n_req = t_remapped_req2;
 			      n_req_idx = t_req2_idx;
+			      n_xhalf = 1'b0;
 			      n_reload_issue = 1'b1;
 			      t_miss_idx = t_req2_idx;
 			      t_miss_addr = t_remapped_req2.addr;
@@ -3566,7 +3523,28 @@ endfunction
 		      end // if (r_req.cached == 1'b0)
 		    else if(r_valid_out && (r_tag_out == r_cache_tag))
 		      begin /* valid cacheline - hit in cache */
-			 if(r_req.commit)
+			 if(w_x1 && !r_xhalf)
+			   begin
+			      /* a line crosser's first pass hit (a store wrote its bytes
+			       * in this line: the op case): keep the line, and run the
+			       * same request again on the next line (same page: exec.sv
+			       * faults a page crosser), which answers / frees the slot */
+			      t_pt1 = "X";
+			      t_xre = 1'b1;
+			      n_xhalf = 1'b1;
+			      n_xlo = t_data;
+			      n_req.addr = r_req.addr + 'd16;
+			      n_req_idx = r_req_idx + 'd1;
+			      t_cache_idx = r_req_idx + 'd1;
+			      t_cache_tag = n_req.addr[`PA_WIDTH-1:TAG_LSB];
+			      t_addr = n_req.addr;
+			      t_got_req = 1'b1;
+			      n_is_retry = 1'b1;
+			      n_last_wr = r_req.is_store;
+			      n_last_rd = !r_req.is_store;
+			      t_got_rd_retry = 1'b1;
+			   end
+			 else if(r_req.commit)
 			   begin
 			      /* plain store written: free its LSU slot */
 			      n_core_mem_st_done_valid = 1'b1;
@@ -3678,7 +3656,7 @@ endfunction
 
 
 	       
-	     if(!mem_q_empty && !t_got_miss && !r_lock_cache && !t_prb_pend &&
+	     if(!mem_q_empty && !t_got_miss && !t_xre && !r_lock_cache && !t_prb_pend &&
 		/* N2: the head op waits while a prefetch engine fills its set */
 		!pf_owns(r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]]))
 	       begin
@@ -3699,6 +3677,7 @@ endfunction
 			    t_pop_mq = 1'b1;
 			    n_req = t_mem_head;
 			    n_req_idx = r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
+			    n_xhalf = 1'b0;
 			    t_cache_idx = r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
 			    t_cache_tag = t_mem_head.addr[`PA_WIDTH-1:TAG_LSB];
 			    t_addr = t_mem_head.addr;
@@ -3715,6 +3694,7 @@ endfunction
 			    t_pop_mq = 1'b1;
 			    n_req = t_mem_head;
 			    n_req_idx = r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
+			    n_xhalf = 1'b0;
 			    t_cache_idx = r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
 			    t_cache_tag = t_mem_head.addr[`PA_WIDTH-1:TAG_LSB];
 			    t_addr = t_mem_head.addr;
@@ -3732,6 +3712,7 @@ endfunction
 			    t_pop_mq = 1'b1;
 			    n_req = t_mem_head;
 			    n_req_idx = r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
+			    n_xhalf = 1'b0;
 			    t_cache_idx = r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
 			    t_cache_tag = t_mem_head.addr[`PA_WIDTH-1:TAG_LSB];
 			    t_addr = t_mem_head.addr;
@@ -4270,6 +4251,14 @@ endfunction
 	     l1d_discard(64'(w_line_pa));
 	  end
      end
+`endif
+
+`ifdef VERILATOR
+   /* MA: count line crossers' second passes (top.cc's M68K MISALIGN line) */
+   import "DPI-C" function void l1d_xpass();
+   always_ff @(negedge clk)
+     if(!reset & t_xre)
+       l1d_xpass();
 `endif
 
 `ifdef ENABLE_STORE_CHECK

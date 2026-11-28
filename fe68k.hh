@@ -135,6 +135,7 @@ bool fold_on();
 std::string uop_wb_text(uint32_t tag);
 /* a one-line summary of the predictor's counts */
 std::string bp_summary();
+std::string mcent_lines();
 
 }  // namespace fe68k
 

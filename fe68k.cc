@@ -2938,6 +2938,20 @@ int icq_count(uint32_t pc) {
   return (it == g_icq.end()) ? 1 : it->second;
 }
 
+/* the MCENT lines (retired millicode instructions by routine entry), one
+ * per line on stdout: printed after the M68K BP line, not inside it, so they
+ * never land in the middle of another stdout line */
+std::string mcent_lines() {
+  static bool done = false;   /* (a q800 run prints its summary twice) */
+  std::ostringstream o;
+  if(done) return "";
+  done = true;
+  for(auto &kv : g_mc_ent_retired) {
+    o << "MCENT " << kv.first << " " << kv.second << "\n";
+  }
+  return o.str();
+}
+
 std::string bp_summary() {
   std::ostringstream o;
   uint64_t n = 0, m = 0;
@@ -2973,9 +2987,6 @@ std::string bp_summary() {
     << " ROM starts, " << g_stats.mc_head_wait << " cycles waiting for the head, " << g_stats.mc_start_stall
     << " start stall cycles, " << g_stats.mc_taken << " taken redirects, " << g_stats.mc_taken_stall
     << " taken stall cycles";
-  for(auto &kv : g_mc_ent_retired) {
-    fprintf(stderr, "MCENT %d %llu\n", kv.first, static_cast<unsigned long long>(kv.second));
-  }
   /* S5 */
   o << "; long flows: " << g_stats.long_insns << " instructions as " << g_stats.long_chunks << " ICQ instructions, "
     << g_stats.movem_insns << " movem";

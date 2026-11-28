@@ -105,9 +105,10 @@ Q8_KEYS = ["q8_reads", "q8_writes", "q8_buserrs"]
 UNC_KEYS = ["reruns", "reruns_mc", "dev_reads", "dev_writes", "ref_dev_reads", "ref_dev_writes"]
 # MA: misaligned-access re-runs (top.cc's M68K MISALIGN line)
 MIS_RE = (r"^M68K MISALIGN: (\d+) misaligned re-runs \((\d+) in millicode, (\d+) across a line, (\d+) across a page\), "
-          r"(\d+) instructions split, (\d+) millicode words split, (\d+) byte pieces, (\d+) stops, (\d+) device accesses")
+          r"(\d+) instructions split, (\d+) millicode words split, (\d+) byte pieces, (\d+) stops, (\d+) device accesses"
+          r" as byte pieces, (\d+) line crossers")
 MIS_KEYS = ["mis_reruns", "mis_reruns_mc", "mis_line", "mis_page", "mis_insns", "mis_mc_words", "mis_pieces", "mis_stops",
-            "mis_dev_split"]
+            "mis_dev_split", "mis_xpass"]
 # W6: the front end's ITLB (top.cc's M68K ITLB line)
 ITLB_RE = (r"^M68K ITLB: (\d+) block translations hit, (\d+) untranslated \(ITT / TC.E clear\), (\d+) misses, "
            r"(\d+) walks \((\d+) faulted\), (\d+) fills, (\d+) flushes, (\d+) fetch cycles held for a gsr write, "
