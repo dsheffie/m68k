@@ -194,7 +194,7 @@ def check(name, img, want, maxcycle=50000000, expect=None):
     # ALU1's: [ALU1SEL] [ALU1PORT] [ALU1ICC] [ALU1CHK] [ALU1CMPL])
     bad = [l for l in text.splitlines()
            if re.search(r"FAIL|MISMATCH|DESYNC|no retire|FLOW|Assertion|\[FREEQ\]|\[DBLALLOC\]|\[DBLFREE\]|"
-                        r"\[RF-BANK\]|BWB CHECK|\[VALCHK\]|\[RDAGREE\]|\[ALU1[A-Z]+\]", l)]
+                        r"\[RF-BANK\]|BWB CHECK|\[VALCHK\]|\[RDAGREE\]|\[ALU1[A-Z]+\]|^M68K CPUSH:", l)]
     if bad:
         return name, False, "rc %d: %s" % (rc, bad[0]), 0
     if want == "halt" and end and expect:

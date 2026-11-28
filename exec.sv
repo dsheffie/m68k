@@ -19,7 +19,7 @@ import "DPI-C" function void report_exec(input int int_valid,
 					 );
 `endif
 
-module exec(clk, 
+module exec(clk, m68k_mode,
 	    bwb_rob_valid,
 	    bwb_rob,
 	    bwb_rob_data,
@@ -136,6 +136,10 @@ module exec(clk,
     * trapped (GFAULT_FLOW); and the order in which they may go (ser_order:
     * only the oldest uop not yet completed cleanly, ser_first_ptr) */
    input logic gflow_ser;
+   /* MA: in m68k mode a guest access that stays in its page is not misaligned
+    * (the L1D makes it in line, or in two passes); in uisa mode the uisa ISS
+    * stops at every misaligned access, so the natural-alignment rule stands */
+   input logic m68k_mode;
    input logic ser_order;
    input logic [`LG_ROB_ENTRIES-1:0] ser_first_ptr;
    output logic [319:0] dbg_exec_snap;   /* STALL_SNAP: head/scheduler/LSU/PRF state for the AXI debug port */
@@ -3981,9 +3985,10 @@ module exec(clk,
    wire        w_x16 = &w_agu[3:0];
    wire        w_x32 = (&w_agu[3:2]) & (|w_agu[1:0]);
    wire        w_x64 = w_agu[3] & (|w_agu[2:0]);
-   wire        w_bad16 = w_g_guest ? (w_x16 & w_pgend) : w_agu[0];
-   wire        w_bad32 = w_g_guest ? (w_x32 & w_pgend) : (w_agu[1:0] != 2'd0);
-   wire        w_bad64 = w_g_guest ? (w_x64 & w_pgend) : (w_agu[2:0] != 3'd0);
+   wire        w_g_inl = w_g_guest & m68k_mode;   /* the in-line rule (m68k mode only) */
+   wire        w_bad16 = w_g_inl ? (w_x16 & w_pgend) : w_agu[0];
+   wire        w_bad32 = w_g_inl ? (w_x32 & w_pgend) : (w_agu[1:0] != 2'd0);
+   wire        w_bad64 = w_g_inl ? (w_x64 & w_pgend) : (w_agu[2:0] != 3'd0);
 
    always_comb
      begin

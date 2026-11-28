@@ -592,6 +592,10 @@ def cpush(caches="bc", scope="all"):
     c = {"dc": 1, "ic": 2, "bc": 3}[caches]
     sc = {"line": 1, "page": 2, "all": 3}[scope]
     return [0xf420 | (c << 6) | (sc << 3) | 0]   # (A0 for line / page)
+def cinv(caches="dc", scope="all"):
+    c = {"dc": 1, "ic": 2, "bc": 3}[caches]
+    sc = {"line": 1, "page": 2, "all": 3}[scope]
+    return [0xf400 | (c << 6) | (sc << 3) | 0]   # (A0 for line / page)
 def cinv_ic(scope="all"):
     sc = {"line": 1, "page": 2, "all": 3}[scope]
     return [0xf400 | (2 << 6) | (sc << 3) | 0]
@@ -1520,6 +1524,42 @@ def t_smc_l2(p8k=False):
         va, pa = ACC_V + k * pg + 0x100, ACC_PA + k * pg + 0x100
         c += [movea("l", imm(va, "l"), 2), movea("l", imm(pa, "l"), 0)] + write(2, routine(30 + k)) + [jsr(ind(2))]
         c += write(2, routine(40 + k)) + [cpush("bc", "line"), jsr(ind(2))]
+    c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
+    return c
+
+
+def t_cpush_pa(p8k=False):
+    """CPUSH / CINV of the D-cache by PA when the L1D holds the line at
+    another colour (the VA-indexed L1D): region 0x40 translated (VA page k ->
+    ACC_PA + k * page, another colour than the PA), a longword stored through
+    the VA (copyback: dirty at the VA's colour), then CPUSHL, CINVL, CPUSHP or
+    CINVP of the D-cache with the PA in A0 (which misses the L1D's own index
+    for the PA).  Then DTT1 maps region 0x00 noncachable and each PA is read
+    around the L1D: q800sim has no caches, so every value must be the stored
+    one (the push must have reached the L2 / memory; a CINV that the L2
+    probes out at the other colour writes the dirty copy back, as the same
+    colour's never does -- the checker takes the RTL's memory for a dropped
+    dirty line, so either agrees with the reference).  Also a second line at
+    the PA's own colour (a clean line of another address there) is left
+    alone"""
+    pg = 0x2000 if p8k else 0x1000
+    tcv = 0xc000 if p8k else 0x8000
+    c = setup_regs()
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2}
+    # (VA page k -> PA page k + 5: bits 15:12, the 64 KB L1D's colour, differ)
+    for k in range(4):
+        good[PG40 + 4 * k] = (ACC_PA + (k + 5) * pg) | 0x21
+    c += acc_mmu_on(good, tcv)
+    ops = (cpush("dc", "line"), cinv("dc", "line"), cpush("dc", "page"), cinv("dc", "page"))
+    for k, op in enumerate(ops):
+        va, pa = ACC_V + k * pg + 0x130, ACC_PA + (k + 5) * pg + 0x130
+        c += [movea("l", imm(va, "l"), 2), movea("l", imm(pa, "l"), 0),
+              move("l", imm(0x5a000000 + 0x1111 * (k + 1), "l"), ind(2)), op]
+    c += [move("l", imm(0x0000c040, "l"), Dn(3)), movec_to("d3", "dtt1")]
+    for k in range(4):
+        c += [movea("l", imm(ACC_PA + (k + 5) * pg + 0x130, "l"), 0), move("l", ind(0), Dn(4 + k))]
+    c += [moveq(0, 3), movec_to("d3", "dtt1")]
     c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
     return c
 
@@ -3807,6 +3847,8 @@ TESTS = {
     "divl_reg": ("halt", t_divl_reg),
     "smc_l2": ("halt", t_smc_l2),
     "smc_l2_8k": ("halt", lambda: t_smc_l2(True)),
+    "cpush_pa": ("halt", t_cpush_pa),
+    "cpush_pa_8k": ("halt", lambda: t_cpush_pa(True)),
     "jsr_full": ("halt", t_jsr_full),
     "ifetch": ("halt", t_ifetch, {"ifetch_faults": (">=", 13), "itlb_walks": (">=", 10)}),
     "ifetch8k": ("halt", lambda: t_ifetch(True), {"ifetch_faults": (">=", 13)}),

@@ -3877,6 +3877,65 @@ the PROM. The CAM load and the receive resources come when eth0 is opened,
 and this boot does not configure it. The DMA path is so far proven by the
 directed tests only.
 
+### Status: CPUSH / CINV of the D-cache by PA (2026-11-28)
+
+The 64 KB L1D is indexed by VA: 4096 sets of 16 bytes, so bits 15:12 are a
+colour that the PA does not determine. A 68040 CPUSH / CINV names a PA, and
+the L1D's FLUSH_CL / FLUSH_PG look at the PA's own index. The L2 records each
+L1D line's colour (`pidx`) and probes a copy at another colour for the
+L1D's MEM_INVL, MEM_PGDROP and fills (`w_alias`).
+
+**Which ops were affected.**
+
+| Op | Before | Now |
+|---|---|---|
+| CINVL | MEM_INVL for the PA always: the L2 probes the other colour | unchanged |
+| CINVP / CPUSHP | each line not a dirty hit at its index goes to the L2 as MEM_INVL / MEM_PGDROP | unchanged |
+| CPUSHL | a dirty line at the PA's index was written back whatever its tag (an unrelated line); otherwise nothing went to the L2, so a dirty copy at another colour, or a dirty L2 copy, never reached DRAM | `l1d.sv` FLUSH_CL: a dirty tag hit is written back (MEM_WB) as before; anything else sends MEM_INVL for the PA, and the L2 probes the L1D copy out at its colour and writes what is dirty to DRAM before dropping the line |
+
+**Why it was invisible.** Nothing in the run reads DRAM around the caches.
+Uncached loads probe the L1D, the SONIC reads the reference's memory (B7),
+and the halt flush pushes everything. Two checker changes make it visible:
+- **After a CPUSH of the D-cache** (line or page, the PA in An), once it
+  retires, top.cc compares the RTL's memory image (DRAM) with the
+  reference's memory for every line it covered. A miss is `M68K CPUSH: ...
+  not the reference's` (a run_m68k.py failure line). New counts: `M68K
+  CINV: N dirty L1D lines discarded ...; N lines in memory checked after a
+  CPUSH`.
+- **CINV discards in m68k mode.** A dirty line CINV drops in the L1D
+  (`l1d_discard`, at the PA's own colour) is lost, as on a 68040, but
+  q800sim has no caches and keeps it. The uisa path made the reference take
+  the RTL's memory for such a line; the m68k path never did, so a same-colour
+  CINVL of a dirty line was a MISMATCH. It now applies them at the
+  instruction's end, after the L2's MEM_INVL has put any dirty L2 copy in
+  DRAM. (A copy CINV meets at another colour is probed out by the L2, which
+  writes it back: no discard, and no difference from q800sim.)
+
+**Tests.** New directed `cpush_pa` / `cpush_pa_8k`. Region 0x40 is
+translated with VA page k mapped to PA page k + 5, so bits 15:12 (the
+colour) differ. A longword is stored through each VA (copyback, dirty at
+the VA's colour); then CPUSHL, CINVL, CPUSHP and CINVP of the D-cache, each
+by the PA; then DTT1 maps region 0x00 noncachable and the PAs are read
+around the L1D. 257 (4K pages) and 513 (8K) lines are checked after the
+pushes.
+- Before the fix: `M68K CPUSH: after the push at 10142, line a5130 in the
+  RTL's memory is not the reference's`.
+- The first version of the test used `ACC_PA + k * page`. With the 64 KB
+  L1D that is the VA's own colour, since `ACC_PA` has 0 in bits 15:12. It
+  found the CINV discard gap above instead. `smc_l2`'s "another colour"
+  mapping has the same property, so it has not been testing another colour
+  since the L1D grew to 64 KB.
+
+**Also fixed here (a regression from MA, 3d90227).** exec.sv's in-line rule
+(fault only a page crosser) applied in uisa mode too, where the uisa ISS
+stops at every misaligned access: 8 uisa tests failed (`misalign`,
+`long_flow_fault*`, `wb_misalign_*`, `icq_uncached_fault`). exec.sv now takes
+`m68k_mode`, and the rule applies only in m68k mode. The uisa tests: 162 of
+162.
+
+**Regression:** directed 149 of 149; `--misalign --cf` seeds 0-23 clean;
+uisa tests 162 of 162.
+
 ### Status: MA, unaligned accesses in the L1D (2026-11-28)
 
 **Decision (user, 2026-11-28).** Handle unaligned accesses the way rv64core
@@ -5239,13 +5298,12 @@ colour.
   L2 does for uisa mode's l1i.
 - `m68k_imem_word` (the harness reading DRAM for the front end) is gone.
 
-**Open (not fixed here): CPUSH / CINV of the D-cache by PA in the
-VA-indexed L1D.** A line or page push or invalidate looks at the PA's set;
-a line stored through a VA of another colour is missed. Fetch is now
-coherent regardless (the fill probes the L1D through the L2), but CINV of
-the D-cache would drop the wrong line (or none), and a push before DMA-out
-would not reach DRAM. The L2 knows each L1D line's colour (pidx), so the
-cache op should go through it (the next fix).
+**Open (fixed 2026-11-28, "Status: CPUSH / CINV of the D-cache by PA",
+below): CPUSH / CINV of the D-cache by PA in the VA-indexed L1D.** A line or
+page push or invalidate looks at the PA's set; a line stored through a VA of
+another colour is missed. Fetch is now coherent regardless (the fill probes
+the L1D through the L2). (Only CPUSHL was in fact affected: CINVL and the
+page ops already went to the L2 for every line they missed.)
 
 **Tests.** New directed `smc_l2` / `smc_l2_8k`: fresh lines written and run
 with no CPUSH; lines rewritten after running with CPUSH of both caches and

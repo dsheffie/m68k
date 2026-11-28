@@ -3951,9 +3951,11 @@ endfunction
 		    n_mem_req_valid = 1'b1;
 		    n_state = FLUSH_CL_WAIT;
 		 end
-	       else if(r_dirty_out)
+	       else if(r_dirty_out && r_valid_out && (r_tag_out == w_cl_addr[`PA_WIDTH-1:TAG_LSB]))
 		 begin
-		    /* CACHE D-writeback (Hit/Index-WB-(Inval)): write the dirty line
+		    /* a dirty hit (the tag matches: an unrelated dirty line at this
+		     * index is not written back by a push of another address).
+		     * CACHE D-writeback (Hit/Index-WB-(Inval)): write the dirty line
 		     * through to DRAM via MEM_WB -- L2 flushes its copy (or writes the
 		     * carried data straight to DRAM on an L2 miss) so the line actually
 		     * reaches memory instead of going dirty into L2 (the DMA-descriptor
@@ -3973,10 +3975,22 @@ endfunction
 		 end
 	       else
 		 begin
-		    /* clean (or non-hit) line: nothing to write back. */
-		    t_mark_invalid = 1'b1;
-		    n_flush_complete = 1'b1;
-		    n_state = ACTIVE;
+		    /* 68040 CPUSHL (by PA) that is not a dirty hit at the PA's own
+		     * index: the VA-indexed L1D may hold the line at another colour,
+		     * and the L2 may hold it dirty.  MEM_INVL for the PA: the L2 probes
+		     * an L1D copy out at its recorded colour (w_alias; a dirty one comes
+		     * back) and writes whatever is dirty to DRAM before it drops the
+		     * line (FIX (a)), so the push reaches memory.  A clean hit here is
+		     * invalidated; an unrelated line at this index is left alone */
+		    if(r_valid_out && (r_tag_out == w_cl_addr[`PA_WIDTH-1:TAG_LSB]))
+		      t_mark_invalid = 1'b1;
+		    n_mem_req_addr = {w_cl_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN],{`LG_L1D_CL_LEN{1'b0}}};
+		    n_mem_req_idx = w_cl_addr[IDX_STOP-1:IDX_START];
+		    n_mem_req_opcode = MEM_INVL;
+		    n_mem_req_cacheable = 1'b1;
+		    n_mem_req_mask = 16'hffff;
+		    n_mem_req_valid = 1'b1;
+		    n_state = FLUSH_CL_WAIT;
 		 end
 	    end // case: FLUSH_CL
 	  FLUSH_CL_WAIT:

@@ -621,6 +621,8 @@ static std::string m68k_dis(uint32_t pc) {
  *    line outside the cinv's scope, or one reported with no cinv, is a FAIL.
  * cpush / cinv are otherwise no-ops in the ISS. */
 static std::vector<uint64_t> g_discards;
+static uint64_t g_m68k_discards = 0;
+static uint64_t g_m68k_cpush_lines = 0;   /* lines checked in memory after a CPUSH of the D-cache */   /* (m68k: applied at the instruction's end) */
 static uint64_t g_n_stale = 0, g_n_discards = 0;
 
 /* the image format above, into both memories; false on a malformed file */
@@ -2917,12 +2919,59 @@ int main(int argc, char **argv) {
 	    }
 	  }
 	  else {
+	    /* a CPUSH of the D-cache (line or page; the PA in An): once it has
+	     * retired, the RTL's memory image -- DRAM, what another bus master
+	     * reads -- must hold every older store to those lines.  (Nothing
+	     * else in the run reads DRAM around the caches: the SONIC reads the
+	     * reference's memory, the halt flush pushes everything) */
+	    uint32_t cp_pa = 0, cp_len = 0;
+	    {
+	      uint32_t mmusr = 0, ppc = 0;
+	      if(g_ref->translate(6, g_ref->pc(), false, true, mmusr, ppc)) {
+		const uint16_t op = static_cast<uint16_t>((sm1->mem[ppc] << 8) | sm1->mem[ppc + 1]);
+		const uint32_t sc = (op >> 3) & 3;
+		if((op & 0xff20) == 0xf420 and (op & 0x40) and (sc == 1 or sc == 2)) {
+		  const uint32_t pg = (g_ref->ctl(4) & 0x4000) ? 0x2000u : 0x1000u;
+		  cp_len = (sc == 1) ? 16u : pg;
+		  cp_pa = g_ref->a(op & 7) & ~(cp_len - 1);
+		}
+	      }
+	    }
 	    g_ref->step();
 	    m68k_board_after_step();
+	    if(cp_len != 0) {
+	      for(uint32_t l = 0; l < cp_len; l += 16) {
+		const uint64_t a = static_cast<uint64_t>(cp_pa) + l;
+		++g_m68k_cpush_lines;
+		if(memcmp(sm0->mem + a, sm1->mem + a, 16) != 0) {
+		  std::cout << "M68K CPUSH: after the push at " << std::hex << last_match_pc << ", line " << a
+			    << " in the RTL's memory is not the reference's (a dirty copy the push missed)" << std::dec
+			    << "\n";
+		  incorrect = true;
+		  break;
+		}
+	      }
+	      if(incorrect) {
+		break;
+	      }
+	    }
 	  }
 	  ++n_checks;
 	  last_check = 0;
 	  g_m68k_in_insn = false;
+	  /* CINV of the D-cache: a dirty line the L1D dropped without writing it
+	   * back (l1d_discard, while this instruction ran) is lost, as on a 68040;
+	   * q800sim has no caches and keeps it.  The reference takes the RTL's
+	   * memory for the line (the L2's MEM_INVL has written any dirty L2 copy
+	   * to it by now: the cinv completed before retiring), as the uisa path
+	   * does.  (Before this the m68k path never applied them) */
+	  for(uint64_t pa : g_discards) {
+	    for(uint32_t b = 0; b < 16; b++) {
+	      sm1->mem[pa + b] = sm0->mem[pa + b];
+	    }
+	    ++g_m68k_discards;
+	  }
+	  g_discards.clear();
 	  /* the architectural compare, as of this slot: its own writes and
 	   * slot 0's have landed, a later slot's have not */
 	  if(m68k_compare()) {
@@ -3287,6 +3336,8 @@ int main(int argc, char **argv) {
 		      << " stops, " << g_m68k_dev_split << " device accesses as byte pieces, " << g_m68k_xpass
 		      << " line crossers in two l1d passes\n";
 	  }
+	  std::cout << "M68K CINV: " << g_m68k_discards << " dirty L1D lines discarded (the reference takes the RTL's memory); "
+		    << g_m68k_cpush_lines << " lines in memory checked after a CPUSH\n";
 	  std::cout << "M68K FPU: " << g_m68k_fp_insns << " FPU instructions retired (" << g_m68k_fp_uops
 		    << " millicode uops)\n";
 	  std::cout << "M68K LONG: " << g_m68k_long_insns << " long-flow instructions retired, "
