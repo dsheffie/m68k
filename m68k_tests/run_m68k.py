@@ -157,13 +157,17 @@ def check(name, img, want, maxcycle=50000000, expect=None):
     console_re = expect.pop("_console", None)
     q8sim = expect.pop("_q800sim", None)
     # a test's own options win over --args's (ooo_core takes each once)
+    # (options are compared by name, never their values: --args "--mc-start 3"
+    # with a test's --irq-level 3 keeps the 3; a value may be negative, -1)
+    def is_opt(a):
+        return a.startswith("-") and not re.match(r"-\d", a)
+    own = {a for a in args if is_opt(a)}
     extra, i = [], 0
     while i < len(EXTRA_ARGS):
-        if EXTRA_ARGS[i] in args:
-            i += 2 if i + 1 < len(EXTRA_ARGS) and not EXTRA_ARGS[i + 1].startswith("-") else 1
-            continue
-        extra.append(EXTRA_ARGS[i])
-        i += 1
+        n = 2 if is_opt(EXTRA_ARGS[i]) and i + 1 < len(EXTRA_ARGS) and not is_opt(EXTRA_ARGS[i + 1]) else 1
+        if EXTRA_ARGS[i] not in own:
+            extra += EXTRA_ARGS[i:i + n]
+        i += n
     # (B1: an ELF is a --q800 kernel: the board's direct boot, no -f; B8:
     # _load, a --q800-restore)
     load = expect.pop("_load", None) or (["--q800", "--kernel", img] if img.endswith(".elf") else ["-f", img])

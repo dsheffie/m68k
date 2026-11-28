@@ -154,6 +154,9 @@ struct fuop {
    * its FC's S (bit 22) */
   bool ifault = false;
   bool isup = false;
+  /* the millicode switch latency: the first uop of a ROM start's entry
+   * sequence (set_mc_lat): the start waits until no uop is ahead of it */
+  bool mc_head = false;
   /* PLA slice: the instruction is handed to the sequencer as a record (its
    * opword and extension words, the words at pc + 2 .. pc + 9: pw[0] at
    * pc + 2), the RTL expanding it from the PLA ROM (pla68k_rows.sv); the
@@ -169,6 +172,21 @@ struct fuop {
 };
 
 static bool g_mc_crack = false;
+/* the millicode switch latency (set_mc_lat).  The hardware's slow-path
+ * sequencer (FE68K_RTL.md, R2) is started by decoder 0, so it starts only
+ * once the instruction is at the head of the raw instruction queue, with
+ * everything older written to the core's queue.  It then loads the uPC from
+ * the PLA map's entry and reads the ROM (synchronous): g_mc_start cycles
+ * after reaching the head, the first word decodes.  A taken branch, call or
+ * return inside a routine re-addresses the ROM: g_mc_taken cycles.  The
+ * entry sequence's uops (the entry registers) need only the instruction's
+ * own fields, so they go out while the ROM is read.  The defaults are the
+ * estimate for a uPC load plus a one-cycle ROM: start 1 (the model's
+ * hand-over to dec68k already stands for the ROM read and uisa decode),
+ * taken 1.  start < 0: no gating, no wait (the model's old timing) */
+static int g_mc_start = 1, g_mc_taken = 1;
+/* measurement: retired millicode instructions by routine entry (MCENT lines at exit) */
+static std::map<int32_t, uint64_t> g_mc_ent_retired;
 /* the core uops a field uop becomes (uisa_uop.sv): a writeback store is two
  * (wb_op; no base-update folding), and with --crack 2 / 4 a millicode word's
  * guest access (CRACK_LD / CRACK_ST: counted for any millicode uop, at most);
@@ -515,6 +533,55 @@ struct model {
   /* millicode (S4): decode is in the routine at mpc (the ROM, fe68k_mc.hh)
    * instead of the 68k stream at dpc (where gexit is predicted to resume) */
   bool in_mc = false;
+  /* the millicode switch latency (g_mc_start / g_mc_taken): decode of the
+   * routine's words waits while mc_arm; mc_gate, the wait starts only once
+   * the start's entry uop (mc_head) has nothing ahead of it in q */
+  bool mc_arm = false, mc_gate = false, mc_tk = false;
+  int mc_wait = 0;
+  void mc_start() {
+    ++g_stats.mc_starts;
+    if(g_mc_start < 0) {
+      return;
+    }
+    mc_arm = true;
+    mc_gate = true;
+    mc_tk = false;
+    mc_wait = g_mc_start;
+  }
+  void mc_taken() {
+    ++g_stats.mc_taken;
+    if(g_mc_start < 0 or g_mc_taken <= 0) {
+      return;
+    }
+    mc_arm = true;
+    mc_gate = false;
+    mc_tk = true;
+    mc_wait = g_mc_taken;
+  }
+  /* once a cycle, before decode: the wait counts down (see g_mc_start) */
+  void mc_tick() {
+    if(not mc_arm) {
+      return;
+    }
+    if(mc_gate) {
+      for(size_t k = 0; k < q.size(); k++) {
+	if(q[k].mc_head) {
+	  if(k > 0) {
+	    ++g_stats.mc_head_wait;
+	    return;
+	  }
+	  break;
+	}
+      }
+      mc_gate = false;
+    }
+    if(mc_wait > 0) {
+      --mc_wait;
+      ++(mc_tk ? g_stats.mc_taken_stall : g_stats.mc_start_stall);
+      return;
+    }
+    mc_arm = false;
+  }
   uint32_t mpc = 0;
   std::deque<mc_rec> recs;          /* oldest first: entered, gexit not retired */
   hist_t mspec, mret;               /* millicode branch history and return stack (speculative, retired) */
@@ -1014,12 +1081,14 @@ struct model {
       in_mc = true;
       mpc = pc;
       dpc = recs.front().npc;
+      mc_start();   /* (q is empty: no head wait) */
       flush_fetch(dpc);
       ++g_stats.mc_restarts;
     }
     else {
       recs.clear();
       in_mc = false;
+      mc_arm = false;
       dpc = pc;
       flush_fetch(pc);
       irq_hold = true;
@@ -1107,6 +1176,7 @@ struct model {
       const uint8_t rg = irq ? iregs[k] : eregs[k];
       const uint32_t v = irq ? ivals[k] : evals[k];
       q.push_back(fuop{uisa::UISA_ADDI, rg, 0, 0, v, dpc, dpc, k + 1 == n, false, dpc, 0, false});
+      q.back().mc_head = (k == 0);
       r.x[rg] = v;
       r.xk[rg] = true;
     }
@@ -1117,6 +1187,7 @@ struct model {
     recs.push_back(r);
     in_mc = true;
     mpc = MC_BASE + static_cast<uint32_t>(recs.back().entry);
+    mc_start();
     g_stats.fuops += static_cast<uint64_t>(n);
     ++g_stats.insns;
     if(irq) {
@@ -2024,7 +2095,9 @@ struct model {
     for(int k = 0; k < MC_ENTRY_UOPS; k++) {
       q.push_back(fuop{uisa::UISA_ADDI, regs[k], 0, 0, vals[k], dpc, npc, k + 1 == MC_ENTRY_UOPS, false, npc, 0,
 		       false});
+      q.back().mc_head = (k == 0);
     }
+    mc_start();
     mc_rec r;
     r.pc = dpc;
     r.npc = npc;
@@ -2127,6 +2200,7 @@ struct model {
     r.vec = vec;
     r.exc = true;
     mpc = exc;
+    mc_taken();
     g_stats.fuops += 4;
     g_stats.mc_uops += 4;
     ++g_stats.exc_gfault;
@@ -2142,6 +2216,9 @@ struct model {
   /* one millicode word at mpc */
   bool decode_mc() {
     using namespace uisa;
+    if(mc_arm) {
+      return false;   /* the switch latency (mc_tick) */
+    }
     if(q.size() + 1 > UOPQ_MAX) {
       return false;
     }
@@ -2395,6 +2472,9 @@ struct model {
     }
     else {
       mpc = pred ? ptgt : npc;
+      if(pred and ptgt != npc) {
+	mc_taken();
+      }
     }
     return true;
   }
@@ -2423,6 +2503,7 @@ struct model {
 	std::cerr << "fe68k: a gexit retired at " << std::hex << pc << std::dec << " with no millicode instruction in flight\n";
 	abort();
       }
+      ++g_mc_ent_retired[recs.front().entry];
       recs.pop_front();
       /* W5: the first gexit to retire after an access-fault assist is its
        * exception routine's (every older instruction had retired) */
@@ -2669,6 +2750,7 @@ struct model {
       if(irq_level > 0 and (in_mc or not seqq.empty())) {
 	++g_stats.irq_waits;
       }
+      mc_tick();
       bytes_wait = false;
       for(int i = 0; i < DECODE_WIDTH; i++) {
 	const bool was_mc = in_mc;
@@ -2825,6 +2907,10 @@ std::string uop_text(uint32_t tag) {
 void set_fold(bool on) { g_fold = on; }
 void set_pla_hand(bool on) { g_pla_hand = on; }
 void set_mc_crack(bool on) { g_mc_crack = on; }
+void set_mc_lat(int start, int taken) {
+  g_mc_start = start;
+  g_mc_taken = taken;
+}
 void set_reset_sr(uint32_t sr) { g_reset_sr = sr & 0xff00u; }
 /* FP1: a millicode entry that is the FPU's (millicode/fpd.c) */
 bool fp_entry(uint32_t mpc) {
@@ -2882,6 +2968,13 @@ std::string bp_summary() {
     << g_stats.mc_restarts << " restarts into a routine, " << mn << " branches retired, " << mm << " mispredicted:";
   for(int c = 1; c < BC_NUM; c++) {
     o << " mc_" << BC_NAMES[c] << " " << g_stats.mc_br_mis[c] << "/" << g_stats.mc_br[c];
+  }
+  o << "; millicode switch (start " << g_mc_start << ", taken " << g_mc_taken << "): " << g_stats.mc_starts
+    << " ROM starts, " << g_stats.mc_head_wait << " cycles waiting for the head, " << g_stats.mc_start_stall
+    << " start stall cycles, " << g_stats.mc_taken << " taken redirects, " << g_stats.mc_taken_stall
+    << " taken stall cycles";
+  for(auto &kv : g_mc_ent_retired) {
+    fprintf(stderr, "MCENT %d %llu\n", kv.first, static_cast<unsigned long long>(kv.second));
   }
   /* S5 */
   o << "; long flows: " << g_stats.long_insns << " instructions as " << g_stats.long_chunks << " ICQ instructions, "

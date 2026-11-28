@@ -40,6 +40,12 @@ struct stats_t {
   /* millicode (S4): instructions entered, uops delivered, restarts into a
    * routine, and its retired branches by class */
   uint64_t mc_insns = 0, mc_uops = 0, mc_restarts = 0;
+  /* the millicode switch latency (set_mc_lat): ROM starts (an entry, an
+   * exception or interrupt entry, a restart into a routine), the cycles a
+   * start waited for the older uops ahead of it to be written, the cycles
+   * it waited for the ROM after that, and the taken redirects inside a
+   * routine with the cycles they waited */
+  uint64_t mc_starts = 0, mc_head_wait = 0, mc_start_stall = 0, mc_taken = 0, mc_taken_stall = 0;
   uint64_t mc_br[8] = {0};
   uint64_t mc_br_mis[8] = {0};
   /* S5: 68k instructions delivered as more than one ICQ instruction (a long
@@ -118,6 +124,11 @@ void set_pla_hand(bool on);
  * mc_crack): the split pieces of a millicode word go four to an ICQ
  * instruction */
 void set_mc_crack(bool on);
+/* the millicode switch latency: start, the cycles after a ROM start reaches
+   decoder 0's head before the routine's first word decodes (-1: no head
+   gating and no wait, the old timing); taken, the cycles a taken branch,
+   call or return inside a routine waits for its target's word */
+void set_mc_lat(int start, int taken);
 bool fold_on();
 /* the same uop's second core uop when it is a writeback store: its address
  * register update, as an addi */

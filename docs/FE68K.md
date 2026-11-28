@@ -2,6 +2,8 @@
 
 Status: milestone 1, slices S0-S6 done (2026-11-18); S7 (folded base updates) done; S8 (a second, simple integer ALU pipe) done.
 
+The millicode switch latency is modelled (`fe68k.cc` `mc_start` / `mc_tick`, 2026-11-27). A ROM start waits until nothing older is ahead of it in the queue (the R2 sequencer is started by decoder 0), then `--mc-start` cycles (default 1). A taken branch, call, return or jump inside a routine waits `--mc-taken` cycles (default 1); `--mc-start -1` gives the old timing. Measured on three Linux checkpoints (15M cycles each), it costs 0.13–0.25% of 68k IPC at 1/1 and 0.8–1.4% at 3/2. The wait for older uops alone costs nothing measurable (ck833 at 0/0 retires the baseline's instruction count).
+
 ## Goal
 
 Run 68k code on the out-of-order RTL back end (`core`), with the 68k front end

@@ -3674,7 +3674,11 @@ TESTS = {
     "unc_page8k": ("halt", lambda: t_unc_page(True), {"reruns": (">=", 200), "atc_bad": 0}),
     "unc_fault": ("halt", t_unc_fault, {"reruns": (">=", 20), "acc_faults": (">=", 15)}),
     "unc_fault_xflush": ("halt", t_unc_fault, {"_args": "--xflush-every 11", "acc_faults": (">=", 15)}),
-    "unc_irqfault": ("halt", t_unc_irqfault, {"_args": "--irq-every 2 --irq-level 0", "irqs_taken": (">=", 30),
+    # (--irq-every 4: longer than h_brk's disarmed path, TST / BEQ / RTE; at 2
+    # a request is always pending at the RTE, and once decode reaches the
+    # CMPM only after that request -- the millicode switch latency's head
+    # wait -- the interrupt is taken before every CMPM and the test never ends)
+    "unc_irqfault": ("halt", t_unc_irqfault, {"_args": "--irq-every 4 --irq-level 0", "irqs_taken": (">=", 30),
                                               "acc_faults": (">=", 10)}),
     # B1 / B2: the Quadra 800 board (--q800)
     "q8_bootinfo": ("halt", t_q8_bootinfo, {"_q800": "bootinfo"}),

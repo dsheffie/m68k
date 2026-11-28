@@ -1981,6 +1981,8 @@ int main(int argc, char **argv) {
   /* --crack-pre / --crack-post: test-only long flows (fe_uisa.sv, uop.vh
    * CRACK_PRE_LO): pads before / after an ALU op's or a guest load's uop */
   uint32_t crack_pre = 0, crack_post = 0;
+  /* the millicode switch latency (fe68k.cc g_mc_start / g_mc_taken) */
+  int mc_start_lat = 1, mc_taken_lat = 1;
   /* S7 (docs/FE68K.md): base-update folding (uop.vh bdst), on in m68k mode
    * unless --no-fold, off in uisa mode unless --fold-uisa */
   /* (default on: the RTL folds only with +define+ENABLE_FOLD, machine.vh;
@@ -2030,6 +2032,8 @@ int main(int argc, char **argv) {
       ("no-pla-hand", po::value<bool>(&no_pla_hand)->default_value(false), "--m68k: hand every instruction to the uop sequencer as uops (no PLA records: the RTL PLA slice off; --no-pla-hand 1)")
       ("no-fold", po::value<bool>(&no_fold)->default_value(true), "--m68k: no base-update folding (S7): writeback stores and (An)+ / -(An) updates as separate addi uops (takes a value, as uisa_tests/run_tests.py --args wants: --no-fold 1)")
       ("fold-uisa", po::value<bool>(&fold_uisa)->default_value(false), "uisa mode: fold writeback stores (st.N.pre / .post) into one uop with a base update (S7; --fold-uisa 1)")
+      ("mc-start", po::value<int>(&mc_start_lat)->default_value(1), "millicode switch: cycles after a ROM start reaches decoder 0's head before the routine's first word decodes (-1: the old timing, no head wait)")
+      ("mc-taken", po::value<int>(&mc_taken_lat)->default_value(1), "millicode switch: cycles a taken branch, call or return inside a routine waits for its target word")
       ("crack", po::value<uint32_t>(&crack_mode)->default_value(0), "test-only uop cracking bits (uop.vh CRACK_*: 1 wb store in 3, 2 loads, 4 stores, 8 ALU ops, 16 cas with a read ahead (not exact), 32 cas as the PLA's serialized cas flow)")
       ("xflush-every", po::value<uint64_t>(&xflush_every)->default_value(0), "inject an external page writeback-invalidate every N cycles (0: never)")
       ("xflush-page", po::value<std::string>(&xflush_page), "the physical address of the page --xflush-every flushes")
@@ -2295,6 +2299,7 @@ int main(int argc, char **argv) {
   fe68k::set_fold(not no_fold);
   fe68k::set_pla_hand(not no_pla_hand);
   fe68k::set_mc_crack((crack_mode & 6) != 0);
+  fe68k::set_mc_lat(mc_start_lat, mc_taken_lat);
   tb->m68k_mode = g_m68k ? 1 : 0;
   tb->pla_only = pla_only ? 1 : 0;
   g_iss->crack = crack_mode & 63;
