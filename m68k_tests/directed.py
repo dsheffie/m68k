@@ -3096,6 +3096,111 @@ def t_q8_stop(bi=0):
     return q8_prog(c, h)
 
 
+# ---- B6: SCSI through the ESP, data by pseudo-DMA ----
+ESP, ESP_PDMA = 0x50010000, 0x50010100     # registers at ESP + 16 * reg; the PDMA window
+SCSI_BUF, SCSI_ST = 0x4000, 0x3020         # the data buffer; the status bytes
+DISK_BLOCKS = 128
+
+
+def scsi_disk():
+    """the test disk: DISK_BLOCKS 512-byte blocks, byte i = 7i + 13 * (i >> 9)"""
+    return bytes((7 * i + 13 * (i >> 9)) & 0xff for i in range(512 * DISK_BLOCKS))
+
+
+def scsi_sum(data):
+    """the program's checksum of 512 bytes: s = rol(s, 1) + each big-endian
+    longword"""
+    s = 0
+    for k in range(0, 512, 4):
+        s = (((s << 1) | (s >> 31)) & 0xffffffff)
+        s = (s + int.from_bytes(data[k:k + 4], "big")) & 0xffffffff
+    return s
+
+
+def scsi_wpat():
+    """the block the program writes: longword k = 0xdeadbeef + k * 0x9e3779b9"""
+    return b"".join(((0xdeadbeef + k * 0x9e3779b9) & 0xffffffff).to_bytes(4, "big") for k in range(128))
+
+
+def esp_r(reg, dn): return move("b", d16(reg * 16, 4), Dn(dn))
+def esp_w(reg, v): return move("b", imm(v, "b"), d16(reg * 16, 4))
+
+
+def esp_cmd(tag, cdb, write, wide, st, buf=SCSI_BUF):
+    """one SCSI command to target 0 through the ESP (a4: its registers, a5:
+    the PDMA window, a3: the buffer; a0 / a1 are the console's), as q800sim's model takes it: IDENTIFY and the CDB into
+    the FIFO, SELECT WITH ATN (one interrupt: data in ready / data out
+    phase), the count (512), TRANSFER INFORMATION with DMA, the 512 bytes
+    through the PDMA window (word moves, or Linux's longword moves when wide),
+    the transfer's interrupt (write None: no data phase), INITIATOR COMMAND COMPLETE (status and message
+    from the FIFO, stored at st / st + 1), MESSAGE ACCEPTED"""
+    c = [esp_w(3, 0x01), esp_w(2, 0x80)] + [esp_w(2, b) for b in cdb]
+    c += [esp_w(4, 0), esp_w(3, 0x42), bsr("esp_wait", "w")]
+    if write is not None:
+        c += [esp_w(0, 0x00), esp_w(1, 0x02), esp_w(14, 0x00), esp_w(3, 0x90), movea("l", imm(buf, "l"), 3)]
+        n = (128 if wide else 256) - 1
+        sz = "l" if wide else "w"
+        mv = move(sz, post(3), ind(5)) if write else move(sz, ind(5), post(3))
+        c += [move("l", imm(n, "l"), Dn(2)), Label(tag), mv, dbcc("f", 2, tag), bsr("esp_wait", "w")]
+    c += [esp_w(3, 0x11), bsr("esp_wait", "w"), esp_r(2, 6), move("b", Dn(6), absw(st)), esp_r(2, 6),
+          move("b", Dn(6), absw(st + 1)), esp_w(3, 0x12), bsr("esp_wait", "w")]
+    return c
+
+
+def rw10(op, lba): return [op, 0, (lba >> 24) & 0xff, (lba >> 16) & 0xff, (lba >> 8) & 0xff, lba & 0xff, 0, 0, 1, 0]
+
+
+def t_q8_scsi(bi=0):
+    """B6: TEST UNIT READY (the power-on unit attention: CHECK CONDITION),
+    READ(10) of block 3 (word PDMA reads), WRITE(10) of a pattern to
+    block 5 (word writes), READ(10) of block 5 (Linux's longword
+    move.l (pdma),(a0)+), each checksummed (scsi_sum) and printed with its
+    status and message bytes: the checksums are the disk's and the pattern's,
+    and the console must be q800sim's (on its own copy of the disk)"""
+    subs = [Label("esp_wait"), esp_r(4, 7), bcc("pl", "esp_wait"), esp_r(5, 7), rts(),
+            Label("bsum"), movea("l", imm(SCSI_BUF, "l"), 3), moveq(0, 4), move("l", imm(127, "l"), Dn(2)),
+            Label("bs_l"), shift_i("ro", True, "l", 1, 4), add("l", post(3), 4), dbcc("f", 2, "bs_l"),
+            move("l", Dn(4), Dn(3)), bsr("puthex", "w"), rts(),
+            Label("pst"), moveq(0, 3), move("w", absw(SCSI_ST), Dn(3)), bsr("puthex", "w"), rts()]
+    c = scc_init() + [bra_l("sc_go", "w")] + subs + [Label("sc_go"), movea("l", imm(ESP, "l"), 4),
+                                                    movea("l", imm(ESP_PDMA, "l"), 5), esp_w(3, 0x02)]
+    c += esp_cmd("sc_t", [0] * 6, None, False, SCSI_ST) + puts("tur st=") + [bsr("pst", "w")]
+    c += esp_cmd("sc_r3", rw10(0x28, 3), False, False, SCSI_ST)
+    c += puts(" rd3=") + [bsr("bsum", "w")] + puts(" st=") + [bsr("pst", "w")]
+    c += [movea("l", imm(SCSI_BUF, "l"), 3), move("l", imm(0xdeadbeef, "l"), Dn(6)), move("l", imm(127, "l"), Dn(2)),
+          Label("sc_f"), move("l", Dn(6), post(3)), addi("l", 0x9e3779b9, Dn(6)), dbcc("f", 2, "sc_f")]
+    c += esp_cmd("sc_w5", rw10(0x2a, 5), True, False, SCSI_ST)
+    c += puts(" wr5 st=") + [bsr("pst", "w")]
+    c += [movea("l", imm(SCSI_BUF, "l"), 3), move("l", imm(127, "l"), Dn(2)),
+          Label("sc_z"), clr("l", post(3)), dbcc("f", 2, "sc_z")]
+    c += esp_cmd("sc_r5", rw10(0x28, 5), False, True, SCSI_ST)
+    c += puts(" rd5=") + [bsr("bsum", "w")] + puts(" st=") + [bsr("pst", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c)
+
+
+def t_q8_scsi_odd(bi=0):
+    """B6 with MA's in-line unaligned accesses: READ(10) of block 3 by
+    Linux's longword move.l (pdma),(a3)+ into an odd buffer (SCSI_BUF + 1:
+    every store misaligned, 32 of them line crossers), so the device read
+    stays one aligned access and the store is the L1D's (no re-run, no byte
+    pieces at the PDMA window); the checksum of the 512 bytes there.  CACR's
+    DE is set first, as Linux sets it: at reset (DE = 0) every data access is
+    noncachable, and an uncached unaligned store takes the MA re-run, which
+    would read the PDMA window twice (out of the slice)"""
+    subs = [Label("esp_wait"), esp_r(4, 7), bcc("pl", "esp_wait"), esp_r(5, 7), rts(),
+            Label("pst"), moveq(0, 3), move("w", absw(SCSI_ST), Dn(3)), bsr("puthex", "w"), rts()]
+    c = scc_init() + [bra_l("sc_go", "w")] + subs + [Label("sc_go"), movea("l", imm(ESP, "l"), 4),
+                                                    movea("l", imm(ESP_PDMA, "l"), 5), esp_w(3, 0x02)]
+    c += [move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr")]   # DE / IE: RAM cachable, as Linux's
+    c += esp_cmd("sc_t", [0] * 6, None, False, SCSI_ST)
+    c += esp_cmd("sc_r3", rw10(0x28, 3), False, True, SCSI_ST, SCSI_BUF + 1)
+    c += [movea("l", imm(SCSI_BUF + 1, "l"), 3), moveq(0, 4), move("l", imm(127, "l"), Dn(2)),
+          Label("bs_l"), shift_i("ro", True, "l", 1, 4), add("l", post(3), 4), dbcc("f", 2, "bs_l"),
+          move("l", Dn(4), Dn(3))]
+    c += puts("odd rd3=") + [bsr("puthex", "w")] + puts(" st=") + [bsr("pst", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c)
+
+
 # ---- B8: --q800-restore (a q800sim checkpoint of the same ELF) ----
 RS_CKPT = 150000   # q800sim's instruction count at the checkpoint (in the loop)
 
@@ -3794,6 +3899,16 @@ TESTS = {
                                             "stop_wakes": STOP_LOOPS + 1 - 20,
                                             "_q800sim": {"re": r"T1 ticks=(\w+) pv=(\w+) t1c=(\w+) t2=(\w+)",
                                                          "until": "DONE"}}),
+    # B6: SCSI READ(10) / WRITE(10) through the ESP's pseudo-DMA window
+    "q8_scsi": ("halt", t_q8_scsi, {"_q800": "scsi", "_disk": scsi_disk(),
+                                    "_console": r"tur st=00000200 rd3=%08X st=00000000 wr5 st=00000000 rd5=%08X st=00000000\r" % (
+                                        scsi_sum(scsi_disk()[3 * 512:4 * 512]), scsi_sum(scsi_wpat())),
+                                    "_q800sim": {"re": r"tur st=(\w+) rd3=(\w+) st=(\w+) wr5 st=(\w+) rd5=(\w+) st=(\w+)",
+                                                 "until": "DONE"}}),
+    "q8_scsi_odd": ("halt", t_q8_scsi_odd, {"_q800": "scsiodd", "_disk": scsi_disk(),
+                                            "_console": r"odd rd3=%08X st=00000000\r" % scsi_sum(scsi_disk()[3 * 512:4 * 512]),
+                                            "mis_reruns": 0, "mis_xpass": (">=", 32),
+                                            "_q800sim": {"re": r"odd rd3=(\w+) st=(\w+)", "until": "DONE"}}),
     "q8_via_race": ("halt", t_q8_via_race, {"_q800": "race", "_console": r"T1 entries=", "irqs_taken": (">=", 10)}),
     # B8: started from q800sim's checkpoint of the same ELF (_restore: its
     # instruction count) and compared with q800sim's run without one

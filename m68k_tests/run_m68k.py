@@ -239,6 +239,8 @@ def q800sim_compare(name, img, wd, spec, con):
            "--console-script", script, "-m", str(spec.get("max", 50000000))]
     if os.path.exists(rd):
         cmd += ["--initrd", rd, "--append", directed.Q8_APPEND]
+    if os.path.exists(os.path.join(wd, "disk_q8.img")):
+        cmd += ["--scsi-disk", "0:" + os.path.join(wd, "disk_q8.img")]
     r = subprocess.run(cmd, capture_output=True, cwd=wd)
     q8 = r.stdout.decode("latin-1")
     with open(os.path.join(wd, "q800sim.out"), "w") as f:
@@ -278,6 +280,19 @@ def run_directed(name):
         rd = os.path.join(wd, "initrd")
         with open(rd, "wb") as f:
             f.write(directed.Q8_INITRD)
+        # B6: _disk, a SCSI disk image at target 0 (bytes), written fresh for
+        # each run: disk.img for ooo_core, disk_q8.img for q800sim
+        # (q800sim_compare), since both write to theirs
+        disk = expect.pop("_disk", None)
+        for dn in ("disk.img", "disk_q8.img"):
+            dp = os.path.join(wd, dn)
+            if disk is not None:
+                with open(dp, "wb") as f:
+                    f.write(disk)
+            elif os.path.exists(dp):
+                os.remove(dp)
+        if disk is not None:
+            expect["_args"] = ("--scsi-disk 0:" + os.path.join(wd, "disk.img") + " " + expect.get("_args", "")).strip()
         expect["_args"] = ("--initrd %s --append %s --ram %d " % (rd, directed.Q8_APPEND.replace(" ", "\x00"),
                                                                    directed.Q8_RAM_MB) + expect.get("_args", "")).strip()
         if "_restore" in expect:

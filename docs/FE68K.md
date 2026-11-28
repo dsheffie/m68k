@@ -3772,6 +3772,48 @@ the boot is in this window and the warp count equals q800sim's. The window
 also passes the ESP's first pseudo-DMA access (1,093,328,477 in that table)
 with no mismatch, as plain device reads. 1,079 s on the Mac mini.
 
+### Status: B6, SCSI disks through the ESP's pseudo-DMA (2026-11-28)
+
+**No core or harness change was needed.** The Quadra's ESP has no DMA
+engine: data moves through its pseudo-DMA window (`0x50010100`, q800sim
+`esp_t::pdma_read` / `pdma_write`, big-endian bytes, words or longwords), so
+the driver's transfers are plain device loads and stores. B2's device path
+already carries them: each access is made non-speculatively (at the ROB head,
+or in B0's serialized re-run for a flow such as `move.l (pdma),(a0)+`), the
+board serves it, and the reference replays the read or compares the write.
+The board's disks come from `--scsi-disk` (B8). The work here was the
+evidence.
+
+**Tests** (directed, 143 of 143 with the rest; `run_m68k.py`'s new `_disk` key writes a disk image
+fresh for each run, one for ooo_core and one for q800sim, since both write
+to theirs; `scsi_disk()`: 128 blocks, byte i = 7i + 13(i >> 9)):
+- `q8_scsi`: the ESP driven as q800sim's model takes it. Each command:
+  IDENTIFY and the CDB into the FIFO, SELECT WITH ATN, the count, TRANSFER
+  INFORMATION with DMA, 512 bytes through the PDMA window, INITIATOR COMMAND
+  COMPLETE (status and message from the FIFO), MESSAGE ACCEPTED. The
+  commands:
+  - TEST UNIT READY: CHECK CONDITION (02), the target's power-on unit
+    attention, which answers the first command after a reset;
+  - READ(10) of block 3 with word reads;
+  - WRITE(10) of a pattern to block 5 with word writes;
+  - READ(10) of block 5 with Linux's longword `move.l (pdma),(a0)+`.
+  The checksums (4227257C, E1D16EF7) are the disk's and the pattern's, the
+  console equals q800sim's on its own disk copy, and the RTL's disk image
+  holds the pattern in block 5 afterwards. 511 device reads, 430 writes.
+- `q8_scsi_odd`: READ(10) by longword moves into an odd buffer, with CACR.DE
+  set as Linux sets it. Every store is misaligned, and 32 of them cross a
+  line. Since MA's in-line unaligned accesses the device read stays one
+  aligned access and the store is the L1D's: 0 misaligned re-runs, 64 line
+  crossers, the checksum q800sim's. This retires most of MA's open point that
+  `mac_esp`'s PIO loops would stop on a misaligned buffer. What is left: a
+  store that crosses a page, or one to an uncached buffer, still re-runs the
+  instruction and would read the PDMA window twice (out of the slice). At
+  reset (CACR.DE = 0) every data access is uncached, which is how the first
+  version of this test found that rule.
+
+**Linux.** B5's run from 1,092.79M passes the ESP's first pseudo-DMA access
+(1,093,328,477) clean. The benchmark windows run with three disks attached.
+
 ### Status: MA, unaligned accesses in the L1D (2026-11-28)
 
 **Decision (user, 2026-11-28).** Handle unaligned accesses the way rv64core
