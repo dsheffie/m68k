@@ -99,6 +99,7 @@ module l1d(clk,
 	   probe_data,
 	   flush_pg_req,
 	   flush_discard,
+	   flush_pg_8k,
 	   pg_drop_dirty_cnt,
 	   //inputs from core
 	   core_mem_req_valid,
@@ -257,6 +258,9 @@ module l1d(clk,
     * was pushed earlier), so it goes to DRAM, not away.  Held by the core for the
     * walk. */
    input logic 		      flush_discard;
+   /* the page walk covers 8 KB (68040 CPUSHP / CINVP with TC.P set), else 4 KB;
+    * held by the core with flush_cl_addr */
+   input logic 		      flush_pg_8k;
    /* dirty lines found by XPG_INV walks (L1D + L2): a correctly cleaned page has none,
     * so any nonzero count is a coherence bug (saturating). */
    output logic [15:0] 	      pg_drop_dirty_cnt;
@@ -513,13 +517,18 @@ endfunction
    logic 				  r_cl_is_dma, n_cl_is_dma;   /* owner of the in-flight FLUSH_CL */
    logic 				  r_flush_pg_req, n_flush_pg_req;
    localparam LG_PG_LINES = `LG_PG_SZ - `LG_L1D_CL_LEN;
-   logic [LG_PG_LINES-1:0] 		  r_pg_off, n_pg_off;
+   /* one bit more than a 4 KB page needs: an 8 KB page (flush_pg_8k) walks twice
+    * as many lines from its 8 KB-aligned base */
+   logic [LG_PG_LINES:0] 		  r_pg_off, n_pg_off;
    logic [15:0] 			  r_pg_dirty_cnt, n_pg_dirty_cnt;
    assign pg_drop_dirty_cnt = r_pg_dirty_cnt;
    wire [`PA_WIDTH-1:0] 		  w_flush_pa = `PA_WIDTH'(flush_cl_addr);
-   wire [`PA_WIDTH-1:0] 		  w_pg_line = {w_flush_pa[`PA_WIDTH-1:`LG_PG_SZ], r_pg_off, {`LG_L1D_CL_LEN{1'b0}}};
-   wire [`PA_WIDTH-1:0] 		  w_pg_line_nxt = {w_flush_pa[`PA_WIDTH-1:`LG_PG_SZ], r_pg_off + 1'b1, {`LG_L1D_CL_LEN{1'b0}}};
-   wire [`PA_WIDTH-1:0] 		  w_pg_line0 = {w_flush_pa[`PA_WIDTH-1:`LG_PG_SZ], {`LG_PG_SZ{1'b0}}};
+   wire [`PA_WIDTH-1:0] 		  w_pg_base = {w_flush_pa[`PA_WIDTH-1:`LG_PG_SZ+1], w_flush_pa[`LG_PG_SZ] & !flush_pg_8k,
+							       {`LG_PG_SZ{1'b0}}};
+   wire [`PA_WIDTH-1:0] 		  w_pg_line = w_pg_base | (`PA_WIDTH'(r_pg_off) << `LG_L1D_CL_LEN);
+   wire [`PA_WIDTH-1:0] 		  w_pg_line_nxt = w_pg_base | (`PA_WIDTH'(r_pg_off + 1'b1) << `LG_L1D_CL_LEN);
+   wire [`PA_WIDTH-1:0] 		  w_pg_line0 = w_pg_base;
+   wire 				  w_pg_last = flush_pg_8k ? (&r_pg_off) : (&r_pg_off[LG_PG_LINES-1:0]);
    wire 				  w_pg_hit = r_valid_out & (r_tag_out == w_pg_line[`PA_WIDTH-1:TAG_LSB]);
    assign dma_inval_ack = r_dma_inval_ack;
    /* arbitrated line address/op: the CPU CACHE-op wins; DMA is always invalidate */
@@ -4063,7 +4072,7 @@ endfunction
 		      begin
 			 n_pg_dirty_cnt = n_pg_dirty_cnt + 16'd1;
 		      end
-		    if(r_pg_off == {LG_PG_LINES{1'b1}})
+		    if(w_pg_last)
 		      begin
 			 n_flush_complete = 1'b1;
 			 n_state = ACTIVE;

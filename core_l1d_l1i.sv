@@ -412,6 +412,7 @@ module core_l1d_l1i(clk,
    logic 				  flush_cl_inval;
    logic 				  flush_pg_req;
    logic 				  flush_discard;   /* uisa cinv: drop dirty L1D lines, keep the L2's */
+   logic 				  flush_pg_8k;     /* the page op's page is 8 KB (TC.P) */
    wire 				  l1d_flush_complete;
    wire 				  l1i_flush_complete;
    /* per-line L1I invalidate (I-side CACHE ops), core <-> l1i only */
@@ -1203,6 +1204,7 @@ module core_l1d_l1i(clk,
 	       .probe_data(w_probe_data),
 	       .flush_pg_req(flush_pg_req),
 	       .flush_discard(flush_discard),
+	       .flush_pg_8k(flush_pg_8k),
 	       .pg_drop_dirty_cnt(ext_flush_dirty_cnt),
 	       .flush_complete(l1d_flush_complete),
 	       .core_mem_req_valid(core_mem_req_valid),
@@ -1267,8 +1269,9 @@ module core_l1d_l1i(clk,
    logic [5:0] w_uisa_l1i_req_opcode;
    logic w_cxx_ifill_req_valid;
    logic [(`PA_WIDTH-1):0] w_cxx_ifill_req_addr;
+   logic w_cxx_ifill_req_nc;   /* a cache-inhibited fetch: the L2 reads it uncached */
    assign l1i_mem_req_valid = m68k_mode ? w_cxx_ifill_req_valid : w_uisa_l1i_req_valid;
-   assign l1i_mem_req_cacheable = m68k_mode ? 1'b1 : w_uisa_l1i_req_cacheable;
+   assign l1i_mem_req_cacheable = m68k_mode ? !w_cxx_ifill_req_nc : w_uisa_l1i_req_cacheable;
    assign l1i_mem_req_mask = m68k_mode ? 16'hffff : w_uisa_l1i_req_mask;
    assign l1i_mem_req_addr = m68k_mode ? w_cxx_ifill_req_addr : w_uisa_l1i_req_addr;
    assign l1i_mem_req_opcode = m68k_mode ? 6'(MEM_LW) : w_uisa_l1i_req_opcode;
@@ -1392,7 +1395,9 @@ module core_l1d_l1i(clk,
 	       .ic_inv_ack(w_cxx_inv_ack),
 	       .ifill_req_valid(w_cxx_ifill_req_valid),
 	       .ifill_req_addr(w_cxx_ifill_req_addr),
+	       .ifill_req_nc(w_cxx_ifill_req_nc),
 	       .ifill_rsp_valid(l1i_mem_rsp_valid),
+	       .ifill_rsp_bad(w_l1_mem_rsp_bad),
 	       .ifill_rsp_data(w_l1_mem_load_data),
 	       .l2_drop_req(w_l1i_blk_inv_req),
 	       .l2_drop_addr(w_l1i_blk_inv_addr),
@@ -1489,6 +1494,7 @@ module core_l1d_l1i(clk,
 	     .flush_cl_inval(flush_cl_inval),
 	     .flush_pg_req(flush_pg_req),
 	     .flush_discard(flush_discard),
+	     .flush_pg_8k(flush_pg_8k),
 	     .l1d_flush_complete(l1d_flush_complete),
 	     .l1i_flush_complete(l1i_flush_complete),
 	     .l2_flush_complete(w_l2_flush_complete),

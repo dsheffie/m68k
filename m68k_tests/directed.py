@@ -210,6 +210,24 @@ def t_bsr_rts():
     return c
 
 
+def rtd(d): return [0x4e74, d & 0xffff]   # RTD #d16
+
+
+def t_rtd():
+    """RTD (callee pops, Pascal / the Mac Toolbox): a loop calls f8 with two
+    longword arguments it frees with rtd #8, and f0, an rtd #0 (an RTS); f8
+    calls g (RTS) first, so the RAS holds two returns.  Every return is the
+    RAS's (ret_mis 0); a7 must come back to where it started"""
+    c = setup_regs()
+    c += [moveq(0, 2), moveq(7, 6), Label("top"), move("l", Dn(6), pre(7)), move("l", imm(0x1000, "l"), pre(7)),
+          bsr("f8"), bsr("f0", "w"), dbcc("f", 6, "top"), bra_l("done", "w")]
+    c += [Label("f8"), bsr("g"), move("l", d16(4, 7), Dn(1)), add("l", d16(8, 7), 1), add("l", Dn(1), 2), rtd(8)]
+    c += [Label("g"), addq("l", 1, Dn(3)), rts()]
+    c += [Label("f0"), addq("l", 1, Dn(4)), rtd(0)]
+    c += [Label("done")]
+    return c
+
+
 def t_jsr_an():
     """JSR through (An), d16(An), abs.L and d16(PC); an indirect JMP (An)
     alternating between two targets (the BTB holds one)"""
@@ -1541,7 +1559,9 @@ def t_cpush_pa(p8k=False):
     colour's never does -- the checker takes the RTL's memory for a dropped
     dirty line, so either agrees with the reference).  Also a second line at
     the PA's own colour (a clean line of another address there) is left
-    alone"""
+    alone.  With 8 KB pages (p8k) the page ops also store a line in the
+    page's second 4 KB (+0x1130, read into d1 / d2): the 68040's page is
+    TC.P's, so CPUSHP / CINVP must cover it too"""
     pg = 0x2000 if p8k else 0x1000
     tcv = 0xc000 if p8k else 0x8000
     c = setup_regs()
@@ -1555,10 +1575,15 @@ def t_cpush_pa(p8k=False):
     for k, op in enumerate(ops):
         va, pa = ACC_V + k * pg + 0x130, ACC_PA + (k + 5) * pg + 0x130
         c += [movea("l", imm(va, "l"), 2), movea("l", imm(pa, "l"), 0),
-              move("l", imm(0x5a000000 + 0x1111 * (k + 1), "l"), ind(2)), op]
+              move("l", imm(0x5a000000 + 0x1111 * (k + 1), "l"), ind(2))]
+        if p8k and k >= 2:
+            c += [move("l", imm(0x6b000000 + 0x1111 * (k + 1), "l"), d16(0x1000, 2))]
+        c += [op]
     c += [move("l", imm(0x0000c040, "l"), Dn(3)), movec_to("d3", "dtt1")]
     for k in range(4):
         c += [movea("l", imm(ACC_PA + (k + 5) * pg + 0x130, "l"), 0), move("l", ind(0), Dn(4 + k))]
+        if p8k and k >= 2:
+            c += [move("l", d16(0x1000, 0), Dn(k - 1))]
     c += [moveq(0, 3), movec_to("d3", "dtt1")]
     c += [moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")] + aregs()
     return c
@@ -3158,6 +3183,147 @@ def t_q8_stop_call(bi=0):
     c += puts(" sp=") + [move("l", Dn(6), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
     return q8_prog(c, h)
 
+
+# ---- ROM: the board's ROM as cacheable, read-only memory (Mac OS runs from it) ----
+ROM_BASE, ROM_ALIAS = 0x40800000, 0x40000000
+ROM_WORDS = 64
+
+
+def rom_word(k): return (0x13579bdf * (k + 1) + (k << 20)) & 0xffffffff
+
+
+def rom_code():
+    """the test ROM, laid out at ROM_BASE: rom_sum (d3 = the sum of the
+    ROM_WORDS longwords at rom_data; a4, d1 used: a0 / a1 are the console's), rom_t1 (VIA1 T1's handler,
+    as q8_stop's h_t1: a2 = VIA1), rom_data"""
+    return [Label("rom_sum"), lea_pc("rom_data", 4), moveq(0, 3), move("w", imm(ROM_WORDS - 1, "w"), Dn(1)),
+            Label("rom_l"), add("l", post(4), 3), dbcc("f", 1, "rom_l"), rts(),
+            Label("rom_t1"), move("b", d16(VR(4), 2), Dn(7)), addq("l", 1, absw(T1_CNT)), rte(),
+            Align(16), Label("rom_data"), [w for k in range(ROM_WORDS) for w in (rom_word(k) >> 16, rom_word(k) & 0xffff)]]
+
+
+def rom_labels():
+    """rom_code's label addresses (resolve's first pass)"""
+    L, pc = {}, ROM_BASE
+    for it in rom_code():
+        if isinstance(it, Label):
+            L[it.name] = pc
+        elif isinstance(it, Align):
+            pc = (pc + it.n - 1) & ~(it.n - 1)
+        elif isinstance(it, Insn):
+            pc += it.size
+        else:
+            pc += 2 * len(it)
+    return L
+
+
+def rom_image():
+    import struct
+    words = [w for insn in resolve(rom_code(), ROM_BASE) for w in insn]
+    return b"".join(struct.pack(">H", w & 0xffff) for w in words)
+
+
+def t_q8_rom(bi=0):
+    """the board's ROM (--q800-rom: rom_image) as memory, with the caches on
+    (CACR DE / IE): rom_sum called at ROM_BASE and at its alias (fetched from
+    ROM, its data read from ROM), a longword read across a ROM line, and VIA1
+    T1's interrupt (vector 30) handled by rom_t1 in ROM until 3 ticks"""
+    L = rom_labels()
+    h = {30: ["h_t1", [jmp(absl(L["rom_t1"]))]]}
+    c = scc_init() + [move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr"), clr("l", absw(T1_CNT)),
+                      jsr(absl(L["rom_sum"]))]
+    c += puts("sum=") + [bsr("puthex", "w"), jsr(absl(L["rom_sum"] - ROM_BASE + ROM_ALIAS))]
+    c += puts(" alias=") + [bsr("puthex", "w"), move("l", absl(L["rom_data"] + 14), Dn(3))]
+    c += puts(" cross=") + [bsr("puthex", "w"), movea("l", imm(VIA1, "l"), 2),
+                            move("b", imm(0x7f, "b"), d16(VR(14), 2)), move("b", imm(0x7f, "b"), d16(VR(13), 2)),
+                            move("b", imm(0x40, "b"), d16(VR(11), 2)), move("b", imm(T1_LATCH & 0xff, "b"), d16(VR(6), 2)),
+                            move("b", imm(T1_LATCH >> 8, "b"), d16(VR(5), 2)), move("b", imm(0xc0, "b"), d16(VR(14), 2)),
+                            move_to_sr(imm(0x2000, "w")),
+                            Label("rom_w"), cmpi("l", 3, absw(T1_CNT)), bcc("lt", "rom_w"),
+                            move_to_sr(imm(0x2700, "w")), move("b", imm(0x7f, "b"), d16(VR(14), 2)),
+                            move("l", absw(T1_CNT), Dn(3))]
+    c += puts(" ticks>=") + [bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
+
+def t_q8_rom_store(bi=0):
+    """a store to the ROM: q800sim drops it, the core would cache it -- out
+    of the slice (the checker stops there)"""
+    return q8_prog(scc_init() + [move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr"),
+                                 move("l", imm(0x12345678, "l"), absl(ROM_BASE + 0x100))])
+
+
+def t_q8_rom_cb(bi=0):
+    """stores to ROM on a copyback page (DTT0 over 0x40xxxxxx, CM 01; data
+    cache on), as Mac OS's ROM does: the 68040 keeps each store in its cache
+    and the bus drops it when the line goes.  Line X: store, read back (the
+    stored value), CPUSH the line (written back: dropped), read (the ROM's).
+    Line Y: store, read back, CINV the line (discarded), read (the ROM's)"""
+    L = rom_labels()
+    X, Y = L["rom_data"] + 0x20, L["rom_data"] + 0x40
+    c = scc_init() + [move("l", imm(0x4000c020, "l"), Dn(0)), movec_to("d0", "dtt0"),
+                      move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr"), movea("l", An(0), 2),
+                      movea("l", imm(X, "l"), 0), move("l", imm(0x12345678, "l"), ind(0)), move("l", ind(0), Dn(4)),
+                      cpush("dc", "line"), move("l", ind(0), Dn(5)),
+                      movea("l", imm(Y, "l"), 0), move("l", imm(0x0bad0bad, "l"), ind(0)), move("l", ind(0), Dn(6)),
+                      cinv("dc", "line"), move("l", ind(0), Dn(7)), movea("l", An(2), 0)]
+    for name, d in (("cached=", 4), (" pushed=", 5), (" cached=", 6), (" invalidated=", 7)):
+        c += puts(name) + [move("l", Dn(d), Dn(3)), bsr("puthex", "w")]
+    c += puts("\r\nDONE\r\n")
+    return q8_prog(c)
+
+
+def t_q8_nc_smc(bi=0):
+    """instruction fetch through a cache-inhibited ITT (ITT0 over region 0x00,
+    CM 10; the caches on): every line is fetched uncached and used once
+    (fe68k.cc fblock nc), never kept in the L1I.  A subroutine's moveq is
+    patched through the data side between calls, then pushed to memory with
+    CPUSHL of the D-cache only (the 68040's rule for code it writes; the L1I
+    is untouched, so a model that kept the uncached line would run it
+    stale): each call must run the code as it now is"""
+    c = scc_init() + [move("l", imm(0x0000c040, "l"), Dn(0)), movec_to("d0", "itt0"),
+                      move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr")]
+    c += [bsr("ncs_f", "w"), move("l", Dn(3), Dn(4)),
+          lea_pc("ncs_f", 2), movea("l", An(0), 3), movea("l", An(2), 0),
+          move("w", imm(0x7605, "w"), ind(2)), cpush("dc", "line"), movea("l", An(3), 0),
+          bsr("ncs_f", "w"), move("l", Dn(3), Dn(5)), movea("l", An(2), 0),
+          move("w", imm(0x7609, "w"), ind(2)), cpush("dc", "line"), movea("l", An(3), 0),
+          bsr("ncs_f", "w"), move("l", Dn(3), Dn(6))]
+    for name, d in (("a=", 4), (" b=", 5), (" c=", 6)):
+        c += puts(name) + [move("l", Dn(d), Dn(3)), bsr("puthex", "w")]
+    c += puts("\r\nDONE\r\n") + [moveq(0, 0), movec_to("d0", "itt0"), bra_l("ncs_end", "w"),
+                                    Align(16), Label("ncs_f"), moveq(1, 3), rts(), Label("ncs_end")]
+    return q8_prog(c)
+
+
+NCP_PA, NCP_EMPTY = 0x38000, 0x60000000   # the routine's page; the next VA page's PA (empty space)
+
+
+def t_q8_nc_prefetch(bi=0):
+    """Mac OS's ITT1-over-NuBus case: a routine at the last word of a
+    translated page (VA ACC_V -> PA NCP_PA), whose next VA page maps empty
+    space (PA 0x60000000) cache-inhibited (CM 10).  Fetch runs on past its
+    rts into that page: an uncached line read that the board answers with a
+    bus error (top.cc), which faults a block decode never reaches.  Before,
+    the fetch was a cached read of device space: the run failed"""
+    ROOT, PT40, PG40 = 0xc0000, 0xc0a00, 0xc0c00
+    good = {ROOT + 4 * 0x20: PT40 | 2, PT40: PG40 | 2, PG40: NCP_PA | 0x21, PG40 + 4: NCP_EMPTY | 0x41}
+    c = scc_init() + [move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr"),
+                      movea("l", imm(NCP_PA + 0xffc, "l"), 2), move("l", imm(0x76074e75, "l"), ind(2)),
+                      cpush("bc", "all")]
+    c += acc_mmu_on(good, 0x8000)
+    c += [moveq(0, 3), moveq(2, 4), Label("ncp_l"), jsr(absl(ACC_V + 0xffc)), add("l", Dn(3), 5),
+          dbcc("f", 4, "ncp_l"), moveq(0, 0)] + [movec_to("d0", ctl) for ctl in ("tc", "dtt0", "itt0", "urp", "srp")]
+    c += puts("nc=") + [move("l", Dn(5), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c)
+
+
+def rom_expect():
+    s = sum(rom_word(k) for k in range(ROM_WORDS)) & 0xffffffff
+    img = rom_image()
+    off = rom_labels()["rom_data"] + 14 - ROM_BASE
+    return s, int.from_bytes(img[off:off + 4], "big")
+
 # ---- B6: SCSI through the ESP, data by pseudo-DMA ----
 ESP, ESP_PDMA = 0x50010000, 0x50010100     # registers at ESP + 16 * reg; the PDMA window
 SCSI_BUF, SCSI_ST = 0x4000, 0x3020         # the data buffer; the status bytes
@@ -3908,6 +4074,7 @@ TESTS = {
     "bcc_all": ("halt", t_bcc_all),
     "dbf": ("halt", t_dbf),
     "bsr_rts": ("halt", t_bsr_rts, {"ret_mis": 0}),
+    "rtd": ("halt", t_rtd, {"ret_mis": 0}),
     "jsr_an": ("halt", t_jsr_an),
     "jmp_pc": ("halt", t_jmp_pc),
     "rts_corrupt": ("halt", t_rts_corrupt),
@@ -4057,6 +4224,18 @@ TESTS = {
                                                    "_console": r"T1 ticks=00000028 sp=00008000",
                                                    "irqs_taken": STOP_LOOPS, "stop_wakes": STOP_LOOPS,
                                                    "_q800sim": {"re": r"T1 ticks=(\w+) sp=(\w+)", "until": "DONE"}}),
+    # the ROM as cacheable, read-only memory (--q800-rom), as Mac OS needs it
+    "q8_rom": ("halt", t_q8_rom, {"_q800": "rom", "_rom": rom_image(),
+                                  "_console": r"sum=%08X alias=%08X cross=%08X ticks>=0000000[3-9]\r" % (rom_expect()[0], rom_expect()[0], rom_expect()[1]),
+                                  "irqs_taken": (">=", 3)}),
+    "q8_rom_store": ("not in slice", t_q8_rom_store, {"_q800": "romst", "_rom": rom_image()}),
+    # instruction fetch from cache-inhibited memory: uncached, used once; a prefetch into empty space
+    "q8_nc_smc": ("halt", t_q8_nc_smc, {"_q800": "ncsmc", "_console": r"a=00000001 b=00000005 c=00000009\r"}),
+    "q8_nc_prefetch": ("halt", t_q8_nc_prefetch, {"_q800": "ncpf", "_console": r"nc=00000015\r"}),
+    # a 68040 caches a store to copyback ROM until the line goes (q800sim drops it at once: no _q800sim run)
+    "q8_rom_cb": ("halt", t_q8_rom_cb, {"_q800": "romcb", "_rom": rom_image(),
+                                        "_console": r"cached=12345678 pushed=%08X cached=0BAD0BAD invalidated=%08X\r" % (
+                                            rom_word(8), rom_word(16))}),
     # B6: SCSI READ(10) / WRITE(10) through the ESP's pseudo-DMA window
     "q8_scsi": ("halt", t_q8_scsi, {"_q800": "scsi", "_disk": scsi_disk(),
                                     "_console": r"tur st=00000200 rd3=%08X st=00000000 wr5 st=00000000 rd5=%08X st=00000000\r" % (

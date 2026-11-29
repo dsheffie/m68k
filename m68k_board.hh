@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 class m68k_ref;
 
@@ -42,12 +43,23 @@ public:
   /* the reset PC and SP (RAM 4 and 0) */
   uint32_t reset_pc() const;
   uint32_t reset_sp() const;
-  /* an address the board serves (not RAM, not VRAM) */
+  /* an address the board serves (not RAM, VRAM or ROM) */
   static bool is_device(uint32_t pa);
+  /* the ROM (q800.cc ROM_BASE and its ROM_ALIAS, ROM_SIZE each): memory to
+   * the core, cacheable and read-only.  Its bytes go into both memory images
+   * at both addresses; the reference drops a store there, as q800sim does */
+  static constexpr uint32_t ROM_BASE = 0x40800000u, ROM_ALIAS = 0x40000000u, ROM_SIZE = 0x100000u;
+  static bool is_rom(uint32_t pa);
+  /* the board's ROM image (a checkpoint's, or set_rom's; empty in a direct
+   * Linux boot, where q800sim's fake ROM reads 0) */
+  const std::vector<uint8_t> &rom() const;
+  /* test-only (--q800-rom): an image as the board's ROM, with the direct
+   * boot (no reset vectors from it, no ROM-boot device modes) */
+  bool set_rom(const std::vector<uint8_t> &image);
   /* MA (FE68K.md): the board makes a 2- or 4-byte access at pa as its byte
    * accesses in ascending order (q800_t::io_read / io_write's byte-wide
    * devices: VIA1 / VIA2, the SCC, the ESP's registers, unmodelled I/O; the
-   * ROM; the SONIC's PROM), so the core's byte pieces of a misaligned
+   * the SONIC's PROM), so the core's byte pieces of a misaligned
    * device access do to it what q800sim's one access does.  False for the
    * SONIC's registers, the ESP's pseudo-DMA port, the machine ID, the DAFB
    * and unmapped space */

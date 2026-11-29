@@ -5,6 +5,7 @@
 #include <deque>
 #include "sun4m.hh"
 #include "ckpt.hh"
+#include <iterator>
 #include "fe68k.hh"
 #include "m68k_ref.hh"
 #include "m68k_board.hh"
@@ -264,6 +265,11 @@ static void m68k_board_after_step() {
  * (g_rtl_dev, below), at the end of the run */
 static uisa_iss::testdev g_ref_dev;
 static uint64_t g_ref_dev_reads = 0, g_ref_dev_writes = 0;
+/* stores to copyback ROM the reference kept (sparse_bus::write), and the
+ * core's write-backs of ROM lines the memory side dropped */
+static uint64_t g_m68k_rom_stores = 0, g_m68k_rom_wbs = 0;
+/* uncached instruction-line reads of device space, answered with a bus error */
+static uint64_t g_m68k_ifetch_dev = 0;
 class sparse_bus : public m68k_bus {
 public:
   sparse_mem *m = nullptr;
@@ -303,6 +309,33 @@ public:
     }
     if(board and m68k_board::is_device(pa)) {
       return m68k_ref_write(pa, size, v);
+    }
+    /* the ROM is read-only: the bus drops a store to it.  On a copyback page
+     * (data cache on) a 68040 keeps the store in its cache until the line is
+     * written back, and so does the core: the reference keeps it too, and the
+     * core's write-back of the line drops it from both (rom_writeback).  q800sim
+     * drops it at once; any other ROM store (write-through or noncachable)
+     * would part the two: out of the slice */
+    if(board and m68k_board::is_rom(pa)) {
+      uint32_t mmusr = 0, ppa = 0;
+      const bool dc_on = (g_ref->ctl(3) & 0x80000000u) != 0;
+      if(dc_on and g_ref->translate(5, pa, true, true, mmusr, ppa) and ((mmusr >> 5) & 3) == 1) {
+	++g_m68k_rom_stores;
+	for(int i = 0; i < size; i++) {
+	  m->mem[static_cast<uint32_t>(pa + i)] = static_cast<uint8_t>(v >> (8 * (size - 1 - i)));
+	}
+	return true;
+      }
+      if(g_m68k_mis_oos.empty()) {
+	g_m68k_mis_oos = "a store to ROM at pa " + hexs(pa) + " (q800sim drops it; the core would cache it; CACR " +
+	  hexs(g_ref->ctl(3)) + " TC " + hexs(g_ref->ctl(4)) + " DTT0 " + hexs(g_ref->ctl(7)) + " DTT1 " + hexs(g_ref->ctl(8));
+	if(g_ref->translate(5, pa, true, true, mmusr, ppa)) {
+	  g_m68k_mis_oos += "; VA " + hexs(pa) + " -> PA " + hexs(ppa) + " MMUSR " + hexs(mmusr) + " (CM " +
+	    std::to_string((mmusr >> 5) & 3) + ")";
+	}
+	g_m68k_mis_oos += ")";
+      }
+      return true;
     }
     if(watch_hit(pa, size)) {
       std::cout << "[watch] reference write " << size << " bytes " << std::hex << v << " at " << pa << " (pc "
@@ -2107,7 +2140,7 @@ int main(int argc, char **argv) {
   /* B1: --q800, the Quadra 800 board with q800sim's direct Linux boot */
   bool q800 = false, q800_buserr_log = false, cacr_given = false;
   std::string q8_console_script, q8_console_out;
-  std::string q8_restore;
+  std::string q8_restore, q8_rom;
   std::vector<std::string> q8_scsi_disks;
   std::string q8_kernel, q8_initrd, q8_append;
   uint32_t q8_ram_mb = 128, q8_rtc = 0xd8000000u;
@@ -2159,6 +2192,7 @@ int main(int argc, char **argv) {
       ("ram", po::value<uint32_t>(&q8_ram_mb)->default_value(128), "--q800: RAM in MB")
       ("rtc", po::value<uint32_t>(&q8_rtc)->default_value(0xd8000000u), "--q800: the RTC's seconds since 1904 (q800sim: --rtc; fixed by default, for repeatable runs)")
       ("q800-buserr-log", po::bool_switch(&q800_buserr_log), "--q800: q800sim's bus-error log on stderr")
+      ("q800-rom", po::value<std::string>(&q8_rom), "--q800, test-only: FILE (at most 1 MiB) as the board's ROM, at 0x40800000 and its 0x40000000 alias, with the direct boot (no reset vectors from it)")
       ("q800-restore", po::value<std::string>(&q8_restore), "--m68k (B8): start the Quadra 800 board, the reference and the core from a q800sim checkpoint (its --checkpoint-at; same --ram; implies --q800, no --kernel)")
       ("scsi-disk", po::value<std::vector<std::string>>(&q8_scsi_disks), "--q800: ID:FILE, a disk image at SCSI ID (q800sim's --scsi-disk; with --q800-restore an APFS clone of the checkpoint's F.scsiN: writes go straight to it)")
       ("console-script", po::value<std::string>(&q8_console_script), "--q800 (B3): drive the console as q800sim's --console-script does (expect / send / wait / on TEXT => KEYS / ondelay / quit), keyed on the reference's instruction count")
@@ -2258,9 +2292,32 @@ int main(int argc, char **argv) {
       }
       return n;
     };
+    if(not q8_rom.empty()) {
+      std::ifstream rf(q8_rom, std::ios::binary);
+      const std::vector<uint8_t> img((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+      if(not rf.good() and not rf.eof()) {
+	std::cerr << "can't read ROM image " << q8_rom << "\n";
+	return -1;
+      }
+      if(not g_m68k_board->set_rom(img)) {
+	std::cerr << "ROM image " << q8_rom << ": empty or larger than 1 MiB\n";
+	return -1;
+      }
+    }
     uint64_t pages = copy_in(g_m68k_board->ram(), 0, g_m68k_board->ram_size());
     if(not q8_restore.empty()) {
       pages += copy_in(g_m68k_board->vram(), m68k_board::VRAM_BASE, m68k_board::VRAM_SIZE);
+    }
+    /* the ROM (a checkpoint's, or --q800-rom's) at its address and its alias:
+     * cacheable, read-only memory to the core (m68k_board::is_rom) */
+    {
+      const std::vector<uint8_t> &rom = g_m68k_board->rom();
+      std::vector<uint8_t> padded(m68k_board::ROM_SIZE, 0);
+      std::copy(rom.begin(), rom.end(), padded.begin());
+      if(not rom.empty()) {
+	pages += copy_in(padded.data(), m68k_board::ROM_BASE, m68k_board::ROM_SIZE);
+	pages += copy_in(padded.data(), m68k_board::ROM_ALIAS, m68k_board::ROM_SIZE);
+      }
     }
     entry = g_m68k_board->reset_pc();
     if(not q8_restore.empty()) {
@@ -3362,6 +3419,14 @@ int main(int argc, char **argv) {
 	  }
 	  std::cout << "M68K CINV: " << g_m68k_discards << " dirty L1D lines discarded (the reference takes the RTL's memory); "
 		    << g_m68k_cpush_lines << " lines in memory checked after a CPUSH\n";
+	  if(g_m68k_ifetch_dev != 0) {
+	    std::cout << "M68K IFETCH: " << g_m68k_ifetch_dev
+		      << " uncached instruction fetches of device space answered with a bus error\n";
+	  }
+	  if(g_m68k_rom_stores != 0 or g_m68k_rom_wbs != 0) {
+	    std::cout << "M68K ROM: " << g_m68k_rom_stores << " stores to copyback ROM kept in the cache, "
+		      << g_m68k_rom_wbs << " ROM line write-backs dropped\n";
+	  }
 	  std::cout << "M68K FPU: " << g_m68k_fp_insns << " FPU instructions retired (" << g_m68k_fp_uops
 		    << " millicode uops)\n";
 	  std::cout << "M68K LONG: " << g_m68k_long_insns << " long-flow instructions retired, "
@@ -3534,7 +3599,24 @@ int main(int argc, char **argv) {
        * the memory side's atomic read-modify-write -- answer the old line, write
        * the store data under the mask */
       const bool atomic = (tb->mem_req_opcode == 8) or (tb->mem_req_opcode == 9);
-      if(g_m68k_board != nullptr and m68k_board::is_device(static_cast<uint32_t>(pa))) {
+      if(g_m68k_board != nullptr and m68k_board::is_device(static_cast<uint32_t>(pa)) and
+	 tb->mem_req_opcode == 4 and tb->mem_req_uncached and m == 0xffff) {
+	/* an uncached 16-byte line read of device space: an instruction fetch
+	 * through a cache-inhibited ITT or page (fe68k.cc fblock nc; a data
+	 * access to the board is 1, 2 or 4 bytes).  The fetch may be a
+	 * wrong-path prefetch (Mac OS's ITT1 maps NuBus space 0x80-0xff
+	 * transparently), so it must not reach the board, whose reads have side
+	 * effects and are replayed into the reference: a bus error, as empty
+	 * NuBus space answers.  Code run from a device's registers is not
+	 * modelled: the fault would part the core from the reference */
+	for(int i = 0; i < 4; i++) {
+	  tb->mem_rsp_load_data[i] = 0;
+	}
+	tb->mem_rsp_bad = 1;
+	tb->mem_rsp_valid = 1;
+	++g_m68k_ifetch_dev;
+      }
+      else if(g_m68k_board != nullptr and m68k_board::is_device(static_cast<uint32_t>(pa))) {
 	/* B2: the Quadra 800 board (no atomics: the core's cas is cached-only) */
 	uint32_t sd[4], ld[4];
 	bool bad = false;
@@ -3623,6 +3705,18 @@ int main(int argc, char **argv) {
 	}
 	assert((tb->mem_req_addr & 0xf) == 0);
 	++n_loads;
+      }
+      else if(tb->mem_req_opcode == 7 and g_m68k_board != nullptr and m68k_board::is_rom(static_cast<uint32_t>(pa))) {
+	/* the core writing a ROM line back (a store the reference kept on a
+	 * copyback page, sparse_bus::write): the bus drops it, as a 68040's does,
+	 * and the line is ROM again in both memories: the core's copy has left
+	 * its caches */
+	for(uint32_t b = 0; b < 16; b++) {
+	  const uint32_t a = static_cast<uint32_t>(pa & ~15ULL) + b;
+	  g_ref_bus.m->mem[a] = sm0->mem[a];
+	}
+	++g_m68k_rom_wbs;
+	++n_stores;
       }
       else if(tb->mem_req_opcode == 7) { /* store line */
 	for(int i = 0; i < 4; i++) {

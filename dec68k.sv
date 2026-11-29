@@ -126,7 +126,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 l.pred = last & rec.pred;
 	 l.ptgt = last ? rec.ptgt : rec.npc;
 	 l.bpu = last ? rec.bpu : '0;
-	 l.tag = rec.tag + {29'd0, step};
+	 l.tag = rec.tag + {61'd0, step};
 	 pla_lane = l;
       end
    endfunction

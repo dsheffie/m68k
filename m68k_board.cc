@@ -26,8 +26,11 @@ static uint32_t be32(const uint8_t *b) {
 }
 uint32_t m68k_board::reset_pc() const { return be32(p->m.ram + 4); }
 uint32_t m68k_board::reset_sp() const { return be32(p->m.ram); }
+bool m68k_board::is_rom(uint32_t pa) {
+  return (pa >= ROM_BASE and pa - ROM_BASE < ROM_SIZE) or (pa >= ROM_ALIAS and pa - ROM_ALIAS < ROM_SIZE);
+}
 bool m68k_board::is_device(uint32_t pa) {
-  if(pa < 0x40000000u) {
+  if(pa < 0x40000000u or is_rom(pa)) {
     return false;
   }
   if(pa >= VRAM_BASE and pa - VRAM_BASE < VRAM_SIZE) {
@@ -40,8 +43,7 @@ bool m68k_board::bytewise(uint32_t pa) {
     const uint32_t off = pa & 0x3ffffu;
     return not(off >= 0xa000 and off < 0xa100) and not(off >= 0x10100 and off < 0x10200);
   }
-  /* ROM_BASE / ROM_ALIAS, ROM_SIZE */
-  return (pa >= 0x40800000u and pa < 0x40900000u) or (pa >= 0x40000000u and pa < 0x40100000u);
+  return false;
 }
 bool m68k_board::read(uint32_t pa, int size, uint32_t &v) { return p->m.read(pa, size, v); }
 bool m68k_board::write(uint32_t pa, int size, uint32_t v) { return p->m.write(pa, size, v); }
@@ -63,4 +65,13 @@ bool m68k_board::restore(const std::string &path) {
 void m68k_board::copy_cpu_to(m68k_ref *ref) { ref->set_q8_state(&p->idle_cpu); }
 bool m68k_board::attach_scsi(int id, bool cdrom, const std::string &path) { return p->m.attach_scsi(id, cdrom, path); }
 const uint8_t *m68k_board::vram() const { return p->m.vram.data(); }
+const std::vector<uint8_t> &m68k_board::rom() const { return p->m.rom; }
+bool m68k_board::set_rom(const std::vector<uint8_t> &image) {
+  if(image.empty() or image.size() > ROM_SIZE) {
+    return false;
+  }
+  p->m.rom = image;
+  return true;
+}
 static_assert(m68k_board::VRAM_BASE == q800_t::VRAM_BASE and m68k_board::VRAM_SIZE == q800_t::VRAM_SIZE, "the VRAM window");
+/* (q800.cc's ROM_BASE / ROM_ALIAS / ROM_SIZE are file-static there) */

@@ -138,8 +138,10 @@ struct fuop {
   /* the pipetrace tag (0: none yet): given when the uop is first presented
    * on a lane (fe68k_out FO_TAG), carried as the uop's raw_insn (a
    * Verilator-only debug field; the checker reads raw_insn only in uisa
-   * mode), and looked up at retire (uop_text) */
-  uint32_t tag = 0;
+   * mode: its low half), and looked up at retire (uop_text).  64 bits, so
+   * it never wraps: the RTL's tag + step of a record's later uops must stay
+   * the model's (a Linux boot passes 2^32 uops) */
+  uint64_t tag = 0;
   /* S6, for the harness (the checker; no interface signal): an interrupt
    * routine's gexit carries the level it took (top.cc presents that level
    * to the reference for the step this gexit ends) */
@@ -214,7 +216,7 @@ static bool g_reset_stopped = false;    /* B5: set_reset_stopped */
  * by tag (far more than the ROB and queues hold) */
 const uint32_t TAG_TAB = 1u << 16;
 static std::vector<fuop> g_tag_tab(TAG_TAB);
-static uint32_t g_next_tag = 1;
+static uint64_t g_next_tag = 1;   /* 64 bits: never wraps */
 
 /* the flow table (uisa build/uisa_flows.inc), for the PLA slice's
  * eligibility: the opword's own PLA flow, with no second-level decode */
@@ -231,7 +233,7 @@ stop_info g_stop;
 static void tag_uop(fuop &u) {
   if(u.tag == 0) {
     u.tag = g_next_tag;
-    g_next_tag = (g_next_tag == 0xffffffffu) ? 1 : g_next_tag + 1;
+    ++g_next_tag;
     g_tag_tab[u.tag % TAG_TAB] = u;
   }
 }
@@ -321,6 +323,10 @@ struct fblock {
    * raises the fetch fault on the instruction that needs it) */
   uint32_t pa = 0;
   bool fault = false;
+  /* the line is cache-inhibited (an ITT's or the page's CM 1x): fetched
+   * uncached, never from or into the L1I, its bytes used by this block alone
+   * (r9999 / superdupersparc l1i.sv: an uncached fill is used once) */
+  bool nc = false;
 };
 
 /* ---- S6: the L1I ----
@@ -691,6 +697,7 @@ struct model {
   int irq_ack_level = 0;
   bool req_valid = false;
   uint32_t req_tag = 0, req_addr = 0;
+  bool req_nc = false;   /* the request is cache-inhibited (fe_cxx.sv ifill_req_nc) */
   queue_mem qm;
   bool trace = getenv("FE68K_TRACE") != nullptr;   /* decode and prediction, to stderr */
   /* S6: the L1I (l1i_line above), the fills in the fetch port (in request
@@ -706,6 +713,7 @@ struct model {
   uint32_t inv_epoch = 0;
   struct fill_rec {
     uint32_t line, tag, epoch;
+    bool nc;   /* an uncached fill (fblock nc): to its waiting blocks only */
   };
   std::deque<fill_rec> fills;
   bool fetch_hold = false;
@@ -734,7 +742,7 @@ struct model {
    * block there; decode raises the fault uop at the instruction that needs
    * it (deliver_ifault) */
   struct itlb_e {
-    bool v = false, s = false;
+    bool v = false, s = false, nc = false;   /* nc: the page's CM is 1x (cache-inhibited) */
     uint32_t vpn = 0, ppn = 0, lru = 0;
   };
   static const int ITLB_N = 16;
@@ -770,11 +778,26 @@ struct model {
     const bool m1 = tt_match(m_itt0, va, true) or tt_match(m_itt1, va, true);
     return (m0 and m1) or (not m0 and not m1 and not(m_tc & 0x8000u));
   }
-  int itranslate(uint32_t va, uint32_t &pa) {
+  /* an ITT's or MMUSR's CM is 1x: cache-inhibited */
+  static bool cm_nc(uint32_t r) { return ((r >> 5) & 3u) >= 2u; }
+  int itranslate(uint32_t va, uint32_t &pa, bool &nc) {
+    nc = false;
     if(m_gsr_busy and not s_free(va)) {
       return TR_HOLD;
     }
-    if(tt_match(m_itt0, va, m_sup) or tt_match(m_itt1, va, m_sup) or not(m_tc & 0x8000u)) {
+    /* the first ITT that matches gives the cache mode; TC.E clear and none:
+     * cachable (68040: the default for an untranslated fetch) */
+    if(tt_match(m_itt0, va, m_sup)) {
+      pa = va;
+      nc = cm_nc(m_itt0);
+      return TR_HIT;
+    }
+    if(tt_match(m_itt1, va, m_sup)) {
+      pa = va;
+      nc = cm_nc(m_itt1);
+      return TR_HIT;
+    }
+    if(not(m_tc & 0x8000u)) {
       pa = va;
       return TR_HIT;
     }
@@ -783,6 +806,7 @@ struct model {
       if(e.v and e.s == m_sup and e.vpn == vpn) {
 	e.lru = ++itlb_clock;
 	pa = (e.ppn << 12) | (va & 0xfffu);
+	nc = e.nc;
 	return TR_HIT;
       }
     }
@@ -860,6 +884,7 @@ struct model {
 	  w->s = iw_sup;
 	  w->vpn = iw_va >> 12;
 	  w->ppn = rsp_pa >> 12;
+	  w->nc = cm_nc(rsp_mmusr);
 	  w->lru = ++itlb_clock;
 	  ++g_stats.itlb_fills;
 	  m68k_atc_fill(static_cast<int>(iw_va), 2 | (iw_sup ? 1 : 0), static_cast<int>(rsp_pa),
@@ -1023,7 +1048,9 @@ struct model {
   void l1i_invalidate(int op, uint32_t addr) {
     for(int st = 0; st < L1I_SETS; st++) {
       for(l1i_line &e : l1i[st]) {
-	const bool hit = (op == 2) or (op == 1 and (e.line >> 12) == (addr >> 12)) or
+	/* a page is TC.P's: 8 KB when set (68040 CPUSHP / CINVP), else 4 KB */
+	const int pg = (m_tc & 0x4000u) ? 13 : 12;
+	const bool hit = (op == 2) or (op == 1 and (e.line >> pg) == (addr >> pg)) or
 			 (op == 0 and e.line == (addr & ~15u));
 	if(e.v and hit) {
 	  e.v = false;
@@ -1291,7 +1318,7 @@ struct model {
     /* W6: the line's translation (an ITT, TC.E clear, the ITLB); a miss
      * fetches nothing (a walk if decode waits on it); a faulted page gives
      * a block with no bytes, and fetch goes no further */
-    const int tr = itranslate(bl.line, bl.pa);
+    const int tr = itranslate(bl.line, bl.pa, bl.nc);
     if(tr == TR_HOLD) {
       ++g_stats.ifetch_holds;
       return false;
@@ -1312,11 +1339,17 @@ struct model {
     }
     else {
       ++g_stats.itlb_untranslated;
+      if(trace) {
+	fprintf(stderr, "[fe68k] untranslated fetch %08x (ITT0 %08x ITT1 %08x TC %08x S %d)\n", bl.line, m_itt0, m_itt1,
+		m_tc, m_sup ? 1 : 0);
+      }
     }
-    l1i_line *h = l1i_find(bl.pa);
+    /* a cache-inhibited line is never looked up in the L1I, and it shares
+     * only another uncached fill of the same line */
+    l1i_line *h = bl.nc ? nullptr : l1i_find(bl.pa);
     bool pending = false;
     for(const fill_rec &fr : fills) {
-      pending |= (fr.line == bl.pa and fr.epoch == inv_epoch);
+      pending |= (fr.line == bl.pa and fr.epoch == inv_epoch and fr.nc == bl.nc);
     }
     if(h == nullptr and not pending and (outstanding >= FETCH_OUTSTANDING or fills.size() >= FETCH_FILLS_MAX)) {
       return false;
@@ -1385,7 +1418,9 @@ struct model {
 	req_valid = true;
 	req_tag = tag & 15;
 	req_addr = bl.pa;
-	fills.push_back(fill_rec{bl.pa, tag, inv_epoch});
+	req_nc = bl.nc;
+	fills.push_back(fill_rec{bl.pa, tag, inv_epoch, bl.nc});
+	g_stats.nc_fetches += bl.nc ? 1 : 0;
 	++outstanding;
 	++g_stats.fetches;
       }
@@ -2779,14 +2814,44 @@ struct model {
       if(fr.tag == tag and (rsp_tag & 15) == (tag & 15)) {
 	--outstanding;
       }
-      if(fr.epoch == inv_epoch) {
+      const bool bad = (rsp_tag & 16) != 0;   /* fe_cxx.sv: an uncached fill's bus error */
+      if(bad and not fr.nc) {
+	std::cerr << "fe68k: a bus error for the cached fill of line " << std::hex << fr.line << std::dec << "\n";
+	abort();
+      }
+      if(fr.epoch == inv_epoch and fr.nc) {
+	/* an uncached fill: its bytes and predecode go to the blocks waiting
+	 * for it, never into the L1I; a bus error faults them (a wrong-path
+	 * prefetch into empty space: nothing, unless decode reaches it) */
+	uint8_t b[16];
+	for(int k = 0; k < 16; k++) {
+	  b[k] = static_cast<uint8_t>(w[k / 4] >> (24 - 8 * (k % 4)));
+	}
+	g_stats.nc_fetch_buserrs += bad ? 1 : 0;
+	for(fblock &bl : blocks) {
+	  if(not bl.filled and not bl.fault and bl.nc and bl.pa == fr.line) {
+	    if(bad) {
+	      bl.fault = true;
+	      continue;
+	    }
+	    for(int k = 0; k < 16; k++) {
+	      bl.b[k] = b[k];
+	    }
+	    for(int k = 0; k < 8; k++) {
+	      bl.pd[k] = predecode_one(fr.line, b, k);
+	    }
+	    bl.filled = true;
+	  }
+	}
+      }
+      else if(fr.epoch == inv_epoch) {
 	uint8_t b[16];
 	for(int k = 0; k < 16; k++) {
 	  b[k] = static_cast<uint8_t>(w[k / 4] >> (24 - 8 * (k % 4)));
 	}
 	const l1i_line &ln = l1i_install(fr.line, b);
 	for(fblock &bl : blocks) {
-	  if(not bl.filled and not bl.fault and bl.pa == fr.line) {
+	  if(not bl.filled and not bl.fault and not bl.nc and bl.pa == fr.line) {
 	    for(int k = 0; k < 16; k++) {
 	      bl.b[k] = ln.b[k];
 	    }
@@ -2940,7 +3005,7 @@ const stop_info &last_stop() { return g_stop; }
 const stats_t &stats() { return g_stats; }
 std::string uop_text(uint32_t tag) {
   const fuop &u = g_tag_tab[tag % TAG_TAB];
-  if(tag == 0 or u.tag != tag) {
+  if(u.tag == 0 or static_cast<uint32_t>(u.tag) != tag) {
     return "?";
   }
   std::string t = uisa_iss::disasm_fields(u.op, u.rd, u.rs1, u.rs2, u.imm);
@@ -2976,12 +3041,12 @@ bool fold_on() { return g_fold; }
 
 int uop_irq(uint32_t tag) {
   const fuop &u = g_tag_tab[tag % TAG_TAB];
-  return (tag == 0 or u.tag != tag) ? 0 : u.irq;
+  return (u.tag == 0 or static_cast<uint32_t>(u.tag) != tag) ? 0 : u.irq;
 }
 
 std::string uop_wb_text(uint32_t tag) {
   const fuop &u = g_tag_tab[tag % TAG_TAB];
-  if(tag == 0 or u.tag != tag) {
+  if(u.tag == 0 or static_cast<uint32_t>(u.tag) != tag) {
     return "?";
   }
   /* the writeback half of st.N.pre / st.N.post: rd = rs1 + imm */
@@ -3065,6 +3130,7 @@ std::string bp_summary() {
     for(int l = 1; l <= 16; l++) if(g_stats.fclen[p][l]) o << " " << l << ":" << g_stats.fclen[p][l];
   }
   o << "; folded base updates: " << g_stats.fold_post << " post, " << g_stats.fold_pre << " pre";
+  o << "; uncached fetch: " << g_stats.nc_fetches << " lines, " << g_stats.nc_fetch_buserrs << " bus errors";
   o << "; l1i: " << g_stats.l1i_hits << " hits, " << g_stats.l1i_misses << " misses, " << g_stats.l1i_fills
     << " fills, " << g_stats.l1i_evictions << " evictions, " << g_stats.l1i_inv_lines
     << " lines invalidated; predecode: " << g_stats.pd_dec_ok << " agreed, " << g_stats.pd_dec_inc
@@ -3076,9 +3142,9 @@ std::string bp_summary() {
 
 /* fe68k_out indices (fe_cxx.sv FO_*) */
 enum { FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5, FO_PC = 6, FO_NPC = 7,
-       FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14, FO_BWB = 15, FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34,
+       FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14, FO_BWB = 15, FO_TAG_HI = 24, FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34,
        FO_REQ_TAG = 35, FO_REQ_ADDR = 36, FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39,
-       FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42 };
+       FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42, FO_REQ_NC = 43 };
 
 /* FETCH-L2: an L1I drop from the L2 (fe_cxx.sv) */
 extern "C" void fe68k_l2_drop(int addr, int line) {
@@ -3135,7 +3201,10 @@ static int fuop_field(fe68k::fuop &u, int f) {
 		      (u.ifault ? (1 << 21) : 0) | (u.isup ? (1 << 22) : 0) | (u.stop ? (1 << 23) : 0);
   case FO_TAG:
     fe68k::tag_uop(u);
-    return static_cast<int>(u.tag);
+    return static_cast<int>(static_cast<uint32_t>(u.tag));
+  case FO_TAG_HI:   /* the tag's high half (fe_seq.vh: 64 bits) */
+    fe68k::tag_uop(u);
+    return static_cast<int>(static_cast<uint32_t>(u.tag >> 32));
   default: return 0;
   }
 }
@@ -3206,6 +3275,7 @@ extern "C" int fe68k_out(int idx) {
   case FO_REQ_VALID: return g_model.req_valid;
   case FO_REQ_TAG: return static_cast<int>(g_model.req_tag);
   case FO_REQ_ADDR: return static_cast<int>(g_model.req_addr);
+  case FO_REQ_NC: return g_model.req_nc ? 1 : 0;
   case FO_IRQ_ACK: return g_model.irq_ack;
   case FO_IRQ_ACK_LEVEL: return g_model.irq_ack_level;
   case FO_INV_ACK: return g_model.inv_ack;

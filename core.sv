@@ -82,6 +82,7 @@ module core(clk,
 	    flush_cl_inval,
 	    flush_pg_req,
 	    flush_discard,
+	    flush_pg_8k,
 	    l1d_flush_complete,
 	    l1i_flush_complete,
 	    l1i_flush_line_complete,
@@ -277,6 +278,9 @@ module core(clk,
     * back, and leave the L2 / memory copy (MEM_INVL, not MEM_PGDROP); held with the
     * request like flush_cl_inval */
    output logic flush_discard;
+   /* a page op's page is 8 KB (68040 CPUSHP / CINVP: TC.P), else 4 KB; held with
+    * flush_cl_addr for the walk */
+   output logic flush_pg_8k;
 
    input logic			 l1d_flush_complete;
    input logic			 l1i_flush_complete;
@@ -1207,6 +1211,7 @@ module core(clk,
    logic 		     n_flush_cl_inval, r_flush_cl_inval;
    logic 		     n_flush_pg_req, r_flush_pg_req;
    logic 		     n_flush_discard, r_flush_discard;
+   logic 		     n_flush_pg_8k, r_flush_pg_8k;
    logic 		     r_ds_done, n_ds_done;
    
    logic 		     t_can_retire_rob_head;
@@ -1388,6 +1393,7 @@ module core(clk,
    assign flush_cl_inval = r_flush_cl_inval;
    assign flush_pg_req = r_flush_pg_req;
    assign flush_discard = r_flush_discard;
+   assign flush_pg_8k = r_flush_pg_8k;
 
    
    assign got_break = r_got_break;
@@ -2191,6 +2197,7 @@ module core(clk,
 	     r_flush_cl_inval <= 1'b0;
 	     r_flush_pg_req <= 1'b0;
 	     r_flush_discard <= 1'b0;
+	     r_flush_pg_8k <= 1'b0;
 	     r_restart_pc <= 'd0;
 	     r_restart_mc <= 1'b0;
 	     r_restart_irq <= 1'b0;
@@ -2239,6 +2246,7 @@ module core(clk,
 	     r_flush_cl_inval <= n_flush_cl_inval;
 	     r_flush_pg_req <= n_flush_pg_req;
 	     r_flush_discard <= n_flush_discard;
+	     r_flush_pg_8k <= n_flush_pg_8k;
 	     r_restart_pc <= n_restart_pc;
 	     r_restart_mc <= n_restart_mc;
 	     r_restart_irq <= n_restart_irq;
@@ -2756,6 +2764,7 @@ module core(clk,
 	n_flush_cl_inval = r_flush_cl_inval;
 	n_flush_pg_req = 1'b0;
 	n_flush_discard = r_flush_discard;
+	n_flush_pg_8k = r_flush_pg_8k;
 	n_got_break = r_got_break;
 	n_pending_break = r_pending_break;
 	n_pending_ud = r_pending_ud;
@@ -3212,6 +3221,7 @@ module core(clk,
 			      n_flush_pg_req = 1'b1;
 			      n_flush_cl_addr = w_xflush_addr;
 			      n_flush_cl_inval = (t_rob_head.opcode == XPG_INV);
+			      n_flush_pg_8k = 1'b0;
 			      n_l1i_flush_complete = 1'b1;          /* not flushing L1I */
 			      n_l2_flush_complete  = 1'b1;          /* the page walk covers the L2 */
 			   end
@@ -3225,6 +3235,8 @@ module core(clk,
 			      n_flush_cl_addr = t_rob_head.data[`M_WIDTH-1:0];
 			      n_flush_cl_inval = !t_rob_head.ucache.push;
 			      n_flush_discard = !t_rob_head.ucache.push;
+			      /* the 68040's page is TC.P's: 8 KB when set (Mac OS runs so) */
+			      n_flush_pg_8k = g_mmu_regs.tc[14];
 			      /* only a whole-L1D flush chains the L2 flush (core_l1d_l1i.sv) */
 			      if(!(t_rob_head.ucache.dcache && t_rob_head.ucache.scope[1]))
 				begin
@@ -3249,7 +3261,8 @@ module core(clk,
 				end
 			      else if(t_rob_head.ucache.scope == 2'd1)
 				begin
-				   /* FLUSH_PG: the page's 256 lines, the same per line */
+				   /* FLUSH_PG: the page's 256 lines (512 for an 8 KB page), the
+				    * same per line */
 				   n_flush_pg_req = 1'b1;
 				end
 			      else

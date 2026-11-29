@@ -3851,6 +3851,198 @@ the new core: clean to the cycle limit, 53,863,452 instructions checked (the
 same as B5's run), 114 STOPs, 182 idle warps, 114 woken by an interrupt,
 1,234 s. The from-reset boot, the run that found this, is next.
 
+### Status: the ROM as cacheable, read-only memory (2026-11-28)
+
+Mac OS runs Toolbox code straight out of the Quadra's ROM (up to all of
+early boot, a quarter of Finder time), and its VIA interrupt handlers are in
+ROM. The harness treated ROM as device space (`m68k_board::is_device`
+was everything at or above 0x40000000 but VRAM), so the first fetch from it
+stopped the run: `FAIL: a cached read of the Quadra 800's device space`.
+Every Mac OS window stopped within 31 instructions.
+
+**The change (harness only).**
+- `m68k_board::is_rom`: q800.cc's ROM (1 MiB at 0x40800000) and its alias
+  (0x40000000). `is_device` is false there, so the core's fetches and loads
+  are plain cacheable memory, filled from the RTL's image like RAM.
+- The board's ROM image (a checkpoint's, which q800sim saves) goes into both
+  memory images at both addresses, after the RAM and VRAM.
+- The reference drops a store to ROM, as q800sim does, and the run stops
+  there out of the slice: `a store to ROM at pa ...`, with CACR, TC, DTT0,
+  DTT1 and the page's MMUSR and cache mode. The core caches such a store
+  (below).
+- `bytewise` no longer lists the ROM (it is no device access).
+- Test-only `--q800-rom FILE`: an image (at most 1 MiB) as the board's ROM
+  with the direct boot (no reset vectors from it, no ROM-boot device
+  modes); `run_m68k.py`'s `_rom` key writes it.
+
+**Tests.** `q8_rom`: the caches on; a checksum routine in ROM called at
+0x40800000 and at the alias (fetched from ROM, its data read from ROM), a
+longword read across a ROM line, and VIA1 T1's interrupt handled in ROM (the
+vector jumps there, as Mac OS's VIA handler at 0x40809b60 is) until 3 ticks.
+`q8_rom_store`: a store to ROM, expected out of the slice. Mutant: ROM as
+device space again: `q8_rom` fails with the Mac OS windows' `cached read of
+the Quadra 800's device space`. Directed and random 170 of 170, uisa 162 of
+162.
+
+**Mac OS windows** (an ooo_core built against the Mac OS q800sim tree, its
+DAFB and ROM-boot device changes; checkpoints of the 7.5.3 CD boot), 40M
+cycles each, no MISMATCH or DESYNC in any:
+
+| Checkpoint | Phase | Checked | Stop |
+|---|---|---|---|
+| 50.3M | ROM, after the RAM test | 883,962 | the cycle limit |
+| 70M | ROM, ADB init | 559,331 | a store to ROM (below) |
+| 2.45B | ROM SCSI Manager, the CD driver's ID scan | 4,514,759 | the cycle limit |
+| 2.75B | System start | 1,498,669 | `rtd #8`: no millicode routine |
+| 3.0B | Finder | 5,956,717 | the same |
+
+Before this, each stopped within 31 instructions.
+
+**Open** (both closed 2026-11-29, below).
+- The store to ROM at 70M (pc 0x4080d730, pa 0x408764e5) is to a copyback
+  page (MMUSR CM 1, TC c000, no TT). A 68040 caches it: the line holds the
+  store until it is written back, and the bus drops the write. q800sim,
+  with no caches, drops it at once. The core does what a 68040 does, so
+  following Mac OS past this needs the reference to keep the store until
+  the core's write-back of that line, and the harness to drop the write.
+- RTD has no millicode routine (a front-end and millicode gap, not a ROM
+  one).
+
+### Status: the 68040's cached ROM stores, RTD, a 64-bit debug tag (2026-11-29)
+
+Closes the two Open items above, and the false positive that stopped the
+from-reset Debian boot on 3a5a627 in systemd.
+
+**ROM stores on a copyback page (harness only).** On a copyback page with
+the data cache on (CACR DE, MMUSR CM 1, from a TT register or the page) the
+reference keeps a store to ROM in its memory (sm1), as the 68040 keeps it in
+its cache; the core's store sits in its L1D the same way. When the core
+writes a ROM line out (an L1D or L2 eviction, or a CPUSH: a MEM_SW to ROM at
+the memory side) the write is dropped, as the bus drops it, and the
+reference's 16 bytes of that line are reset to the ROM image (sm0's, which
+never changed): the line has left the core's caches, so its next read is
+the ROM's on both sides. A CINV of the line discards the core's copy and
+the reference takes sm0's line (the existing rule), which is the ROM's
+too. Any other ROM store (write-through, noncachable or the data cache off)
+still stops the run out of the slice, now with that reason:
+q800sim drops the store at once, and a write-through 68040 store updates a
+cached line as well, so the two would part. The run's `M68K ROM:` line
+counts stores kept and write-backs dropped.
+
+Limit: the reference's copy is reset when the write-back reaches memory, not
+when the core lost the line. A load that read the stored value from the
+core's cache, then retires after that line's write-back, would read ROM in
+the reference. The write-back follows an eviction or CPUSH, and the load
+would have to be in flight across both, so this has not been seen.
+
+**RTD as a PLA flow (uisa `spec/flows.yaml`).** `RTD #d16` is RTS that then
+frees d16 bytes of arguments (callee pops: Pascal and the Mac Toolbox; x86's
+`ret imm16`): `ld.32.gd T, 0(a7); addi a7, a7, 4; addi a7, a7, {imm.W@2};
+gjr T, 0`. It moved off the millicode list (it had no routine) and
+`tools/flows.py` binds its displacement like LINK.W's. The front end sees
+the `gjr` through a value loaded from a7 as a return, so the RAS predicts
+RTD like RTS. `make pla-gen` regenerated the PLA tables.
+
+**The pipetrace tag is 64 bits.** The from-reset Debian boot on 3a5a627
+reached systemd ("Welcome to Debian GNU/Linux trixie/sid!", 2.05B
+instructions in 9 h, no mismatch), then stopped in the 4-uop decode shadow
+(fe_cxx.sv FE_SHADOW): a lane equal to the model's in every field but
+`tag`, RTL 0, model 1. The model's tag counter wrapped at 2^32 uops and
+skipped 0 (its "not tagged" value), while the RTL tags a record's later uops
+`tag + step`, which wrapped to 0. The tag is a Verilator-only debug field,
+so it is now 64 bits (fe_seq.vh `fe_lane_t` / `pla_rec_t`, fe68k.cc
+`fuop.tag`, the high half as fe68k_out field FO_TAG_HI 24) and never wraps;
+the uop's `raw_insn` (32 bits, which top.cc reads back at retire) is its low
+half, and the model's lookups (`uop_text`, `uop_irq`, `uop_wb_text`) match
+the low half.
+
+**Tests.** `rtd`: a loop calls f8 with two longword arguments it frees with
+`rtd #8` (and which first calls g, an RTS, so the RAS holds two), and f0,
+an `rtd #0`; `ret_mis` 0, a7 back where it started. `q8_rom_cb`: DTT0
+copyback over 0x40xxxxxx; line X stored, read back (the stored value),
+CPUSHed, read (the ROM's); line Y stored, read back, CINVed, read (the
+ROM's). Not run on q800sim, which drops the stores at once. Mutant: the
+write-back not dropped: `q8_rom_cb` reads `pushed=12345678`, not the
+ROM's word.
+
+### Status: CPUSHP / CINVP over an 8 KB page (2026-11-29)
+
+Mac OS runs with 8 KB pages (TC c000). At the 2.75B checkpoint it pushes a
+page with `cpushp bc,(a1)` (0xf4f1) and the CPUSH memory check stopped the
+run: line 0xb3000, 4 KB into the 8 KB page at 0xb2000, still held the old
+data in the RTL's memory after the push (a watch run showed the reference's
+store of 0x2004 there). The 68040's CINVP / CPUSHP page is TC.P's page, and
+the checker already sized it so; the L1D's page walk (r9999's XPG_INV walk,
+reused) was a fixed 4 KB (`LG_PG_SZ` 12), and so was the front end's L1I
+page invalidate. Linux runs 4 KB pages, so it never showed.
+
+**The fix.**
+- core.sv: a uisa page op latches `flush_pg_8k` = `g_mmu_regs.tc[14]` with
+  its address and holds it for the walk, like `flush_discard`; r9999's
+  injected XPG ops clear it. core_l1d_l1i.sv wires it to the L1D.
+- l1d.sv: `r_pg_off` has one more bit. The walk starts at the page's base
+  with PA bit 12 cleared when `flush_pg_8k`, and ends after 512 lines
+  instead of 256 (`w_pg_last`). Each line is handled as before (MEM_WB /
+  MEM_INVL / MEM_PGDROP to the L2).
+- fe68k.cc `l1i_invalidate`: a page is 8 KB when the model's TC.P is set.
+
+**Test.** `cpush_pa_8k` (8 KB pages, the PA at another L1D colour) only
+stored at +0x130, in the first 4 KB. Its CPUSHP and CINVP now also store a
+line at +0x1130 and read it back around the cache. Mutant: the walk kept
+at 4 KB fails `cpush_pa_8k` with `line af130 in the RTL's memory is not the
+reference's`.
+
+### Status: instruction fetch from cache-inhibited memory (2026-11-29)
+
+With the 8 KB walk fixed, the 2.75B window ran on to `FAIL: a cached read
+of the Quadra 800's device space (pa 800c1c70)`. Mac OS sets ITT1 =
+0x807fc040: NuBus space 0x80-0xff, transparent, CM 10 (cache-inhibited).
+After an `rts` at 0x800c1c68 the front end prefetched the lines after it
+(0x800c1c70-0x800c1ca0, 0x800c21e0-f0). In ITT1 they are untranslated, so
+they went out as cacheable L1I fills to empty NuBus space. The reference
+never ran there: wrong-path prefetches. The defect was that instruction
+fetch ignored the cache mode: every fill was cacheable (core_l1d_l1i.sv
+forced `l1i_mem_req_cacheable` in m68k mode), though the L2 already reads
+an uncached L1 request around itself (UNCACHE_LOAD, with `rsp_bad`).
+
+**The rule**, as r9999 (55c6fe6) and superdupersparc (814572c) fixed their
+L1Is: an uncached fill is used once. The L2 holds no uncached line, so it
+cannot drop an L1I copy of one when a store comes; a kept line would run
+stale.
+- fe68k.cc: the first ITT that matches gives the cache mode (CM 1x
+  inhibited), else the ITLB entry's, from the walk's MMUSR; TC.E clear and
+  no ITT is cachable. An inhibited block (`fblock nc`) never looks in the
+  L1I, shares only another uncached fill of its line, and is requested
+  uncached (`FO_REQ_NC` 43). Its response fills the waiting uncached blocks
+  with their bytes and predecode and is never installed. A bus error faults
+  them (decode raises the fetch fault only if it reaches one).
+- fe_cxx.sv: the fetch queue carries the bit (`ifill_req_nc`), and the
+  L2's `rsp_bad` comes back to the model as bit 4 of the response's tag.
+  core_l1d_l1i.sv: `l1i_mem_req_cacheable = !ifill_req_nc` in m68k mode.
+- top.cc: an uncached 16-byte line read of device space is an instruction
+  fetch (data accesses to the board are 1, 2 or 4 bytes). Fetch runs ahead
+  of the program, and the board's reads have side effects and are replayed
+  into the reference, so it never reaches the board: a bus error, as empty
+  NuBus space answers (`M68K IFETCH:` counts them). Code run from a device's
+  registers is not modelled (its fault would part the core from the
+  reference). The FE line adds `uncached fetch: N lines, M bus errors`.
+- A fetch bus error that decode reaches raises the access fault the way an
+  MMU fetch fault does; the 68040's frame for a bus error differs (not yet
+  seen: so far they are all wrong-path).
+
+**Tests.**
+- `q8_nc_smc`: ITT0 over region 0x00 with CM 10, so all code is fetched
+  uncached (905 lines). A subroutine's `moveq` is patched through the data
+  side twice, each time followed by `cpush dc` on its line (which leaves
+  the L1I alone), and each call must run the patched code. Mutant: the
+  uncached line kept in the L1I and hit: `d3 rtl 5 reference 9`, the
+  stale-line bug the sibling repos fixed.
+- `q8_nc_prefetch`: Mac OS's case. A routine at the last word of a
+  translated page whose next page maps empty space (PA 0x60000000) with
+  CM 10. Fetch runs past its `rts`: 4 uncached fetches, 4 bus errors, none
+  decoded. Mutant: the cache mode ignored: `a cached read of the Quadra
+  800's device space (pa 60000000)`.
+
 ### Status: B6, SCSI disks through the ESP's pseudo-DMA (2026-11-28)
 
 **No core or harness change was needed.** The Quadra's ESP has no DMA

@@ -28,6 +28,8 @@ struct stats_t {
   uint64_t fuops = 0;        /* field uops delivered */
   uint64_t restarts = 0;
   uint64_t fetches = 0;      /* fetch-port lines requested */
+  uint64_t nc_fetches = 0;   /* of them uncached (a cache-inhibited ITT or page) */
+  uint64_t nc_fetch_buserrs = 0;   /* uncached fills answered with a bus error */
   uint64_t rewinds = 0;      /* partial instructions put back after a queue clear */
   uint64_t rewound_acked = 0;   /* uops of a put-back instruction the queue then took again */
   uint64_t resteers = 0;     /* decode redirected fetch (a branch fetch did not predict taken) */

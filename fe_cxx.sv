@@ -167,7 +167,9 @@ module fe_cxx(clk,
 	      /* FETCH-L2: the L2's L1I port, and its L1I drops */
 	      ifill_req_valid,
 	      ifill_req_addr,
+	      ifill_req_nc,
 	      ifill_rsp_valid,
+	      ifill_rsp_bad,
 	      ifill_rsp_data,
 	      l2_drop_req,
 	      l2_drop_addr,
@@ -250,7 +252,11 @@ module fe_cxx(clk,
     * W5 access-fault assist) */
    output logic       ifill_req_valid;
    output logic [`PA_WIDTH-1:0] ifill_req_addr;
+   /* the line is cache-inhibited (an ITT's or the page's CM 1x): the L2 reads
+    * it uncached and keeps nothing; the model uses it once (fe68k.cc fill_rec nc) */
+   output logic       ifill_req_nc;
    input logic 	      ifill_rsp_valid;
+   input logic 	      ifill_rsp_bad;    /* an uncached fill answered with a bus error */
    input logic [127:0] ifill_rsp_data;
    input logic 	      l2_drop_req;
    input logic [`PA_WIDTH-1:0] l2_drop_addr;
@@ -316,9 +322,10 @@ module fe_cxx(clk,
    /* fe68k_out indices: lane l's field k is 16 * l + k; then the rest */
    localparam FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5,
      FO_PC = 6, FO_NPC = 7, FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14,
-     FO_BWB = 15;
+     FO_BWB = 15, FO_TAG_HI = 24;
    localparam FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34, FO_REQ_TAG = 35, FO_REQ_ADDR = 36,
-     FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39, FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42;
+     FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39, FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42,
+     FO_REQ_NC = 43;
 
    /* the two field lanes: the uop sequencer's (uop_seq.sv, R1), fe_seq.vh's
     * fields.  bwb / binc: S7, the lane's base update (uop.vh bdst), a plain
@@ -387,20 +394,24 @@ module fe_cxx(clk,
    logic       r_req_valid;
    logic [3:0] r_req_tag;
    logic [31:0] r_req_addr;
+   logic       r_req_nc;
 
    logic [3:0] r_ifq_tag[IFQ];
+   logic       r_ifq_nc[IFQ];
    logic [31:0] r_ifq_addr[IFQ];
    logic [4:0] r_ifq_n;
    logic       r_ifq_busy, r_ifq_issue;
    /* the answer, to the model at its next tick */
    logic       r_rsp_valid;
    logic [3:0] r_rsp_tag;
+   logic       r_rsp_bad;
    logic [31:0] r_rsp_addr;
    logic [31:0] r_rsp_w[4];
    /* the fetch queue's next state: an answer pops the head (it goes to the
     * model at the next tick), the model's new request goes on the tail, and
     * the head is offered to the L2 (a one-cycle pulse) when none is out */
    logic [3:0] n_ifq_tag[IFQ];
+   logic       n_ifq_nc[IFQ];
    logic [31:0] n_ifq_addr[IFQ];
    logic [4:0] n_ifq_n;
    logic       n_ifq_busy, n_ifq_issue, t_ifq_pop, t_ifq_over;
@@ -412,6 +423,7 @@ module fe_cxx(clk,
 	for(int i = 0; i < IFQ; i++)
 	  begin
 	     n_ifq_tag[i] = r_ifq_tag[i];
+	     n_ifq_nc[i] = r_ifq_nc[i];
 	     n_ifq_addr[i] = r_ifq_addr[i];
 	  end
 	if(t_ifq_pop)
@@ -419,6 +431,7 @@ module fe_cxx(clk,
 	     for(int i = 0; i < IFQ - 1; i++)
 	       begin
 		  n_ifq_tag[i] = r_ifq_tag[i + 1];
+		  n_ifq_nc[i] = r_ifq_nc[i + 1];
 		  n_ifq_addr[i] = r_ifq_addr[i + 1];
 	       end
 	     n_ifq_n = r_ifq_n - 5'd1;
@@ -432,6 +445,7 @@ module fe_cxx(clk,
 	     else
 	       begin
 		  n_ifq_tag[n_ifq_n[3:0]] = r_req_tag;
+		  n_ifq_nc[n_ifq_n[3:0]] = r_req_nc;
 		  n_ifq_addr[n_ifq_n[3:0]] = r_req_addr;
 		  n_ifq_n = n_ifq_n + 5'd1;
 	       end
@@ -441,6 +455,7 @@ module fe_cxx(clk,
      end
    assign ifill_req_valid = r_ifq_issue;
    assign ifill_req_addr = `PA_WIDTH'({r_ifq_addr[0][31:4], 4'd0});
+   assign ifill_req_nc = r_ifq_nc[0];
    function automatic logic [31:0] bswap32(input logic [31:0] x);
       bswap32 = {x[7:0], x[15:8], x[23:16], x[31:24]};
    endfunction
@@ -646,7 +661,7 @@ module fe_cxx(clk,
 				       .iacc_exc(w_s[g].fl.ifault), .iacc_mmu(ifault_mmu(w_s[g].fl.isup)),
 				       .gidx_valid(w_gidx[g]), .gidx(r_gidx),
 				       .dec(fe_fields_dec(w_s[g].fl.op, w_s[g].fl.rd, w_s[g].fl.rs1, w_s[g].fl.rs2, w_s[g].fl.imm)),
-				       .raw_insn(w_s[g].fl.tag),
+				       .raw_insn(w_s[g].fl.tag[31:0]),
 				       .pc(w_s[g].fl.pc), .npc(w_s[g].fl.npc), .pred(w_s[g].fl.pred), .pred_target(w_s[g].fl.ptgt),
 				       .bpu_idx(w_s[g].fl.bpu), .fold(!no_fold), .bwb(w_s[g].fl.bwb), .binc(w_s[g].fl.binc),
 				       .csp((g == 0) ? w_csp0 : (g == 1) ? w_csp1 : (g == 2) ? w_csp2 : w_csp3), .crack(w_s[g].fl.mc ? mc_crack : 6'd0),
@@ -727,7 +742,7 @@ module fe_cxx(clk,
 				       .iacc_exc(r_hand[F][K].ifault), .iacc_mmu(ifault_mmu(r_hand[F][K].isup)),
 				       .gidx_valid(1'b0), .gidx(5'd0),
 				       .dec(fe_fields_dec(r_hand[F][K].op, r_hand[F][K].rd, r_hand[F][K].rs1, r_hand[F][K].rs2, r_hand[F][K].imm)),
-				       .raw_insn(r_hand[F][K].tag),
+				       .raw_insn(r_hand[F][K].tag[31:0]),
 				       .pc(r_hand[F][K].pc), .npc(r_hand[F][K].npc), .pred(r_hand[F][K].pred),
 				       .pred_target(r_hand[F][K].ptgt), .bpu_idx(r_hand[F][K].bpu), .fold(!no_fold),
 				       .bwb(r_hand[F][K].bwb), .binc(r_hand[F][K].binc),
@@ -943,7 +958,8 @@ module fe_cxx(clk,
    function automatic fe_lane_t fo_lane(input int f0, input int f1, input int f2, input int f3,
 					input int f4, input int f5, input int f6, input int f7,
 					input int f8, input int f9, input int f10, input int f11,
-					input int f12, input int f13, input int f14, input int f15);
+					input int f12, input int f13, input int f14, input int f15,
+					input int f16);
       fe_lane_t x;
       begin
 	 x.valid = f0 != 0;
@@ -960,7 +976,7 @@ module fe_cxx(clk,
 	 x.bpu = `LG_BPU_TBL_SZ'(f11);
 	 x.mc = f12 != 0;
 	 x.iend = f13 != 0;
-	 x.tag = f14;
+	 x.tag = {32'(f16), 32'(f14)};
 	 x.bwb = ((f15 >> 16) & 1) != 0;
 	 x.binc = 16'(f15);
 	 x.mis = 4'(f15 >> 17);
@@ -992,7 +1008,7 @@ module fe_cxx(clk,
 	 r.pred = fe68k_hand(f, last, FO_PRED) != 0;
 	 r.ptgt = fe68k_hand(f, last, FO_PTGT);
 	 r.bpu = `LG_BPU_TBL_SZ'(fe68k_hand(f, last, FO_BPU));
-	 r.tag = fe68k_hand(f, 0, FO_TAG);
+	 r.tag = {32'(fe68k_hand(f, 0, FO_TAG_HI)), 32'(fe68k_hand(f, 0, FO_TAG))};
 	 r.base = m.base;
 	 r.len = m.len;
 	 if((fe68k_hand(f, 0, 17) != 0) && (4'(fe68k_hand(f, 0, 21)) != m.clen))
@@ -1014,7 +1030,8 @@ module fe_cxx(clk,
       hand_uop = fo_lane(fe68k_hand(f, k, 0), fe68k_hand(f, k, 1), fe68k_hand(f, k, 2), fe68k_hand(f, k, 3),
 			 fe68k_hand(f, k, 4), fe68k_hand(f, k, 5), fe68k_hand(f, k, 6), fe68k_hand(f, k, 7),
 			 fe68k_hand(f, k, 8), fe68k_hand(f, k, 9), fe68k_hand(f, k, 10), fe68k_hand(f, k, 11),
-			 fe68k_hand(f, k, 12), fe68k_hand(f, k, 13), fe68k_hand(f, k, 14), fe68k_hand(f, k, 15));
+			 fe68k_hand(f, k, 12), fe68k_hand(f, k, 13), fe68k_hand(f, k, 14), fe68k_hand(f, k, 15),
+			 fe68k_hand(f, k, FO_TAG_HI));
    endfunction
 `ifdef FE_SHADOW
    /* 4-uop decode shadow (FE_SHADOW): every field uop written must be the
@@ -1024,7 +1041,8 @@ module fe_cxx(clk,
       model_q = fo_lane(fe68k_qf(l, 0), fe68k_qf(l, 1), fe68k_qf(l, 2), fe68k_qf(l, 3),
 			fe68k_qf(l, 4), fe68k_qf(l, 5), fe68k_qf(l, 6), fe68k_qf(l, 7),
 			fe68k_qf(l, 8), fe68k_qf(l, 9), fe68k_qf(l, 10), fe68k_qf(l, 11),
-			fe68k_qf(l, 12), fe68k_qf(l, 13), fe68k_qf(l, 14), fe68k_qf(l, 15));
+			fe68k_qf(l, 12), fe68k_qf(l, 13), fe68k_qf(l, 14), fe68k_qf(l, 15),
+			fe68k_qf(l, FO_TAG_HI));
    endfunction
    task automatic shadow_check();
       int l;
@@ -1085,7 +1103,8 @@ module fe_cxx(clk,
 			r_exc_mis ? (be_exc_acc[1] ? 5 : 4) :
 			r_exc_req ? (be_exc_acc[0] ? (be_exc_acc[1] ? 3 : 2) : 1) : 0,
 			32'(be_exc_pc), 32'(be_exc_upc), 32'(be_irq_level), r_inv_valid ? 1 : 0, 32'(r_inv_op), r_inv_addr,
-			r_rsp_valid ? 1 : 0, 32'(r_rsp_tag), r_rsp_addr,
+			/* the response's tag, bit 4: its bus error (an uncached fill) */
+			r_rsp_valid ? 1 : 0, 32'(r_rsp_tag) | (r_rsp_bad ? 32'd16 : 32'd0), r_rsp_addr,
 			r_rsp_w[0], r_rsp_w[1], r_rsp_w[2], r_rsp_w[3],
 			branch_pc_valid ? 1 : 0, 32'(branch_pc), 32'(branch_target), took_branch ? 1 : 0,
 			32'(branch_type), branch_fault ? 1 : 0, 32'(branch_bpu_idx));
@@ -1116,6 +1135,7 @@ module fe_cxx(clk,
 	     r_req_valid <= fe68k_out(FO_REQ_VALID) != 0;
 	     r_req_tag <= 4'(fe68k_out(FO_REQ_TAG));
 	     r_req_addr <= fe68k_out(FO_REQ_ADDR);
+	     r_req_nc <= fe68k_out(FO_REQ_NC) != 0;
 	  end
 	else
 	  begin
@@ -1130,6 +1150,7 @@ module fe_cxx(clk,
 	     r_req_valid <= 1'b0;
 	     r_req_tag <= 4'd0;
 	     r_req_addr <= 32'd0;
+	     r_req_nc <= 1'b0;
 	  end
 	/* FETCH-L2: the L2's L1I drops reach the model's L1I */
 	if(m68k_mode & !reset & l2_drop_req)
@@ -1143,10 +1164,12 @@ module fe_cxx(clk,
 	for(int i = 0; i < IFQ; i++)
 	  begin
 	     r_ifq_tag[i] <= n_ifq_tag[i];
+	     r_ifq_nc[i] <= n_ifq_nc[i];
 	     r_ifq_addr[i] <= n_ifq_addr[i];
 	  end
 	r_rsp_valid <= !reset & t_ifq_pop;
 	r_rsp_tag <= r_ifq_tag[0];
+	r_rsp_bad <= ifill_rsp_bad;
 	r_rsp_addr <= r_ifq_addr[0];
 	for(int k = 0; k < 4; k++)
 	  begin

@@ -206,7 +206,7 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
 	   u.br_type = BT_NOTBR;
 	end
 `ifdef VERILATOR
-      u.raw_insn = rec.tag + {29'd0, fstep};
+      u.raw_insn = rec.tag[31:0] + {29'd0, fstep};
 `endif
       pla_cfill = u;
    end

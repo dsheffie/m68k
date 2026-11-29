@@ -145,7 +145,7 @@ module uop_seq(clk, reset, ack0, ack1, dq_clear, restart_valid,
 	 l.pred = last & rec.pred;
 	 l.ptgt = last ? rec.ptgt : rec.npc;
 	 l.bpu = last ? rec.bpu : '0;
-	 l.tag = rec.tag + {29'd0, step};
+	 l.tag = rec.tag + {61'd0, step};
 	 pla_lane = l;
       end
    endfunction

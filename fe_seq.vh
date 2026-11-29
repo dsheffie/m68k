@@ -20,7 +20,8 @@ typedef struct packed {
    logic [`LG_BPU_TBL_SZ-1:0] bpu;
    logic       mc;       /* uop.vh mc: pc / npc are millicode addresses */
    logic       iend;     /* uop.vh insn_end: the 68k instruction ends here */
-   logic [31:0] tag;     /* the pipetrace tag (Verilator debug, raw_insn) */
+   logic [63:0] tag;     /* the pipetrace tag (Verilator debug; raw_insn is its low half):
+                          * 64 bits so it never wraps (2^32 uops is a day of a Linux boot) */
    logic       bwb;      /* S7: folded base update, by binc */
    logic [15:0] binc;
    logic [3:0] mis;      /* MA: a byte piece of a split misaligned access */
@@ -60,7 +61,7 @@ typedef struct packed {
    logic       pred;
    logic [31:0] ptgt;
    logic [`LG_BPU_TBL_SZ-1:0] bpu;
-   logic [31:0] tag;
+   logic [63:0] tag;
    logic [PLA_ROW_A-1:0] base;
    logic [2:0] len;
 } pla_rec_t;

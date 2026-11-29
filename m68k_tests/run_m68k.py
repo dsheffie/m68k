@@ -293,6 +293,14 @@ def run_directed(name):
                 os.remove(dp)
         if disk is not None:
             expect["_args"] = ("--scsi-disk 0:" + os.path.join(wd, "disk.img") + " " + expect.get("_args", "")).strip()
+        # _rom: the board's ROM image (bytes), --q800-rom (ooo_core only:
+        # q800sim takes a ROM only for a ROM boot)
+        rom = expect.pop("_rom", None)
+        if rom is not None:
+            rp = os.path.join(wd, "rom.bin")
+            with open(rp, "wb") as f:
+                f.write(rom)
+            expect["_args"] = ("--q800-rom " + rp + " " + expect.get("_args", "")).strip()
         expect["_args"] = ("--initrd %s --append %s --ram %d " % (rd, directed.Q8_APPEND.replace(" ", "\x00"),
                                                                    directed.Q8_RAM_MB) + expect.get("_args", "")).strip()
         if "_restore" in expect:
