@@ -3936,6 +3936,22 @@ stops at every misaligned access: 8 uisa tests failed (`misalign`,
 **Regression:** directed 149 of 149; `--misalign --cf` seeds 0-23 clean;
 uisa tests 162 of 162.
 
+**A checker false positive, fixed later the same day.** That regression
+left out the default random programs (`run_m68k.py`'s `rand_0`-`rand_15`,
+which run CPUSHA/L/P): all 16 then failed `M68K CPUSH`. The check decoded
+the opword before the reference's step and checked memory whatever the step
+did, but most of those CPUSHes run in the programs' user-state segments,
+where both machines take the privilege violation and push nothing (`rand_0`:
+`cpushp (a5)` at 105d2, 0xf475; a `move.b` to 8d14c four instructions
+earlier was still, correctly, only in the RTL's cache; in the whole run the
+core serialized one cache op). The check now runs only for a push the
+reference executed: in supervisor state, its step ending at pc + 2. It
+still checks 500-1,000 lines per random program. Then: the default random
+set 16 of 16, directed 152 of 152, `--cf --misalign` seeds 0-23 clean, uisa
+162 of 162. Its failure line now names
+the opword, the length and the base, and prints both copies of the line.
+Debug aids added on the way were removed.
+
 ### Status: MA, unaligned accesses in the L1D (2026-11-28)
 
 **Decision (user, 2026-11-28).** Handle unaligned accesses the way rv64core

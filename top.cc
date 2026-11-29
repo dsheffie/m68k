@@ -2924,7 +2924,7 @@ int main(int argc, char **argv) {
 	     * reads -- must hold every older store to those lines.  (Nothing
 	     * else in the run reads DRAM around the caches: the SONIC reads the
 	     * reference's memory, the halt flush pushes everything) */
-	    uint32_t cp_pa = 0, cp_len = 0;
+	    uint32_t cp_pa = 0, cp_len = 0, cp_op = 0;
 	    {
 	      uint32_t mmusr = 0, ppc = 0;
 	      if(g_ref->translate(6, g_ref->pc(), false, true, mmusr, ppc)) {
@@ -2934,19 +2934,33 @@ int main(int argc, char **argv) {
 		  const uint32_t pg = (g_ref->ctl(4) & 0x4000) ? 0x2000u : 0x1000u;
 		  cp_len = (sc == 1) ? 16u : pg;
 		  cp_pa = g_ref->a(op & 7) & ~(cp_len - 1);
+		  cp_op = op;
 		}
 	      }
 	    }
+	    const uint32_t cp_pc = g_ref->pc();
+	    const bool cp_sup = (g_ref->sr() & 0x2000) != 0;
 	    g_ref->step();
+	    /* (only a push that ran: a CPUSH in user state takes the privilege
+	     * violation in both, and pushes nothing -- the random programs'
+	     * user-state segments) */
+	    if(not cp_sup or g_ref->pc() != cp_pc + 2) {
+	      cp_len = 0;
+	    }
 	    m68k_board_after_step();
 	    if(cp_len != 0) {
 	      for(uint32_t l = 0; l < cp_len; l += 16) {
 		const uint64_t a = static_cast<uint64_t>(cp_pa) + l;
 		++g_m68k_cpush_lines;
 		if(memcmp(sm0->mem + a, sm1->mem + a, 16) != 0) {
-		  std::cout << "M68K CPUSH: after the push at " << std::hex << last_match_pc << ", line " << a
+		  std::cout << "M68K CPUSH: after the push at " << std::hex << last_match_pc << " (" << cp_op << ", "
+			    << cp_len << " bytes from " << cp_pa << "), line " << a
 			    << " in the RTL's memory is not the reference's (a dirty copy the push missed)" << std::dec
-			    << "\n";
+			    << "\n  rtl ";
+		  for(int b = 0; b < 16; b++) std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(sm0->mem[a + b]);
+		  std::cout << "\n  ref ";
+		  for(int b = 0; b < 16; b++) std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(sm1->mem[a + b]);
+		  std::cout << std::dec << std::setfill(' ') << "\n";
 		  incorrect = true;
 		  break;
 		}
