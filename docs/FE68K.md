@@ -3694,7 +3694,10 @@ matters too: q800sim retires nothing while stopped, and its board time
 (`(icnt + idle) * ns_per_insn`) jumps to the next device event
 (`idle_until_event`) instead of passing an instruction at a time.
 
-**The core (the C++ front end only; no RTL change).**
+**The core (the C++ front end only; no RTL change).** *Replaced the same
+day by a wait in the core's state machine, `STOPPED`: see "B5 revised"
+below. The front-end wait described here (`stop_dec`, `stop_ret`) lost a
+STOP in the from-reset Linux boot.*
 - Decode and predecode select STOP's flow as MOVE #imm,SR's (`0x4e72` ->
   `0x46fc`: millicode `to_sr`, the same 4-byte length, the extension word as
   x2). The routine does the privilege check and `set_sr`; its gsr write
@@ -3771,6 +3774,82 @@ boot has 114 STOPs and 182 idle steps (the B8 blocker table), so every STOP of
 the boot is in this window and the warp count equals q800sim's. The window
 also passes the ESP's first pseudo-DMA access (1,093,328,477 in that table)
 with no mismatch, as plain device reads. 1,079 s on the Mac mini.
+
+### Status: B5 revised, STOPPED in the core (2026-11-28)
+
+**The failure.** The from-reset Debian boot (lockstep from reset, not from a
+checkpoint) stopped at instruction 1,093,618,869, 41 s into the guest's
+boot: `M68K MISMATCH: a7 does not match : rtl 509f90 reference 509f8c after
+29d8 : rts`. 0x29d4 is the kernel's idle loop (`arch_cpu_idle`: `stop
+#$2000; rts`), its first STOP of the boot. The RTL ran the `rts` while the
+reference was still stopped (its a7 one return address short): the front
+end's `stop_dec` was cleared by a restart that did not re-arm it (FE stats:
+1 STOP decoded, 0 woken by an interrupt, 0 re-armed). Re-arming depended on
+the STOP's gexit retirement reaching the front end (`stop_ret`) before any
+restart at its next pc did, an ordering between two separate messages from
+the core. The checkpoint windows never lost it: a from-reset run takes its
+interrupts where the RTL's own timing puts them.
+
+**The design** (the MIPS predecessor's: the core's main state machine halts
+and leaves on a wake event). The wait is the core's; the front end no longer
+holds decode.
+- A STOP still runs as MOVE #imm,SR (`to_sr`). Its gexit at the routine's
+  own exit (millicode `exit`, 0x3ec; not the gexit of the privilege
+  violation it may raise, which runs in the same routine record) carries a
+  new uop bit, `uop.vh m68k_stop`: `fe68k.cc fuop.stop` -> `FO_BWB` bit 23
+  -> `fe_lane_t.stop` -> `fe_cslot_t.stop` -> `set_flow` -> the core's
+  decode queue -> the ROB entry and its meta record. Decode goes on past
+  the STOP (the `rts` here); that is wrong path.
+- `core.sv` ACTIVE: a head with `m68k_stop` retires as a mispredict does
+  (it retires alone, everything younger is squashed, DRAIN, RAT) but makes
+  no restart: `r_m68k_stop_pend` sends RAT to the new state `STOPPED` (5)
+  instead of ACTIVE, with the ROB, decode queue and RAT clean. The checker
+  steps the reference's STOP at that retirement, as before.
+- `STOPPED` allocates nothing. Its wake is `m68k_ipl > r_gsr_i` (the level
+  above the committed mask, `be_irq_level`'s test: no gsr write is pending
+  or allocated there); it restarts the front end at the pc after the STOP
+  with `restart_irq`, a new core output (to the model as bit 1 of the DPI
+  `restart_mc`), then RAT and ACTIVE.
+- The front end's restart sets `irq_hold` (the instruction at a restart pc
+  goes before an interrupt) except with `restart_irq`: the interrupt is
+  entered first at decode, as every interrupt is (`enter_exc`), and stacks
+  the pc after the STOP.
+- A checkpoint taken during STOP: the reset sequence's gsr write carries
+  `m68k_stop`, so the core goes to `STOPPED` when it retires, at its npc
+  (`core.sv` takes a marked non-branch's npc).
+- `M68K BP`'s STOP counts are now `stop: N decoded, N woken by an
+  interrupt, N started stopped` (`run_m68k.py` keys `stops_dec`,
+  `stop_wakes`, `stop_resets`). Decoded counts every decode, wrong path
+  included.
+- Test-only: `--stop-delay N` presents the level an idle warp found N
+  cycles late (the reference stays stopped, the board's time frozen), so the
+  core waits in `STOPPED` with no level above its mask before the wake.
+  Without it the warp presents the level in the cycle the reference stops,
+  and `STOPPED` lasts one cycle.
+- `FE68K_TRACE_FROM=N` turns the front-end trace on at the model's Nth tick
+  (a long run's failure without its whole trace); the trace's restart line
+  shows `restart_irq` and the level.
+
+**Tests.** New: `q8_stop_call`, Linux's idle loop (a `bsr` to `stop
+#$2000; rts`, the mask at 7, 40 VIA1 T1 wakes; the stack pointer printed
+against q800sim's); `q8_stop_slow` and `q8_stop_call_slow`, `q8_stop` and
+`q8_stop_call` with `--stop-delay 30`. `q8_stop_restore` now expects 1
+started stopped.
+
+**Mutants** (each reverted):
+
+| Mutant | Result |
+|---|---|
+| the wake's restart ignores `restart_irq` (`irq_hold` always) | all three STOP tests: the instruction after the STOP retires first |
+| no STOP mark on the gexit | the same |
+| the privilege violation's gexit marked too | `q8_stop`: no retire (the core waits after the violation, at the handler) |
+| `STOPPED` wakes without a level above the mask | caught only by the `--stop-delay` tests (the gsr and a7 mismatches) |
+
+**Regression:** directed 152 of 152; uisa 162 of 162; random `--cf
+--misalign` seeds 0-23 clean. Linux, the 200M-cycle window from the 1,092,790,000 checkpoint (B5's) on
+the new core: clean to the cycle limit, 53,863,452 instructions checked (the
+same as B5's run), 114 STOPs, 182 idle warps, 114 woken by an interrupt,
+1,234 s. The from-reset boot, the run that found this, is next.
 
 ### Status: B6, SCSI disks through the ESP's pseudo-DMA (2026-11-28)
 

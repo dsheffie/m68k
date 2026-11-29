@@ -3136,6 +3136,28 @@ def t_q8_stop(bi=0):
     return q8_prog(c, h)
 
 
+
+def t_q8_stop_call(bi=0):
+    """B5: Linux's idle loop (arch_cpu_idle: STOP #$2000; RTS, called with
+    the mask at 7) woken by VIA1 T1, STOP_LOOPS times: the STOP's next
+    instruction is a return (the first STOP's line and return cold), and the
+    interrupt's RTE and the RTS after it must leave the stack where q800sim's
+    does (the stack pointer printed)"""
+    h = {30: ["h_t1", [move("b", d16(VR(4), 2), Dn(7)), addq("l", 1, absw(T1_CNT)), rte()]]}
+    c = scc_init() + [clr("l", absw(T1_CNT)), movea("l", imm(VIA1, "l"), 2),
+                      move("b", imm(0x7f, "b"), d16(VR(14), 2)), move("b", imm(0x7f, "b"), d16(VR(13), 2)),
+                      move("b", imm(0x40, "b"), d16(VR(11), 2)), move("b", imm(T1_LATCH & 0xff, "b"), d16(VR(6), 2)),
+                      move("b", imm(T1_LATCH >> 8, "b"), d16(VR(5), 2)), move("b", imm(0xc0, "b"), d16(VR(14), 2)),
+                      move("l", imm(STOP_LOOPS, "l"), Dn(1)),
+                      Label("sc_l"), bsr("sc_idle", "w"), move_to_sr(imm(0x2700, "w")), subq("l", 1, Dn(1)),
+                      bcc("ne", "sc_l"),
+                      move("b", imm(0x7f, "b"), d16(VR(14), 2)), bra_l("sc_done", "w"),
+                      Align(16), Label("sc_idle"), stop_i(0x2000), rts(),
+                      Label("sc_done"), move("l", An(7), Dn(6))]
+    c += puts("T1 ticks=") + [move("l", absw(T1_CNT), Dn(3)), bsr("puthex", "w")]
+    c += puts(" sp=") + [move("l", Dn(6), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
 # ---- B6: SCSI through the ESP, data by pseudo-DMA ----
 ESP, ESP_PDMA = 0x50010000, 0x50010100     # registers at ESP + 16 * reg; the PDMA window
 SCSI_BUF, SCSI_ST = 0x4000, 0x3020         # the data buffer; the status bytes
@@ -4017,9 +4039,24 @@ TESTS = {
     "q8_stop_restore": ("halt", t_q8_stop, {"_q800": "stoprs", "_restore": 173,
                                             "_console": r"T1 ticks=00000029 pv=00000001 t1c=",
                                             "irqs_taken": STOP_LOOPS + 1 - 20, "q8_stops": STOP_LOOPS + 1 - 20,
-                                            "stop_wakes": STOP_LOOPS + 1 - 20,
+                                            "stop_wakes": STOP_LOOPS + 1 - 20, "stop_resets": 1,
                                             "_q800sim": {"re": r"T1 ticks=(\w+) pv=(\w+) t1c=(\w+) t2=(\w+)",
                                                          "until": "DONE"}}),
+    # B5: the idle loop's STOP; RTS (Linux's arch_cpu_idle), against q800sim
+    "q8_stop_call": ("halt", t_q8_stop_call, {"_q800": "stopc", "_console": r"T1 ticks=00000028 sp=00008000",
+                                              "irqs_taken": STOP_LOOPS, "stop_wakes": STOP_LOOPS,
+                                              "_q800sim": {"re": r"T1 ticks=(\w+) sp=(\w+)", "until": "DONE"}}),
+    # B5: the same with each idle warp's level 30 cycles late (--stop-delay):
+    # the core waits in STOPPED with no level above its mask before the wake
+    "q8_stop_slow": ("halt", t_q8_stop, {"_q800": "stops", "_args": "--stop-delay 30",
+                                         "_console": r"T1 ticks=00000029 pv=00000001 t1c=",
+                                         "irqs_taken": STOP_LOOPS + 1, "q8_stops": STOP_LOOPS + 1,
+                                         "stop_wakes": STOP_LOOPS + 1,
+                                         "_q800sim": {"re": r"T1 ticks=(\w+) pv=(\w+) t1c=(\w+) t2=(\w+)", "until": "DONE"}}),
+    "q8_stop_call_slow": ("halt", t_q8_stop_call, {"_q800": "stopcs", "_args": "--stop-delay 30",
+                                                   "_console": r"T1 ticks=00000028 sp=00008000",
+                                                   "irqs_taken": STOP_LOOPS, "stop_wakes": STOP_LOOPS,
+                                                   "_q800sim": {"re": r"T1 ticks=(\w+) sp=(\w+)", "until": "DONE"}}),
     # B6: SCSI READ(10) / WRITE(10) through the ESP's pseudo-DMA window
     "q8_scsi": ("halt", t_q8_scsi, {"_q800": "scsi", "_disk": scsi_disk(),
                                     "_console": r"tur st=00000200 rd3=%08X st=00000000 wr5 st=00000000 rd5=%08X st=00000000\r" % (

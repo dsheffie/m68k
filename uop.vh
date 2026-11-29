@@ -543,6 +543,12 @@ typedef struct packed {
     *             an ICQ flow whose last uop has eoi but not insn_end. */
    logic 		       mc;
    logic 		       insn_end;
+   /* B5: this uop ends a 68k STOP (its routine's gexit), or the reset
+    * sequence of a checkpoint taken during STOP: when it retires the core
+    * squashes everything younger and waits in STOPPED for an interrupt above
+    * the committed mask (core.sv), then restarts the front end at the next
+    * pc with the interrupt first (restart_irq) */
+   logic 		       m68k_stop;
    /* MA (docs/FE68K.md, misaligned accesses): a byte piece of a split
     * misaligned access (the 68k front end's re-run, fe68k_scope.hh
     * split_mis).  [3] piece, [2] not the access's first byte (q800sim's SSW

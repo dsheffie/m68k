@@ -181,6 +181,7 @@ module core_l1d_l1i(clk,
    logic [(`M_WIDTH-1):0] 	restart_pc;
    logic 			restart_valid;
    logic 			restart_mc;   /* core.sv: the restart pc is a millicode address (fe_cxx only) */
+   logic 			restart_irq;  /* core.sv B5: the wake from STOPPED, the interrupt first (fe_cxx only) */
    logic 			restart_ack;
    wire 			w_l1i_restart_ack, w_cxx_restart_ack;   /* the front ends' (m68k_mode mux) */
    logic [`LG_BPU_TBL_SZ-1:0] 	branch_bpu_idx;
@@ -1418,6 +1419,7 @@ module core_l1d_l1i(clk,
 	       .branch_bpu_idx(branch_bpu_idx),
 	       .restart_pc(restart_pc),
 	       .restart_mc(restart_mc),
+	       .restart_irq(restart_irq),
 	       .restart_valid(restart_valid),
 	       .restart_ack(w_cxx_restart_ack)
 	       );
@@ -1529,6 +1531,7 @@ module core_l1d_l1i(clk,
 	     .branch_type(t_branch_type),
 	     .restart_pc(restart_pc),
 	     .restart_mc(restart_mc),
+	     .restart_irq(restart_irq),
 	     .restart_src_pc(),
 	     .restart_src_is_indirect(),
 	     .restart_valid(restart_valid),

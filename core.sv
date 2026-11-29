@@ -125,6 +125,7 @@ module core(clk,
 	    branch_type,
 	    restart_pc,
 	    restart_mc,
+	    restart_irq,
 	    restart_src_pc,
 	    restart_src_is_indirect,
 	    restart_valid,
@@ -383,6 +384,10 @@ module core(clk,
     * instruction's insn_end (gexit: a millicode uop whose target is 68k).
     * Always 0 in uisa mode (no uop has mc) */
    output logic restart_mc;
+   /* B5: with restart_valid, the wake from STOPPED: the front end takes the
+    * pending interrupt at restart_pc before the instruction there (no
+    * irq_hold).  0 for every other restart */
+   output logic restart_irq;
    output logic [(`M_WIDTH-1):0] restart_src_pc;
    output logic 		 restart_src_is_indirect;
    /* with restart_valid: the restart is a uisa call's / ret's (they serialize, so
@@ -695,6 +700,7 @@ module core(clk,
       r.eoi = e.eoi;
       r.mc = e.mc;
       r.insn_end = e.insn_end;
+      r.m68k_stop = e.m68k_stop;
       r.mis = e.mis;
       r.post_restart = e.post_restart;
 `ifdef ENABLE_CYCLE_ACCOUNTING
@@ -785,6 +791,7 @@ module core(clk,
       r.eoi = m.eoi;
       r.mc = m.mc;
       r.insn_end = m.insn_end;
+      r.m68k_stop = m.m68k_stop;
       r.mis = m.mis;
       r.exec_cycle = c.exec_cycle;
       r.fwd_sel = c.fwd_sel;
@@ -1087,6 +1094,10 @@ module core(clk,
    
    logic [(`M_WIDTH-1):0]    n_restart_pc, r_restart_pc;
    logic 		     n_restart_mc, r_restart_mc;
+   logic 		     n_restart_irq, r_restart_irq;   /* B5: restart_irq */
+   /* B5: a STOP's uop (uop.vh m68k_stop) retired: DRAIN and RAT lead to
+    * STOPPED instead of ACTIVE (no restart until the wake) */
+   logic 		     n_m68k_stop_pend, r_m68k_stop_pend;
    logic [(`M_WIDTH-1):0]    n_restart_src_pc, r_restart_src_pc;
    logic 		     n_restart_src_is_indirect, r_restart_src_is_indirect;
    /* DEBUG last-restart record (see dbg_trace_data, index[14]&index[4]).  The
@@ -1207,7 +1218,7 @@ module core(clk,
 			     ACTIVE = 'd2 , //2
 			     DRAIN = 'd3, //3
 			     RAT = 'd4, //4
-			     /* 5 unused */
+			     STOPPED = 'd5, // B5: after a STOP's uop retired, until an interrupt above the mask
 			     ALLOC_FOR_SERIALIZE = 'd6, //6
 			     HALT_WAIT_FOR_RESTART = 'd7, //11
 			     WAIT_FOR_SERIALIZE_AND_RESTART = 'd8, //12
@@ -2107,6 +2118,7 @@ module core(clk,
    
    assign restart_pc = r_restart_pc;
    assign restart_mc = r_restart_mc;
+   assign restart_irq = r_restart_irq;
    assign restart_src_pc = r_restart_src_pc;
    assign restart_src_is_indirect = r_restart_src_is_indirect;
 
@@ -2181,6 +2193,8 @@ module core(clk,
 	     r_flush_discard <= 1'b0;
 	     r_restart_pc <= 'd0;
 	     r_restart_mc <= 1'b0;
+	     r_restart_irq <= 1'b0;
+	     r_m68k_stop_pend <= 1'b0;
 	     r_restart_src_pc <= 'd0;
 	     r_restart_src_is_indirect <= 1'b0;
 	     r_restart_why <= RST_WHY_NONE;
@@ -2227,6 +2241,8 @@ module core(clk,
 	     r_flush_discard <= n_flush_discard;
 	     r_restart_pc <= n_restart_pc;
 	     r_restart_mc <= n_restart_mc;
+	     r_restart_irq <= n_restart_irq;
+	     r_m68k_stop_pend <= n_m68k_stop_pend;
 	     r_restart_src_pc <= n_restart_src_pc;
 	     r_restart_src_is_indirect <= n_restart_src_is_indirect;
 	     r_restart_why <= n_restart_why;
@@ -2679,6 +2695,8 @@ module core(clk,
 	n_restart_cycles = r_restart_cycles + 'd1;
 	n_restart_pc = r_restart_pc;
 	n_restart_mc = r_restart_mc;
+	n_restart_irq = 1'b0;
+	n_m68k_stop_pend = r_m68k_stop_pend;
 	n_restart_src_pc = r_restart_src_pc;
 	n_restart_src_is_indirect = r_restart_src_is_indirect;
 	n_restart_why = r_restart_why;
@@ -2840,7 +2858,7 @@ module core(clk,
 			 t_disc_st_commit = m68k_mode & w_icq_h_gaf & t_rob_head.is_store &
 					    (t_rob_head.opcode != S_CASA);
 		      end
-		    else if(t_rob_head.faulted)
+		    else if(t_rob_head.faulted | t_rob_head.m68k_stop)
 		      begin
 			 if(t_arch_fault)
 			   begin
@@ -2849,17 +2867,23 @@ module core(clk,
 			 else
 			   begin
 			      /* a mispredict: it retires, and everything younger is
-			       * the wrong path (there are no delay slots) */
+			       * the wrong path (there are no delay slots).
+			       * B5: so does a STOP's uop (uop.vh m68k_stop), which
+			       * makes no restart here: RAT goes to STOPPED, whose
+			       * wake restarts at the pc after the STOP (r_restart_pc) */
 			      n_ds_done = 1'b1;
 			      n_state = DRAIN;
 			      n_restart_cycles = 'd1;
-			      n_restart_valid = 1'b1;
+			      n_restart_valid = !t_rob_head.m68k_stop;
+			      n_m68k_stop_pend = t_rob_head.m68k_stop;
 			      n_restart_why = RST_WHY_MISPREDICT;
 			      n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
 			      t_bump_rob_head = 1'b1;			      
 			   end // else: !if(t_rob_head.is_ii)
 			 n_machine_clr = 1'b1;
-			 n_restart_pc = t_rob_head.target_pc;
+			 /* (B5: the reset sequence's gsr write, marked when a
+			  * checkpoint was taken during STOP, is no branch: its npc) */
+			 n_restart_pc = (t_rob_head.m68k_stop & !t_rob_head.is_br) ? t_rob_head.npc : t_rob_head.target_pc;
 			 n_restart_mc = t_rob_head.mc & !t_rob_head.insn_end;
 			 n_restart_src_pc = t_rob_head.pc;
 			 n_restart_src_is_indirect = t_rob_head.is_indirect && !t_rob_head.is_ret;
@@ -2921,6 +2945,10 @@ module core(clk,
 		    t_retire_two = !t_rob_next_empty
 		    		   & !t_rob_head.faulted
 		    		   & !t_rob_next_head.faulted 				    
+				   /* B5: a STOP's uop retires alone, at the head (the
+				    * ACTIVE case above squashes everything behind it) */
+				   & !t_rob_head.m68k_stop
+				   & !t_rob_next_head.m68k_stop
 		    		   & t_rob_head_complete
 		    		   & t_rob_next_head_complete				    
 				   /* one branch per cycle (the predictor/history update has one
@@ -3047,12 +3075,42 @@ module core(clk,
 	       t_clr_dq = 1'b1;
 	       n_machine_clr = 1'b0;
 	       
-	       if(n_got_restart_ack)
+	       if(r_m68k_stop_pend)
+		 begin
+		    /* B5: the ROB, the decode queue and the RAT are clean (one
+		     * cycle of this state); wait for the interrupt */
+		    n_state = STOPPED;
+		    n_m68k_stop_pend = 1'b0;
+		    n_pending_fault = 1'b0;
+		    n_ds_done = 1'b0;
+		 end
+	       else if(n_got_restart_ack)
 		 begin
 		    n_state = ACTIVE;
 		    n_pending_fault = 1'b0;
 		    n_ds_done = 1'b0;
 		    t_restart_complete = 1'b1;
+		 end
+	    end
+	  STOPPED:
+	    begin
+	       /* B5: a STOP retired; nothing is allocated (the front end may
+		* decode past the STOP into the decode queue meanwhile: the
+		* wake's restart and RAT clear it).  The wake: a level above the
+		* committed mask (be_irq_level's test, the level the front end
+		* takes: no gsr write is pending or being allocated here).
+		* The restart at the pc after the STOP takes the interrupt
+		* there first (restart_irq), which stacks that pc */
+	       n_got_restart_ack = 1'b0;
+	       if(m68k_ipl > r_gsr_i)
+		 begin
+		    n_restart_valid = 1'b1;
+		    n_restart_irq = 1'b1;
+		    n_restart_mc = 1'b0;
+		    n_restart_why = RST_WHY_RESUME;
+		    n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
+		    n_restart_src_is_indirect = 1'b0;
+		    n_state = RAT;
 		 end
 	    end
 	  ALLOC_FOR_SERIALIZE:
@@ -4095,6 +4153,7 @@ module core(clk,
 	t_rob_tail.eoi = t_alloc_uop.eoi;
 	t_rob_tail.mc = t_alloc_uop.mc;
 	t_rob_tail.insn_end = t_alloc_uop.insn_end;
+	t_rob_tail.m68k_stop = t_alloc_uop.m68k_stop;
 	t_rob_tail.mis = t_alloc_uop.mis;
 	
 	t_rob_next_tail.faulted  = 1'b0;
@@ -4155,6 +4214,7 @@ module core(clk,
 	t_rob_next_tail.eoi = t_alloc_uop2.eoi;
 	t_rob_next_tail.mc = t_alloc_uop2.mc;
 	t_rob_next_tail.insn_end = t_alloc_uop2.insn_end;
+	t_rob_next_tail.m68k_stop = t_alloc_uop2.m68k_stop;
 	t_rob_next_tail.mis = t_alloc_uop2.mis;
 
 `ifdef ENABLE_CYCLE_ACCOUNTING

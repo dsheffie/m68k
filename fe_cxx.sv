@@ -183,6 +183,7 @@ module fe_cxx(clk,
 	      /* the restart handshake (the l1i's in uisa mode) */
 	      restart_pc,
 	      restart_mc,
+	      restart_irq,
 	      restart_valid,
 	      restart_ack);
    import uisa_pkg::*;
@@ -278,6 +279,7 @@ module fe_cxx(clk,
 
    input logic [`M_WIDTH-1:0] restart_pc;
    input logic	      restart_mc;   /* restart_pc is a millicode-ROM address (decision 5) */
+   input logic	      restart_irq;  /* B5: core.sv's wake from STOPPED: the interrupt first (to the model as restart_mc bit 1) */
    input logic	      restart_valid;
    output logic	      restart_ack;
 
@@ -663,6 +665,7 @@ module fe_cxx(clk,
 	 x.flow_nf = 1'b0;
 	 x.mc = 1'b0;
 	 x.insn_end = 1'b0;
+	 x.m68k_stop = 1'b0;
 	 x.mis = '0;
 	 cf_noflow = x;
       end
@@ -760,6 +763,7 @@ module fe_cxx(clk,
 		       w_hslot[f][n].u = t_hu[f][k];
 		       w_hslot[f][n].eoi = two ? 1'b0 : l.eoi;
 		       w_hslot[f][n].iend = two ? 1'b0 : l.iend;
+		       w_hslot[f][n].stop = two ? 1'b0 : l.stop;
 		       w_hslot[f][n].mc = l.mc;
 		       w_hslot[f][n].mis = l.mis;
 		       w_hslot[f][n].pk = l.ifault ? PK_NONE :
@@ -779,6 +783,7 @@ module fe_cxx(clk,
 			    w_hslot[f][n].u = t_hwb[f][k];
 			    w_hslot[f][n].eoi = l.eoi;
 			    w_hslot[f][n].iend = l.iend;
+			    w_hslot[f][n].stop = l.stop;
 			    w_hslot[f][n].mc = l.mc;
 			    w_hslot[f][n].mis = l.mis;
 			    w_hslot[f][n].fl = l;
@@ -835,7 +840,7 @@ module fe_cxx(clk,
     * its ICQ instruction, last = it ends it (eoi).  No flow is serialized.
     * mc / iend: uop.vh mc and insn_end (the 68k instruction ends here) */
    function automatic uop_t set_flow(input uop_t u, input logic first, input logic last,
-				     input logic mc, input logic iend);
+				     input logic mc, input logic iend, input logic stop);
       uop_t x;
       begin
 	 x = u;
@@ -844,6 +849,7 @@ module fe_cxx(clk,
 	 x.flow_nf = !first;
 	 x.mc = mc;
 	 x.insn_end = iend;
+	 x.m68k_stop = stop;
 	 set_flow = x;
       end
    endfunction
@@ -865,7 +871,7 @@ module fe_cxx(clk,
 	  begin
 	     /* the flush op alone.  It restarts at its own pc, in its uop's space
 	      * (mc), and never ends a 68k instruction */
-	     fe_push[0] = set_flow(cs_flush(w_s[0].u, be_xflush_op), 1'b1, 1'b1, w_s[0].mc, 1'b0);
+	     fe_push[0] = set_flow(cs_flush(w_s[0].u, be_xflush_op), 1'b1, 1'b1, w_s[0].mc, 1'b0, 1'b0);
 	     t_n = 3'd1;
 	  end
 	else if(w_dwr)
@@ -874,7 +880,7 @@ module fe_cxx(clk,
 	       begin
 		  if(w_lv[k])
 		    begin
-		       fe_push[t_n[1:0]] = set_flow(t_core[k], t_first, w_s[k].eoi, w_s[k].mc, w_s[k].iend);
+		       fe_push[t_n[1:0]] = set_flow(t_core[k], t_first, w_s[k].eoi, w_s[k].mc, w_s[k].iend, w_s[k].stop);
 		       fe_push[t_n[1:0]].mis = w_s[k].mis;
 		       t_n = t_n + 3'd1;
 		       t_first = w_s[k].eoi;
@@ -960,6 +966,7 @@ module fe_cxx(clk,
 	 x.mis = 4'(f15 >> 17);
 	 x.ifault = ((f15 >> 21) & 1) != 0;
 	 x.isup = ((f15 >> 22) & 1) != 0;
+	 x.stop = ((f15 >> 23) & 1) != 0;
 	 fo_lane = x;
       end
    endfunction
@@ -1074,7 +1081,7 @@ module fe_cxx(clk,
 `endif
 	     fe68k_tick(reset ? 1 : 0, (w_dwr & !be_dq_clear) ? int'(w_dnfield) : 0, 0,
 			be_dq_clear ? 1 : 0, be_dec_active ? 1 : 0, be_dec_hold ? 1 : 0,
-			restart_valid ? 1 : 0, 32'(restart_pc), restart_mc ? 1 : 0,
+			restart_valid ? 1 : 0, 32'(restart_pc), (restart_mc ? 1 : 0) | (restart_irq ? 2 : 0),
 			r_exc_mis ? (be_exc_acc[1] ? 5 : 4) :
 			r_exc_req ? (be_exc_acc[0] ? (be_exc_acc[1] ? 3 : 2) : 1) : 0,
 			32'(be_exc_pc), 32'(be_exc_upc), 32'(be_irq_level), r_inv_valid ? 1 : 0, 32'(r_inv_op), r_inv_addr,

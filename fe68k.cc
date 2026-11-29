@@ -154,6 +154,9 @@ struct fuop {
    * its FC's S (bit 22) */
   bool ifault = false;
   bool isup = false;
+  /* B5: this uop ends a STOP (its routine's gexit) or is the reset sequence
+   * of a checkpoint taken during STOP (FO_BWB bit 23, uop.vh m68k_stop) */
+  bool stop = false;
   /* the millicode switch latency: the first uop of a ROM start's entry
    * sequence (set_mc_lat): the start waits until no uop is ahead of it */
   bool mc_head = false;
@@ -432,8 +435,8 @@ static uint8_t pd_class(uint16_t op, int route, int32_t mc_entry, int cls) {
 }
 
 /* B5: STOP #imm runs as MOVE #imm,SR (millicode to_sr: the privilege check,
- * set_sr from the extension word, the same 4-byte length), then the front end
- * holds decode until it can enter an interrupt (model::stop_dec).  q800sim's
+ * set_sr from the extension word, the same 4-byte length); its gexit carries
+ * fuop.stop and the core waits in STOPPED once it retires.  q800sim's
  * STOP fetches its extension word before the privilege check (decode_one's
  * priv_first keeps the real opword for that) */
 static const uint16_t STOP_OPWORD = 0x4e72;
@@ -540,15 +543,13 @@ struct model {
   uint32_t dpc = 0;
   bool running = false;             /* a restart gave a pc */
   bool stopped = false;             /* an out-of-slice instruction or the end opword went out */
-  /* B5, STOP: stop_dec, decode decoded a STOP's routine to its gexit and
-   * decodes nothing more until it enters an interrupt at dpc (the pc after
-   * the STOP, the one the interrupt stacks).  stop_ret / stop_ret_pc: the
-   * newest gexit to retire was a STOP's, whose next pc that is; a restart at
-   * that 68k pc (an xflush, or the reset sequence's of a checkpoint taken
-   * during STOP: g_reset_stopped) waits again instead of decoding there */
-  bool stop_dec = false;
-  bool stop_ret = false;
-  uint32_t stop_ret_pc = 0;
+  /* B5, STOP: the core waits (core.sv STOPPED).  A STOP's gexit carries
+   * fuop.stop (uop.vh m68k_stop); decode goes on past it, and the core
+   * squashes that when the gexit retires.  Its wake is a restart at the pc
+   * after the STOP with restart_irq (tick's restart_mc bit 1): the pending
+   * interrupt goes first there (no irq_hold) */
+  bool restart_irq = false;
+  bool restart_irq_in = false;      /* this cycle's restart_irq (fe68k_tick) */
   /* millicode (S4): decode is in the routine at mpc (the ROM, fe68k_mc.hh)
    * instead of the 68k stream at dpc (where gexit is predicted to resume) */
   bool in_mc = false;
@@ -1088,7 +1089,6 @@ struct model {
     fetch_hold = false;
     running = true;
     stopped = false;
-    stop_dec = false;
     ++g_stats.restarts;
     if(mc) {
       if(recs.empty()) {
@@ -1111,12 +1111,8 @@ struct model {
       mc_arm = false;
       dpc = pc;
       flush_fetch(pc);
-      irq_hold = true;
-      if(stop_ret and pc == stop_ret_pc) {
-	stop_dec = true;
-	irq_hold = false;
-	++g_stats.stop_rearms;
-      }
+      irq_hold = not restart_irq;
+      g_stats.stop_wakes += restart_irq ? 1 : 0;
     }
   }
 
@@ -1548,21 +1544,6 @@ struct model {
     }
     if(in_mc) {
       return decode_mc();
-    }
-    /* B5: after a STOP only an interrupt is decoded (be_irq_level is 0 until
-     * the STOP's SR write has committed, and then the pins above its mask) */
-    if(stop_dec) {
-      ++g_stats.stop_cycles;
-      if(irq_level == 0) {
-	return false;
-      }
-      slot_end = true;
-      if(not enter_exc(0, irq_level)) {
-	return false;
-      }
-      stop_dec = false;
-      ++g_stats.stop_wakes;
-      return true;
     }
     /* W5: the access-fault assist: the back end took a guest access fault in
      * the instruction at dpc and restarted here.  Nothing of it committed
@@ -2416,6 +2397,10 @@ struct model {
       u.imm = 0;
       u.end = true;
       u.irq = static_cast<uint8_t>(r.irq);
+      /* B5: the core waits after it (STOPPED): the routine's own exit (the
+       * common `exit`), not the gexit of an exception it raised (the
+       * privilege violation's, exception.s), which runs in the same record */
+      u.stop = r.stop and mpc == MC_SYM_exit + 4;
       be.cls = BC_EXIT;
       be.vec = r.vec;
       be.irq = r.irq;
@@ -2515,9 +2500,6 @@ struct model {
     ++g_stats.mc_uops;
     if(d.op == UISA_GEXIT) {
       in_mc = false;   /* the 68k stream resumes at dpc, the predicted target */
-      if(not recs.empty() and recs.back().stop) {
-	stop_dec = true;   /* B5 */
-      }
       if(mis_mode) {
 	++g_stats.mis_insns;
 	mis_mode = false;
@@ -2557,9 +2539,6 @@ struct model {
 	abort();
       }
       ++g_mc_ent_retired[recs.front().entry];
-      /* B5: a STOP retired (the reference is stopped at its next pc) */
-      stop_ret = recs.front().stop;
-      stop_ret_pc = recs.front().npc;
       recs.pop_front();
       /* W5: the first gexit to retire after an access-fault assist is its
        * exception routine's (every older instruction had retired) */
@@ -2664,6 +2643,16 @@ struct model {
     restart_ack = false;
     irq_ack = false;
     req_valid = false;
+    /* FE68K_TRACE_FROM=N: the trace from the model's Nth tick (a long run's
+     * failure, without its whole trace) */
+    {
+      static const uint64_t trace_from = [] { const char *s = getenv("FE68K_TRACE_FROM"); return s ? strtoull(s, nullptr, 0) : 0; }();
+      static uint64_t ticks = 0;
+      if(trace_from != 0 and ++ticks == trace_from) {
+	trace = true;
+	fprintf(stderr, "[fe68k] trace on at tick %llu\n", static_cast<unsigned long long>(ticks));
+      }
+    }
     if(rst) {
       const bool tr = trace;
       *this = model();
@@ -2747,9 +2736,12 @@ struct model {
     restart_held = restart_valid and (restart_held or new_restart);
     if(new_restart) {
       if(trace) {
-	fprintf(stderr, "[fe68k] restart at %s %08x\n", restart_mc ? "millicode" : "68k", restart_pc);
+	fprintf(stderr, "[fe68k] restart at %s %08x%s (irq level %d)\n", restart_mc ? "millicode" : "68k", restart_pc,
+		restart_irq_in ? ", the interrupt first" : "", irq_lvl & 7);
       }
+      restart_irq = restart_irq_in;
       redirect(restart_pc, restart_mc);
+      restart_irq = false;
       restart_ack = true;
       if(assist and not restart_mc and restart_pc == assist_pc) {
 	assist_armed = true;
@@ -2764,11 +2756,11 @@ struct model {
 			 false, restart_pc, 0, false});
 	q.back().sys = true;
 	need_reset = false;
-	/* B5: a checkpoint taken during STOP starts stopped at its pc (the
-	 * reset sequence's restart there waits) */
+	/* B5: a checkpoint taken during STOP starts stopped at its pc: the
+	 * gsr write is the STOP's uop (core.sv STOPPED after it retires) */
 	if(g_reset_stopped) {
-	  stop_ret = true;
-	  stop_ret_pc = restart_pc;
+	  q.back().stop = true;
+	  ++g_stats.stop_resets;
 	}
       }
     }
@@ -3059,7 +3051,7 @@ std::string bp_summary() {
     << " acknowledged, " << g_stats.ic_invals << " I-cache invalidates, " << g_stats.irq_waits
     << " cycles an interrupt waited for an instruction's end";
   o << "; stop: " << g_stats.stops << " decoded, " << g_stats.stop_wakes << " woken by an interrupt, "
-    << g_stats.stop_rearms << " re-armed by a restart, " << g_stats.stop_cycles << " decode cycles stopped";
+    << g_stats.stop_resets << " started stopped";
   o << "; access faults: " << g_stats.acc_faults << " entered, " << g_stats.acc_faults_mc << " in millicode, "
     << g_stats.acc_double << " double, " << g_stats.acc_bf << " bitfield SIZE fixups";
   o << "; pla coverage: " << g_stats.cov[0] << " as-is, " << g_stats.cov[1] << " renamed, " << g_stats.cov[2]
@@ -3113,8 +3105,9 @@ extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_ac
   const uint32_t w[4] = {static_cast<uint32_t>(rsp_w0), static_cast<uint32_t>(rsp_w1),
 			 static_cast<uint32_t>(rsp_w2), static_cast<uint32_t>(rsp_w3)};
   fe68k::g_model.inv_in(inv_valid != 0, inv_op, static_cast<uint32_t>(inv_addr));
+  fe68k::g_model.restart_irq_in = (restart_mc & 2) != 0;   /* B5: core.sv restart_irq */
   fe68k::g_model.tick(rst != 0, ack0, ack1 != 0, dq_clear != 0, restart_valid != 0,
-		      static_cast<uint32_t>(restart_pc), restart_mc != 0, exc_req, static_cast<uint32_t>(exc_pc),
+		      static_cast<uint32_t>(restart_pc), (restart_mc & 1) != 0, exc_req, static_cast<uint32_t>(exc_pc),
 		      static_cast<uint32_t>(exc_upc),
 		      irq_level, rsp_valid != 0, static_cast<uint32_t>(rsp_tag), static_cast<uint32_t>(rsp_addr), w,
 		      br_valid != 0, static_cast<uint32_t>(br_pc), static_cast<uint32_t>(br_target), br_took != 0,
@@ -3139,7 +3132,7 @@ static int fuop_field(fe68k::fuop &u, int f) {
   case FO_MC: return u.mc;
   case FO_END: return u.end;
   case FO_BWB: return (u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0) | (static_cast<int>(u.mis & 15) << 17) |
-		      (u.ifault ? (1 << 21) : 0) | (u.isup ? (1 << 22) : 0);
+		      (u.ifault ? (1 << 21) : 0) | (u.isup ? (1 << 22) : 0) | (u.stop ? (1 << 23) : 0);
   case FO_TAG:
     fe68k::tag_uop(u);
     return static_cast<int>(u.tag);

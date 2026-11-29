@@ -63,7 +63,7 @@ struct stats_t {
   uint64_t irq_waits = 0;
   /* B5: STOPs decoded, interrupts entered from the stop wait, restarts that
    * re-armed it, decode cycles spent in it */
-  uint64_t stops = 0, stop_wakes = 0, stop_rearms = 0, stop_cycles = 0;
+  uint64_t stops = 0, stop_wakes = 0, stop_resets = 0;
   /* W5: access-fault assists entered (vector 2), of them faults in millicode; double faults stopped */
   uint64_t acc_faults = 0, acc_faults_mc = 0, acc_double = 0, acc_bf = 0;
   /* S6, the L1I: block lookups that hit / missed, lines filled (requests:

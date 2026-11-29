@@ -26,6 +26,7 @@ typedef struct packed {
    logic [3:0] mis;      /* MA: a byte piece of a split misaligned access */
    logic       ifault;   /* W6: a fetch-fault uop, its FC's S */
    logic       isup;
+   logic       stop;     /* B5: uop.vh m68k_stop (FO_BWB bit 23) */
 } fe_lane_t;
 
 /* a uop from decoded fields: the op's attributes (uisa_attrs) and the fields

@@ -72,6 +72,7 @@ typedef struct packed {
                                                * architectural retirement) */
    logic                         mc;          /* uop.vh mc: pc / npc are millicode addresses */
    logic                         insn_end;    /* uop.vh insn_end: ends its 68k instruction */
+   logic                         m68k_stop;   /* uop.vh m68k_stop: B5, ends a STOP (core.sv STOPPED) */
    logic [3:0]                   mis;         /* uop.vh mis: a misaligned access's byte piece */
 
    /* Low 8 bits of the free-running cycle counter, stamped when the uop COMPLETES
@@ -146,6 +147,7 @@ typedef struct packed {
    logic eoi;   /* uop.vh: this uop ends its instruction */
    logic mc;          /* uop.vh mc */
    logic insn_end;    /* uop.vh insn_end */
+   logic m68k_stop;   /* uop.vh m68k_stop */
    logic [3:0] mis;   /* uop.vh mis */
    logic post_restart;
 `ifdef ENABLE_CYCLE_ACCOUNTING

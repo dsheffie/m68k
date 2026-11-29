@@ -231,6 +231,10 @@ static void m68k_board_step() {
  * bounded number per cycle */
 static bool g_m68k_idle_wait = false;
 static uint64_t g_m68k_idle_warps = 0, g_m68k_stops = 0;
+/* --stop-delay N (test-only): the level a warp found reaches the pins N
+ * cycles late (the reference stays stopped, the board's time frozen), so the
+ * core waits in STOPPED with no level above its mask first */
+static uint32_t g_stop_delay = 0, g_stop_delay_left = 0;
 static void m68k_board_idle() {
   for(int k = 0; k < 4096; k++) {
     g_m68k_board->idle_until_event();
@@ -239,6 +243,7 @@ static void m68k_board_idle() {
     const int mask = (g_ref->sr() >> 8) & 7;
     if(g_m68k_board_ipl == 7 or g_m68k_board_ipl > mask) {
       g_m68k_idle_wait = false;
+      g_stop_delay_left = g_stop_delay;
       return;
     }
   }
@@ -2159,6 +2164,7 @@ int main(int argc, char **argv) {
       ("console-script", po::value<std::string>(&q8_console_script), "--q800 (B3): drive the console as q800sim's --console-script does (expect / send / wait / on TEXT => KEYS / ondelay / quit), keyed on the reference's instruction count")
       ("console-out", po::value<std::string>(&q8_console_out), "--q800 (B3): also write the SCC's console output (channel A) to this file")
       ("dma-slow", po::value<uint32_t>(&g_dma_slow)->default_value(0), "--q800, test-only (B7): offer each DMA line's snoop N cycles late")
+      ("stop-delay", po::value<uint32_t>(&g_stop_delay)->default_value(0), "--q800, test-only (B5): the level an idle warp finds reaches the pins N cycles late (the core waits in STOPPED)")
       ("dma-skip", po::value<uint64_t>(&g_dma_skip)->default_value(0), "--q800, test-only (B7): the Nth DMA line written into the RTL's memory with no snoop of its caches (the checker must catch the stale copy)")
       ("replay-skip", po::value<uint64_t>(&g_m68k_replay_skip)->default_value(0), "--q800, test-only (B2): the reference never sees the RTL's Nth device read (the checker must catch it)")
       ;
@@ -2528,6 +2534,10 @@ int main(int argc, char **argv) {
     }
     /* B7: no level while the board's DMA writes are still landing */
     tb->m68k_ipl = (g_m68k_board != nullptr and not g_dma_lines.empty()) ? 0 : m68k_irq_pending;
+    if(g_stop_delay_left != 0) {
+      --g_stop_delay_left;
+      tb->m68k_ipl = 0;
+    }
     /* m68k: a flush restarts the 68k instruction it lands in from its first
      * uop (a long flow too: docs/FE68K.md S5).  Flushes on a fixed cycle
      * period can phase-lock with a long flow and restart it forever, so after

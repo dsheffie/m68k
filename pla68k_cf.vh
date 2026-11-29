@@ -49,7 +49,7 @@ typedef struct packed {
  *   3 rdg / wrg (rdg set)  the replay with the guest register index, when
  *            it is latched for this uop (gidx): rd / rs2 / wr_rd are its
  *            operands
- * u's flow bits are the packer's (set_flow): eoi / iend / mc / mis here.
+ * u's flow bits are the packer's (set_flow): eoi / iend / stop / mc / mis here.
  * Verilator only: fl is the field uop the slot came from (part 1: uisa_uop's
  * uop_wb of it), fv its first slot -- for the model's shadow and the check
  * that every slot is uisa_uop's core uop. */
@@ -57,6 +57,7 @@ typedef struct packed {
    uop_t       u;
    logic       eoi;
    logic       iend;
+   logic       stop;   /* B5: uop.vh m68k_stop (a C++ piece's: fe68k.cc fuop.stop) */
    logic       mc;
    logic [3:0] mis;
    logic [1:0] pk;
