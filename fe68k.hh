@@ -28,6 +28,8 @@ struct stats_t {
   uint64_t fuops = 0;        /* field uops delivered */
   uint64_t restarts = 0;
   uint64_t fetches = 0;      /* fetch-port lines requested */
+  uint64_t jret_preds = 0;   /* RTSes predicted as jumps (fe68k.cc jret_t) */
+  uint64_t linea_pushes = 0; /* line-A entries that pushed the RAS */
   uint64_t nc_fetches = 0;   /* of them uncached (a cache-inhibited ITT or page) */
   uint64_t nc_fetch_buserrs = 0;   /* uncached fills answered with a bus error */
   uint64_t rewinds = 0;      /* partial instructions put back after a queue clear */
@@ -74,7 +76,8 @@ struct stats_t {
    * that agreed, with incomplete predecode, and disagreeing (a re-decode),
    * and fetch predictions made from the predecode (a BTB miss) */
   uint64_t l1i_hits = 0, l1i_misses = 0, l1i_fills = 0, l1i_evictions = 0, l1i_inv_lines = 0;
-  uint64_t l1i_l2_drops = 0;   /* FETCH-L2: lines the L2's L1I drops took */
+  uint64_t l1i_l2_drops = 0;
+  uint64_t l1i_l2_drop_lines = 0;   /* F1: the valid lines those drops cleared (l1i68k.sv) */   /* FETCH-L2: lines the L2's L1I drops took */
   uint64_t pd_inc = 0, pd_dec_ok = 0, pd_dec_inc = 0, pd_mismatch = 0, pd_fetch_preds = 0;
   /* S7: base updates folded into their accesses at decode (fold_bwb) */
   uint64_t fold_post = 0, fold_pre = 0;

@@ -4138,7 +4138,9 @@ TESTS = {
                           "long_restarts": (">=", 50)}),
     "irq_xflush": ("halt", t_irq_long, {"_args": "--irq-every 23 --irq-level 0 --xflush-every 97",
                                         "irqs_taken": (">=", 20)}),
-    "smc": ("halt", t_smc, {"pd_mismatch": 0, "ic_invals": (">=", 18)}),
+    # (F1: l1i_inv_lines, the RTL L1I's lines that CPUSH / CINV cleared; the L2's drops keep the
+    #  L1I coherent anyway, so the count is what shows the invalidate reached the arrays)
+    "smc": ("halt", t_smc, {"pd_mismatch": 0, "ic_invals": (">=", 18), "l1i_inv_lines": (">=", 18)}),
     "line_cross": ("halt", t_line_cross, {"pd_mismatch": 0, "pd_dec_inc": (">=", 100)}),
     "pd_incomplete": ("halt", t_pd_incomplete, {"pd_mismatch": 0, "pd_dec_inc": (">=", 200)}),
     "icache_thrash": ("halt", t_icache_thrash, {"l1i_evictions": (">=", 600)}),

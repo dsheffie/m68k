@@ -14,6 +14,8 @@
  * The harness is the fe_cxx.sv side: a FETCH_LAT fetch-port pipe over a
  * memory image, the lanes the model offers (read after each tick) and the
  * acks it decides. */
+#include <map>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +35,10 @@ extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_ac
 			   int br_valid, int br_pc, int br_target, int br_took, int br_type, int br_fault,
 			   int br_bpu_idx);
 extern "C" int fe68k_out(int idx);
+/* F1: the L1I is the RTL's (l1i68k.sv); here every lookup misses, so each
+ * line comes over the fill pipe below */
+extern "C" void fe68k_bp_self();
+extern "C" void fe68k_l1i_rsp(int hit, int w0, int w1, int w2, int w3, int evict, int inv_n, int drop_n, int tr, int pa);
 
 namespace {
 
@@ -74,6 +80,13 @@ struct harness {
    * I-cache invalidate request */
   int exc_req = 0, exc_pc = 0, irq_level = 0, inv_valid = 0, inv_op = 0;
   uint32_t inv_addr = 0;
+  /* F1: a stand-in for the RTL L1I (l1i68k.sv): the lines fills brought
+   * (their words then: a later store is not seen until an invalidate),
+   * answering last tick's lookup; an invalidate drops lines (unbounded:
+   * no replacement) */
+  std::map<uint32_t, std::array<uint32_t, 4>> l1i;
+  bool lk_valid = false;
+  uint32_t lk_pa = 0;
 
   void tick(bool rst, bool ack0, bool ack1, bool clear, bool restart, uint32_t rpc, bool rmc = false) {
     int rv = 0, rtag = 0;
@@ -85,10 +98,30 @@ struct harness {
       for(int k = 0; k < 4; k++) w[k] = word(raddr + 4 * static_cast<uint32_t>(k));
       pipe.pop_front();
     }
+    if(inv_valid) {
+      for(auto it = l1i.begin(); it != l1i.end();) {
+	const bool hit = (inv_op == 2) or (inv_op == 1 and (it->first >> 12) == (inv_addr >> 12)) or
+			 (inv_op == 0 and it->first == (inv_addr & ~15u));
+	it = hit ? l1i.erase(it) : std::next(it);
+      }
+    }
+    {
+      const auto it = lk_valid ? l1i.find(lk_pa) : l1i.end();
+      const bool hit = it != l1i.end();
+      fe68k_l1i_rsp(hit ? 1 : 0, hit ? static_cast<int>(it->second[0]) : 0, hit ? static_cast<int>(it->second[1]) : 0,
+		    hit ? static_cast<int>(it->second[2]) : 0, hit ? static_cast<int>(it->second[3]) : 0, 0, 0, 0,
+		    lk_valid ? 3 : 0, static_cast<int>(lk_pa));   /* (TC.E clear: untranslated, PA = VA) */
+      fe68k_bp_self();   /* (F3c: no bp68k here: the model's shadow answers) */
+    }
+    if(rv) {
+      l1i[raddr] = {w[0], w[1], w[2], w[3]};
+    }
     fe68k_tick(rst, ack0, ack1, clear, 1, 0, restart, static_cast<int>(rpc), rmc ? 1 : 0, exc_req, exc_pc, 0, irq_level,
 	       inv_valid, inv_op, static_cast<int>(inv_addr), rv, rtag, static_cast<int>(raddr),
 	       static_cast<int>(w[0]), static_cast<int>(w[1]), static_cast<int>(w[2]), static_cast<int>(w[3]), 0, 0,
 	       0, 0, 0, 0, 0);
+    lk_valid = fe68k_out(44) != 0;
+    lk_pa = static_cast<uint32_t>(fe68k_out(45));
     if(fe68k_out(34)) {
       pipe.push_back(req{fe68k_out(35), static_cast<uint32_t>(fe68k_out(36)), cyc + FETCH_LAT});
     }

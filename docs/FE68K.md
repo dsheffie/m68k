@@ -5807,3 +5807,188 @@ interrupt mask 7, since A7 is then the interrupt stack). 32 --cf seeds built
 Mutants (built in tree copies): `unlk_order` (the old UNLK flow) fails
 `a7_unlk` and 16/16 --cf seeds; `jsr_push_first` (no a7base) fails
 `a7_jsr_ind`, `a7_jsr_d16` and 16/16 --cf seeds.
+
+## Milestone 3: the front end in RTL (plan, 2026-11-29)
+
+The model's fetch, L1I, ITLB and predictors move to RTL bottom up. Each
+stage keeps the model's interface above it, and passes every suite and the
+Mac OS and Linux windows before the next. The predictor measurements below
+(TAGE + RAS) are the performance baseline: a stage may cost a little IPC
+where the model was idealised, never correctness.
+
+| Stage | Moves to RTL | The model keeps |
+|---|---|---|
+| F1 | The L1I: tags, data, LRU, fill install, CPUSH / CINV invalidate, the L2's drops, uncached use-once | fetch blocks, predictions, predecode (from the bytes it is given) |
+| F2 | ITLB, ITT match, cache mode, walk request | fetch blocks, predictions |
+| F3 | BTB, TAGE, RAS, the bpu table and retire-time training (l1i.sv's mini-TAGE, the slot field widened for 8 parcels) | fetch blocks; it takes the predictions |
+| F4 | The fetch pc, the block queue, restarts, decode's resteers, fetch hold | decode |
+| F5 | Predecode and the length decoder (into the L1I), then alignment and PLA record formation | the slow path only: XSEL, MOVEM, millicode |
+
+After F5 the C++ left is the slow decode path; an indirect-target
+predictor (the A-line dispatcher's trap-number-dependent targets) comes
+after, on the RTL.
+
+### F1: the L1I in RTL
+
+The model's L1I answered a lookup in the cycle it was made. The RTL's
+(`l1i68k.sv`, in `fe_cxx.sv`) answers it the next cycle: fetch issues the
+lookup for a block, and completes the block (its bytes, its predecode, the
+predecode's predictions) when the answer comes. The next block's lookup goes
+out in that same tick, so fetch still makes one block a cycle; only the
+first block after a redirect is a cycle later. A miss requests the fill as
+before, and the waiting blocks still take the fill's bytes from the
+response. The L1I installs the line itself, unless it is uncached or an
+invalidate came after it was requested. CPUSH / CINV of the I-cache and the
+L2's drops reach the RTL arrays directly; the model keeps its epoch, its
+blocks and its fetch hold.
+
+### Status: F1, the L1I in RTL (2026-11-29)
+
+`l1i68k.sv` holds the front end's L1I: 64 sets x 4 ways of 16-byte lines,
+true LRU, physically tagged, as the model's was.
+- A lookup answers combinationally from registered state; the model takes
+  the answer at its next tick (`fe68k_l1i_rsp`). fetch_block is now
+  fetch_issue (translate, look up) and fetch_complete (the block, its
+  predecode -- computed by the model from the bytes it is given -- and the
+  BTB / predecode predictions). Completing one block and issuing the next
+  happen in one tick, so fetch still makes a block a cycle.
+- Fills install from the fetch queue's head as their answers come, unless
+  the line is uncached or an invalidate came after the request (the fetch
+  queue's new `noinst` bit, set while the model's invalidate request is up:
+  its `inv_epoch`). An invalidate or a drop of the line in the same cycle
+  wins over the install.
+- CPUSH / CINV of the I-cache (line, page by TC.P, all) clear lines on the
+  registered request the model takes (`r_inv_*`); the L2's drops (a line or
+  its 128-byte block) clear them directly.
+- The evictions, the lines an invalidate cleared and the lines a drop
+  cleared come back to the model's counters with each answer.
+- The model's L1I arrays are gone. `fe68k_unit` answers lookups from a
+  stand-in that holds the lines its fills brought.
+
+Mutants: the L2's drops not reaching the arrays fail `smc_l2` and
+`smc_l2_8k` (code the L1I keeps stale). CPUSH / CINV not reaching them is
+not functionally visible here (the L2's drops keep the L1I coherent with
+the core's stores); `smc` now also requires `l1i_inv_lines >= 18` (131
+normally, 0 with the mutant).
+
+Cost: the first block after a redirect is a cycle later. On the windows
+(TAGE + RAS, 40M / 57M cycles): Linux 818.65M IPC 0.2815 -> 0.2809, Mac
+2.75B 0.2111 -> 0.2035, Mac 3.0B 0.2560 -> 0.2552; the L1I's hits and
+misses are the model's to within 1%. Mac 2.75B pays most: many decode
+resteers of direct branches the BTB has not learned. F4, with the fetch
+pc in RTL, looks up a cycle earlier and takes it back.
+
+Found on the way: `fe68k_unit` fails when rebuilt from the committed tree
+(00560d1) as well: its harness reads the model's field lanes, and most
+instructions now go to the RTL as PLA records or sequencer flows. The
+suite had been running a binary built before that. Open: rework the
+harness to read the hand-off.
+
+### Status: F2, instruction translation in RTL (2026-11-29)
+
+`itlb68k.sv` translates the lookup's line in the same cycle the L1I looks it
+up (the set index, PA[9:4], is in the page offset):
+- ITT0 / ITT1, the first that matches for this S, give PA = VA and the
+  cache mode; TC.E clear and none matching is untranslated and cachable;
+- else 16 fully associative entries by {S, VA[31:12]}, true LRU, each with
+  its page's PA and cache mode (MMUSR CM);
+- else a miss. An ATC flush empties it.
+
+The model sends the line's VA and the S it fetched in; the answer is the
+translation's status, the PA, the cache mode and the L1I's answer for that
+PA (none for a cache-inhibited line). It keeps the policy: the gsr hold
+(checked before the lookup), when to ask for a walk, the faulted-page
+record, and when a walk's answer is dropped (a restart or a flush while it
+was out, a grant after the request went). A walk's answer it keeps goes to
+the RTL as a fill (`FO_IF_*`, one tick); the lookup of that cycle sees it
+already (a bypass).
+
+Bug found by `ifetch` / `ifetch8k`, fixed: the lookup answered in the tick
+a walk's answer came was issued before the fill, missed, and asked for a
+second walk of the same page; that one ran after the program had moved on
+and the checker's ATC fill check caught it reading tables the reference had
+since changed (and it would have left a stale entry). A miss on the page
+just filled now retries without a walk (77 walks in `ifetch`, from 127). An
+ATC flush in the tick of a walk's answer cancels its fill.
+
+F2's mutants: ATC flushes not reaching the RTL ITLB fail `ifetch` and
+`ifetch8k` (the remapped page runs through its stale translation: `d0 rtl
+3 reference 1`); the cache mode ignored fails `q8_nc_prefetch` (`a cached
+read of the Quadra 800's device space`). Suites: directed and random
+173/174 (the stale `fe68k_unit` above), control flow 32/32, `--mmu` 32/32,
+`--itlb --afault` 48/48, `--itlb --unc --afault` 32/32, `--xflush-every 97`
+32/32, uisa 162/162. Windows, IPC (F1 -> F2): Linux 0.2809 -> 0.2808, Mac
+2.75B 0.2035 -> 0.2031, Mac 3.0B 0.2552 -> 0.2552; walks 52,414 -> 52,322
+and 12,208 -> 11,347 (the duplicate walk gone).
+
+### F3 / F4: the predecode question (measured 2026-11-29)
+
+Fetch's predictions come from the BTB and, on a line the L1I gives, from
+the predecode's candidates (`pd_scan`: direct branches and RTS the BTB has
+not seen). Predecode is the model's until F5, so an RTL fetch unit before
+then has the BTB alone, as r9999's / superdupersparc's `l1i.sv` does now
+(one BTB bank per slot, its steering codes once predecode's).
+`FE68K_NO_PD_PRED=1` makes the model fetch that way:
+
+| Window | IPC, F2 | IPC, BTB only | Conditional mispredicts, F2 -> BTB only |
+|---|---|---|---|
+| Linux 818.65M | 0.2808 | 0.2786 (-0.8%) | 115,687 -> 137,333 |
+| Mac 2.75B | 0.2031 | 0.2007 (-1.2%) | 38,207 -> 41,927 |
+| Mac 3.0B | 0.2552 | 0.2552 | 705 -> 888 |
+
+### F3 + F4: the fetch unit in RTL, BTB only (plan, 2026-11-29)
+
+Decided: one RTL fetch unit, its predictions from the BTB alone (the
+predecode's candidates return with F5). The model's predictors are
+idealised in ways an RTL fetch unit is not, so the model changes to the
+hardware's shape first, each change measured on the windows, and the RTL then
+reproduces the model:
+
+| Step | Where | What |
+|---|---|---|
+| F3a | model | BTB-only fetch (the default; `FE68K_PD_PRED=1` restores the predecode's candidates). The TAGE keyed by the line a branch ends in, one lookup a fetch block on the history at the block's start, a slot (the branch's last parcel, 0-7) in each tagged entry and 8 counters a line in the base (superdupersparc `l1i.sv`'s mini-TAGE, its 4 slots widened to 8; `FE68K_TAGE=end` keys by the end address as before). Millicode's branches, predicted at decode, get a predictor of their own (`FE68K_MC_SHARED=1` shares it) |
+| F3b | model | The RAS repaired from a per-block checkpoint (the ghr, the top index, the valid count, the top entry), not a copy of the whole stack (`FE68K_RAS_FULL=1`: the copy) |
+| F3c | RTL | `bp68k.sv`: the 68k BTB (256 sets x 4 ways, true LRU), the line-keyed TAGE, their retire-time training. The model's fetch looks them up with the L1I (the answer the next tick) and drives the training port; millicode's BTB entries (the jump tables) move to a table of the model's own |
+| F4 | RTL | The fetch pc, the block queue with its checkpoints, the RAS, restarts and decode's resteers, the fetch hold; decode reads the head blocks |
+
+### Status: F3a-F3c, the predictors in RTL (2026-11-29)
+
+`bp68k.sv` (in `fe_cxx.sv`) holds the 68k BTB and the line-keyed TAGE and
+answers the lookup in the cycle of the L1I's. The model's fetch takes its
+answer: the hit ways (each one a branch of the line ending past the block's
+start, its slot, class and target) and the 8 slots' directions. Retire
+trains it over a one-a-cycle port. The model's own arrays stay as a shadow.
+It checks every answer, whether or not fetch uses it (`BTB MISMATCH`, `TAGE
+MISMATCH`), and applies each update in the tick the RTL's arrays have it,
+two ticks after the port carries it. Every lookup also touches the LRU, as
+the RTL does. Millicode's predictor and its jump-table BTB entries are the
+model's own. The RTL's resettable state (valid bits, useful counters, LRU
+ranks) is packed vectors, so a reset or the ageing is one write.
+
+The windows, against the model's BTB-only fetch (`FE68K_NO_PD_PRED=1` on
+F2):
+
+| Window | IPC, F2 | IPC, F2 BTB only | IPC, F3c | F3c, RAS copied whole | Conditional mispredicts, BTB only -> F3c |
+|---|---|---|---|---|---|
+| Linux 818.65M | 0.2808 | 0.2786 | 0.2788 | 0.2788 | 137,333 -> 136,815 |
+| Mac 2.75B | 0.2031 | 0.2007 | 0.1999 (-0.4%) | 0.1999 | 41,927 -> 44,526 |
+| Mac 3.0B | 0.2552 | 0.2552 | 0.2552 | 0.2552 | 888 -> 894 |
+
+The line-keyed TAGE costs 0.4% at Mac 2.75B and nothing elsewhere. The RAS
+repaired from its checkpoint costs nothing measurable. No shadow check failed
+in the three windows (about 28M lookups).
+
+Suites on F3c: directed and random 173 of 174 (the one failure is
+`fe68k_unit`, the harness failure that predates F3; the harness now takes
+its predictor answers from the shadow, `fe68k_bp_self`), control-flow 32 of
+32, MMU 32 of 32, the ITLB random modes 112 of 112, uisa 162 of 162.
+Mutants, each against 5 directed tests and 12 control-flow seeds:
+- `notouch`, the BTB lookup's LRU touch dropped: 13 of 17 fail, on `BTB
+  MISMATCH`.
+- `nobase`, the base counters never written: 16 of 17 fail, on `TAGE
+  MISMATCH`.
+
+Left for F4: the fetch pc, the block queue with its checkpoints (ghr, RAS
+top, valid count, top entry), restarts, decode's resteers and the fetch
+hold. After F4 the lookup can move a cycle earlier and the arrays can go to
+block RAMs (the useful counters' ageing then becomes a sweep).
