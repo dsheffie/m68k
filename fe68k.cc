@@ -446,6 +446,83 @@ struct jret_t {
 };
 jret_t g_jret;
 
+/* ---- the indirect-target predictor: bp68k.sv's, this its shadow ----
+ * A tagged table of targets for indirect jumps and calls (JMP / JSR through
+ * a register or memory, an RTS the jump-return table calls a jump), keyed
+ * as the TAGE is: by the line the branch ends in and the history at its
+ * block's start (superdupersparc l1i.sv's mini-ITTAGE; FE68K.md measured the
+ * history choices), an entry naming its slot.  1,024 entries, 12-bit tags,
+ * a 2-bit confidence (it predicts when >= 1).  Fetch's lookup gives the
+ * line's entry; a BTB way of an indirect branch at its slot takes its
+ * target.  Retire trains it: a hit gains confidence when right, loses it
+ * when wrong and is replaced at 0; a miss allocates only for a mispredicted
+ * branch (an invalid or unconfident entry; else that entry loses
+ * confidence) */
+struct itp_t {
+  static const int LG_N = 10, TAG_W = 12;
+  struct ie {
+    bool v = false;
+    uint8_t slot = 0;
+    uint16_t tag = 0;
+    uint32_t target = 0;
+    uint8_t ctr = 0;
+  };
+  ie tab[1 << LG_N];
+  uint64_t updates = 0, allocs = 0;
+  static uint32_t kk_of(uint32_t end) { return (end - 1) >> 4; }
+  static int slot_of(uint32_t end) { return static_cast<int>(((end - 1) >> 1) & 7u); }
+  static int idx(uint32_t kk, uint64_t h) {
+    return static_cast<int>((kk ^ (kk >> LG_N) ^ dirp_t::fold(h, 48, LG_N)) & ((1u << LG_N) - 1));
+  }
+  static uint16_t tag(uint32_t kk, uint64_t h) {
+    return static_cast<uint16_t>((kk ^ (kk >> 7) ^ (dirp_t::fold(h, 48, TAG_W - 1) << 1)) & ((1u << TAG_W) - 1));
+  }
+  /* the lookup for a line (its key kk): the entry, if confident */
+  bool lookup(uint32_t kk, uint64_t h, int &slot, uint32_t &tgt) const {
+    const ie &e = tab[idx(kk, h)];
+    if(e.v and e.tag == tag(kk, h) and e.ctr >= 1) {
+      slot = e.slot;
+      tgt = e.target;
+      return true;
+    }
+    return false;
+  }
+  void update(uint32_t end, uint64_t h, uint32_t target, bool mis) {
+    ++updates;
+    const uint32_t kk = kk_of(end);
+    const int sl = slot_of(end);
+    ie &e = tab[idx(kk, h)];
+    if(e.v and e.tag == tag(kk, h) and e.slot == sl) {
+      if(e.target == target) {
+	e.ctr = std::min<uint8_t>(e.ctr + 1, 3);
+      }
+      else if(e.ctr > 0) {
+	--e.ctr;
+      }
+      else {
+	e.target = target;
+	e.ctr = 1;
+      }
+      return;
+    }
+    if(not mis) {
+      return;
+    }
+    if(not e.v or e.ctr == 0) {
+      e.v = true;
+      e.slot = static_cast<uint8_t>(sl);
+      e.tag = tag(kk, h);
+      e.target = target;
+      e.ctr = 1;
+      ++allocs;
+    }
+    else {
+      --e.ctr;
+    }
+  }
+};
+itp_t g_itp;
+
 /* a prediction fetch made in a block: the branch ending at end */
 struct pred_rec {
   uint32_t end;
@@ -563,6 +640,13 @@ struct bpu_e {
   int irq = 0;
   int ers = 0;           /* +1 push ers_val, -1 pop */
   uint32_t ers_val = 0;
+  /* the indirect-target predictor: an indirect branch's, the history its
+   * lookup used, and the target the front end predicted */
+  bool ind = false;
+  uint64_t ith = 0;
+  uint32_t ptgt = 0;
+  bool ppred = false;
+
 };
 
 /* S6: the exception return stack -- the pc an exception or interrupt stacks,
@@ -1408,6 +1492,8 @@ struct model {
    * classes and targets, and the 8 slots' directions */
   uint64_t lk_ghr = 0;
   uint32_t bp_hit = 0, bp_slot = 0, bp_cls = 0, bp_dir = 0;
+  bool bp_itp = false;           /* the indirect-target predictor's entry for the line */
+  uint32_t bp_itp_slot = 0, bp_itp_tgt = 0;
   uint32_t bp_tgt[4] = {0, 0, 0, 0};
   /* the training port (a retired 68k branch, one a tick: bp68k.sv up_*), and
    * the shadow's updates: one sent in tick t is read from the RTL's block
@@ -1415,7 +1501,7 @@ struct model {
    * cycle's lookup -- the shadow applies it at the start of tick t + 3 */
   struct bp_upd {
     uint64_t t = 0;
-    bool cond = false, took = false, btb = false;
+    bool cond = false, took = false, btb = false, ind = false, mis = false;
     int cls = BC_NONE;
     uint32_t end = 0, target = 0;
     uint64_t ghr = 0;
@@ -1460,6 +1546,9 @@ struct model {
     if(u.btb) {
       btb_write(btb, false, u.end, u.target, u.cls);
     }
+    if(u.ind) {
+      g_itp.update(u.end, u.ghr, u.target, u.mis);
+    }
   }
   /* the shadow's check of the RTL's answer to the lookup issued last tick
    * (made whether or not fetch uses it), then its touch of the hit ways */
@@ -1486,6 +1575,17 @@ struct model {
 		static_cast<unsigned long long>(lk_ghr), (bp_dir >> k) & 1u, d ? 1 : 0);
 	abort();
       }
+    }
+    {
+      int sl = 0;
+      uint32_t tg = 0;
+      const bool h = g_itp.lookup(bl.line >> 4, lk_ghr, sl, tg);
+      if(h != bp_itp or (h and (static_cast<uint32_t>(sl) != bp_itp_slot or tg != bp_itp_tgt))) {
+	fprintf(stderr, "fe68k: ITP MISMATCH line %08x ghr %012llx: rtl %d slot %u tgt %08x, model %d slot %d tgt %08x\n",
+		bl.line, static_cast<unsigned long long>(lk_ghr), bp_itp ? 1 : 0, bp_itp_slot, bp_itp_tgt, h ? 1 : 0, sl, tg);
+	abort();
+      }
+      g_stats.itp_preds += h ? 1 : 0;
     }
     for(int w = 0; w < BTB_WAYS; w++) {
       if((bp_hit >> w) & 1u) {
@@ -2137,6 +2237,14 @@ struct model {
       ++g_stats.resteers;
       resteer(bi, npc, true, ptgt, false, (L.cls == BC_RET) ? 2 : (L.cls == BC_CALL) ? 1 : 0);
     }
+    /* an indirect branch trains the indirect-target predictor (bp68k.sv) at
+     * retire, on its block's starting history */
+    if(L.cls == BC_IND or ((L.cls == BC_CALL or L.cls == BC_UNCOND) and not L.direct)) {
+      be.ind = true;
+      be.ith = blocks[bi].before.ghr;
+      be.ppred = pred;
+      be.ptgt = ptgt;
+    }
     const bool taken_end = blocks[bi].taken and blocks[bi].end == npc;
     if(pred != taken_end) {
       std::cerr << "fe68k: internal: prediction " << pred << " at " << std::hex << dpc
@@ -2738,6 +2846,16 @@ struct model {
       up.target = target;
       up.cls = e.cls;
     }
+    /* the indirect-target predictor: the branch's target, whether the front
+     * end predicted it (its history is the block's, as a conditional's) */
+    if(e.ind and not e.mc) {
+      const uint32_t actual = took ? target : e.npc;
+      up_v = true;
+      up.ind = true;
+      up.mis = (e.ppred ? e.ptgt : e.npc) != actual;
+      up.ghr = e.ith;
+      up.target = actual;
+    }
     /* F3c: the training port (bp68k.sv), and the shadow's copy */
     if(up_v) {
       up.t = bp_tick;
@@ -2973,6 +3091,7 @@ struct model {
   }
 
   uint64_t f4c_tick = 0;
+
   /* F4c: the unit's view (fe68k_f4_view, before the tick) of last cycle's
    * fetch: a translation miss on line f4v_tmiss_line in S f4v_tmiss_sup */
   bool f4v_tmiss = false, f4v_tmiss_sup = false;
@@ -3242,7 +3361,8 @@ std::string bp_summary() {
     << g_dirp.provider_hits[0] << " T2 " << g_dirp.provider_hits[1] << " base " << g_dirp.base_used << ", "
     << g_dirp.allocs << " allocations, " << g_dirp.alloc_fails << " failed); RAS: " << g_stats.linea_pushes
     << " line-A pushes, " << g_stats.jret_preds << " returns predicted as jumps (" << g_jret.jumps << " jump-returns, "
-    << g_jret.rets << " returns retired)";
+    << g_jret.rets << " returns retired)" << "; indirect predictor: " << g_itp.updates << " updates, "
+    << g_itp.allocs << " allocations, " << g_stats.itp_preds << " fetch predictions";
   o << "; uncached fetch: " << g_stats.nc_fetches << " lines, " << g_stats.nc_fetch_buserrs << " bus errors";
   o << "; l1i: " << g_stats.l1i_hits << " hits, " << g_stats.l1i_misses << " misses, " << g_stats.l1i_fills
     << " fills, " << g_stats.l1i_evictions << " evictions, " << g_stats.l1i_inv_lines
@@ -3281,7 +3401,11 @@ extern "C" void fe68k_l1i_rsp(int hit, int w0, int w1, int w2, int w3, int evict
 /* F3c: bp68k.sv's answer to last tick's lookup (fe_cxx.sv, before
  * fe68k_tick): the hit ways, their slots and classes (3 bits a way), their
  * targets, the 8 slots' directions */
-extern "C" void fe68k_bp_rsp(int hit, int slot, int cls, int t0, int t1, int t2, int t3, int dir) {
+extern "C" void fe68k_bp_rsp(int hit, int slot, int cls, int t0, int t1, int t2, int t3, int dir, int itp, int itp_slot,
+			     int itp_tgt) {
+  fe68k::g_model.bp_itp = itp != 0;
+  fe68k::g_model.bp_itp_slot = static_cast<uint32_t>(itp_slot);
+  fe68k::g_model.bp_itp_tgt = static_cast<uint32_t>(itp_tgt);
   fe68k::g_model.bp_hit = static_cast<uint32_t>(hit);
   fe68k::g_model.bp_slot = static_cast<uint32_t>(slot);
   fe68k::g_model.bp_cls = static_cast<uint32_t>(cls);
@@ -3312,6 +3436,11 @@ extern "C" void fe68k_bp_self() {
   m.bp_slot = slot;
   m.bp_cls = cls;
   m.bp_dir = dir;
+  int isl = 0;
+  uint32_t itg = 0;
+  m.bp_itp = fe68k::g_itp.lookup(bl.line >> 4, m.lk_ghr, isl, itg);
+  m.bp_itp_slot = static_cast<uint32_t>(isl);
+  m.bp_itp_tgt = itg;
 }
 
 /* FETCH-L2: an L1I drop from the L2 (fe_cxx.sv) */
@@ -3575,7 +3704,7 @@ extern "C" int fe68k_out(int idx) {
   /* F3c: the predictors' training port */
   case FO_UP_CTL:
     return g_model.up_v ? (1 | (g_model.up.cond ? 2 : 0) | (g_model.up.took ? 4 : 0) | (g_model.up.btb ? 8 : 0) |
-			   ((g_model.up.cls & 7) << 4))
+			   ((g_model.up.cls & 7) << 4) | (g_model.up.ind ? 128 : 0) | (g_model.up.mis ? 256 : 0))
 			: 0;
   case FO_UP_END: return static_cast<int>(g_model.up.end);
   case FO_UP_GHR_LO: return static_cast<int>(static_cast<uint32_t>(g_model.up.ghr));

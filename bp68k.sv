@@ -28,6 +28,14 @@
  * as with flops.  The valid bits, useful counters and LRU ranks stay flops
  * (packed vectors: a reset, or the ageing, is one write).
  *
+ * The indirect-target predictor (fe68k.cc itp_t): 2^10 entries, keyed as the
+ * TAGE's tables by the line and the block's history (all 48 bits), each a
+ * slot, a 12-bit tag, a target and a 2-bit confidence.  The lookup gives the
+ * line's entry when it is confident (lk_itp_*: fetch68k gives its target to
+ * an indirect branch's BTB way at that slot); the training port's indirect
+ * branches (up_ind, with whether the front end mispredicted it, up_mis)
+ * train it.
+ *
  * Geometry (fe68k.cc): BTB 256 sets x 4 ways by the end's line; base 2^11
  * lines x 8 2-bit counters; T1 / T2 2^10 entries on 16 / 48 bits of history,
  * 9-bit tags, 3-bit signed counters (taken when >= 0), 2-bit useful
@@ -47,6 +55,9 @@ module bp68k(input logic clk,
 	     output logic [11:0]  lk_btb_cls,
 	     output logic [127:0] lk_btb_tgt,
 	     output logic [7:0]   lk_dir,
+	     output logic 	  lk_itp_hit,
+	     output logic [2:0]   lk_itp_slot,
+	     output logic [31:0]  lk_itp_tgt,
 	     input logic 	  up_valid,
 	     input logic [31:0]   up_end,
 	     input logic 	  up_cond,
@@ -54,7 +65,9 @@ module bp68k(input logic clk,
 	     input logic 	  up_took,
 	     input logic 	  up_btb,
 	     input logic [2:0] 	  up_cls,
-	     input logic [31:0]   up_target);
+	     input logic [31:0]   up_target,
+	     input logic 	  up_ind,
+	     input logic 	  up_mis);
 
    localparam BSETS = 256, BWAYS = 4, LG_BSETS = 8;
    localparam BTAG_W = 28 - LG_BSETS;
@@ -63,6 +76,8 @@ module bp68k(input logic clk,
    localparam TR_W = T_W - 3;                /* a tagged row: {slot, tag, ctr} */
    localparam BE_W = BTAG_W + 3 + 3 + 32;    /* a BTB way: {tag, slot, cls, target} */
    localparam BR_W = BWAYS * BE_W;
+   localparam LG_I = 10, ITAG_W = 12;
+   localparam IR_W = 3 + ITAG_W + 32;        /* an indirect entry: {slot, tag, target} */
 
    /* ---- the flops ---- */
    logic [BSETS*BWAYS-1:0] r_bv;
@@ -72,6 +87,8 @@ module bp68k(input logic clk,
    logic [2*(1 << LG_T)-1:0] r_t1u, r_t2u;
    localparam [2*(1 << LG_T)-1:0] U_LO = {(1 << LG_T){2'b01}};
    logic [17:0] 	  r_updates;
+   logic [(1 << LG_I)-1:0] r_iv;
+   logic [2*(1 << LG_I)-1:0] r_ictr;
 
    /* the model's fold (dirp_t::fold): the len-bit history xored in w-bit chunks */
    function automatic logic [31:0] fold(input logic [47:0] h, input int len, input int w);
@@ -96,6 +113,13 @@ module bp68k(input logic clk,
    endfunction
    function automatic logic [TAG_W-1:0] ttag(input logic [27:0] kk, input logic [47:0] h, input int len);
       ttag = TAG_W'((32'(kk) ^ fold(h, len, TAG_W) ^ (fold(h, len, TAG_W - 1) << 1)));
+   endfunction
+   /* the indirect predictor's index and tag (fe68k.cc itp_t) */
+   function automatic logic [LG_I-1:0] iidx(input logic [27:0] kk, input logic [47:0] h);
+      iidx = LG_I'((32'(kk) ^ (32'(kk) >> LG_I) ^ fold(h, 48, LG_I)));
+   endfunction
+   function automatic logic [ITAG_W-1:0] itag(input logic [27:0] kk, input logic [47:0] h);
+      itag = ITAG_W'((32'(kk) ^ (32'(kk) >> 7) ^ (fold(h, 48, ITAG_W - 1) << 1)));
    endfunction
 
    /* a tagged entry's fields */
@@ -150,8 +174,11 @@ module bp68k(input logic clk,
    wire [31:0] 		  w_u0_last = up_end - 32'd1;
    wire [27:0] 		  w_u0_kk = w_u0_last[31:4];
    logic [LG_T-1:0] 	  t_rd_i1, t_rd_i2, t_u0_i1, t_u0_i2;
+   logic [LG_I-1:0] 	  t_rd_ii, t_u0_ii;
    always_comb
      begin
+	t_rd_ii = iidx(w_rd_kk, rd_ghr);
+	t_u0_ii = iidx(w_u0_kk, up_ghr);
 	t_rd_i1 = tidx(w_rd_kk, rd_ghr, 16);
 	t_rd_i2 = tidx(w_rd_kk, rd_ghr, 48);
 	t_u0_i1 = tidx(w_u0_kk, up_ghr, 16);
@@ -166,6 +193,9 @@ module bp68k(input logic clk,
    logic [2:0] 		  r_u1_sl;
    logic [LG_T-1:0] 	  r_u1_i1, r_u1_i2;
    logic [TAG_W-1:0] 	  r_u1_g1, r_u1_g2;
+   logic 		  r_u1_ind, r_u1_mis;
+   logic [LG_I-1:0] 	  r_u1_ii;
+   logic [ITAG_W-1:0] 	  r_u1_ig;
    wire [LG_BSETS-1:0] 	  w_u1_set = r_u1_kk[LG_BSETS-1:0];
 
    /* the writes (stage U1) */
@@ -173,10 +203,18 @@ module bp68k(input logic clk,
    logic [BR_W-1:0] 	  t_bwr_row;
    logic [15:0] 	  t_base_wr;
    logic [TR_W-1:0] 	  t_t1wr_row, t_t2wr_row;
+   logic 		  t_iwr, t_iwr_v;
+   logic [IR_W-1:0] 	  t_iwr_row;
+   logic [1:0] 		  t_iwr_ctr;
+   logic 		  t_ictr_wr;
 
    logic [BR_W-1:0] 	  w_b0, w_b1;
    logic [15:0] 	  w_base0, w_base1;
    logic [TR_W-1:0] 	  w_t10, w_t11, w_t20, w_t21;
+   logic [IR_W-1:0] 	  w_i0, w_i1;
+   ram2r1w #(.WIDTH(IR_W), .LG_DEPTH(LG_I)) itp_ram
+     (.clk(clk), .rd_addr0(t_rd_ii), .rd_addr1(t_u0_ii),
+      .wr_addr(r_u1_ii), .wr_data(t_iwr_row), .wr_en(t_iwr), .rd_data0(w_i0), .rd_data1(w_i1));
    ram2r1w #(.WIDTH(BR_W), .LG_DEPTH(LG_BSETS)) btb_ram
      (.clk(clk), .rd_addr0(w_rd_kk[LG_BSETS-1:0]), .rd_addr1(w_u0_kk[LG_BSETS-1:0]),
       .wr_addr(w_u1_set), .wr_data(t_bwr_row), .wr_en(t_bwr), .rd_data0(w_b0), .rd_data1(w_b1));
@@ -195,6 +233,8 @@ module bp68k(input logic clk,
    logic [BR_W-1:0] 	  r_by_b;
    logic [15:0] 	  r_by_base;
    logic [TR_W-1:0] 	  r_by_t1, r_by_t2;
+   logic 		  r_lb_i, r_ub_i;
+   logic [IR_W-1:0] 	  r_by_i;
    always_ff@(posedge clk)
      begin
 	r_lb_b <= t_bwr && (w_u1_set == w_rd_kk[LG_BSETS-1:0]);
@@ -209,6 +249,9 @@ module bp68k(input logic clk,
 	r_by_base <= t_base_wr;
 	r_by_t1 <= t_t1wr_row;
 	r_by_t2 <= t_t2wr_row;
+	r_lb_i <= t_iwr && (r_u1_ii == t_rd_ii);
+	r_ub_i <= t_iwr && (r_u1_ii == t_u0_ii);
+	r_by_i <= t_iwr_row;
      end
    wire [BR_W-1:0] 	  w_lk_row = r_lb_b ? r_by_b : w_b0;
    wire [15:0] 		  w_lk_brow = r_lb_base ? r_by_base : w_base0;
@@ -218,6 +261,85 @@ module bp68k(input logic clk,
    wire [15:0] 		  w_u1_brow = r_ub_base ? r_by_base : w_base1;
    wire [TR_W-1:0] 	  w_u1_t1 = r_ub_t1 ? r_by_t1 : w_t11;
    wire [TR_W-1:0] 	  w_u1_t2 = r_ub_t2 ? r_by_t2 : w_t21;
+   wire [IR_W-1:0] 	  w_lk_i = r_lb_i ? r_by_i : w_i0;
+   wire [IR_W-1:0] 	  w_u1_i = r_ub_i ? r_by_i : w_i1;
+
+   /* the indirect predictor's lookup: the line's entry, if confident */
+   logic [LG_I-1:0] 	  t_lk_ii;
+   always_comb
+     begin
+	t_lk_ii = iidx(w_lk_kk, lk_ghr);
+	lk_itp_hit = lk_valid && r_iv[t_lk_ii] && (w_lk_i[32 +: ITAG_W] == itag(w_lk_kk, lk_ghr)) &&
+		     (r_ictr[2*t_lk_ii +: 2] != 2'd0);
+	lk_itp_slot = w_lk_i[32 + ITAG_W +: 3];
+	lk_itp_tgt = w_lk_i[31:0];
+     end
+
+   /* its training (stage U1): a hit gains confidence when right, loses it
+    * when wrong, and is replaced at 0; a miss allocates only for a
+    * mispredicted branch -- an invalid or unconfident entry, else that
+    * entry loses confidence */
+   logic 		  t_ihit;
+   logic [1:0] 		  t_ic;
+   always_comb
+     begin
+	t_ic = r_ictr[2*r_u1_ii +: 2];
+	t_ihit = r_iv[r_u1_ii] && (w_u1_i[32 +: ITAG_W] == r_u1_ig) && (w_u1_i[32 + ITAG_W +: 3] == r_u1_sl);
+	t_iwr = 1'b0;
+	t_ictr_wr = 1'b0;
+	t_iwr_v = r_iv[r_u1_ii];
+	t_iwr_row = w_u1_i;
+	t_iwr_ctr = t_ic;
+	if(r_u1_v && r_u1_ind)
+	  begin
+	     if(t_ihit)
+	       begin
+		  t_ictr_wr = 1'b1;
+		  if(w_u1_i[31:0] == r_u1_target)
+		    begin
+		       t_iwr_ctr = (t_ic == 2'd3) ? t_ic : t_ic + 2'd1;
+		    end
+		  else if(t_ic != 2'd0)
+		    begin
+		       t_iwr_ctr = t_ic - 2'd1;
+		    end
+		  else
+		    begin
+		       t_iwr = 1'b1;
+		       t_iwr_row = {r_u1_sl, r_u1_ig, r_u1_target};
+		       t_iwr_ctr = 2'd1;
+		    end
+	       end
+	     else if(r_u1_mis)
+	       begin
+		  t_ictr_wr = 1'b1;
+		  if(!r_iv[r_u1_ii] || (t_ic == 2'd0))
+		    begin
+		       t_iwr = 1'b1;
+		       t_iwr_v = 1'b1;
+		       t_iwr_row = {r_u1_sl, r_u1_ig, r_u1_target};
+		       t_iwr_ctr = 2'd1;
+		    end
+		  else
+		    begin
+		       t_iwr_ctr = t_ic - 2'd1;
+		    end
+	       end
+	  end
+     end
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_iv <= '0;
+	     r_ictr <= '0;
+	  end
+	else if(t_ictr_wr)
+	  begin
+	     r_iv[r_u1_ii] <= t_iwr_v;
+	     r_ictr[2*r_u1_ii +: 2] <= t_iwr_ctr;
+	  end
+     end
 
    /* ---- the lookup ---- */
    logic [LG_T-1:0] 	  t_lk_i1, t_lk_i2;
@@ -449,6 +571,10 @@ module bp68k(input logic clk,
 	r_u1_i2 <= t_u0_i2;
 	r_u1_g1 <= ttag(w_u0_kk, up_ghr, 16);
 	r_u1_g2 <= ttag(w_u0_kk, up_ghr, 48);
+	r_u1_ind <= up_ind;
+	r_u1_mis <= up_mis;
+	r_u1_ii <= t_u0_ii;
+	r_u1_ig <= itag(w_u0_kk, up_ghr);
      end
 
    /* the TAGE's flops: the ageing (every entry's u halved, the update's

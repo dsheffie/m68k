@@ -39,6 +39,11 @@ module fetch68k(input logic clk,
 		input logic [11:0]   a_bp_cls,
 		input logic [127:0]  a_bp_tgt,
 		input logic [7:0]    a_bp_dir,
+		/* the indirect predictor's entry for the line: its slot's
+		 * indirect branch takes its target */
+		input logic 	     a_itp_hit,
+		input logic [2:0]    a_itp_slot,
+		input logic [31:0]   a_itp_tgt,
 		/* the fill response */
 		input logic 	     f_v,
 		input logic [4:0]    f_tag,
@@ -524,6 +529,8 @@ module fetch68k(input logic clk,
 					   t_b.rcls[2'(t_b.nr)] = a_bp_cls[3*w +: 3];
 					   t_b.rtk[2'(t_b.nr)] = (a_bp_cls[3*w +: 3] == BC_COND) ? a_bp_dir[s] : 1'b1;
 					   t_b.rtgt[2'(t_b.nr)] = (a_bp_cls[3*w +: 3] == BC_RET) ? n_spec.ras[n_spec.tos] :
+								  (a_itp_hit && (a_itp_slot == 3'(s)) &&
+								   (a_bp_cls[3*w +: 3] != BC_COND)) ? a_itp_tgt :
 								  a_bp_tgt[32*w +: 32];
 					   n_spec = h_apply(n_spec, a_bp_cls[3*w +: 3], t_b.rtk[2'(t_b.nr)],
 							    t_b.line + {28'd0, 3'(s), 1'b0} + 32'd2);

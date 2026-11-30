@@ -148,8 +148,10 @@ def bp_counts(text):
 
 
 def expect_ok(got, v):
-    """an expected count: exact, or (">=", k)"""
+    """an expected count: exact, or (">=", k), or ("<=", k)"""
     if isinstance(v, tuple):
+        if v[0] == "<=":
+            return got is not None and got <= v[1]
         return got is not None and got >= v[1]
     return got == v
 

@@ -302,6 +302,28 @@ def t_bp_sameline():
     return c
 
 
+def t_itp_dispatch():
+    """an indirect call (JSR (A0)) to one of three handlers, chosen by two
+    branches just before it on a counter's low bits (h0 h1 h2 h2, repeating):
+    the BTB alone has the last target, the indirect-target predictor
+    (bp68k.sv) the one the two branches' directions select.  The JSR starts
+    a line of its own, behind a taken BRA: the predictor is looked up once a
+    line, on the history at the block's start, which has the two branches
+    only if they are in earlier blocks"""
+    c = setup_regs()
+    c += [moveq(0, 7), moveq(7, 6), Label("it_outer"), moveq(127, 5), Label("it_inner"), addq("l", 1, Dn(7)),
+          move("l", Dn(7), Dn(3)), lea_pc("it_h0", 0), shift_i("ls", False, "l", 1, 3), bcc("cc", "it_s1"),
+          lea_pc("it_h1", 0), Label("it_s1"), shift_i("ls", False, "l", 1, 3), bcc("cc", "it_s2"),
+          lea_pc("it_h2", 0), Label("it_s2"), bra_l("it_call", "w"), Align(16), Label("it_call"), jsr(ind(0)),
+          dbcc("f", 5, "it_inner"), dbcc("f", 6, "it_outer"),
+          bra_l("it_done", "w"),
+          Label("it_h0"), addq("l", 1, Dn(1)), rts(),
+          Label("it_h1"), addq("l", 1, Dn(2)), rts(),
+          Label("it_h2"), addq("l", 2, Dn(2)), rts(),
+          Label("it_done")]
+    return c
+
+
 def t_pcrel_data():
     """d16(PC) loads from a constant pool in the code (a BRA over it)"""
     c = setup_regs()
@@ -4094,6 +4116,7 @@ TESTS = {
     "rts_corrupt": ("halt", t_rts_corrupt),
     "recursion": ("halt", t_recursion, {"ret_mis": 36}),
     "bp_sameline": ("halt", t_bp_sameline, {}),
+    "itp_dispatch": ("halt", t_itp_dispatch, {"call_mis": ("<=", 250)}),
     "ras_repair": ("halt", t_ras_repair, {"ret_mis": 0}),
     "pcrel_data": ("halt", t_pcrel_data),
     "patterns": ("halt", t_patterns),

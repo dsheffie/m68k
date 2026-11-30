@@ -29,6 +29,7 @@ struct stats_t {
   uint64_t restarts = 0;
   uint64_t fetches = 0;      /* fetch-port lines requested */
   uint64_t jret_preds = 0;   /* RTSes predicted as jumps (fe68k.cc jret_t) */
+  uint64_t itp_preds = 0;   /* fetch's lookups the indirect-target predictor answered (bp68k.sv) */
   uint64_t linea_pushes = 0; /* line-A entries that pushed the RAS */
   uint64_t nc_fetches = 0;   /* of them uncached (a cache-inhibited ITT or page) */
   uint64_t nc_fetch_buserrs = 0;   /* uncached fills answered with a bus error */

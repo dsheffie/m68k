@@ -6181,3 +6181,70 @@ Results:
   have come in consecutive cycles (3,080 updates in `bp_sameline`, none
   back to back), so the `not1ubyp` and `nobaseubyp` mutants pass. They stay
   for when the retire rate allows it.
+
+### The indirect-target predictor: which history (measured 2026-11-29)
+
+A tagged table of targets for indirect jumps and calls (JMP / JSR through
+a register or memory, and an RTS the jump-return table calls a jump), with
+1,024 entries, 12-bit tags and 2-bit confidence. It is keyed by the branch's
+end and a history. Measured in the model at decode (`FE68K_ITP`): a
+confident entry whose target differs from fetch's prediction resteers
+decode, and retire trains it.
+
+| Window | IPC, off | `ghr` (the block's direction history) | `path` (a hash of recent indirect targets) | `trap` (path + line-A opwords) |
+|---|---|---|---|---|
+| Linux 818.65M | 0.2790 | 0.2791 | 0.2790 | 0.2790 |
+| Mac 2.75B | 0.1998 | 0.2010 | 0.1998 | 0.1998 |
+| Mac 3.0B | 0.2552 | 0.2680 (+5.0%) | 0.2552 | 0.2566 |
+
+With `ghr`, Mac 3.0B's call mispredicts (the Toolbox's indirect JSRs) go
+from 60,950 to 734 and its indirect jumps (the dispatcher's RTS-as-jump)
+from 61,927 to 1,913. The path histories almost never repeat (Linux 162 hits
+in 113,773 lookups). The direction history is also superdupersparc's choice,
+and it is the history the RTL already carries. The RTL predicts at fetch, in
+`bp68k`, line-keyed with a slot field as the TAGE is.
+
+### Status: the indirect-target predictor in RTL (2026-11-29)
+
+`bp68k.sv` holds the indirect-target predictor next to the TAGE and the BTB:
+- 1,024 entries in a `ram2r1w` row of {slot, 12-bit tag, target}; valid bits
+  and 2-bit confidences in flops.
+- Keyed by the line and the block's starting history (all 48 bits).
+- Lookup gives the line's entry when it is confident. `fetch68k` gives its
+  target to that slot's BTB way if the way is not a conditional branch or a
+  return.
+- Retire trains it over the existing port, with two new bits: indirect, and
+  mispredicted by the front end. A hit gains confidence when right, loses it
+  when wrong, and is replaced at 0. A miss allocates only for a mispredicted
+  branch (an invalid or unconfident entry; else that entry loses confidence).
+  It uses the two-stage training and the bypasses of the TAGE.
+- The model's `itp_t` is its shadow (`ITP MISMATCH`). Decode only marks an
+  indirect branch and the history of its block. The measurement at decode
+  (`FE68K_ITP`) and the path-history code are gone.
+
+Because the lookup is once a line on the block's starting history, a branch
+in the indirect branch's own line is not in it. `itp_dispatch` (a new
+directed test) puts the JSR in a line of its own behind a taken BRA. Its
+handler choice repeats every 4 calls (h0 h1 h2 h2), from a counter: with
+random choices the 48-bit history never repeats. It gets 53 call
+mispredicts in 1,024 (the BTB alone 768). The test checker gains `("<=",
+k)`.
+
+| Window | IPC, block RAMs (22ab81d) | IPC, indirect predictor | Calls / indirect jumps mispredicted |
+|---|---|---|---|
+| Linux 818.65M | 0.27899 | 0.27905 | 11,932 / 8,108 -> 11,926 / 7,466 |
+| Mac 2.75B | 0.19976 | 0.20061 (+0.4%) | 2,298 / 10,762 -> 2,055 / 9,183 |
+| Mac 3.0B | 0.25520 | 0.26790 (+5.0%) | 60,950 / 61,927 -> 769 / 1,925 |
+
+Over the same 6.32M instructions from Mac 2.75B: 26,665,709 cycles against
+26,700,096.
+- Suites: directed and random 175 of 176 (`fe68k_unit` as before),
+  control-flow, MMU, the ITLB random modes, uisa all clean. No mismatch in
+  the windows.
+- Mutants:
+  - `noitpuse`, fetch ignoring the predictor's target: `itp_dispatch` fails
+    with 768 call mispredicts.
+  - `noitpalloc`, an allocation never made valid: `ITP MISMATCH`.
+- Open: a shorter history for the predictor, or a second table on a short
+  one as the TAGE has, would serve data-dependent dispatch, which the 48-bit
+  history cannot learn. Not measured.
