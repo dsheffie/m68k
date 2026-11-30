@@ -6142,3 +6142,42 @@ Over the same 6.32M instructions from Mac 2.75B: 26.681M cycles with F4b,
 26.828M with F4c, 26.700M with the early restart (-0.07%). The suites pass as
 before (173 of 174, `fe68k_unit` as before; control-flow, MMU, the ITLB
 random modes, uisa all clean), and the windows ran with no mismatch.
+
+### Status: block RAMs for the L1I data, the BTB and the TAGE (2026-11-29)
+
+The arrays read with the lookup going out (fetch68k's `nlk_*`, the next
+cycle's lookup). A block RAM read at the edge before the lookup gives its
+answer in the lookup's cycle, as the flops did.
+- `l1i68k.sv`: the data is one `ram1r1w` a way, read with the next lookup's
+  set (PA[9:4], from its VA). The tags, valid bits and LRU ranks stay flops:
+  CPUSH / CINV of a page or of everything compares every line's tag in one
+  cycle.
+- `bp68k.sv`: a BTB set's 4 ways are one `ram2r1w` row; the base's lines and
+  T1's and T2's entries are `ram2r1w`s too. Port 0 is the lookup's. Port 1 is
+  training's, which now takes two stages: U0 reads, U1 computes and writes.
+  So a retired branch reaches the arrays a cycle later, and the model's
+  shadow applies it three ticks after the port carries it, not two. The
+  valid bits, useful counters and LRU ranks stay flops.
+- Every port has a bypass for a row written at the edge it read, so a write
+  is seen by the next cycle's lookup and the next training, as with flops.
+  The shadow checks every lookup exactly as before.
+
+New directed test, `bp_sameline`: two data-dependent branches in one line,
+back to back, which train the same TAGE rows from one lookup's history.
+
+Results:
+- Suites: directed and random 174 of 175 (`fe68k_unit` as before),
+  control-flow 32 of 32, MMU 32 of 32, the ITLB random modes 112 of 112,
+  uisa 162 of 162. No shadow or reference mismatch in the windows.
+- IPC against the flops (d1a03dc): Linux 0.27899 (0.27900), Mac 2.75B
+  0.19976 (0.19979), Mac 3.0B 0.25520 (same); the fixed 6.32M instructions
+  26,700,096 cycles against 26,700,145.
+- Mutants, against 6 directed tests and 12 control-flow seeds:
+  - `nol1ibyp`, the L1I data bypass removed: 12 of 18 fail on reference
+    mismatches.
+  - `nobtblbyp`, the BTB lookup bypass removed: 14 of 18 fail, on `BTB
+    MISMATCH`.
+- The training-port bypasses are not observable: no two training updates
+  have come in consecutive cycles (3,080 updates in `bp_sameline`, none
+  back to back), so the `not1ubyp` and `nobaseubyp` mutants pass. They stay
+  for when the retire rate allows it.

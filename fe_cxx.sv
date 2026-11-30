@@ -428,6 +428,9 @@ module fe_cxx(clk,
    logic 	 w_lk_valid, w_lk_sup;
    logic [31:0]  w_lk_va;
    logic [47:0]  w_lk_ghr;
+   logic 	 w_nlk_valid;
+   logic [31:0]  w_nlk_start;
+   logic [47:0]  w_nlk_ghr;
    logic 	 w_req_valid, w_req_nc;
    logic [3:0] 	 w_req_tag;
    logic [31:0]  w_req_addr;
@@ -524,6 +527,7 @@ module fe_cxx(clk,
 		.fill_valid(m68k_mode & r_if_valid), .fill_va(r_if_va), .fill_sup(r_if_va[0]), .fill_nc(r_if_va[1]),
 		.fill_pa(r_if_pa), .flush(m68k_mode & atc_flush.valid));
    l1i68k l1i(.clk(clk), .reset(reset),
+	      .rd_valid(w_nlk_valid), .rd_set(w_nlk_start[9:4]),
 	      .lk_valid(m68k_mode & w_lk_valid & w_tr_hit & !w_tr_nc), .lk_pa(w_tr_pa),
 	      .lk_hit(w_lk_hit), .lk_data(w_lk_data),
 	      .fill_valid(t_ifq_pop), .fill_install(!r_ifq_nc[0] & !r_ifq_noinst[0] & !r_inv_valid),
@@ -534,6 +538,7 @@ module fe_cxx(clk,
 	      .st_evict(w_l1i_evict), .st_inv_n(w_l1i_inv_n), .st_drop_n(w_l1i_drop_n));
    /* F3c: the BTB and the TAGE, looked up with the L1I */
    bp68k bp(.clk(clk), .reset(reset),
+	    .rd_valid(m68k_mode & w_nlk_valid), .rd_line({w_nlk_start[31:4], 4'd0}), .rd_ghr(w_nlk_ghr),
 	    .lk_valid(m68k_mode & w_lk_valid), .lk_line({w_lk_va[31:4], 4'd0}), .lk_start(w_lk_va[3:0]),
 	    .lk_ghr(w_lk_ghr),
 	    .lk_btb_hit(w_bp_hit), .lk_btb_slot(w_bp_slot), .lk_btb_cls(w_bp_cls), .lk_btb_tgt(w_bp_tgt),
@@ -556,6 +561,7 @@ module fe_cxx(clk,
 	       .m_gsr_busy(be_gsr_busy), .m_sup(be_gsr_s), .m_tc(32'(g_mmu_regs.tc)), .m_itt0(32'(g_mmu_regs.itt0)),
 	       .m_itt1(32'(g_mmu_regs.itt1)),
 	       .lk_valid(w_lk_valid), .lk_start(w_lk_va), .lk_sup(w_lk_sup), .lk_ghr(w_lk_ghr),
+	       .nlk_valid(w_nlk_valid), .nlk_start(w_nlk_start), .nlk_ghr(w_nlk_ghr),
 	       .req_valid(w_req_valid), .req_tag(w_req_tag), .req_addr(w_req_addr), .req_nc(w_req_nc),
 	       .view_qn(w_f4_qn), .view_q(w_f4_q), .view_spec(w_f4_spec), .view_fpc(w_f4_fpc),
 	       .st(w_f4_st), .st_line(w_f4_st_line), .st_sup(w_f4_st_sup));

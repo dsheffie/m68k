@@ -54,6 +54,11 @@ module fetch68k(input logic clk,
 		output logic [31:0]  lk_start,
 		output logic 	     lk_sup,
 		output logic [47:0]  lk_ghr,
+		/* the lookup going out at this edge (the arrays' block RAMs read
+		 * with it: their answer is there with lk_*) */
+		output logic 	     nlk_valid,
+		output logic [31:0]  nlk_start,
+		output logic [47:0]  nlk_ghr,
 		/* the fill request (to fe_cxx.sv's fetch queue) */
 		output logic 	     req_valid,
 		output logic [3:0]   req_tag,
@@ -602,6 +607,9 @@ module fetch68k(input logic clk,
    assign lk_start = r_lk_start;
    assign lk_sup = r_lk_sup;
    assign lk_ghr = r_lk_ghr;
+   assign nlk_valid = n_lk;
+   assign nlk_start = n_lk_start;
+   assign nlk_ghr = n_lk_ghr;
    assign req_valid = r_req;
    assign req_tag = r_req_tag;
    assign req_addr = r_req_addr;

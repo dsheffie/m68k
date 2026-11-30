@@ -288,6 +288,20 @@ def t_recursion():
     return c
 
 
+def t_bp_sameline():
+    """two data-dependent branches (bits of an xorshift sequence) in one
+    16-byte line, back to back: the line-keyed TAGE predicts both from one
+    lookup, on the same history, so they train the same T1 / T2 entries and
+    base row in consecutive cycles (bp68k.sv's block RAMs: the second
+    training reads the row the first writes, through the update bypass)"""
+    c = setup_regs()
+    c += [moveq(7, 6), Label("outer"), moveq(127, 5), Label("inner")] + xorshift(7, 4) + \
+         [Align(16), move("l", Dn(7), Dn(3)), shift_i("ls", False, "l", 1, 3), bcc("cc", "sl_a"),
+          addq("l", 1, Dn(1)), Label("sl_a"), shift_i("ls", False, "l", 1, 3), bcc("cc", "sl_b"),
+          addq("l", 1, Dn(2)), Label("sl_b"), dbcc("f", 5, "inner"), dbcc("f", 6, "outer")]
+    return c
+
+
 def t_pcrel_data():
     """d16(PC) loads from a constant pool in the code (a BRA over it)"""
     c = setup_regs()
@@ -4079,6 +4093,7 @@ TESTS = {
     "jmp_pc": ("halt", t_jmp_pc),
     "rts_corrupt": ("halt", t_rts_corrupt),
     "recursion": ("halt", t_recursion, {"ret_mis": 36}),
+    "bp_sameline": ("halt", t_bp_sameline, {}),
     "ras_repair": ("halt", t_ras_repair, {"ret_mis": 0}),
     "pcrel_data": ("halt", t_pcrel_data),
     "patterns": ("halt", t_patterns),

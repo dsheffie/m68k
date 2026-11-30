@@ -1410,9 +1410,9 @@ struct model {
   uint32_t bp_hit = 0, bp_slot = 0, bp_cls = 0, bp_dir = 0;
   uint32_t bp_tgt[4] = {0, 0, 0, 0};
   /* the training port (a retired 68k branch, one a tick: bp68k.sv up_*), and
-   * the shadow's updates: one sent in tick t reaches the RTL's arrays at the
-   * end of cycle t + 1, after that cycle's lookup -- the shadow applies it at
-   * the start of tick t + 2 */
+   * the shadow's updates: one sent in tick t is read from the RTL's block
+   * RAMs in cycle t + 1 and written at the end of cycle t + 2, after that
+   * cycle's lookup -- the shadow applies it at the start of tick t + 3 */
   struct bp_upd {
     uint64_t t = 0;
     bool cond = false, took = false, btb = false;
@@ -2816,7 +2816,7 @@ struct model {
     /* F3c: the shadow's updates the RTL has applied, then its check of the
      * answer to last tick's lookup */
     ++bp_tick;
-    while(not bp_q.empty() and bp_q.front().t + 2 <= bp_tick) {
+    while(not bp_q.empty() and bp_q.front().t + 3 <= bp_tick) {
       bp_apply(bp_q.front());
       bp_q.pop_front();
     }

@@ -11,11 +11,16 @@
  * 128-byte block) clear lines.  An invalidate or a drop of the line being
  * filled in the same cycle wins over the install.
  *
- * The arrays are flops here (a lookup reads them in the cycle it is made, as
- * the model's did); a block RAM for the data comes with F4, when the fetch
- * pc is RTL and the lookup address is known a cycle earlier. */
+ * The data is in block RAM, one per way (ram1r1w, read at the edge before
+ * the lookup with its set, rd_set: the set index, PA[9:4], is inside the
+ * page offset, so the lookup's VA gives it).  A line installed at that same
+ * edge reaches the lookup through a bypass.  The tags, valid bits and LRU
+ * ranks stay flops: an invalidate of a page or of everything compares every
+ * line's tag in its cycle. */
 module l1i68k(input logic clk,
 	      input logic 	  reset,
+	      input logic 	  rd_valid,
+	      input logic [5:0]   rd_set,
 	      input logic 	  lk_valid,
 	      input logic [31:0]  lk_pa,
 	      output logic 	  lk_hit,
@@ -44,7 +49,12 @@ module l1i68k(input logic clk,
    logic [TAG_W-1:0] 	  r_tag[SETS][WAYS], n_tag[SETS][WAYS];
    /* LRU rank per way: 0 most recent, WAYS-1 the victim */
    logic [LG_WAYS-1:0] 	  r_rank[SETS][WAYS], n_rank[SETS][WAYS];
-   logic [127:0] 	  r_data[SETS*WAYS];
+   logic [127:0] 	  w_rdata[WAYS];
+   /* the line installed at the edge the lookup's data was read */
+   logic 		  r_byp_v;
+   logic [LG_SETS-1:0] 	  r_byp_set;
+   logic [LG_WAYS-1:0] 	  r_byp_way;
+   logic [127:0] 	  r_byp_data;
 
    wire [LG_SETS-1:0] 	  w_lk_set = lk_pa[4 +: LG_SETS];
    wire [TAG_W-1:0] 	  w_lk_tag = lk_pa[31 -: TAG_W];
@@ -84,7 +94,7 @@ module l1i68k(input logic clk,
 	  end
      end
    assign lk_hit = lk_valid & t_lk_hit;
-   assign lk_data = r_data[{w_lk_set, t_lk_way}];
+   assign lk_data = (r_byp_v && (r_byp_set == w_lk_set) && (r_byp_way == t_lk_way)) ? r_byp_data : w_rdata[t_lk_way];
 
    /* this cycle's next state: invalidates and drops, the lookup's LRU touch,
     * then the fill's install (an invalid way, else the LRU one; a line already
@@ -207,12 +217,20 @@ module l1i68k(input logic clk,
 	  end
      end
 
+   generate
+      for(genvar w = 0; w < WAYS; w++)
+	begin : g_data
+	   ram1r1w #(.WIDTH(128), .LG_DEPTH(LG_SETS)) data
+	     (.clk(clk), .rd_addr(rd_set), .wr_addr(w_fill_set), .wr_data(fill_data),
+	      .wr_en(t_fill_inst && (t_fill_way == LG_WAYS'(w))), .rd_data(w_rdata[w]));
+	end
+   endgenerate
    always_ff@(posedge clk)
      begin
-	if(t_fill_inst)
-	  begin
-	     r_data[{w_fill_set, t_fill_way}] <= fill_data;
-	  end
+	r_byp_v <= !reset && t_fill_inst && rd_valid && (rd_set == w_fill_set);
+	r_byp_set <= w_fill_set;
+	r_byp_way <= t_fill_way;
+	r_byp_data <= fill_data;
      end
 
 endmodule
