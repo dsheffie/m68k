@@ -5992,3 +5992,128 @@ Left for F4: the fetch pc, the block queue with its checkpoints (ghr, RAS
 top, valid count, top entry), restarts, decode's resteers and the fetch
 hold. After F4 the lookup can move a cycle earlier and the arrays can go to
 block RAMs (the useful counters' ageing then becomes a sweep).
+
+### F4: the fetch pc and the block queue (plan, 2026-11-29)
+
+F4 moves the fetch pc, the block queue and the speculative and retired
+histories into an RTL fetch unit, `fetch68k.sv`, around `bp68k`, `itlb68k`
+and `l1i68k`. Decode stays C++ and drives the unit with commands; it reads
+the head blocks (their bytes and predictions) through DPI. What decode
+does to fetch today reduces to these commands:
+
+| Command | From | The unit does |
+|---|---|---|
+| pop | decode, past an instruction | drop the head blocks decode is done with |
+| resteer(bi, end, taken, target, op) | decode, a branch fetch predicted wrongly or not at all | keep block bi's predictions before end (and at end, when taken), drop the blocks after it, history = bi's checkpoint + those predictions + op (none, push npc for a direct call, pop for a return), fetch from target or the line's end |
+| steer(target, op) | decode, an exception or interrupt entry, RTE's return | drop every block, history = the decode point's (the head block's checkpoint + its predictions up to dpc), op (a line-A trap: push dpc + 2), fetch from target |
+| restart(pc, push) | the core | drop every block, history = the retired one (+ a line-A push not yet retired) |
+| hold / release | an I-cache invalidate, then its restart | drop every block, stop fetching |
+| fault page | the model's walk policy | a lookup on that page makes a faulted block |
+
+The retired history (ghr, RAS) moves with it: the retire port carries the
+direction shift, the call or return, and a gexit's line-A push.
+
+Steps, as for F3:
+- F4a (model): the block queue gets a fixed depth (`FE68K_FQ`, default 8),
+  fetch stalling while it is full.
+- F4b (RTL, shadow): `fetch68k.sv` runs beside the model's fetch, takes the
+  same commands, and the model checks the unit's queue against its own
+  every tick.
+- F4c (RTL): the model's fetch goes, and decode reads the unit's queue.
+
+### Status: F4a and F4b, the block queue's depth and the replica (2026-11-29)
+
+F4a: the queue's depth hardly matters (`FE68K_FQ`), so the RTL gets 4
+entries, the smallest:
+
+| Window | 4 | 6 | 8 | unbounded |
+|---|---|---|---|---|
+| Linux 818.65M | 0.2793 | 0.2788 | 0.2788 | 0.2788 |
+| Mac 2.75B | 0.2003 | 0.1998 | 0.2000 | 0.1999 |
+| Mac 3.0B | 0.2552 | 0.2551 | 0.2551 | 0.2552 |
+
+F4b: `fetch68k.sv` (in `fe_cxx.sv`) replays the model's fetch a cycle
+behind it. The model's tick emits its fetch commands and the levels decode
+owns as one packed vector (`fe68k_f4_cmds`), and keeps a snapshot of its
+fetch state at the end of the tick. The unit applies the tick at the next
+edge, in the model's order: the invalidate, the retired history op, the
+restart, the fill response, decode's pop / resteer / steer / push commands,
+then fetch. It uses the lookup answer and the fill response the model's tick
+took, registered a cycle. After each step the unit sends its state
+(`fe68k_f4_chk`, with the step number, so the order of the two always blocks
+cannot matter), and the model compares it with that step's snapshot: the
+control state, both histories, every block (bytes, predictions, checkpoint)
+and every fill in flight (`F4 MISMATCH`). Resteer now takes "include the
+prediction at the end" and a RAS op instead of a computed history, so both
+sides compute it from the same command.
+
+- Suites with the replica checked every cycle: directed and random 173 of
+  174 (`fe68k_unit`, as before), control-flow 32 of 32, MMU 32 of 32, the
+  ITLB random modes 112 of 112, uisa 162 of 162.
+- The three windows ran their full length with no mismatch, about 137M
+  cycles.
+- Mutants, against 5 directed tests and 12 control-flow seeds:
+  - `noflushout`, a resteer not resetting the outstanding count: 17 of 17
+    fail.
+  - `nohop`, a resteer ignoring decode's call push: 16 of 17 fail, on the
+    RAS pointer.
+
+### F4c: the fetch unit authoritative (2026-11-29)
+
+Decode's commands reach the unit a cycle after decode makes them. The model
+measured that first (`FE68K_F4C_ORDER=1`: fetch before decode in a tick,
+decode not seeing the block made in it):
+
+| Window | IPC, F4a (depth 4) | IPC, fetch before decode |
+|---|---|---|
+| Linux 818.65M | 0.2793 | 0.2793 |
+| Mac 2.75B | 0.2003 | 0.2006 |
+| Mac 3.0B | 0.2552 | 0.2552 |
+
+`fetch68k.sv` now drives the lookups (`itlb68k`, `l1i68k`, `bp68k`) and the
+fill requests itself, and the model no longer fetches. A cycle's step has two
+stages:
+- A: last tick's commands, then this cycle's fill response.
+- B: fetch. The lookup issued last cycle completes its block with this
+  cycle's answers, then the next lookup goes out.
+
+Decode reads A's queue and speculative history before its tick
+(`fe68k_f4_view`) into its `blocks` and `spec`. So it sees its own commands
+applied, and not the block B makes at the same edge. Its edits to them in the
+tick reach the unit as commands. The unit keeps its own retired history for
+a restart. The model keeps its retired one for training (the TAGE's history
+for a branch decode predicted, the jump-return table).
+
+The walk policy stays the model's. The unit reports a translation miss for
+the lookup it completed last cycle. A miss on a page whose walk answered in
+the last few cycles, or whose walk faulted since the lookup, asks for no
+walk: the lookup went out before the answer reached the ITLB. Without that
+check `ifetch` walked a faulted page again, and the second walk's
+used/modified writes disagreed with the reference.
+
+A miss report can also be stale another way: decode's commands since the
+lookup may have redirected fetch. With no check for that, the windows walked
+pages off the path (Linux 64,167 walks, 1,547 faulted, against F4b's 51,997
+and 152), so a miss now asks for a walk only while its line is still the
+unit's fetch pc after stage A and decode redirected nothing in this tick.
+The walk counts then match F4b exactly (Linux 51,935 / 152, Mac 2.75B
+11,243).
+
+Results, F4c:
+- Suites: directed and random 173 of 174 (`fe68k_unit`: its harness has no
+  fetch now, and failed before), control-flow 32 of 32, MMU 32 of 32, the
+  ITLB random modes 112 of 112, uisa 162 of 162. The windows ran with no
+  mismatch.
+- IPC over the fixed-cycle windows: Linux 0.2784 (F4b 0.2793), Mac 3.0B
+  0.2544 (0.2552). Mac 2.75B reads 0.1922 against 0.2003, but that window
+  diverged: the same millicode work, 160K fewer 68k branches. Over the same
+  6.32M instructions it takes 26.83M cycles against F4b's 26.68M (-0.55%).
+- The cost is the extra cycle a restart takes to reach fetch: the restart
+  is a command, applied at the edge after the model's tick. Taking the
+  core's restart into the unit directly would recover it; a millicode
+  restart's fetch pc and line-A push are decode's, so the model would export
+  them as levels.
+
+The model's fetch (`fetch_issue` / `fetch_translated` / `fetch_complete`,
+the predecode's candidates, the fills, the fetch pc) is gone, and so is the
+F4b replica check. `FE68K_PD_PRED` and `FE68K_FQ` went with them.

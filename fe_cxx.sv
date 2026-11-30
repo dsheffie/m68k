@@ -312,6 +312,12 @@ module fe_cxx(clk,
    /* F1: the RTL L1I's answer to last tick's lookup, before fe68k_tick */
    import "DPI-C" function void fe68k_l1i_rsp(input int hit, input int w0, input int w1, input int w2, input int w3,
 					     input int evict, input int inv_n, input int drop_n, input int tr, input int pa);
+   /* F4b: the tick's fetch commands, for fetch68k (after fe68k_tick) */
+   import "DPI-C" function void fe68k_f4_cmds(output bit [1023:0] v);
+   /* F4c: fetch68k's view for decode, before fe68k_tick */
+   import "DPI-C" function void fe68k_f4_view(input int qn, input bit [4*538-1:0] q, input bit [310:0] spec, input int lk,
+					     input int lk_start, input int lk_ghr_lo, input int lk_ghr_hi, input int st,
+					     input int st_line, input int st_sup, input int fpc);
    /* F3c: bp68k's answer to last tick's lookup, before fe68k_tick */
    import "DPI-C" function void fe68k_bp_rsp(input int hit, input int slot, input int cls, input int t0, input int t1,
 					    input int t2, input int t3, input int dir);
@@ -399,24 +405,15 @@ module fe_cxx(clk,
    logic       r_exc_mis;
    logic [1:0] r_inv_op;
    logic [31:0] r_inv_addr;
-   logic       r_req_valid;
-   logic [3:0] r_req_tag;
-   logic [31:0] r_req_addr;
-   logic       r_req_nc;
    /* F1 / F2: the model's fetch lookup, by the line's VA and S (itlb68k
     * translates it and l1i68k looks it up in this cycle; the model takes the
     * answer at its next tick), and the ITLB fill the model kept from a walk */
-   logic       r_lk_valid;
-   logic [31:0] r_lk_va;
-   logic       r_lk_sup;
    logic       r_if_valid;
    logic [31:0] r_if_va;
    logic [31:0] r_if_pa;
    /* F3c: the predictors' lookup (with r_lk_*: the block's start in the line
     * and the history at it) and their training port (a retired 68k branch:
     * the model's retire_branch) */
-   logic [3:0] 	r_lk_start;
-   logic [47:0] r_lk_ghr;
    logic [7:0] 	r_up_ctl;
    logic [31:0] r_up_end, r_up_tgt;
    logic [47:0] r_up_ghr;
@@ -424,6 +421,24 @@ module fe_cxx(clk,
    logic [11:0] w_bp_slot, w_bp_cls;
    logic [127:0] w_bp_tgt;
    logic [7:0] 	 w_bp_dir;
+   /* F4c: fetch68k -- the lookup and the fill request it drives, its view
+    * for the model's decode, and the commands the model's last tick made */
+   logic 	 r_f4_v;
+   logic [1023:0] r_f4_cmd;
+   logic 	 w_lk_valid, w_lk_sup;
+   logic [31:0]  w_lk_va;
+   logic [47:0]  w_lk_ghr;
+   logic 	 w_req_valid, w_req_nc;
+   logic [3:0] 	 w_req_tag;
+   logic [31:0]  w_req_addr;
+   logic [2:0] 	 w_f4_qn;
+   logic [4*538-1:0] w_f4_q;
+   logic [310:0] w_f4_spec;
+   logic [31:0]  w_f4_fpc;
+   logic [8:0] 	 w_f4_st;
+   logic [31:0]  w_f4_st_line;
+   logic 	 w_f4_st_sup;
+   logic [127:0] w_lk_words;
    logic       w_tr_hit, w_tr_untranslated, w_tr_nc;
    logic [31:0] w_tr_pa;
    logic       w_lk_hit;
@@ -477,7 +492,7 @@ module fe_cxx(clk,
 	       end
 	     n_ifq_n = r_ifq_n - 5'd1;
 	  end
-	if(m68k_mode & r_req_valid)
+	if(m68k_mode & w_req_valid)
 	  begin
 	     if(n_ifq_n == 5'(IFQ))
 	       begin
@@ -485,10 +500,10 @@ module fe_cxx(clk,
 	       end
 	     else
 	       begin
-		  n_ifq_tag[n_ifq_n[3:0]] = r_req_tag;
-		  n_ifq_nc[n_ifq_n[3:0]] = r_req_nc;
+		  n_ifq_tag[n_ifq_n[3:0]] = w_req_tag;
+		  n_ifq_nc[n_ifq_n[3:0]] = w_req_nc;
 		  n_ifq_noinst[n_ifq_n[3:0]] = r_inv_valid;
-		  n_ifq_addr[n_ifq_n[3:0]] = r_req_addr;
+		  n_ifq_addr[n_ifq_n[3:0]] = w_req_addr;
 		  n_ifq_n = n_ifq_n + 5'd1;
 	       end
 	  end
@@ -503,13 +518,13 @@ module fe_cxx(clk,
     * the invalidate as the model takes it, r_inv_*; the L2's drops) */
    /* F2: the translation, in the lookup's cycle */
    itlb68k itlb(.clk(clk), .reset(reset),
-		.lk_valid(m68k_mode & r_lk_valid), .lk_va({r_lk_va[31:4], 4'd0}), .lk_sup(r_lk_sup),
+		.lk_valid(m68k_mode & w_lk_valid), .lk_va({w_lk_va[31:4], 4'd0}), .lk_sup(w_lk_sup),
 		.tc(32'(g_mmu_regs.tc)), .itt0(32'(g_mmu_regs.itt0)), .itt1(32'(g_mmu_regs.itt1)),
 		.tr_hit(w_tr_hit), .tr_untranslated(w_tr_untranslated), .tr_nc(w_tr_nc), .tr_pa(w_tr_pa),
 		.fill_valid(m68k_mode & r_if_valid), .fill_va(r_if_va), .fill_sup(r_if_va[0]), .fill_nc(r_if_va[1]),
 		.fill_pa(r_if_pa), .flush(m68k_mode & atc_flush.valid));
    l1i68k l1i(.clk(clk), .reset(reset),
-	      .lk_valid(m68k_mode & r_lk_valid & w_tr_hit & !w_tr_nc), .lk_pa(w_tr_pa),
+	      .lk_valid(m68k_mode & w_lk_valid & w_tr_hit & !w_tr_nc), .lk_pa(w_tr_pa),
 	      .lk_hit(w_lk_hit), .lk_data(w_lk_data),
 	      .fill_valid(t_ifq_pop), .fill_install(!r_ifq_nc[0] & !r_ifq_noinst[0] & !r_inv_valid),
 	      .fill_addr({r_ifq_addr[0][31:4], 4'd0}), .fill_data(ifill_rsp_data),
@@ -519,12 +534,30 @@ module fe_cxx(clk,
 	      .st_evict(w_l1i_evict), .st_inv_n(w_l1i_inv_n), .st_drop_n(w_l1i_drop_n));
    /* F3c: the BTB and the TAGE, looked up with the L1I */
    bp68k bp(.clk(clk), .reset(reset),
-	    .lk_valid(m68k_mode & r_lk_valid), .lk_line({r_lk_va[31:4], 4'd0}), .lk_start(r_lk_start),
-	    .lk_ghr(r_lk_ghr),
+	    .lk_valid(m68k_mode & w_lk_valid), .lk_line({w_lk_va[31:4], 4'd0}), .lk_start(w_lk_va[3:0]),
+	    .lk_ghr(w_lk_ghr),
 	    .lk_btb_hit(w_bp_hit), .lk_btb_slot(w_bp_slot), .lk_btb_cls(w_bp_cls), .lk_btb_tgt(w_bp_tgt),
 	    .lk_dir(w_bp_dir),
 	    .up_valid(m68k_mode & r_up_ctl[0]), .up_end(r_up_end), .up_cond(r_up_ctl[1]), .up_ghr(r_up_ghr),
 	    .up_took(r_up_ctl[2]), .up_btb(r_up_ctl[3]), .up_cls(r_up_ctl[6:4]), .up_target(r_up_tgt));
+   /* F4b: the fetch unit, replaying the model's fetch a cycle behind it */
+   always_comb
+     begin
+	for(int k = 0; k < 4; k++)
+	  begin
+	     w_lk_words[32*k +: 32] = bswap32(w_lk_data[32*k +: 32]);
+	  end
+     end
+   fetch68k f4(.clk(clk), .reset(reset), .cmd_v(m68k_mode & r_f4_v), .cmd(r_f4_cmd),
+	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words),
+	       .a_bp_hit(w_bp_hit), .a_bp_slot(w_bp_slot), .a_bp_cls(w_bp_cls), .a_bp_tgt(w_bp_tgt), .a_bp_dir(w_bp_dir),
+	       .f_v(m68k_mode & r_rsp_valid), .f_tag({r_rsp_bad, r_rsp_tag}), .f_w({r_rsp_w[3], r_rsp_w[2], r_rsp_w[1], r_rsp_w[0]}),
+	       .m_gsr_busy(be_gsr_busy), .m_sup(be_gsr_s), .m_tc(32'(g_mmu_regs.tc)), .m_itt0(32'(g_mmu_regs.itt0)),
+	       .m_itt1(32'(g_mmu_regs.itt1)),
+	       .lk_valid(w_lk_valid), .lk_start(w_lk_va), .lk_sup(w_lk_sup), .lk_ghr(w_lk_ghr),
+	       .req_valid(w_req_valid), .req_tag(w_req_tag), .req_addr(w_req_addr), .req_nc(w_req_nc),
+	       .view_qn(w_f4_qn), .view_q(w_f4_q), .view_spec(w_f4_spec), .view_fpc(w_f4_fpc),
+	       .st(w_f4_st), .st_line(w_f4_st_line), .st_sup(w_f4_st_sup));
    function automatic logic [31:0] bswap32(input logic [31:0] x);
       bswap32 = {x[7:0], x[15:8], x[23:16], x[31:24]};
    endfunction
@@ -1164,6 +1197,8 @@ module fe_cxx(clk,
 			   bswap32(w_lk_data[95:64]), bswap32(w_lk_data[127:96]),
 			   w_l1i_evict ? 1 : 0, int'(w_l1i_inv_n), int'(w_l1i_drop_n),
 			   (w_tr_hit ? 1 : 0) | (w_tr_untranslated ? 2 : 0) | (w_tr_nc ? 4 : 0), int'(w_tr_pa));
+	     fe68k_f4_view(int'(w_f4_qn), w_f4_q, w_f4_spec, w_lk_valid ? 1 : 0, int'(w_lk_va), int'(w_lk_ghr[31:0]),
+			   int'(w_lk_ghr[47:32]), int'(w_f4_st), int'(w_f4_st_line), w_f4_st_sup ? 1 : 0, int'(w_f4_fpc));
 	     fe68k_bp_rsp(int'(w_bp_hit), int'(w_bp_slot), int'(w_bp_cls), int'(w_bp_tgt[31:0]), int'(w_bp_tgt[63:32]),
 			  int'(w_bp_tgt[95:64]), int'(w_bp_tgt[127:96]), int'(w_bp_dir));
 `ifdef FE_SHADOW
@@ -1207,22 +1242,19 @@ module fe_cxx(clk,
 	     r_irq_ack <= fe68k_out(FO_IRQ_ACK) != 0;
 	     r_irq_ack_level <= 3'(fe68k_out(FO_IRQ_ACK_LEVEL));
 	     r_inv_ack <= fe68k_out(FO_INV_ACK) != 0;
-	     r_req_valid <= fe68k_out(FO_REQ_VALID) != 0;
-	     r_req_tag <= 4'(fe68k_out(FO_REQ_TAG));
-	     r_req_addr <= fe68k_out(FO_REQ_ADDR);
-	     r_req_nc <= fe68k_out(FO_REQ_NC) != 0;
-	     r_lk_valid <= fe68k_out(FO_LK_VALID) != 0;
-	     r_lk_va <= fe68k_out(FO_LK_VA);
-	     r_lk_sup <= fe68k_out(FO_LK_SUP) != 0;
 	     r_if_valid <= fe68k_out(FO_IF_VALID) != 0;
 	     r_if_va <= fe68k_out(FO_IF_VA);
 	     r_if_pa <= fe68k_out(FO_IF_PA);
-	     r_lk_start <= 4'(fe68k_out(FO_LK_START));
-	     r_lk_ghr <= {16'(fe68k_out(FO_LK_GHR_HI)), 32'(fe68k_out(FO_LK_GHR_LO))};
 	     r_up_ctl <= 8'(fe68k_out(FO_UP_CTL));
 	     r_up_end <= fe68k_out(FO_UP_END);
 	     r_up_ghr <= {16'(fe68k_out(FO_UP_GHR_HI)), 32'(fe68k_out(FO_UP_GHR_LO))};
 	     r_up_tgt <= fe68k_out(FO_UP_TGT);
+	     begin
+		bit [1023:0] f4c;
+		fe68k_f4_cmds(f4c);
+		r_f4_cmd <= f4c;
+	     end
+	     r_f4_v <= !reset;
 	  end
 	else
 	  begin
@@ -1234,22 +1266,14 @@ module fe_cxx(clk,
 	     r_irq_ack <= 1'b0;
 	     r_irq_ack_level <= 3'd0;
 	     r_inv_ack <= 1'b0;
-	     r_req_valid <= 1'b0;
-	     r_req_tag <= 4'd0;
-	     r_req_addr <= 32'd0;
-	     r_req_nc <= 1'b0;
-	     r_lk_valid <= 1'b0;
-	     r_lk_va <= 32'd0;
-	     r_lk_sup <= 1'b0;
 	     r_if_valid <= 1'b0;
 	     r_if_va <= 32'd0;
 	     r_if_pa <= 32'd0;
-	     r_lk_start <= 4'd0;
-	     r_lk_ghr <= 48'd0;
 	     r_up_ctl <= 8'd0;
 	     r_up_end <= 32'd0;
 	     r_up_ghr <= 48'd0;
 	     r_up_tgt <= 32'd0;
+	     r_f4_v <= 1'b0;
 	  end
 	/* FETCH-L2: the L2's L1I drops reach the model's L1I */
 	if(m68k_mode & !reset & l2_drop_req)
@@ -1319,7 +1343,6 @@ module fe_cxx(clk,
 	r_irq_ack <= r_lfsr[61];
 	r_irq_ack_level <= r_lfsr[62 +: 3];
 	r_inv_ack <= r_lfsr[65];
-	r_req_valid <= 1'b0;
 	r_iwalk_req <= 1'b0;
 	r_iwalk_va <= 32'd0;
 	r_iwalk_sup <= 1'b0;

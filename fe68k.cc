@@ -504,6 +504,7 @@ struct fblock {
   std::vector<pred_rec> recs;
   hist_t before;                           /* the history before recs */
   bool filled = false;
+  uint64_t made = 0;                       /* F4c's measurement: the tick fetch made it */
   uint8_t b[16] = {0};
   pd_t pd[8];                              /* S6: the line's predecode, with its bytes */
   /* W6: the line's physical address (the L1I's tag and the fetch port's
@@ -726,8 +727,6 @@ struct queue_mem : uisa_model::Mem {
 struct model {
   /* fetch */
   uint32_t tag = 0;
-  uint32_t fpc = 0;                 /* the next block's start */
-  int outstanding = 0;              /* requests in flight with the current tag */
   std::deque<fblock> blocks;        /* requested, in order; the head is decode's */
   hist_t spec;                      /* the speculative history (after the last block) */
   hist_t ret;                       /* the retired history */
@@ -891,28 +890,10 @@ struct model {
   bool restart_ack = false;
   bool irq_ack = false;             /* the interrupt acknowledge (its gexit retired) */
   int irq_ack_level = 0;
-  bool req_valid = false;
-  uint32_t req_tag = 0, req_addr = 0;
-  bool req_nc = false;   /* the request is cache-inhibited (fe_cxx.sv ifill_req_nc) */
   queue_mem qm;
   bool trace = getenv("FE68K_TRACE") != nullptr;   /* decode and prediction, to stderr */
-  /* S6: the L1I (l1i_line above), the fills in the fetch port (in request
-   * order: the port returns them in order), the invalidate epoch (a fill
-   * requested before an invalidate is not installed: its bytes may be older
-   * than the invalidate), fetch held from an invalidate to the restart that
-   * follows it (the cache op serializes), and fetch's knowledge of where an
-   * instruction starts in the next block (for the predecode's predictions):
-   * a redirect's or a predicted target's pc, or the end of the last
-   * instruction the predecode chained through */
-  uint32_t inv_epoch = 0;
-  struct fill_rec {
-    uint32_t line, tag, epoch;
-    bool nc;   /* an uncached fill (fblock nc): to its waiting blocks only */
-  };
-  std::deque<fill_rec> fills;
-  bool fetch_hold = false;
-  bool fstart_known = false;
-  uint32_t fstart = 0;
+  /* (F4: the fills in flight, the invalidate epoch, the fetch hold and the
+   * fetch pc are fetch68k.sv's) */
   /* decode: the instruction just decoded ends this cycle's decode (S6: the
    * second slot needs the first's length and route from its predecode) */
   bool slot_end = false;
@@ -1031,6 +1012,10 @@ struct model {
 	else {
 	  /* F2: into the RTL's ITLB (itlb68k.sv), next cycle */
 	  if_out = true;
+	  lf_v = true;
+	  lf_va = iw_va & ~0xfffu;
+	  lf_sup = iw_sup;
+	  lf_tick = f4c_tick;
 	  if_va = iw_va & ~0xfffu;
 	  if_sup = iw_sup;
 	  if_nc = cm_nc(rsp_mmusr);
@@ -1130,15 +1115,63 @@ struct model {
     qm.m = this;
   }
 
+  /* ---- F4: fetch68k.sv's commands ----
+   * Each tick's fetch commands and the levels decode owns go to the unit
+   * packed (fe68k_f4_cmds): it applies them at the next edge, before that
+   * edge's fetch, and decode's next view (fe68k_f4_view) has them */
+  enum { F4_NONE = 0, F4_POP, F4_RESTEER, F4_STEER, F4_PUSH };
+  struct f4_cmd_t {
+    int op = F4_NONE;
+    uint32_t k = 0;
+    bool taken = false, incl = false;
+    int hop = 0;
+    uint32_t end = 0, tgt = 0, val = 0;
+  };
+  static const int F4_CMDS = 6;
+  f4_cmd_t f4_cmds[F4_CMDS];
+  int f4_ncmd = 0;
+  bool f4_inv = false, f4_rs = false, f4_rs_push = false, f4_rh = false, f4_rh_took = false;
+  int f4_rh_op = 0;   /* 1 shift, 2 push, 3 pop */
+  uint32_t f4_rs_pc = 0, f4_rs_pv = 0, f4_rh_val = 0;
+  uint32_t f4_step = 0;     /* the ticks since reset */
+  bool f4_stepped = false;  /* this tick was one (not a reset's) */
+  void f4_cmd(int op, uint32_t k, uint32_t end, bool taken, bool incl, int hop, uint32_t tgt, uint32_t val) {
+    if(f4_ncmd >= F4_CMDS) {
+      std::cerr << "fe68k: more than " << F4_CMDS << " fetch commands in a tick\n";
+      abort();
+    }
+    f4_cmd_t &c = f4_cmds[f4_ncmd++];
+    c.op = op;
+    c.k = k;
+    c.end = end;
+    c.taken = taken;
+    c.incl = incl;
+    c.hop = hop;
+    c.tgt = tgt;
+    c.val = val;
+  }
+  /* the blocks decode is done with: pop the head while it is */
+  void pop_done(uint32_t npc) {
+    uint32_t n = 0;
+    while(not blocks.empty() and blocks.front().filled and not blocks.front().taken and blocks.front().end <= npc) {
+      blocks.pop_front();
+      ++n;
+    }
+    if(n > 0) {
+      f4_cmd(F4_POP, n, 0, false, false, 0, 0, 0);
+    }
+  }
+  void pop_n(size_t n) {
+    blocks.erase(blocks.begin(), blocks.begin() + static_cast<long>(n));
+    f4_cmd(F4_POP, static_cast<uint32_t>(n), 0, false, false, 0, 0, 0);
+  }
+
   static int btb_set(uint32_t end) { return static_cast<int>(((end - 1) >> 4) & ((1u << LG_BTB_SETS) - 1)); }
   static uint32_t line_of_end(uint32_t end) { return (end - 1) & ~15u; }
 
+  /* (F4: fetch is fetch68k.sv's: a redirect reaches it as a command) */
   void flush_fetch(uint32_t pc) {
-    ++tag;
-    outstanding = 0;
-    fpc = pc;
-    fstart_known = true;
-    fstart = pc;
+    (void)pc;
   }
 
   /* ---- S6: the L1I: F1, the RTL's (l1i68k.sv) ---- */
@@ -1151,9 +1184,8 @@ struct model {
   void l1i_invalidate(int op, uint32_t addr) {
     /* (F1: the lines are the RTL's, l1i68k.sv, which drops them; a page is
      * TC.P's there too) */
-    ++inv_epoch;
     blocks.clear();
-    fetch_hold = true;
+    f4_inv = true;
     ++g_stats.ic_invals;
     if(trace) {
       fprintf(stderr, "[fe68k] I-cache invalidate op %d at %08x\n", op, addr);
@@ -1205,8 +1237,10 @@ struct model {
      * push is not in the retired RAS yet */
     if(mc and not recs.empty() and recs.front().ras_push != 0) {
       spec.push(recs.front().ras_push);
+      f4_rs_push = true;
+      f4_rs_pv = recs.front().ras_push;
     }
-    fetch_hold = false;
+    f4_rs = true;
     running = true;
     stopped = false;
     ++g_stats.restarts;
@@ -1223,6 +1257,7 @@ struct model {
       dpc = recs.front().npc;
       mc_start();   /* (q is empty: no head wait) */
       flush_fetch(dpc);
+      f4_rs_pc = dpc;
       ++g_stats.mc_restarts;
     }
     else {
@@ -1231,6 +1266,7 @@ struct model {
       mc_arm = false;
       dpc = pc;
       flush_fetch(pc);
+      f4_rs_pc = pc;
       irq_hold = not restart_irq;
       g_stats.stop_wakes += restart_irq ? 1 : 0;
     }
@@ -1282,6 +1318,7 @@ struct model {
       return;
     }
     spec = hist_at_dpc();
+    f4_cmd(F4_STEER, 0, 0, false, false, 0, target, dpc);
     blocks.clear();
     r.npc = target;
     dpc = target;
@@ -1344,68 +1381,13 @@ struct model {
     if(irq == 0 and vec == 10 and g_jret.on) {
       recs.back().ras_push = dpc + 2;
       spec.push(dpc + 2);
+      f4_cmd(F4_PUSH, 0, 0, false, false, 0, 0, dpc + 2);
       ++g_stats.linea_pushes;
     }
     return true;
   }
 
   /* ---- fetch ---- */
-  /* S6: the predecode's predictions for a block fetch has the line of (an
-   * L1I hit): from the first instruction start fetch knows (fstart), along
-   * the complete lengths, the branches whose target the line's bytes give
-   * -- Bcc / DBcc (taken by the PHT), BRA, BSR -- and RTS (the RAS's top),
-   * each at its end.  Where a length is incomplete fetch no longer knows the
-   * boundaries (fstart unknown until the next redirect or predicted target).
-   * Returns the candidates; fstart moves past the line's last instruction */
-  std::vector<pred_rec> pd_scan(const fblock &bl) {
-    std::vector<pred_rec> out;
-    if(not fstart_known or fstart < bl.start or (fstart & 1) != 0) {
-      fstart_known = false;
-      return out;
-    }
-    uint32_t a = fstart;
-    while(a < bl.line + 16) {
-      const pd_t &p = bl.pd[(a - bl.line) / 2];
-      if(p.inc or p.len == 0) {
-	fstart_known = false;
-	return out;
-      }
-      const uint32_t end = a + p.len;
-      const uint32_t o = a - bl.line;
-      const uint16_t op = static_cast<uint16_t>((bl.b[o] << 8) | bl.b[o + 1]);
-      const auto w16 = [&](uint32_t off) {
-	return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>((bl.b[off] << 8) | bl.b[off + 1])));
-      };
-      bool have = false;
-      uint32_t tgt = 0;
-      if(p.cls == PD_BCC or p.cls == PD_BRA or p.cls == PD_BSR) {
-	const uint8_t d8 = static_cast<uint8_t>(op);
-	if(d8 != 0 and d8 != 0xff) {
-	  tgt = a + 2 + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(d8)));
-	  have = true;
-	}
-	else if(d8 == 0 and p.len == 4) {
-	  tgt = a + 2 + w16(o + 2);
-	  have = true;
-	}
-      }
-      else if(p.cls == PD_DBCC and p.len == 4) {
-	tgt = a + 2 + w16(o + 2);
-	have = true;
-      }
-      if(p.cls == PD_RTS and not g_jret.jump(end)) {
-	out.push_back(pred_rec{end, BC_RET, true, 0, -1, true});
-      }
-      else if(have) {
-	const int cls = (p.cls == PD_BRA) ? BC_UNCOND : (p.cls == PD_BSR) ? BC_CALL : BC_COND;
-	out.push_back(pred_rec{end, cls, true, tgt, -1, true});
-      }
-      a = end;
-    }
-    fstart = a;
-    return out;
-  }
-
   /* F1: the L1I is the RTL's (l1i68k.sv).  Fetch issues a block's lookup
    * (fetch_issue: the translation, then the line's PA to the L1I) and
    * completes the block the next tick with the answer (fetch_complete: an
@@ -1413,10 +1395,8 @@ struct model {
    * unless a fill of it is already in flight).  A cache-inhibited line is
    * never looked up: it completes as a miss at once.  The lookup out this
    * tick (lk_out) is answered at the next (lk_rsp_*, fe68k_l1i_rsp) */
-  bool lk_out = false;              /* the lookup issued this tick: answered at the next */
   bool lk_here = false;             /* a lookup issued last tick: its answer is in lk_rsp_* */
   fblock lk_bl;                     /* the block it is for (translated, no bytes yet) */
-  uint32_t lk_tag = 0;              /* the fetch tag it was issued under */
   bool lk_rsp_hit = false;
   bool lk_sup = false;              /* the S it was issued in */
   int lk_rsp_tr = 0;                /* F2: the translation (bit 0 hit, 1 untranslated, 2 cache-inhibited) */
@@ -1513,162 +1493,6 @@ struct model {
       }
     }
   }
-  /* fetch's issue: the block at fpc translated; true: a block was made or a
-   * lookup issued (false: nothing done -- a walk, a hold, or a miss with the
-   * port full, retried next tick) */
-  bool fetch_issue() {
-    fblock bl;
-    bl.line = fpc & ~15u;
-    bl.start = fpc;
-    bl.end = bl.line + 16;
-    /* the gsr hold (W6): a gsr writer in the core may change S, and the
-     * translation of a line depends on it unless an ITT matches it in both
-     * states or TC.E is clear and none does */
-    if(m_gsr_busy and not s_free(bl.line)) {
-      ++g_stats.ifetch_holds;
-      return false;
-    }
-    lk_out = true;
-    lk_bl = bl;
-    lk_tag = tag;
-    lk_sup = m_sup;
-    lk_ghr = spec.ghr;
-    return true;
-  }
-  /* F2: last tick's lookup, translated by the RTL: a miss (no ITT, TC.E set,
-   * no ITLB entry) faults the block if a walk of its page faulted (ifl),
-   * else asks for a walk if decode waits on it and is looked up again; a
-   * hit gives the PA and the cache mode, and the L1I's answer (none for a
-   * cache-inhibited line: fetched uncached).  True: a block was made */
-  bool fetch_translated() {
-    fblock bl = lk_bl;
-    if(not(lk_rsp_tr & 1)) {
-      if(ifl_v and ifl_s == lk_sup and ifl_vpn == (bl.line >> 12)) {
-	bl.before = spec;
-	bl.fault = true;
-	blocks.push_back(bl);
-	fpc = bl.line + 16;
-	fstart_known = false;
-	return true;
-      }
-      /* (the walk of its page answered this tick: the fill reaches the
-       * ITLB with the lookup that goes out now -- no second walk) */
-      if(not(if_out and if_sup == lk_sup and if_va == (bl.line & ~0xfffu))) {
-	want_walk(bl.line);
-      }
-      return false;
-    }
-    bl.pa = lk_rsp_pa & ~15u;
-    bl.nc = (lk_rsp_tr & 4) != 0;
-    if(lk_rsp_tr & 2) {
-      ++g_stats.itlb_untranslated;
-      if(trace) {
-	fprintf(stderr, "[fe68k] untranslated fetch %08x (ITT0 %08x ITT1 %08x TC %08x S %d)\n", bl.line, m_itt0, m_itt1,
-		m_tc, lk_sup ? 1 : 0);
-      }
-    }
-    else {
-      ++g_stats.itlb_hits;
-    }
-    return fetch_complete(bl, lk_rsp_hit and not bl.nc, lk_rsp_b);
-  }
-  /* fetch's completion of block bl: hit with the line's bytes b, or a miss.
-   * False: a miss with the port's requests all in flight (nothing done) */
-  bool fetch_complete(fblock bl, bool hit, const uint8_t *b) {
-    bl.before = spec;
-    bool pending = false;
-    for(const fill_rec &fr : fills) {
-      pending |= (fr.line == bl.pa and fr.epoch == inv_epoch and fr.nc == bl.nc);
-    }
-    if(not hit and not pending and (outstanding >= FETCH_OUTSTANDING or fills.size() >= FETCH_FILLS_MAX)) {
-      return false;
-    }
-    if(hit) {
-      for(int k = 0; k < 16; k++) {
-	bl.b[k] = b[k];
-      }
-      for(int k = 0; k < 8; k++) {
-	bl.pd[k] = predecode_one(bl.pa, bl.b, k);
-	g_stats.pd_inc += bl.pd[k].inc ? 1 : 0;
-      }
-      bl.filled = true;
-      ++g_stats.l1i_hits;
-    }
-    /* the BTB entries of this line ending after the start, and on a hit
-     * the predecode's candidates where the BTB has none, in order */
-    std::vector<pred_rec> cand;
-    for(int w = 0; w < BTB_WAYS; w++) {
-      if((bp_hit >> w) & 1u) {
-	const uint32_t sl = (bp_slot >> (3 * w)) & 7u;
-	cand.push_back(pred_rec{bl.line + 2 * sl + 2, static_cast<int>((bp_cls >> (3 * w)) & 7u), true, bp_tgt[w], -1, false});
-      }
-    }
-    const size_t n_btb = cand.size();
-    /* F3: no predictions from the predecode by default (FE68K_PD_PRED=1: on),
-     * the BTB's only -- what an RTL fetch unit without predecode would make */
-    static const bool no_pd_pred = getenv("FE68K_PD_PRED") == nullptr;   /* F3: the default; FE68K_PD_PRED=1 restores them */
-    if(hit and not no_pd_pred) {
-      for(const pred_rec &r : pd_scan(bl)) {
-	bool dup = false;
-	for(size_t i = 0; i < n_btb; i++) {
-	  dup |= (cand[i].end == r.end);
-	}
-	if(not dup) {
-	  cand.push_back(r);
-	}
-      }
-    }
-    else {
-      fstart_known = false;   /* (the line is not here to scan) */
-    }
-    std::sort(cand.begin(), cand.end(), [](const pred_rec &x, const pred_rec &y) { return x.end < y.end; });
-    /* F3c: the RTL's directions, one lookup a block on the history at its
-     * start (the history the lookup went out with: nothing moves it before
-     * the answer, a redirect drops the lookup) */
-    if(lk_ghr != spec.ghr) {
-      fprintf(stderr, "fe68k: the history moved under a lookup at %08x: %012llx -> %012llx\n", bl.start,
-	      static_cast<unsigned long long>(lk_ghr), static_cast<unsigned long long>(spec.ghr));
-      abort();
-    }
-    for(pred_rec r : cand) {
-      if(r.cls == BC_COND) {
-	r.pht = 0;
-	r.ghr = lk_ghr;
-	r.taken = ((bp_dir >> (((r.end - 1) >> 1) & 7u)) & 1u) != 0;
-      }
-      else if(r.cls == BC_RET) {
-	r.target = spec.ras[spec.tos];
-      }
-      apply(spec, r);
-      bl.recs.push_back(r);
-      g_stats.pd_fetch_preds += r.from_pd ? 1 : 0;
-      if(r.taken) {
-	bl.end = r.end;
-	bl.taken = true;
-	bl.target = r.target;
-	fstart_known = true;
-	fstart = r.target;
-	break;
-      }
-    }
-    fpc = bl.taken ? bl.target : bl.line + 16;
-    blocks.push_back(bl);
-    if(not hit) {
-      ++g_stats.l1i_misses;
-      if(not pending) {
-	req_valid = true;
-	req_tag = tag & 15;
-	req_addr = bl.pa;
-	req_nc = bl.nc;
-	fills.push_back(fill_rec{bl.pa, tag, inv_epoch, bl.nc});
-	g_stats.nc_fetches += bl.nc ? 1 : 0;
-	++outstanding;
-	++g_stats.fetches;
-      }
-    }
-    return true;
-  }
-
   /* F3: a block's history checkpoint, as the RTL keeps it: the ghr, the RAS's
    * top index, its valid count and its top entry -- not the whole stack.  A
    * repair to it keeps the stack fetch has now, so the entries below the
@@ -1702,7 +1526,19 @@ struct model {
   /* decode redirects fetch: block bi ends at end, taken to target (taken), or
    * runs on to its line's end (not taken); the blocks after it go, and the
    * speculative history is h */
-  void resteer(size_t bi, uint32_t end, bool taken, uint32_t target, const hist_t &h) {
+  void resteer(size_t bi, uint32_t end, bool taken, uint32_t target, bool incl, int hop) {
+    /* F4: the history = block bi's checkpoint + its predictions before end
+     * (with incl, at end too) + hop (1: push end, a direct call decode
+     * found; 2: pop, a return) -- what fetch68k.sv computes from the same
+     * command */
+    hist_t h = hist_at(blocks[bi], end, incl);
+    if(hop == 1) {
+      h.push(end);
+    }
+    else if(hop == 2) {
+      h.pop();
+    }
+    f4_cmd(F4_RESTEER, static_cast<uint32_t>(bi), end, taken, incl, hop, target, 0);
     fblock &bl = blocks[bi];
     std::vector<pred_rec> keep;
     for(const pred_rec &r : bl.recs) {
@@ -2054,7 +1890,7 @@ struct model {
       if(trace) {
 	fprintf(stderr, "[fe68k] %08x: fetch predicted a branch ending at %08x, mid-instruction\n", dpc, e);
       }
-      resteer(bi, e, false, 0, hist_at(blocks[bi], e, false));
+      resteer(bi, e, false, 0, false, 0);
       return false;
     }
     int n_core = 0;
@@ -2258,7 +2094,7 @@ struct model {
 		BC_NAMES[L.cls]);
       }
       if(blocks[bi].taken and blocks[bi].end == npc) {
-	resteer(bi, npc, false, 0, hist_at(blocks[bi], npc, false));
+	resteer(bi, npc, false, 0, false, 0);
       }
       have_rec = false;
     }
@@ -2281,7 +2117,7 @@ struct model {
 	/* a stale target: decode has the right one */
 	ptgt = dtgt;
 	++g_stats.resteers;
-	resteer(bi, npc, true, dtgt, hist_at(blocks[bi], npc, true));
+	resteer(bi, npc, true, dtgt, true, 0);
       }
     }
     else if(L.cls == BC_UNCOND or (L.cls == BC_CALL and L.direct) or L.cls == BC_RET) {
@@ -2299,7 +2135,7 @@ struct model {
 	}
       }
       ++g_stats.resteers;
-      resteer(bi, npc, true, ptgt, h);
+      resteer(bi, npc, true, ptgt, false, (L.cls == BC_RET) ? 2 : (L.cls == BC_CALL) ? 1 : 0);
     }
     const bool taken_end = blocks[bi].taken and blocks[bi].end == npc;
     if(pred != taken_end) {
@@ -2375,13 +2211,10 @@ struct model {
     }
     /* the blocks decode is done with */
     if(pred) {
-      blocks.erase(blocks.begin(), blocks.begin() + static_cast<long>(bi) + 1);
+      pop_n(bi + 1);
     }
     else {
-      while(not blocks.empty() and blocks.front().filled and not blocks.front().taken and
-	    blocks.front().end <= npc) {
-	blocks.pop_front();
-      }
+      pop_done(npc);
     }
     dpc = pred ? ptgt : npc;
     return true;
@@ -2416,7 +2249,7 @@ struct model {
       if(trace) {
 	fprintf(stderr, "[fe68k] %08x: millicode entry needs the bytes past a predicted-taken end %08x\n", dpc, e);
       }
-      resteer(bi, e, false, 0, hist_at(blocks[bi], e, false));
+      resteer(bi, e, false, 0, false, 0);
       return false;
     }
     if(q.size() + MC_ENTRY_UOPS > UOPQ_MAX) {
@@ -2453,9 +2286,7 @@ struct model {
     ++g_stats.insns;
     ++g_stats.mc_insns;
     /* the blocks decode is done with, as after any non-branch */
-    while(not blocks.empty() and blocks.front().filled and not blocks.front().taken and blocks.front().end <= npc) {
-      blocks.pop_front();
-    }
+    pop_done(npc);
     dpc = npc;
     if(recs.back().rte) {
       /* S6: RTE returns to the pc the newest exception stacked (the ERS) */
@@ -2815,6 +2646,16 @@ struct model {
     return true;
   }
 
+  void f4_rh_set(int op, bool took, uint32_t v) {
+    if(f4_rh) {
+      std::cerr << "fe68k: two retired-history ops in a tick\n";
+      abort();
+    }
+    f4_rh = true;
+    f4_rh_op = op;
+    f4_rh_took = took;
+    f4_rh_val = v;
+  }
   /* ---- training, from the core's retire-time branch report ---- */
   void retire_branch(uint32_t pc, uint32_t target, bool took, bool fault, int idx) {
     bpu_e &e = bpu[idx & (BPU_TBL - 1)];
@@ -2858,6 +2699,7 @@ struct model {
       }
       if(e.ras_push != 0) {
 	ret.push(e.ras_push);
+	f4_rh_set(2, false, e.ras_push);
       }
       else if(e.ers < 0) {
 	ers_ret.pop();
@@ -2907,12 +2749,21 @@ struct model {
     hist_t &h = e.mc ? mret : ret;
     if(e.shifted) {
       h.shift(took);
+      if(not e.mc) {
+	f4_rh_set(1, took, 0);
+      }
     }
     if(e.cls == BC_CALL) {
       h.push(e.npc);
+      if(not e.mc) {
+	f4_rh_set(2, false, e.npc);
+      }
     }
     else if(e.cls == BC_RET) {
       h.pop();
+      if(not e.mc) {
+	f4_rh_set(3, false, 0);
+      }
     }
     e.v = false;
   }
@@ -2942,9 +2793,7 @@ struct model {
 	    bool br_valid, uint32_t br_pc, uint32_t br_target, bool br_took, bool br_fault, int br_idx) {
     restart_ack = false;
     irq_ack = false;
-    req_valid = false;
-    lk_here = lk_out;   /* F1: last tick's lookup is answered now (fe68k_l1i_rsp) */
-    lk_out = false;
+    /* (F4c: lk_here, the lookup fetch68k has out this cycle, is the view's) */
     up_v = false;
     up = bp_upd();
     /* FE68K_TRACE_FROM=N: the trace from the model's Nth tick (a long run's
@@ -3082,74 +2931,16 @@ struct model {
      * requested since the last invalidate goes into the L1I (with its
      * predecode) and to every block waiting for its line, whatever fetch
      * redirect it was requested under (the bytes are the line's) */
+    /* (F4c: the fill response is fetch68k.sv's: it fills the blocks
+     * waiting for its line, which decode sees in its view) */
     if(rsp_valid) {
-      if(fills.empty() or fills.front().line != rsp_addr) {
-	std::cerr << "fe68k: a fetch response for line " << std::hex << rsp_addr << " with "
-		  << (fills.empty() ? 0 : fills.front().line) << " requested first" << std::dec << "\n";
-	abort();
-      }
-      const fill_rec fr = fills.front();
-      fills.pop_front();
-      if(fr.tag == tag and (rsp_tag & 15) == (tag & 15)) {
-	--outstanding;
-      }
-      const bool bad = (rsp_tag & 16) != 0;   /* fe_cxx.sv: an uncached fill's bus error */
-      if(bad and not fr.nc) {
-	std::cerr << "fe68k: a bus error for the cached fill of line " << std::hex << fr.line << std::dec << "\n";
-	abort();
-      }
-      if(fr.epoch == inv_epoch and fr.nc) {
-	/* an uncached fill: its bytes and predecode go to the blocks waiting
-	 * for it, never into the L1I; a bus error faults them (a wrong-path
-	 * prefetch into empty space: nothing, unless decode reaches it) */
-	uint8_t b[16];
-	for(int k = 0; k < 16; k++) {
-	  b[k] = static_cast<uint8_t>(w[k / 4] >> (24 - 8 * (k % 4)));
-	}
-	g_stats.nc_fetch_buserrs += bad ? 1 : 0;
-	for(fblock &bl : blocks) {
-	  if(not bl.filled and not bl.fault and bl.nc and bl.pa == fr.line) {
-	    if(bad) {
-	      bl.fault = true;
-	      continue;
-	    }
-	    for(int k = 0; k < 16; k++) {
-	      bl.b[k] = b[k];
-	    }
-	    for(int k = 0; k < 8; k++) {
-	      bl.pd[k] = predecode_one(fr.line, b, k);
-	    }
-	    bl.filled = true;
-	  }
-	}
-      }
-      else if(fr.epoch == inv_epoch) {
-	uint8_t b[16];
-	for(int k = 0; k < 16; k++) {
-	  b[k] = static_cast<uint8_t>(w[k / 4] >> (24 - 8 * (k % 4)));
-	}
-	/* (F1: the RTL's L1I installed the line; the waiting blocks take its
-	 * bytes and their predecode here) */
-	++g_stats.l1i_fills;
-	pd_t pd[8];
-	for(int k = 0; k < 8; k++) {
-	  pd[k] = predecode_one(fr.line, b, k);
-	  g_stats.pd_inc += pd[k].inc ? 1 : 0;
-	}
-	for(fblock &bl : blocks) {
-	  if(not bl.filled and not bl.fault and not bl.nc and bl.pa == fr.line) {
-	    for(int k = 0; k < 16; k++) {
-	      bl.b[k] = b[k];
-	    }
-	    for(int k = 0; k < 8; k++) {
-	      bl.pd[k] = pd[k];
-	    }
-	    bl.filled = true;
-	  }
-	}
-      }
+      ++g_stats.l1i_fills;
+      g_stats.nc_fetch_buserrs += (rsp_tag & 16) ? 1 : 0;
+      (void)rsp_addr;
+      (void)w;
     }
     /* decode (behind the long-flow sequencer) */
+    ++f4c_tick;
     if(running) {
       drain_seq();
       if(irq_level > 0 and (in_mc or not seqq.empty())) {
@@ -3171,29 +2962,52 @@ struct model {
 	  break;
 	}
       }
-      /* fetch ahead */
-      uint32_t ahead = 0;
-      for(const fblock &bl : blocks) {
-	ahead += bl.end - bl.start;
-      }
-      /* The top 16-byte line (0xfffffff0) is never fetched: its block end would
-       * wrap to 0, and the block bounds here are plain 32-bit compares.  Only a
-       * wrong path gets there in practice; fetch stalls until the restart.  A
-       * correct-path pc there would hang the run (visible, not silent). */
-      const auto can = [&]() {
-	return not stopped and not fetch_hold and (fpc & ~15u) != 0xfffffff0u and (blocks.empty() or not blocks.back().fault);
-      };
-      /* F1: last tick's lookup completes its block (unless fetch was
-       * redirected since: a new tag or pc; or a miss with the port full:
-       * looked up again), then the next lookup goes out */
-      if(lk_here and can() and lk_tag == tag and lk_bl.start == fpc and fetch_translated()) {
-	ahead += blocks.back().end - blocks.back().start;
-      }
-      if(can() and ahead < FETCH_AHEAD) {
-	fetch_issue();
+      /* F4c: fetch is fetch68k.sv's; a translation miss it reported last
+       * cycle asks for a walk (the policy is decode's: bytes_wait is this
+       * tick's) */
+      if(f4v_tmiss) {
+	want_walk_rtl(f4v_tmiss_line, f4v_tmiss_sup);
       }
     }
     hand_over();
+  }
+
+  uint64_t f4c_tick = 0;
+  /* F4c: the unit's view (fe68k_f4_view, before the tick) of last cycle's
+   * fetch: a translation miss on line f4v_tmiss_line in S f4v_tmiss_sup */
+  bool f4v_tmiss = false, f4v_tmiss_sup = false;
+  uint32_t f4v_tmiss_line = 0;
+  uint32_t f4v_fpc = 0;   /* the fetch pc after the unit applied last tick's commands */
+  /* the last ITLB fill sent (a walk's answer): a miss reported for its page
+   * in the next few cycles was looked up before the fill reached the ITLB,
+   * and needs no walk */
+  bool lf_v = false, lf_sup = false;
+  uint32_t lf_va = 0;
+  uint64_t lf_tick = 0;
+  void want_walk_rtl(uint32_t line, bool sup) {
+    /* only for the line fetch is still on (no redirect since the lookup:
+     * not last tick's commands, not this tick's) */
+    if((f4v_fpc & ~15u) != line) {
+      return;
+    }
+    for(int c = 0; c < f4_ncmd; c++) {
+      if(f4_cmds[c].op == F4_RESTEER or f4_cmds[c].op == F4_STEER) {
+	return;
+      }
+    }
+    if(f4_rs or f4_inv) {
+      return;
+    }
+    if(lf_v and lf_sup == sup and lf_va == (line & ~0xfffu) and f4c_tick - lf_tick <= 4) {
+      return;
+    }
+    if(sup != m_sup) {
+      return;   /* (S changed since the lookup: the next one asks) */
+    }
+    if(ifl_v and ifl_s == sup and ifl_vpn == (line >> 12)) {
+      return;   /* (its walk faulted since the lookup: the next makes the faulted block) */
+    }
+    want_walk(line);
   }
 
   /* R1: hand whole flows from q (past those handed) to the sequencer: at
@@ -3513,6 +3327,116 @@ extern "C" void fe68k_mmu(int tc, int itt0, int itt1, int sup, int gsr_busy, int
 			static_cast<uint32_t>(rsp_mmusr), static_cast<uint32_t>(rsp_pa));
 }
 
+/* F4b: the tick's fetch commands, packed for fetch68k.sv (its cmd input:
+ * word 0 the flags, 1 the step, 2 the restart pc, 3 its RAS push, 4 the
+ * faulted page, 5 the retired push; from bit 256, 128 bits a command) */
+extern "C" void fe68k_f4_cmds(uint32_t *v) {
+  fe68k::model &m = fe68k::g_model;
+  for(int k = 0; k < 32; k++) {
+    v[k] = 0;
+  }
+  v[0] = (m.f4_stepped ? 1u : 0u) | (m.f4_inv ? 2u : 0u) | (m.f4_rs ? 4u : 0u) | (m.f4_rs_push ? 8u : 0u) |
+	 (m.running ? 16u : 0u) | (m.stopped ? 32u : 0u) | (m.ifl_v ? 64u : 0u) | (m.ifl_s ? 128u : 0u) |
+	 (m.f4_rh ? 256u : 0u) | (m.f4_rh_took ? 512u : 0u) | (static_cast<uint32_t>(m.f4_rh_op & 3) << 10);
+  v[1] = m.f4_step;
+  v[2] = m.f4_rs_pc;
+  v[3] = m.f4_rs_pv;
+  v[4] = m.ifl_vpn;
+  v[5] = m.f4_rh_val;
+  for(int c = 0; c < m.f4_ncmd; c++) {
+    const fe68k::model::f4_cmd_t &x = m.f4_cmds[c];
+    v[8 + 4 * c] = static_cast<uint32_t>(x.op & 15) | ((x.k & 7u) << 4) | (x.taken ? 256u : 0u) | (x.incl ? 512u : 0u) |
+		   (static_cast<uint32_t>(x.hop & 3) << 10);
+    v[9 + 4 * c] = x.end;
+    v[10 + 4 * c] = x.tgt;
+    v[11 + 4 * c] = x.val;
+  }
+}
+static uint64_t f4_bits(const uint32_t *v, int lsb, int w) {
+  uint64_t x = 0;
+  for(int i = 0; i < w; i++) {
+    const int b = lsb + i;
+    x |= static_cast<uint64_t>((v[b / 32] >> (b % 32)) & 1u) << i;
+  }
+  return x;
+}
+
+/* F4c: fetch68k.sv's view for this tick's decode (before fe68k_tick):
+ * stage A's queue (qn blocks, 538 bits each) and speculative history, the
+ * lookup it has out (answered this cycle: bp68k's shadow check), and last
+ * cycle's fetch (st: {translation miss, faulted block, untranslated, ITLB
+ * hit, fill requested, L1I miss, L1I hit, uncached}) */
+extern "C" void fe68k_f4_view(int qn, const uint32_t *q, const uint32_t *spec, int lk, int lk_start, int lk_ghr_lo,
+			      int lk_ghr_hi, int st, int st_line, int st_sup, int fpc) {
+  fe68k::model &m = fe68k::g_model;
+  m.blocks.clear();
+  for(int i = 0; i < qn; i++) {
+    const int b0 = 538 * i;
+    fe68k::fblock b;
+    b.line = static_cast<uint32_t>(f4_bits(q, b0 + 506, 32));
+    b.start = static_cast<uint32_t>(f4_bits(q, b0 + 474, 32));
+    b.end = static_cast<uint32_t>(f4_bits(q, b0 + 442, 32));
+    b.target = static_cast<uint32_t>(f4_bits(q, b0 + 410, 32));
+    b.pa = static_cast<uint32_t>(f4_bits(q, b0 + 378, 32));
+    b.taken = f4_bits(q, b0 + 377, 1) != 0;
+    b.nc = f4_bits(q, b0 + 376, 1) != 0;
+    b.fault = f4_bits(q, b0 + 375, 1) != 0;
+    b.filled = f4_bits(q, b0 + 374, 1) != 0;
+    if(b.filled) {
+      for(int k = 0; k < 4; k++) {
+	const uint32_t w = static_cast<uint32_t>(f4_bits(q, b0 + 246 + 32 * k, 32));
+	for(int j = 0; j < 4; j++) {
+	  b.b[4 * k + j] = static_cast<uint8_t>(w >> (24 - 8 * j));
+	}
+      }
+      for(int k = 0; k < 8; k++) {
+	b.pd[k] = fe68k::predecode_one(b.pa, b.b, k);
+      }
+    }
+    b.before.ghr = f4_bits(q, b0 + 39, 48);
+    b.before.tos = static_cast<int>(f4_bits(q, b0 + 36, 3));
+    b.before.n = static_cast<int>(f4_bits(q, b0 + 32, 4));
+    b.before.ras[b.before.tos] = static_cast<uint32_t>(f4_bits(q, b0, 32));
+    const int nr = static_cast<int>(f4_bits(q, b0 + 243, 3));
+    for(int r = 0; r < nr; r++) {
+      fe68k::pred_rec x{0, 0, false, 0, -1};
+      x.end = b.line + 2 * static_cast<uint32_t>(f4_bits(q, b0 + 231 + 3 * r, 3)) + 2;
+      x.cls = static_cast<int>(f4_bits(q, b0 + 219 + 3 * r, 3));
+      x.taken = f4_bits(q, b0 + 215 + r, 1) != 0;
+      x.target = static_cast<uint32_t>(f4_bits(q, b0 + 87 + 32 * r, 32));
+      if(x.cls == fe68k::BC_COND) {
+	x.pht = 0;
+	x.ghr = b.before.ghr;
+      }
+      b.recs.push_back(x);
+    }
+    m.blocks.push_back(b);
+  }
+  m.spec.ghr = f4_bits(spec, 263, 48);
+  m.spec.tos = static_cast<int>(f4_bits(spec, 260, 3));
+  m.spec.n = static_cast<int>(f4_bits(spec, 256, 4));
+  for(int k = 0; k < fe68k::RAS_DEPTH; k++) {
+    m.spec.ras[k] = static_cast<uint32_t>(f4_bits(spec, 32 * k, 32));
+  }
+  m.lk_here = lk != 0;
+  m.lk_bl = fe68k::fblock();
+  m.lk_bl.start = static_cast<uint32_t>(lk_start);
+  m.lk_bl.line = static_cast<uint32_t>(lk_start) & ~15u;
+  m.lk_ghr = (static_cast<uint64_t>(static_cast<uint32_t>(lk_ghr_hi)) << 32) | static_cast<uint32_t>(lk_ghr_lo);
+  const uint32_t s = static_cast<uint32_t>(st);
+  fe68k::g_stats.nc_fetches += (s & 1) ? 1 : 0;
+  fe68k::g_stats.l1i_hits += (s & 2) ? 1 : 0;
+  fe68k::g_stats.l1i_misses += (s & 4) ? 1 : 0;
+  fe68k::g_stats.fetches += (s & 8) ? 1 : 0;
+  fe68k::g_stats.itlb_hits += (s & 16) ? 1 : 0;
+  fe68k::g_stats.itlb_untranslated += (s & 32) ? 1 : 0;
+  fe68k::g_stats.ifetch_holds += (s & 256) ? 1 : 0;
+  m.f4v_tmiss = (s & 128) != 0;
+  m.f4v_tmiss_line = static_cast<uint32_t>(st_line);
+  m.f4v_tmiss_sup = st_sup != 0;
+  m.f4v_fpc = static_cast<uint32_t>(fpc);
+}
+
 extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_active, int dec_hold,
 			   int restart_valid, int restart_pc, int restart_mc, int exc_req, int exc_pc, int exc_upc,
 			   int irq_level, int inv_valid, int inv_op, int inv_addr,
@@ -3524,6 +3448,15 @@ extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_ac
   (void)br_type;   /* the front end keeps each branch's class in its bpu table */
   const uint32_t w[4] = {static_cast<uint32_t>(rsp_w0), static_cast<uint32_t>(rsp_w1),
 			 static_cast<uint32_t>(rsp_w2), static_cast<uint32_t>(rsp_w3)};
+  {
+    /* F4b: this tick's fetch commands (fe68k_f4_cmds) */
+    fe68k::model &m = fe68k::g_model;
+    m.f4_ncmd = 0;
+    m.f4_inv = m.f4_rs = m.f4_rs_push = m.f4_rh = m.f4_rh_took = false;
+    m.f4_rh_op = 0;
+    m.f4_rs_pc = m.f4_rs_pv = m.f4_rh_val = 0;
+    m.f4_stepped = false;
+  }
   fe68k::g_model.inv_in(inv_valid != 0, inv_op, static_cast<uint32_t>(inv_addr));
   fe68k::g_model.restart_irq_in = (restart_mc & 2) != 0;   /* B5: core.sv restart_irq */
   fe68k::g_model.tick(rst != 0, ack0, ack1 != 0, dq_clear != 0, restart_valid != 0,
@@ -3532,6 +3465,11 @@ extern "C" void fe68k_tick(int rst, int ack0, int ack1, int dq_clear, int dec_ac
 		      irq_level, rsp_valid != 0, static_cast<uint32_t>(rsp_tag), static_cast<uint32_t>(rsp_addr), w,
 		      br_valid != 0, static_cast<uint32_t>(br_pc), static_cast<uint32_t>(br_target), br_took != 0,
 		      br_fault != 0, br_bpu_idx);
+  if(rst == 0) {
+    fe68k::model &m = fe68k::g_model;
+    ++m.f4_step;
+    m.f4_stepped = true;
+  }
 }
 
 /* a lane field of a uop (FO_VALID..FO_BWB) */
@@ -3626,20 +3564,10 @@ extern "C" int fe68k_out(int idx) {
   switch(idx) {
   case FO_PAIR: return 0;
   case FO_RESTART_ACK: return g_model.restart_ack;
-  case FO_REQ_VALID: return g_model.req_valid;
-  case FO_REQ_TAG: return static_cast<int>(g_model.req_tag);
-  case FO_REQ_ADDR: return static_cast<int>(g_model.req_addr);
-  case FO_REQ_NC: return g_model.req_nc ? 1 : 0;
-  case FO_LK_VALID: return g_model.lk_out ? 1 : 0;
-  case FO_LK_VA: return static_cast<int>(g_model.lk_bl.line);
-  case FO_LK_SUP: return g_model.lk_sup ? 1 : 0;
   case FO_IF_VALID: return g_model.if_out ? 1 : 0;
   case FO_IF_VA: return static_cast<int>(g_model.if_va | (g_model.if_sup ? 1u : 0u) | (g_model.if_nc ? 2u : 0u));
   case FO_IF_PA: return static_cast<int>(g_model.if_pa);
-  /* F3c: the predictors' lookup (with FO_LK_VA) and training port */
-  case FO_LK_START: return static_cast<int>(g_model.lk_bl.start & 15u);
-  case FO_LK_GHR_LO: return static_cast<int>(static_cast<uint32_t>(g_model.lk_ghr));
-  case FO_LK_GHR_HI: return static_cast<int>(static_cast<uint32_t>(g_model.lk_ghr >> 32));
+  /* F3c: the predictors' training port */
   case FO_UP_CTL:
     return g_model.up_v ? (1 | (g_model.up.cond ? 2 : 0) | (g_model.up.took ? 4 : 0) | (g_model.up.btb ? 8 : 0) |
 			   ((g_model.up.cls & 7) << 4))
