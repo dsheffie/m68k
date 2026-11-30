@@ -257,10 +257,11 @@ module fe_cxx(clk,
     * it uncached and keeps nothing; the model uses it once (fe68k.cc fill_rec nc) */
    output logic       ifill_req_nc;
    input logic 	      ifill_rsp_valid;
-   /* every retired store has reached the L1D (l1d.sv gwalk_drained, the
-    * walker's drain rule): a fill goes to the L2 only then, so its probe of
-    * the L1D sees what the program has stored (code written without a
-    * CPUSH, then run: smc_l2) */
+   /* every retired store has reached the L1D (core_l1d_l1i.sv: no retired
+    * store still in the LSU, whose entry the l1d frees when it has written
+    * it): a fill goes to the L2 only then, so its probe of the L1D sees what
+    * the program has stored (code written without a CPUSH, then run:
+    * smc_l2) */
    input logic 	      ifill_drained;
    input logic 	      ifill_rsp_bad;    /* an uncached fill answered with a bus error */
    input logic [127:0] ifill_rsp_data;

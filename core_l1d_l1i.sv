@@ -1393,7 +1393,10 @@ module core_l1d_l1i(clk,
 	       .ic_inv_op(w_flush_line_req_l1i ? 2'd0 : w_flush_l1i_scope),
 	       .ic_inv_addr(32'(flush_cl_addr)),
 	       .ic_inv_ack(w_cxx_inv_ack),
-	       .ifill_drained(w_l1d_gwalk_drained),
+	       /* every retired store is in the L1D: a plain store's LSU entry is
+		* freed only when the l1d has written it (exec.sv mem_st_done), so
+		* no retired one pending is the drain an I-fill's probe needs */
+	       .ifill_drained(!lsu_sb.retired_pending),
 	       .ifill_req_valid(w_cxx_ifill_req_valid),
 	       .ifill_req_addr(w_cxx_ifill_req_addr),
 	       .ifill_req_nc(w_cxx_ifill_req_nc),

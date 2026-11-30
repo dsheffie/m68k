@@ -6347,3 +6347,25 @@ reached the L1D. This is the walker's drain rule.
 - Suites: directed and random 176 of 177 (`fe68k_unit` as before),
   control-flow, MMU, the ITLB random modes, uisa all clean.
 - No mismatch in the windows. No parcel wrong.
+
+### Status: the fill gate narrowed to retired stores (2026-11-29)
+
+A plain store's LSU entry is freed only when the L1D has written it
+(`exec.sv` `mem_st_done`, store misses included). So "no retired store
+still in the LSU" (`lsu_sb.retired_pending` clear) is exactly "every retired
+store is in the L1D". `core_l1d_l1i.sv` gives `fe_cxx` that, not
+`gwalk_drained`, which also waited for every load miss.
+
+| Window | IPC, no gate (unsafe) | `gwalk_drained` (893cadc) | retired stores only |
+|---|---|---|---|
+| Linux 818.65M | 0.27886 | 0.27487 | 0.27702 (-0.66%) |
+| Mac 2.75B | 0.20070 | 0.19623 | 0.19814 (-1.3%) |
+| Mac 3.0B | 0.26790 | 0.26786 | 0.26788 |
+
+The rest of the cost comes from waiting for every retired store. A fill
+cannot tell which store wrote its line: the LSU has virtual addresses, the
+fill a physical line. Waiting only for stores to the fill's line would need
+the L1D, which has each store's physical line once it is issued, to answer
+"a retired store to this line is pending". Suites as before (176 of 177,
+`fe68k_unit` as before; control-flow, MMU, the ITLB random modes, uisa
+clean); `smc_l2` / `smc_l2_8k` pass; no mismatch in the windows.
