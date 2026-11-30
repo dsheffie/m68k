@@ -3362,7 +3362,10 @@ std::string bp_summary() {
     << g_dirp.allocs << " allocations, " << g_dirp.alloc_fails << " failed); RAS: " << g_stats.linea_pushes
     << " line-A pushes, " << g_stats.jret_preds << " returns predicted as jumps (" << g_jret.jumps << " jump-returns, "
     << g_jret.rets << " returns retired)" << "; indirect predictor: " << g_itp.updates << " updates, "
-    << g_itp.allocs << " allocations, " << g_stats.itp_preds << " fetch predictions";
+    << g_itp.allocs << " allocations, " << g_stats.itp_preds << " fetch predictions"
+    << "; RTL predecode: " << g_stats.pd_rtl_parcels << " parcels, " << g_stats.pd_rtl_agree << " agreed, "
+    << g_stats.pd_rtl_lost << " left incomplete, " << g_stats.pd_rtl_over << " complete where the model's is not, "
+    << g_stats.pd_rtl_wrong << " wrong, " << g_stats.pd_rtl_blocks_none << " filled blocks without it";
   o << "; uncached fetch: " << g_stats.nc_fetches << " lines, " << g_stats.nc_fetch_buserrs << " bus errors";
   o << "; l1i: " << g_stats.l1i_hits << " hits, " << g_stats.l1i_misses << " misses, " << g_stats.l1i_fills
     << " fills, " << g_stats.l1i_evictions << " evictions, " << g_stats.l1i_inv_lines
@@ -3396,6 +3399,21 @@ extern "C" void fe68k_l1i_rsp(int hit, int w0, int w1, int w2, int w3, int evict
   for(int k = 0; k < 16; k++) {
     fe68k::g_model.lk_rsp_b[k] = static_cast<uint8_t>(w[k / 4] >> (24 - 8 * (k % 4)));
   }
+}
+
+/* F5a: the model's predecode of opword op at parcel 0 of a line whose
+ * other 7 parcels are fill (gen_ild68k: the length decoder's ROM):
+ * {len[11:7], inc[6], cls[5:2], route[1:0]} */
+extern "C" int fe68k_pd_probe(int op, int fill) {
+  uint8_t b[16];
+  b[0] = static_cast<uint8_t>(op >> 8);
+  b[1] = static_cast<uint8_t>(op);
+  for(int k = 1; k < 8; k++) {
+    b[2 * k] = static_cast<uint8_t>(fill >> 8);
+    b[2 * k + 1] = static_cast<uint8_t>(fill);
+  }
+  const fe68k::pd_t p = fe68k::predecode_one(0x10000, b, 0);
+  return (static_cast<int>(p.len & 31) << 7) | (p.inc ? 64 : 0) | ((p.cls & 15) << 2) | (p.route & 3);
 }
 
 /* F3c: bp68k.sv's answer to last tick's lookup (fe_cxx.sv, before
@@ -3496,7 +3514,7 @@ static uint64_t f4_bits(const uint32_t *v, int lsb, int w) {
 }
 
 /* F4c: fetch68k.sv's view for this tick's decode (before fe68k_tick):
- * stage A's queue (qn blocks, 538 bits each) and speculative history, the
+ * stage A's queue (qn blocks, 635 bits each) and speculative history, the
  * lookup it has out (answered this cycle: bp68k's shadow check), and last
  * cycle's fetch (st: {translation miss, faulted block, untranslated, ITLB
  * hit, fill requested, L1I miss, L1I hit, uncached}) */
@@ -3505,7 +3523,7 @@ extern "C" void fe68k_f4_view(int qn, const uint32_t *q, const uint32_t *spec, i
   fe68k::model &m = fe68k::g_model;
   m.blocks.clear();
   for(int i = 0; i < qn; i++) {
-    const int b0 = 538 * i;
+    const int b0 = 635 * i;
     fe68k::fblock b;
     b.line = static_cast<uint32_t>(f4_bits(q, b0 + 506, 32));
     b.start = static_cast<uint32_t>(f4_bits(q, b0 + 474, 32));
@@ -3525,6 +3543,61 @@ extern "C" void fe68k_f4_view(int qn, const uint32_t *q, const uint32_t *spec, i
       }
       for(int k = 0; k < 8; k++) {
 	b.pd[k] = fe68k::predecode_one(b.pa, b.b, k);
+      }
+      /* F5a: the RTL's predecode (l1i68k.sv, ild68k.vh), checked against
+       * the model's parcel by parcel: a length it claims must be the
+       * model's (FE68K_PD_LAX=1: counted, not fatal).  F5b: decode uses
+       * the RTL's, and a block without it (its line came from a fill, or
+       * its predecode was not ready) has none: every parcel incomplete
+       * (FE68K_PD_MODEL=1: the model's, as before F5b) */
+      static const bool pd_model = getenv("FE68K_PD_MODEL") != nullptr;
+      const bool rtl_pd = f4_bits(q, b0 + 538, 1) != 0;
+      fe68k::pd_t rpd[8];
+      if(rtl_pd) {
+	static const bool lax = getenv("FE68K_PD_LAX") != nullptr;
+	for(int k = 0; k < 8; k++) {
+	  const uint32_t r = static_cast<uint32_t>(f4_bits(q, b0 + 539 + 12 * k, 12));
+	  const uint32_t rlen = r >> 7, rcls = (r >> 2) & 15u, rroute = r & 3u;
+	  const bool rinc = ((r >> 6) & 1u) != 0;
+	  const fe68k::pd_t &m = b.pd[k];
+	  rpd[k].len = static_cast<uint8_t>(rlen);
+	  rpd[k].inc = rinc;
+	  rpd[k].cls = static_cast<uint8_t>(rcls);
+	  rpd[k].route = static_cast<uint8_t>(rroute);
+	  ++fe68k::g_stats.pd_rtl_parcels;
+	  if(rinc) {
+	    fe68k::g_stats.pd_rtl_lost += m.inc ? 0 : 1;
+	    continue;
+	  }
+	  if(m.inc) {
+	    ++fe68k::g_stats.pd_rtl_over;   /* (the model's is incomplete: decode's full decode checks it) */
+	    continue;
+	  }
+	  if(rlen == m.len and rcls == m.cls and rroute == m.route) {
+	    ++fe68k::g_stats.pd_rtl_agree;
+	    continue;
+	  }
+	  ++fe68k::g_stats.pd_rtl_wrong;
+	  if(not lax or fe68k::g_stats.pd_rtl_wrong <= 20) {
+	    const uint16_t op = static_cast<uint16_t>((b.b[2 * k] << 8) | b.b[2 * k + 1]);
+	    fprintf(stderr, "fe68k: PD MISMATCH %08x op %04x: rtl len %u cls %u route %u, model len %u inc %d cls %u route %u\n",
+		    b.line + 2 * static_cast<uint32_t>(k), op, rlen, rcls, rroute, m.len, m.inc ? 1 : 0, m.cls, m.route);
+	  }
+	  if(not lax) {
+	    abort();
+	  }
+	}
+      }
+      if(not pd_model) {
+	for(int k = 0; k < 8; k++) {
+	  if(rtl_pd) {
+	    b.pd[k] = rpd[k];
+	  }
+	  else {
+	    b.pd[k] = fe68k::pd_t();   /* (incomplete) */
+	  }
+	}
+	fe68k::g_stats.pd_rtl_blocks_none += rtl_pd ? 0 : 1;
       }
     }
     b.before.ghr = f4_bits(q, b0 + 39, 48);

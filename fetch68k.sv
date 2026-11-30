@@ -20,7 +20,7 @@
  * Geometry (fe68k.cc): 4 blocks, each a 16-byte line's bytes [start, end),
  * up to 4 predictions (the BTB's ways); 8 fills tracked, 4 of the current
  * fetch tag in flight; 64 bytes fetched ahead; an 8-entry RAS. */
-module fetch68k(input logic clk,
+module fetch68k #(parameter BLK_W = 635) (input logic clk,
 		input logic 	     reset,
 		input logic 	     cmd_v,
 		input logic [1023:0] cmd,
@@ -34,6 +34,8 @@ module fetch68k(input logic clk,
 		input logic [31:0]   a_pa,
 		input logic 	     a_hit,
 		input logic [127:0]  a_w,
+		input logic [95:0]   a_pd,
+		input logic 	     a_pd_ok,
 		input logic [3:0]    a_bp_hit,
 		input logic [11:0]   a_bp_slot,
 		input logic [11:0]   a_bp_cls,
@@ -71,7 +73,7 @@ module fetch68k(input logic clk,
 		output logic 	     req_nc,
 		/* decode's view: stage A's queue and history */
 		output logic [2:0]   view_qn,
-		output logic [4*538-1:0] view_q,
+		output logic [4*BLK_W-1:0] view_q,
 		output logic [310:0] view_spec,
 		output logic [31:0]  view_fpc,
 		/* last cycle's fetch, for the model's statistics and its ITLB walk
@@ -95,6 +97,8 @@ module fetch68k(input logic clk,
    } hist_t;
 
    typedef struct packed {
+      logic [95:0] pd;       /* F5a: the line's predecode (l1i68k), 12 bits a parcel ... */
+      logic 	   pd_ok;    /* ... when its line hit with it ready */
       logic [31:0] line;
       logic [31:0] start;
       logic [31:0] fin;      /* the model's end */
@@ -510,6 +514,8 @@ module fetch68k(input logic clk,
 			      begin
 				 t_b.w = a_w;
 				 t_b.filled = 1'b1;
+				 t_b.pd = a_pd;
+				 t_b.pd_ok = a_pd_ok;
 				 n_st[1] = 1'b1;
 			      end
 			    else
@@ -631,7 +637,7 @@ module fetch68k(input logic clk,
      begin
 	for(int i = 0; i < NQ; i++)
 	  begin
-	     view_q[538*i +: 538] = t_a_q[i];
+	     view_q[BLK_W*i +: BLK_W] = t_a_q[i];
 	  end
      end
 

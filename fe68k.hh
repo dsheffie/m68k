@@ -29,6 +29,8 @@ struct stats_t {
   uint64_t restarts = 0;
   uint64_t fetches = 0;      /* fetch-port lines requested */
   uint64_t jret_preds = 0;   /* RTSes predicted as jumps (fe68k.cc jret_t) */
+  uint64_t pd_rtl_parcels = 0, pd_rtl_agree = 0, pd_rtl_lost = 0, pd_rtl_over = 0, pd_rtl_wrong = 0;   /* F5a */
+  uint64_t pd_rtl_blocks_none = 0;   /* F5b: filled blocks decode saw without the RTL's predecode */
   uint64_t itp_preds = 0;   /* fetch's lookups the indirect-target predictor answered (bp68k.sv) */
   uint64_t linea_pushes = 0; /* line-A entries that pushed the RAS */
   uint64_t nc_fetches = 0;   /* of them uncached (a cache-inhibited ITT or page) */

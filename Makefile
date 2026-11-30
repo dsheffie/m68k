@@ -29,7 +29,7 @@ UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DF
 FE68K_OBJ = fe68k.o uisa_machine.o
 OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
 
-SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv dec68k.sv fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv dec68k.sv fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv ild68k_rom.sv ild68k.vh ild68k_map.hex machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -94,6 +94,7 @@ endif
 
 # the PLA slice's ROM images ($readmemh): absolute, as runs start elsewhere
 VFLAGS_EXTRA += +define+PLA_MAP_HEX=\"$(abspath pla68k_map.hex)\" +define+PLA_CROWS_HEX=\"$(abspath pla68k_crows.hex)\"
+VFLAGS_EXTRA += +define+ILD_MAP_HEX=\"$(abspath ild68k_map.hex)\"
 
 DEP = $(OBJ:.o=.d)
 
@@ -155,6 +156,12 @@ m68k_gen: m68k_gen.o $(Q8_OBJ) uisa_machine.o
 # the C++ 68k front end alone, through its DPI entry points (m68k_tests/run_m68k.py)
 m68k_tests/fe68k_unit: m68k_tests/fe68k_unit.cc fe68k.o uisa_machine.o fe68k_mc.hh fe68k_mcsym.inc
 	$(CXX) $(UISA_MODEL_FLAGS) -I. m68k_tests/fe68k_unit.cc fe68k.o uisa_machine.o -o $@
+
+# F5a: the length decoder's ROM, from the model's predecode
+gen_ild68k: gen_ild68k.cc fe68k.o uisa_machine.o fe68k_mc.hh fe68k_mcsym.inc
+	$(CXX) $(UISA_MODEL_FLAGS) -I. gen_ild68k.cc fe68k.o uisa_machine.o -o $@
+ild68k_map.hex: gen_ild68k
+	./gen_ild68k ild68k_map.hex
 
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE $(VFLAGS_EXTRA)

@@ -34,3 +34,4 @@ gen_html
 *.dSYM/
 m68k_tests/fe68k_unit
 m68k_tests/dhrystone/dhry_trace_before.html
+gen_ild68k

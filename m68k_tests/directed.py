@@ -1651,6 +1651,21 @@ def t_pd_incomplete():
     return c
 
 
+def t_pd_move_full():
+    """MOVEs whose source is a full-format indexed EA, the destination d16(An):
+    a MOVE's source extension words come first, so the length decoder
+    (ild68k.vh) must find the source's index word right after the opword,
+    not in the last word (the destination's displacement).  At every parcel
+    of a line"""
+    c = setup_regs() + [move("w", imm(30, "w"), Dn(6)), Label("pm_top"), moveq(0, 0),
+                        movea("l", imm(PTR, "l"), 2), movea("l", imm(PTR, "l"), 3)]
+    for k in range(8):
+        c += [[0x4e71] * (k % 4), move("b", fidx(2, "d0", bd=0x10, mode="none", bdsz=16), d16(8, 3)),
+              move("w", fidx(2, "d0", bd=0x20, mode="none", bdsz=32), d16(-6, 3))]
+    c += [dbcc("f", 6, "pm_top")]
+    return c
+
+
 def t_icache_thrash():
     """a loop over more code than the L1I holds (6 KB of straight-line code
     and branches, 4 KB 4-way): every line misses again on each pass"""
@@ -4116,6 +4131,7 @@ TESTS = {
     "rts_corrupt": ("halt", t_rts_corrupt),
     "recursion": ("halt", t_recursion, {"ret_mis": 36}),
     "bp_sameline": ("halt", t_bp_sameline, {}),
+    "pd_move_full": ("halt", t_pd_move_full, {}),
     "itp_dispatch": ("halt", t_itp_dispatch, {"call_mis": ("<=", 250)}),
     "ras_repair": ("halt", t_ras_repair, {"ret_mis": 0}),
     "pcrel_data": ("halt", t_pcrel_data),

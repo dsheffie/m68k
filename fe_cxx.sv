@@ -171,6 +171,7 @@ module fe_cxx(clk,
 	      ifill_rsp_valid,
 	      ifill_rsp_bad,
 	      ifill_rsp_data,
+	      ifill_drained,
 	      l2_drop_req,
 	      l2_drop_addr,
 	      l2_drop_line,
@@ -256,6 +257,11 @@ module fe_cxx(clk,
     * it uncached and keeps nothing; the model uses it once (fe68k.cc fill_rec nc) */
    output logic       ifill_req_nc;
    input logic 	      ifill_rsp_valid;
+   /* every retired store has reached the L1D (l1d.sv gwalk_drained, the
+    * walker's drain rule): a fill goes to the L2 only then, so its probe of
+    * the L1D sees what the program has stored (code written without a
+    * CPUSH, then run: smc_l2) */
+   input logic 	      ifill_drained;
    input logic 	      ifill_rsp_bad;    /* an uncached fill answered with a bus error */
    input logic [127:0] ifill_rsp_data;
    input logic 	      l2_drop_req;
@@ -315,7 +321,7 @@ module fe_cxx(clk,
    /* F4b: the tick's fetch commands, for fetch68k (after fe68k_tick) */
    import "DPI-C" function void fe68k_f4_cmds(output bit [1023:0] v);
    /* F4c: fetch68k's view for decode, before fe68k_tick */
-   import "DPI-C" function void fe68k_f4_view(input int qn, input bit [4*538-1:0] q, input bit [310:0] spec, input int lk,
+   import "DPI-C" function void fe68k_f4_view(input int qn, input bit [4*635-1:0] q, input bit [310:0] spec, input int lk,
 					     input int lk_start, input int lk_ghr_lo, input int lk_ghr_hi, input int st,
 					     input int st_line, input int st_sup, input int fpc);
    /* F3c: bp68k's answer to last tick's lookup, before fe68k_tick */
@@ -439,7 +445,9 @@ module fe_cxx(clk,
    logic [3:0] 	 w_req_tag;
    logic [31:0]  w_req_addr;
    logic [2:0] 	 w_f4_qn;
-   logic [4*538-1:0] w_f4_q;
+   logic [4*635-1:0] w_f4_q;
+   logic [95:0]  w_lk_pd;
+   logic 	 w_lk_pd_ok;
    logic [310:0] w_f4_spec;
    logic [31:0]  w_f4_fpc;
    logic [8:0] 	 w_f4_st;
@@ -515,7 +523,7 @@ module fe_cxx(clk,
 	       end
 	  end
 	n_ifq_busy = (r_ifq_busy & !t_ifq_pop) | r_ifq_issue;
-	n_ifq_issue = m68k_mode & !n_ifq_busy & (n_ifq_n != 5'd0);
+	n_ifq_issue = m68k_mode & !n_ifq_busy & (n_ifq_n != 5'd0) & ifill_drained;
      end
    assign ifill_req_valid = r_ifq_issue;
    assign ifill_req_addr = `PA_WIDTH'({r_ifq_addr[0][31:4], 4'd0});
@@ -533,7 +541,7 @@ module fe_cxx(clk,
    l1i68k l1i(.clk(clk), .reset(reset),
 	      .rd_valid(w_nlk_valid), .rd_set(w_nlk_start[9:4]),
 	      .lk_valid(m68k_mode & w_lk_valid & w_tr_hit & !w_tr_nc), .lk_pa(w_tr_pa),
-	      .lk_hit(w_lk_hit), .lk_data(w_lk_data),
+	      .lk_hit(w_lk_hit), .lk_data(w_lk_data), .lk_pd(w_lk_pd), .lk_pd_ok(w_lk_pd_ok),
 	      .fill_valid(t_ifq_pop), .fill_install(!r_ifq_nc[0] & !r_ifq_noinst[0] & !r_inv_valid),
 	      .fill_addr({r_ifq_addr[0][31:4], 4'd0}), .fill_data(ifill_rsp_data),
 	      .inv_valid(m68k_mode & r_inv_valid), .inv_op(r_inv_op), .inv_addr(r_inv_addr),
@@ -561,7 +569,7 @@ module fe_cxx(clk,
      end
    fetch68k f4(.clk(clk), .reset(reset), .cmd_v(m68k_mode & r_f4_v), .cmd(r_f4_cmd),
 	       .core_rs_v(m68k_mode & restart_valid), .core_rs_pc(32'(restart_pc)), .core_rs_mc(restart_mc),
-	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words),
+	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words), .a_pd(w_lk_pd), .a_pd_ok(w_lk_pd_ok),
 	       .a_bp_hit(w_bp_hit), .a_bp_slot(w_bp_slot), .a_bp_cls(w_bp_cls), .a_bp_tgt(w_bp_tgt), .a_bp_dir(w_bp_dir),
 	       .a_itp_hit(w_itp_hit), .a_itp_slot(w_itp_slot), .a_itp_tgt(w_itp_tgt),
 	       .f_v(m68k_mode & r_rsp_valid), .f_tag({r_rsp_bad, r_rsp_tag}), .f_w({r_rsp_w[3], r_rsp_w[2], r_rsp_w[1], r_rsp_w[0]}),

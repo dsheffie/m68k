@@ -6248,3 +6248,102 @@ Over the same 6.32M instructions from Mac 2.75B: 26,665,709 cycles against
 - Open: a shorter history for the predictor, or a second table on a short
   one as the TAGE has, would serve data-dependent dispatch, which the 48-bit
   history cannot learn. Not measured.
+
+### F5: predecode in RTL (plan, 2026-11-29)
+
+Decided: predecode is computed at fill time and stored in the L1I with the
+line (AMD style, as the model describes it). One length decoder runs over a
+filled line's parcels as it installs. A per-line bit says the predecode is
+ready, and a hit on a line still being predecoded gets none (decode takes
+its full path).
+
+The model's contract makes this tractable: every decision decode takes from
+predecode is checked against the full decode, and a disagreement is a
+re-decode. So the RTL's predecoder may mark anything it does not resolve as
+incomplete, at a cycle's cost. Where it claims a length, the length must be
+right.
+
+The PLA map (`pla68k_map.hex`, 65,536 opwords) has each opword's kind
+(illegal, PLA, sequencer, millicode, unmapped) and brief-format length.
+Lengths are 2, 4, 6, 8 or 10 bytes. Within each top nibble there are 1 to
+10 distinct (kind, length) pairs, depending on at most the low 12 bits (lines
+5-D on 8 or 9). As logic it is small, where 8 copies of the 1.7 Mbit ROM
+would not be.
+
+| Step | What |
+|---|---|
+| F5a | `gen_ild68k.py` turns the map's kind and length into an SV function (`ild68k.vh`), with the branch class from the opword. `l1i68k` predecodes a filled line's 8 parcels into storage beside the data. The model checks every RTL parcel against `predecode_one`: agreement, lost coverage (RTL incomplete where the model is not), and a wrong claimed length (an abort). |
+| F5b | Decode uses the RTL's predecode instead of `predecode_one`. |
+| F5c | Fetch predictions from predecode (the direct branches and RTSes the BTB has not seen, about 1% IPC when it was the model's). |
+
+Known gaps for F5a, marked incomplete: an indexed EA's full-format extension
+words, FPU (line F) lengths, and an instruction that runs past the line.
+
+### Status: F5a, the RTL's predecode, checked (2026-11-29)
+
+- `ild68k_rom.sv`: a 65,536 x 12-bit ROM of each opword's predecode. The
+  `gen_ild68k` tool builds `ild68k_map.hex` from the model's own
+  `predecode_one`: each opword at a line's start, its extension words filled
+  four ways (all brief format). 65,197 opwords give the same predecode for
+  every filling. The other 339 depend on their extension words and are
+  marked incomplete.
+- `ild68k.vh` (`ild68k_pd`) adds what the ROM cannot know: an indexed EA
+  whose extension word is full format, and an instruction past the line's
+  end. The index word is the EA's last word, except a MOVE's source, whose
+  words come first.
+- `l1i68k.sv` predecodes each installed line, one parcel a cycle, through a
+  queue of 4. It stores the 96 bits beside the data (a `ram1r1w` a way, read
+  and bypassed with the data), with a ready bit a line.
+- `fetch68k` carries a hit's predecode in its block (the block grows to 635
+  bits; the new fields are at the top, so the old offsets stand).
+- The model checks every parcel of every block against `predecode_one` (`PD
+  MISMATCH`).
+
+The first PLA-map version of the ROM marked illegal encodings as PLA
+instructions: the map was made for the PLA, not for decode. The first index
+rule read a MOVE's indexed source word at the end of the instruction; the
+windows caught it (`MOVE.B (d8,A0,Xn),d16(A7)`), and `pd_move_full` now
+tests it.
+
+Results:
+- Suites: directed and random 176 of 177 (`fe68k_unit` as before),
+  control-flow, MMU, the ITLB random modes, uisa all clean.
+- Windows: no parcel wrong in about 3 billion checks.
+- IPC identical to aea7bd2, since decode still uses the model's predecode.
+- The RTL leaves 1.8% (Linux) to 3.6% (Mac) of parcels incomplete that the
+  model resolves.
+
+### Status: F5b, decode on the RTL's predecode; fills wait for retired stores (2026-11-29)
+
+Decode now takes a block's predecode from the RTL. A block whose line hit
+with its predecode ready gets the RTL's 8 parcels, still checked against
+`predecode_one`. Any other block (its line came from a fill, or its
+predecode was not ready) has every parcel incomplete, and decode takes its
+full path. `FE68K_PD_MODEL=1` keeps the model's predecode, for the A/B.
+
+F5b's slower decode on fresh lines exposed a race in the memory system,
+which `smc_l2` and `smc_l2_8k` caught. They write code with stores and call
+it with no CPUSH. A `JSR` mispredicts, and when it retires the core restarts
+at the new code. The stores that wrote it have retired too, but can still be
+draining into the L1D. The L1I misses, and the L2 takes the dirty line from
+the L1D, here with only the first of three stores in it. The RTL then ran
+`DC69 5E71` where the program had written `D280 4E75`. Before F5b the fill
+always lost the race. Fix: `fe_cxx`'s fetch queue sends a fill to the L2
+only when `l1d.sv`'s `gwalk_drained` holds, so every retired store has
+reached the L1D. This is the walker's drain rule.
+
+| Window | IPC, aea7bd2 | F5b, model's predecode | F5b + drain gate, model's | F5b + drain gate, RTL's |
+|---|---|---|---|---|
+| Linux 818.65M | 0.27905 | 0.27905 | 0.27499 | 0.27487 |
+| Mac 2.75B | 0.20061 | 0.20061 | 0.19633 | 0.19623 |
+| Mac 3.0B | 0.26790 | 0.26790 | 0.26786 | 0.26786 |
+
+- The RTL's predecode costs at most 0.05%.
+- The drain gate costs 1.5% on Linux and 2.1% on Mac 2.75B: `gwalk_drained`
+  also waits for the L1D's miss queue to be empty and every miss answered,
+  not only for the retired stores. A narrower gate (only retired stores
+  still in the LSU, and store misses still in flight) would keep the fix
+  for less; it is the next step.
+- Suites: directed and random 176 of 177 (`fe68k_unit` as before),
+  control-flow, MMU, the ITLB random modes, uisa all clean.
+- No mismatch in the windows. No parcel wrong.
