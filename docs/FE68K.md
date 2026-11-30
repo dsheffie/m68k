@@ -6117,3 +6117,28 @@ Results, F4c:
 The model's fetch (`fetch_issue` / `fetch_translated` / `fetch_complete`,
 the predecode's candidates, the fills, the fetch pc) is gone, and so is the
 F4b replica check. `FE68K_PD_PRED` and `FE68K_FQ` went with them.
+
+### Status: the restart's lookup in its cycle (2026-11-29)
+
+`fetch68k.sv` takes the core's restart (`restart_valid` / `restart_pc` /
+`restart_mc`) in the restart's cycle and sends the lookup at the restart pc
+at that edge. A restart into millicode resumes 68k fetch at the oldest
+millicode instruction's end, which the model publishes every tick (command
+word 6). The restart itself is still the model's command, applied at the
+next edge: it clears the queue and restores the retired history, including
+a branch that retired in the restart's cycle. That edge completes the early
+lookup only if its pc and tag are the ones the command left; otherwise the
+lookup is dropped and fetch looks up again. The early lookup's TAGE history
+is the retired history before that cycle's branch, so only the first block's
+directions can differ.
+
+| Window | IPC, F4b (the model's fetch) | F4c | F4c + early restart |
+|---|---|---|---|
+| Linux 818.65M | 0.2793 | 0.2784 | 0.2790 |
+| Mac 2.75B | 0.2003 | 0.1922 (diverged) | 0.1998 |
+| Mac 3.0B | 0.2552 | 0.2544 | 0.2552 |
+
+Over the same 6.32M instructions from Mac 2.75B: 26.681M cycles with F4b,
+26.828M with F4c, 26.700M with the early restart (-0.07%). The suites pass as
+before (173 of 174, `fe68k_unit` as before; control-flow, MMU, the ITLB
+random modes, uisa all clean), and the windows ran with no mismatch.

@@ -24,6 +24,11 @@ module fetch68k(input logic clk,
 		input logic 	     reset,
 		input logic 	     cmd_v,
 		input logic [1023:0] cmd,
+		/* the core's restart, in its cycle (held until acked: the first
+		 * cycle is the new one) */
+		input logic 	     core_rs_v,
+		input logic [31:0]   core_rs_pc,
+		input logic 	     core_rs_mc,
 		/* the answer to the lookup out (lk_*) */
 		input logic [2:0]    a_tr,
 		input logic [31:0]   a_pa,
@@ -134,6 +139,10 @@ module fetch68k(input logic clk,
    logic [8:0] 	 r_st, n_st;
    logic [31:0]  r_st_line, n_st_line;
    logic 	 r_st_sup, n_st_sup;
+   /* the core's restart is held: its first cycle has gone */
+   logic 	 r_rs_held, n_rs_held;
+   logic 	 t_new_rs;
+   logic [31:0]  t_rs_pc;
    /* stage A's result */
    logic [2:0] 	 t_a_qn;
    blk_t 	 t_a_q[NQ];
@@ -208,6 +217,8 @@ module fetch68k(input logic clk,
    wire [31:0] 	 w_rs_pv = cmd[127:96];
    wire [31:0] 	 w_ifl_vpn = cmd[159:128];
    wire [31:0] 	 w_rh_val = cmd[191:160];
+   /* where a restart into millicode resumes 68k fetch (0: none in flight) */
+   wire [31:0] 	 w_mc_pc = cmd[223:192];
    wire 	 w_inv = w_flags[1];
    wire 	 w_rs = w_flags[2];
    wire 	 w_rs_push = w_flags[3];
@@ -252,6 +263,9 @@ module fetch68k(input logic clk,
 	n_st = 9'd0;
 	n_st_line = r_st_line;
 	n_st_sup = r_st_sup;
+	n_rs_held = r_rs_held;
+	t_new_rs = 1'b0;
+	t_rs_pc = 32'd0;
 	for(int i = 0; i < NQ; i++)
 	  begin
 	     n_q[i] = r_q[i];
@@ -558,6 +572,30 @@ module fetch68k(input logic clk,
 		  n_lk_ghr = n_spec.ghr;
 	       end
 	  end
+	/* ---- the core's restart, in its cycle: its lookup goes out now.  The
+	 * restart itself is the model's command (it clears the queue, restores
+	 * the retired history with this cycle's retired branch, sets the
+	 * fetch pc) at the next edge; that edge completes this lookup only if
+	 * its pc and tag are the ones the command left (else it is dropped and
+	 * fetch looks up again).  The lookup's TAGE history is the retired one
+	 * before this cycle's branch: only the first block's directions can
+	 * differ ---- */
+	t_new_rs = core_rs_v && !r_rs_held;
+	n_rs_held = core_rs_v && (r_rs_held || t_new_rs);
+	if(t_new_rs)
+	  begin
+	     t_rs_pc = core_rs_mc ? w_mc_pc : core_rs_pc;
+	     n_lk = 1'b0;
+	     if(!(core_rs_mc && (w_mc_pc == 32'd0)) && (t_rs_pc[31:4] != 28'hfffffff) &&
+		!(m_gsr_busy && !s_free({t_rs_pc[31:4], 4'd0}, m_tc, m_itt0, m_itt1)))
+	       begin
+		  n_lk = 1'b1;
+		  n_lk_start = t_rs_pc;
+		  n_lk_tag = n_tag + 32'd1;
+		  n_lk_sup = m_sup;
+		  n_lk_ghr = n_ret.ghr;
+	       end
+	  end
      end
 
    assign lk_valid = r_lk;
@@ -607,6 +645,7 @@ module fetch68k(input logic clk,
 	     r_st <= '0;
 	     r_st_line <= '0;
 	     r_st_sup <= 1'b0;
+	     r_rs_held <= 1'b0;
 	     for(int i = 0; i < NQ; i++)
 	       begin
 		  r_q[i] <= '0;
@@ -639,6 +678,7 @@ module fetch68k(input logic clk,
 	     r_st <= n_st;
 	     r_st_line <= n_st_line;
 	     r_st_sup <= n_st_sup;
+	     r_rs_held <= n_rs_held;
 	     for(int i = 0; i < NQ; i++)
 	       begin
 		  r_q[i] <= n_q[i];

@@ -549,6 +549,7 @@ module fe_cxx(clk,
 	  end
      end
    fetch68k f4(.clk(clk), .reset(reset), .cmd_v(m68k_mode & r_f4_v), .cmd(r_f4_cmd),
+	       .core_rs_v(m68k_mode & restart_valid), .core_rs_pc(32'(restart_pc)), .core_rs_mc(restart_mc),
 	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words),
 	       .a_bp_hit(w_bp_hit), .a_bp_slot(w_bp_slot), .a_bp_cls(w_bp_cls), .a_bp_tgt(w_bp_tgt), .a_bp_dir(w_bp_dir),
 	       .f_v(m68k_mode & r_rsp_valid), .f_tag({r_rsp_bad, r_rsp_tag}), .f_w({r_rsp_w[3], r_rsp_w[2], r_rsp_w[1], r_rsp_w[0]}),

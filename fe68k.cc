@@ -3329,7 +3329,8 @@ extern "C" void fe68k_mmu(int tc, int itt0, int itt1, int sup, int gsr_busy, int
 
 /* F4b: the tick's fetch commands, packed for fetch68k.sv (its cmd input:
  * word 0 the flags, 1 the step, 2 the restart pc, 3 its RAS push, 4 the
- * faulted page, 5 the retired push; from bit 256, 128 bits a command) */
+ * faulted page, 5 the retired push, 6 a millicode restart's fetch pc; from
+ * bit 256, 128 bits a command) */
 extern "C" void fe68k_f4_cmds(uint32_t *v) {
   fe68k::model &m = fe68k::g_model;
   for(int k = 0; k < 32; k++) {
@@ -3343,6 +3344,10 @@ extern "C" void fe68k_f4_cmds(uint32_t *v) {
   v[3] = m.f4_rs_pv;
   v[4] = m.ifl_vpn;
   v[5] = m.f4_rh_val;
+  /* where a restart into millicode would resume 68k fetch: the oldest
+   * millicode instruction's end (fetch68k.sv takes the core's restart in its
+   * cycle and looks this up then) */
+  v[6] = m.recs.empty() ? 0u : m.recs.front().npc;
   for(int c = 0; c < m.f4_ncmd; c++) {
     const fe68k::model::f4_cmd_t &x = m.f4_cmds[c];
     v[8 + 4 * c] = static_cast<uint32_t>(x.op & 15) | ((x.k & 7u) << 4) | (x.taken ? 256u : 0u) | (x.incl ? 512u : 0u) |
