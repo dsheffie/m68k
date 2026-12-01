@@ -79,6 +79,10 @@ public:
   bool attach_scsi(int id, bool cdrom, const std::string &path);
   static constexpr uint32_t VRAM_BASE = 0xf9000000u, VRAM_SIZE = 0x400000u;
   const uint8_t *vram() const;
+  /* the video controller's colour table, 256 x {R, G, B}, as the core's
+   * device writes left it: the Mac q800sim's DAFB model (dafb.cc); nullptr
+   * with a q800sim that keeps the DAFB as plain registers */
+  const uint8_t *clut() const;
   /* the interrupt level the glue presents (q800_t::irq_level) */
   int irq_level();
   /* B5: while the CPU is stopped, advance the board's time to its next

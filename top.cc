@@ -2088,6 +2088,60 @@ static bool attach_scsi(sun4m_t *m, const std::vector<std::string> &specs, scsi_
 // VerilatedContext (timeInc below), so this is only a link-time stub
 double sc_time_stamp() { return 0; }
 
+/* --fb-every (q800): the screen as the core drew it, as a PPM: the visible
+ * frame from the RTL's memory image (sm0) at the board's VRAM, coloured by
+ * the video controller's colour table (the board's: the core's device writes
+ * set it).  geom: depth (1, 2, 4 or 8 bits per pixel), the row stride and
+ * the frame's offset in VRAM (bytes), width and height.  A frame identical
+ * to the last one written (pixels and colours) is skipped.  (Lines the core
+ * holds dirty in its caches are not in sm0 yet: a frame can lag them.) */
+struct fb_geom_t {
+  uint32_t depth = 8, stride = 1152, offset = 0x80, w = 1152, h = 870;
+};
+static uint64_t g_fb_last_hash = 0;
+static uint64_t g_fb_frames = 0, g_fb_skipped = 0;
+static void fb_dump(const sparse_mem *sm, const fb_geom_t &g, const std::string &dir, uint64_t cycle, uint64_t icnt) {
+  const uint8_t *vram = sm->mem + m68k_board::VRAM_BASE;
+  const uint8_t *lut = g_m68k_board->clut();
+  const uint32_t mask = (1u << g.depth) - 1;
+  std::vector<uint8_t> rgb(3ull * g.w * g.h);
+  uint64_t hash = 1469598103934665603ull;
+  for(uint32_t y = 0; y < g.h; y++) {
+    const uint64_t row = static_cast<uint64_t>(g.offset) + static_cast<uint64_t>(y) * g.stride;
+    for(uint32_t x = 0; x < g.w; x++) {
+      const uint64_t bit = static_cast<uint64_t>(x) * g.depth;
+      const uint64_t a = row + bit / 8;
+      const uint8_t byte = (a < m68k_board::VRAM_SIZE) ? vram[a] : 0;
+      uint32_t idx = (byte >> (8 - g.depth - bit % 8)) & mask;
+      if(g.depth < 8) {
+	idx *= 255 / mask;   /* (as tools/macshot.py) */
+      }
+      uint8_t *d = &rgb[3ull * (static_cast<uint64_t>(y) * g.w + x)];
+      for(int c = 0; c < 3; c++) {
+	d[c] = lut ? lut[3 * idx + c] : static_cast<uint8_t>(idx);
+	hash = (hash ^ d[c]) * 1099511628211ull;
+      }
+    }
+  }
+  if(g_fb_frames + g_fb_skipped != 0 and hash == g_fb_last_hash) {
+    ++g_fb_skipped;
+    return;
+  }
+  g_fb_last_hash = hash;
+  char name[64];
+  snprintf(name, sizeof name, "/fb_%012llu_%012llu.ppm", static_cast<unsigned long long>(cycle),
+	   static_cast<unsigned long long>(icnt));
+  FILE *f = fopen((dir + name).c_str(), "wb");
+  if(f == nullptr) {
+    std::cerr << "fb: can't write " << dir << name << "\n";
+    return;
+  }
+  fprintf(f, "P6\n%u %u\n255\n", g.w, g.h);
+  fwrite(rgb.data(), 1, rgb.size(), f);
+  fclose(f);
+  ++g_fb_frames;
+}
+
 int main(int argc, char **argv) {
   namespace po = boost::program_options;
   bool enable_checker = true, user = false;
@@ -2135,6 +2189,9 @@ int main(int argc, char **argv) {
   uint64_t xflush_every = 0;
   /* --m68k, S6: the test interrupt source (autovectored) */
   uint64_t m68k_irq_every = 0;
+  uint64_t fb_every = 0;
+  std::string fb_dir = ".", fb_geom_s;
+  fb_geom_t fb_geom;
   uint32_t m68k_irq_level_opt = 0;
   std::string xflush_page = "0";
   /* B1: --q800, the Quadra 800 board with q800sim's direct Linux boot */
@@ -2196,6 +2253,9 @@ int main(int argc, char **argv) {
       ("q800-restore", po::value<std::string>(&q8_restore), "--m68k (B8): start the Quadra 800 board, the reference and the core from a q800sim checkpoint (its --checkpoint-at; same --ram; implies --q800, no --kernel)")
       ("scsi-disk", po::value<std::vector<std::string>>(&q8_scsi_disks), "--q800: ID:FILE, a disk image at SCSI ID (q800sim's --scsi-disk; with --q800-restore an APFS clone of the checkpoint's F.scsiN: writes go straight to it)")
       ("console-script", po::value<std::string>(&q8_console_script), "--q800 (B3): drive the console as q800sim's --console-script does (expect / send / wait / on TEXT => KEYS / ondelay / quit), keyed on the reference's instruction count")
+      ("fb-every", po::value<uint64_t>(&fb_every)->default_value(0), "--q800: every N cycles, write the screen (the core's VRAM, the board's colour table) to --fb-dir as fb_CYCLE_INSNS.ppm, when it changed (0: never); and at the end")
+      ("fb-dir", po::value<std::string>(&fb_dir), "--q800: --fb-every's directory (default .)")
+      ("fb-geom", po::value<std::string>(&fb_geom_s), "--q800: --fb-every's frame: DEPTH,STRIDE,OFFSET,WIDTH,HEIGHT (default: with a colour table, Mac OS's 8,1152,0x80,1152,870; else Linux's 8,0x340,0xe00,800,600)")
       ("console-out", po::value<std::string>(&q8_console_out), "--q800 (B3): also write the SCC's console output (channel A) to this file")
       ("dma-slow", po::value<uint32_t>(&g_dma_slow)->default_value(0), "--q800, test-only (B7): offer each DMA line's snoop N cycles late")
       ("stop-delay", po::value<uint32_t>(&g_stop_delay)->default_value(0), "--q800, test-only (B5): the level an idle warp finds reaches the pins N cycles late (the core waits in STOPPED)")
@@ -2212,6 +2272,10 @@ int main(int argc, char **argv) {
     }
     if(not q8_restore.empty()) {
       q800 = true;
+    }
+    if(fb_every != 0 and not q800) {
+      std::cerr << "--fb-every needs --q800\n";
+      return -1;
     }
     if(q800 and m68k_irq_every != 0) {
       std::cerr << "--q800: the board's interrupt glue drives the IPL (no --irq-every)\n";
@@ -2256,6 +2320,26 @@ int main(int argc, char **argv) {
      * images (its nonzero pages); the core and the reference start at the
      * reset PC with every register 0 (the reset SP, RAM 0, is 0 as well) */
     g_m68k_board = new m68k_board(q8_ram_mb, q8_rtc);
+    if(g_m68k_board->clut() == nullptr) {
+      fb_geom = fb_geom_t{8, 0x340, 0xe00, 800, 600};   /* (q800.hh FB_*: the direct Linux boot's frame) */
+    }
+    if(not fb_geom_s.empty()) {
+      unsigned long v[5];
+      char *e = const_cast<char *>(fb_geom_s.c_str());
+      int k = 0;
+      for(; k < 5; k++) {
+	v[k] = strtoul(e, &e, 0);
+	if(k < 4 and *e++ != ',') {
+	  break;
+	}
+      }
+      if(k != 5 or *e != 0 or not (v[0] == 1 or v[0] == 2 or v[0] == 4 or v[0] == 8) or v[3] == 0 or v[4] == 0) {
+	std::cerr << "--fb-geom: DEPTH,STRIDE,OFFSET,WIDTH,HEIGHT (depth 1, 2, 4 or 8)\n";
+	return -1;
+      }
+      fb_geom = fb_geom_t{static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]), static_cast<uint32_t>(v[2]),
+			  static_cast<uint32_t>(v[3]), static_cast<uint32_t>(v[4])};
+    }
     g_m68k_board->set_trace_unmapped(q800_buserr_log);
     if(not q8_restore.empty()) {
       /* B8: the checkpoint into the board (its stand-in CPU takes the CPU
@@ -2542,6 +2626,9 @@ int main(int argc, char **argv) {
   uint64_t m68k_irq_next = 0;
   uint64_t m68k_irq_raised = 0, m68k_irq_acked = 0, m68k_irq_taken = 0;
   while(!Verilated::gotFinish() && (globals::cycle < max_cycle) && (insns_retired < (max_icnt + warmup))) {
+    if(fb_every != 0 and globals::cycle % fb_every == 0) {
+      fb_dump(sm0, fb_geom, fb_dir, globals::cycle, g_ref ? g_ref->icnt() : 0);
+    }
     if(g_board) {
       /* an APC halt (sun4m.cc) holds retirement; time skips to the next timer
        * event until an interrupt is requested (ss10sim's rule) */
@@ -3736,6 +3823,10 @@ int main(int argc, char **argv) {
   tb->final();
   t0 = timestamp() - t0;
   if(g_m68k_board != nullptr) {
+    if(fb_every != 0) {
+      fb_dump(sm0, fb_geom, fb_dir, globals::cycle, g_ref ? g_ref->icnt() : 0);
+      std::cout << "fb: " << g_fb_frames << " frames written to " << fb_dir << ", " << g_fb_skipped << " unchanged skipped\n";
+    }
     /* B3-B8: however the run ended */
     std::cout << "M68K Q800 RUN: " << n_checks << " instructions checked in " << globals::cycle << " cycles ("
 	      << (globals::cycle ? static_cast<double>(n_checks) / globals::cycle : 0.0) << " per cycle), reference at instruction "

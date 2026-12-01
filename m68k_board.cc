@@ -65,6 +65,11 @@ bool m68k_board::restore(const std::string &path) {
 void m68k_board::copy_cpu_to(m68k_ref *ref) { ref->set_q8_state(&p->idle_cpu); }
 bool m68k_board::attach_scsi(int id, bool cdrom, const std::string &path) { return p->m.attach_scsi(id, cdrom, path); }
 const uint8_t *m68k_board::vram() const { return p->m.vram.data(); }
+/* (q800_t::dafb: a dafb_t with lut[768] in the Mac q800sim, a plain register
+ * array in the Linux one) */
+template <class D> static const uint8_t *clut_of(const D &d) { return d.lut; }
+static const uint8_t *clut_of(const uint32_t (&)[0x400]) { return nullptr; }
+const uint8_t *m68k_board::clut() const { return clut_of(p->m.dafb); }
 const std::vector<uint8_t> &m68k_board::rom() const { return p->m.rom; }
 bool m68k_board::set_rom(const std::vector<uint8_t> &image) {
   if(image.empty() or image.size() > ROM_SIZE) {
