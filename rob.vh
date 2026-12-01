@@ -61,6 +61,7 @@ typedef struct packed {
    logic [(`MEM_WIDTH-1):0]	 data;
    logic [8:0]			 opcode;
    logic [`LG_BPU_TBL_SZ-1:0] 	 bpu_idx;
+   logic [5:0] 			 frec;   /* uop.vh frec */
    /* PREDICTED direction, kept alongside the RESOLVED take_br so a capture can
     * separate "predictor said taken" from "branch resolved taken".  The
     * 2026-08-29 captures showed a bnez that took wrongly with faulted=0, i.e.
@@ -142,6 +143,7 @@ typedef struct packed {
    ucache_t ucache;
    logic [8:0] opcode;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
+   logic [5:0] frec;   /* uop.vh frec */
    logic br_pred;
    logic oldest_first;
    logic eoi;   /* uop.vh: this uop ends its instruction */

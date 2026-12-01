@@ -174,6 +174,8 @@ struct fuop {
    * opword's halt, an out-of-slice stop).  PLA-only mode lets it through
    * (fe68k_hand 22, dec68k.sv pla_only) */
   bool sys = false;
+  int frec = -1;   /* R1: its fetch record (uop.vh frec; index and wrap bit), -1 none (after the
+		      * aggregate-initialized members) */
 };
 
 static bool g_mc_crack = false;
@@ -583,7 +585,7 @@ struct fblock {
   bool filled = false;
   uint64_t made = 0;                       /* F4c's measurement: the tick fetch made it */
   uint8_t b[16] = {0};
-  pd_t pd[8];                              /* S6: the line's predecode, with its bytes */
+  int frec = -1;                           /* R1: its fetch record (fetch68k.sv; index and wrap bit) */
   /* W6: the line's physical address (the L1I's tag and the fetch port's
    * address), and a block of a page whose walk faulted (no bytes: decode
    * raises the fetch fault on the instruction that needs it) */
@@ -609,7 +611,6 @@ struct l1i_line {
   uint32_t line = 0;                       /* the line's physical address (its tag and index) */
   uint32_t lru = 0;
   uint8_t b[16] = {0};
-  pd_t pd[8];
 };
 
 struct btb_e {
@@ -838,6 +839,13 @@ struct model {
   /* millicode (S4): decode is in the routine at mpc (the ROM, fe68k_mc.hh)
    * instead of the 68k stream at dpc (where gexit is predicted to resume) */
   bool in_mc = false;
+  int mc_frec = -1;   /* R1: the fetch record of the instruction whose millicode routine runs */
+  int dec_frec = -1;  /* R1 / R2: the fetch record decode gives this instruction's uops */
+  /* R2: decode's verified view of the branch it takes (fe68k_note_cmd, after
+   * the tick): into its record (trn68k.sv), keyed by its end's parcel */
+  bool note_v = false, note_ppred = false, note_btb = false, note_pht = false, note_ind = false, note_rts = false;
+  int note_frec = 0, note_slot = 0, note_cls = 0;
+  uint32_t note_ptgt = 0;
   /* the millicode switch latency (g_mc_start / g_mc_taken): decode of the
    * routine's words waits while mc_arm; mc_gate, the wait starts only once
    * the start's entry uop (mc_head) has nothing ahead of it in q */
@@ -978,9 +986,6 @@ struct model {
   bool trace = getenv("FE68K_TRACE") != nullptr;   /* decode and prediction, to stderr */
   /* (F4: the fills in flight, the invalidate epoch, the fetch hold and the
    * fetch pc are fetch68k.sv's) */
-  /* decode: the instruction just decoded ends this cycle's decode (S6: the
-   * second slot needs the first's length and route from its predecode) */
-  bool slot_end = false;
 
   /* ---- W6: the I side's MMU ----
    * The ITLB: 16 entries, fully associative, LRU, tagged {S, VA[31:12]}
@@ -1188,7 +1193,6 @@ struct model {
     u.isup = m_sup;
     q.push_back(u);
     ifault_out = true;
-    slot_end = true;
     ++g_stats.ifetch_faults;
     if(trace) {
       fprintf(stderr, "[fe68k] %08x: instruction fetch fault at %08x\n", dpc, fa);
@@ -1210,6 +1214,7 @@ struct model {
     bool taken = false, incl = false;
     int hop = 0;
     uint32_t end = 0, tgt = 0, val = 0;
+    bool vf = false;   /* R3b: a branch-path resteer: fetch68k takes the verify stage's */
   };
   static const int F4_CMDS = 6;
   f4_cmd_t f4_cmds[F4_CMDS];
@@ -1233,6 +1238,8 @@ struct model {
     c.hop = hop;
     c.tgt = tgt;
     c.val = val;
+    c.vf = (op == F4_RESTEER) and rs_vf_pending;
+    rs_vf_pending = false;
   }
   /* the blocks decode is done with: pop the head while it is */
   void pop_done(uint32_t npc) {
@@ -1337,6 +1344,7 @@ struct model {
       recs.erase(recs.begin() + 1, recs.end());
       recs.front().fix_out = false;
       in_mc = true;
+      mc_frec = -1;   /* (R1: the routine's record is retired or gone: its uops carry none) */
       mpc = pc;
       dpc = recs.front().npc;
       mc_start();   /* (q is empty: no head wait) */
@@ -1508,6 +1516,10 @@ struct model {
   };
   bool up_v = false;
   bp_upd up;
+  /* R2: the training command retire made this tick (up), for trn68k.sv's check:
+   * trn_chk when it is a 68k branch's (not millicode's, not a gexit's) */
+  bool trn_v = false, trn_chk = false;
+  bp_upd trn;
   std::deque<bp_upd> bp_q;
   uint64_t bp_tick = 0;
   /* a BTB write (the retire-time training): the branch's entry, else the
@@ -1720,41 +1732,65 @@ struct model {
     }
   }
 
-  /* S6: decode's use of the predecode.  Decode takes up to two 68k
-   * instructions a cycle; the second slot's start is the first's end, which
-   * the hardware takes from the first's predecode (len) before its full
-   * decode, and the second instruction is decoded alongside only if the
-   * first is a PLA flow of one ICQ instruction (route: a long flow occupies
-   * decode with its sequencer, a millicode instruction switches decode to the
-   * ROM, an exception or stop leaves the stream).  The full decode checks
-   * the predecode (len, route, class): incomplete, or any disagreement (a
-   * re-decode), and the second slot waits for the next cycle.  pd0: the
-   * predecode at the instruction's start; len / route / cls: the full
-   * decode's */
-  pd_t pd0;
-  bool pd0_valid = false;
-  void pd_check(uint32_t len, int route, uint8_t cls) {
-    slot_end = true;
-    if(not pd0_valid) {
-      return;
+  /* G2a / G2b: decode's answer for the 68k instruction it takes (its
+   * length, route and class, PDR_* / PD_*), with the bytes it took it from
+   * (the run at dpc, up to 22), checked the next tick against the RTL's
+   * window (align68k.sv, from the decode pc this model gave it after the
+   * tick before: gd_pc) and general decoder (gdec68k.sv; fe68k_gd_rsp).  One
+   * 68k instruction a cycle (G1), so one a tick; chk: decode took it at that
+   * pc (not after a restart or a millicode exit in the same tick) */
+  struct gd_rec {
+    bool v = false, chk = false;
+    uint32_t pc = 0;
+    uint8_t n = 0;
+    uint8_t b[22] = {0};
+    uint32_t len = 0;
+    int route = 0;
+    uint8_t cls = 0;
+    /* G2c: a PLA record's body (pla), and the flow's prediction lookup
+     * (pv: fetch's record ending at npc, before decode's class check; a
+     * direct branch's target) */
+    bool pla = false, pv = false, have_rec = false, tk = false, direct = false;
+    uint16_t op = 0;
+    uint16_t pw[4] = {0, 0, 0, 0};
+    uint32_t npc = 0, tgt = 0, dtgt = 0;
+    int rcls = 0;
+    /* R3: decode's policy for it (rec68k.sv's verify stage): the class,
+     * direct, the final prediction, the last resteer it made (of block
+     * rs_bi at npc), whether fetch's record was another branch's, and the
+     * note */
+    int vcls = 0, rs_bi = 0, rs_hop = 0;
+    bool vdirect = false, vpred = false, rs_v = false, rs_tk = false, rs_incl = false, vbogus = false;
+    uint32_t vptgt = 0, rs_tgt = 0;
+    bool n_btb = false, n_pht = false, n_ind = false, n_rts = false;
+    int n_frec = 0, n_slot = 0;
+  };
+  bool rs_vf_pending = false;
+  void gd_rs(size_t bi, bool tk, uint32_t tgt, bool incl, int hop) {
+    rs_vf_pending = gd_now.chk;
+    gd_now.rs_v = true;
+    gd_now.rs_bi = static_cast<int>(bi);
+    gd_now.rs_tk = tk;
+    gd_now.rs_tgt = tgt;
+    gd_now.rs_incl = incl;
+    gd_now.rs_hop = hop;
+  }
+  gd_rec gd_now, gd_sent[1];
+  bool gd_pc_v = false;
+  uint32_t gd_pc = 0;
+  void gd_note(uint32_t len, int route, uint8_t cls) {
+    g_stats.gd_multi += gd_now.v ? 1 : 0;
+    gd_now = gd_rec();
+    gd_now.v = true;
+    gd_now.chk = gd_pc_v and gd_pc == dpc and (dpc & 1) == 0;   /* (an odd pc: a wrong path's, no window) */
+    gd_now.pc = dpc;
+    gd_now.n = static_cast<uint8_t>(std::min<size_t>(run.size(), 22));
+    for(int i = 0; i < 22; i++) {
+      gd_now.b[i] = (i < gd_now.n) ? run[i] : 0;
     }
-    if(pd0.inc) {
-      ++g_stats.pd_dec_inc;
-      return;
-    }
-    /* (an out-of-slice instruction's length is the decode's business only:
-     * decode stops there) */
-    const bool len_ok = (pd0.len == len) or (pd0.route == PDR_OUT and route == PDR_OUT);
-    if(not len_ok or pd0.route != route or pd0.cls != cls) {
-      ++g_stats.pd_mismatch;
-      if(trace or g_stats.pd_mismatch <= 4) {
-	fprintf(stderr, "[fe68k] %08x: predecode len %u route %s class %s, decode len %u route %s class %s: re-decode\n",
-		dpc, pd0.len, PDR_NAMES[pd0.route], PD_NAMES[pd0.cls], len, PDR_NAMES[route], PD_NAMES[cls]);
-      }
-      return;
-    }
-    ++g_stats.pd_dec_ok;
-    slot_end = (route != PDR_PLA);
+    gd_now.len = len;
+    gd_now.route = route;
+    gd_now.cls = cls;
   }
 
   /* B5: a STOP's routine record (enter_mc pushed it) */
@@ -1781,7 +1817,6 @@ struct model {
      * earlier millicode word, as q800sim's writes before its fault): enter
      * `exception` with vector 2 at this pc, as a decode-time exception */
     if(assist and assist_acc and assist_armed and dpc == assist_pc) {
-      slot_end = true;
       if(assist_double) {
 	if(q.size() + 1 > UOPQ_MAX) {
 	  return false;
@@ -1859,7 +1894,6 @@ struct model {
      * never inside a millicode routine (in_mc), between a long flow's ICQ
      * instructions (seqq) or after a stop */
     if(irq_level > 0 and not irq_hold) {
-      slot_end = true;
       return enter_exc(0, irq_level);
     }
     if(blocks.empty()) {
@@ -1882,17 +1916,11 @@ struct model {
     const uint32_t rlen = static_cast<uint32_t>(run.size());
     const uint16_t opword0 = run16(0);
     const uint16_t opword = stop_as_move_sr(opword0);
-    /* (an odd decode pc -- only a wrong path decodes one -- has no parcel) */
-    pd0_valid = not blocks.empty() and blocks.front().start <= dpc and dpc < blocks.front().end and
-		blocks.front().filled and (dpc & 1) == 0;
-    if(pd0_valid) {
-      pd0 = blocks.front().pd[(dpc - blocks.front().line) / 2];
-    }
     if(opword == HALT_OPWORD) {
       if(q.size() + 1 > UOPQ_MAX) {
 	return false;
       }
-      pd_check(2, PDR_OUT, PD_NONE);
+      gd_note(2, PDR_OUT, PD_NONE);
       deliver_stop(opword, uisa::UISA_HALT, dpc + 2, true, "end opword");
       return true;
     }
@@ -1914,7 +1942,7 @@ struct model {
       if(q.size() + EXC_ENTRY_UOPS > UOPQ_MAX) {
 	return false;
       }
-      pd_check(2, PDR_OUT, PD_TRAP);
+      gd_note(2, PDR_OUT, PD_TRAP);
       return enter_exc(dvec, 0);
     }
     /* the length decoder: a full-format index word adds its bd / od words
@@ -1970,7 +1998,6 @@ struct model {
 	  return false;
 	}
 	if(not m_sup) {
-	  slot_end = true;
 	  return enter_exc(8, 0);
 	}
       }
@@ -2001,7 +2028,7 @@ struct model {
       if(q.size() + 1 > UOPQ_MAX) {
 	return false;
       }
-      pd_check(ilen, PDR_OUT, PD_NONE);
+      gd_note(ilen, PDR_OUT, PD_NONE);
       deliver_stop(opword, uisa::UISA_ILLEGAL, dpc + ilen, false, why);
       return true;
     }
@@ -2026,7 +2053,6 @@ struct model {
       Flow fm = f;
       fm.kind = K_MILLICODE;
       fm.mc_entry = entry;
-      slot_end = true;   /* (not a predecode decision: the back end's trap) */
       /* x4 is the brief-format fall-through (the routine adds full-format
        * words itself) */
       if(not enter_mc(opword, fm, static_cast<uint32_t>(f.ilen))) {
@@ -2040,7 +2066,7 @@ struct model {
       if(rlen < 10 or q.size() + MC_ENTRY_UOPS > UOPQ_MAX) {
 	return mark_stop(enter_mc(opword, f, ilen), opword0);   /* (it waits, or drops a fetch prediction: no decode yet) */
       }
-      pd_check(ilen, PDR_MC, pd_class(opword, PDR_MC, f.mc_entry, BC_NONE));
+      gd_note(ilen, PDR_MC, pd_class(opword, PDR_MC, f.mc_entry, BC_NONE));
       return mark_stop(enter_mc(opword, f, ilen), opword0);
     }
     /* the immediates: Machine::imm against the extension words */
@@ -2141,7 +2167,7 @@ struct model {
 	  }
 	  fprintf(stderr, "\n");
 	}
-	pd_check(ilen, PDR_OUT, PD_NONE);
+	gd_note(ilen, PDR_OUT, PD_NONE);
 	++g_stats.mis_stops;
 	deliver_stop(opword, uisa::UISA_ILLEGAL, dpc + ilen, false, mw);
 	mis_mode = false;
@@ -2166,8 +2192,19 @@ struct model {
     if(not longf and q.size() + L.u.size() > UOPQ_MAX) {
       return false;
     }
-    pd_check(ilen, (longf0 or f.kind == K_SEQUENCER) ? PDR_LONG : PDR_PLA,
-	     pd_class(opword, PDR_PLA, -1, L.cls));
+    gd_note(ilen, (longf0 or f.kind == K_SEQUENCER) ? PDR_LONG : PDR_PLA, pd_class(opword, PDR_PLA, -1, L.cls));
+    gd_now.npc = npc;
+    if(pla_rec) {
+      gd_now.pla = true;
+      gd_now.op = opword;
+      for(int i = 0; i < 4; i++) {
+	uint32_t v = 0;
+	if(static_cast<uint32_t>(2 + 2 * i) < ilen) {
+	  qm.ifetch(dpc + 2 + 2 * static_cast<uint32_t>(i), 2, v);
+	}
+	gd_now.pw[i] = static_cast<uint16_t>(v);
+      }
+    }
     /* a return the jump-return table has learned is a jump: predicted as an
      * indirect one (the BTB), no RAS pop */
     const bool is_rts = (L.cls == BC_RET);
@@ -2186,6 +2223,12 @@ struct model {
 	have_rec = true;
       }
     }
+    gd_now.pv = true;
+    gd_now.have_rec = have_rec;
+    gd_now.rcls = rec.cls;
+    gd_now.tk = rec.taken;
+    gd_now.tgt = rec.target;
+    gd_now.vbogus = have_rec and rec.cls != L.cls;
     if(have_rec and rec.cls != L.cls) {
       /* not the branch fetch took it for */
       ++g_stats.bogus;
@@ -2194,6 +2237,7 @@ struct model {
 		BC_NAMES[L.cls]);
       }
       if(blocks[bi].taken and blocks[bi].end == npc) {
+	gd_rs(bi, false, 0, false, 0);
 	resteer(bi, npc, false, 0, false, 0);
       }
       have_rec = false;
@@ -2206,6 +2250,8 @@ struct model {
     be.cls = L.cls;
     be.rts = is_rts;
     const uint32_t dtgt = dpc + (L.u.empty() ? 0 : L.u.back().imm);   /* a direct branch's target */
+    gd_now.direct = L.direct and L.cls != BC_NONE;
+    gd_now.dtgt = dtgt;
     if(L.cls != BC_NONE and have_rec) {
       pred = rec.taken;
       ptgt = rec.taken ? rec.target : npc;
@@ -2217,6 +2263,7 @@ struct model {
 	/* a stale target: decode has the right one */
 	ptgt = dtgt;
 	++g_stats.resteers;
+	gd_rs(bi, true, dtgt, true, 0);
 	resteer(bi, npc, true, dtgt, true, 0);
       }
     }
@@ -2235,6 +2282,7 @@ struct model {
 	}
       }
       ++g_stats.resteers;
+      gd_rs(bi, true, ptgt, false, (L.cls == BC_RET) ? 2 : (L.cls == BC_CALL) ? 1 : 0);
       resteer(bi, npc, true, ptgt, false, (L.cls == BC_RET) ? 2 : (L.cls == BC_CALL) ? 1 : 0);
     }
     /* an indirect branch trains the indirect-target predictor (bp68k.sv) at
@@ -2252,6 +2300,29 @@ struct model {
       abort();
     }
     const int bidx = (L.cls != BC_NONE) ? alloc_bpu(be) : 0;
+    dec_frec = blocks[bi].frec;
+    gd_now.vcls = L.cls;
+    gd_now.vdirect = L.direct;
+    gd_now.vpred = pred;
+    gd_now.vptgt = ptgt;
+    gd_now.n_btb = be.btb;
+    gd_now.n_pht = be.pht >= 0;
+    gd_now.n_ind = be.ind;
+    gd_now.n_rts = is_rts;
+    gd_now.n_frec = blocks[bi].frec;
+    gd_now.n_slot = static_cast<int>((npc - 2 - blocks[bi].line) / 2);
+    if(L.cls != BC_NONE) {
+      note_v = true;
+      note_rts = is_rts;
+      note_frec = blocks[bi].frec;
+      note_slot = static_cast<int>((npc - 2 - blocks[bi].line) / 2);
+      note_cls = L.cls;
+      note_ppred = pred;
+      note_ptgt = ptgt;
+      note_btb = be.btb;
+      note_pht = be.pht >= 0;
+      note_ind = be.ind;
+    }
     size_t chunk = 0;
     for(size_t k = 0; k < L.u.size(); k++) {
       const low_uop &u = L.u[k];
@@ -2856,6 +2927,12 @@ struct model {
       up.ghr = e.ith;
       up.target = actual;
     }
+    /* R2: what trn68k.sv must make of it from the fetch record */
+    trn_v = up_v;
+    trn_chk = not e.mc and e.cls != BC_EXIT;
+    trn = up;
+    trn.took = took;
+    trn.end = e.npc;
     /* F3c: the training port (bp68k.sv), and the shadow's copy */
     if(up_v) {
       up.t = bp_tick;
@@ -2914,6 +2991,8 @@ struct model {
     /* (F4c: lk_here, the lookup fetch68k has out this cycle, is the view's) */
     up_v = false;
     up = bp_upd();
+    trn_v = false;
+    trn_chk = false;
     /* FE68K_TRACE_FROM=N: the trace from the model's Nth tick (a long run's
      * failure, without its whole trace) */
     {
@@ -3068,15 +3147,38 @@ struct model {
       bytes_wait = false;
       for(int i = 0; i < DECODE_WIDTH; i++) {
 	const bool was_mc = in_mc;
-	slot_end = false;
-	if(not decode_one()) {
+	/* R1: the uops this decode makes carry the fetch record of the
+	 * instruction's block (the head: dpc is in it), or of the
+	 * instruction whose routine this is */
+	const size_t q0 = q.size(), s0 = seqq.size();
+	dec_frec = was_mc ? mc_frec : (blocks.empty() ? -1 : blocks.front().frec);
+	const bool took = decode_one();
+	/* (R2: a PLA or long flow's is its last byte's block's, dec_frec: its
+	 * branch's prediction is there) */
+	const int fr = dec_frec;
+	for(size_t k = q0; k < q.size(); k++) {
+	  q[k].frec = (q[k].frec < 0) ? fr : q[k].frec;
+	}
+	for(size_t k = s0; k < seqq.size(); k++) {
+	  seqq[k].frec = (seqq[k].frec < 0) ? fr : seqq[k].frec;
+	}
+	if(not was_mc and in_mc) {
+	  mc_frec = fr;
+	}
+	static const bool frt = getenv("FE68K_FR_TRACE") != nullptr;
+	if(frt and q.size() + seqq.size() > q0 + s0) {
+	  fprintf(stderr, "[FR] tick %llu decode %08x%s frec %d (blocks %zu%s)\n", static_cast<unsigned long long>(f4c_tick),
+		  was_mc ? mpc : dpc, was_mc ? " mc" : "", fr, blocks.size(), took ? "" : ", not taken");
+	}
+	if(not took) {
 	  break;
 	}
 	if(not was_mc) {
 	  irq_hold = false;   /* (the restart pc's instruction has gone) */
 	}
-	/* S6: a 68k instruction's second slot follows its predecode (pd_check) */
-	if(slot_end and not was_mc) {
+	/* G1: one 68k instruction a cycle (no predecode: the next instruction's
+	 * start is this one's full decode) */
+	if(not was_mc) {
 	  break;
 	}
       }
@@ -3363,14 +3465,23 @@ std::string bp_summary() {
     << " line-A pushes, " << g_stats.jret_preds << " returns predicted as jumps (" << g_jret.jumps << " jump-returns, "
     << g_jret.rets << " returns retired)" << "; indirect predictor: " << g_itp.updates << " updates, "
     << g_itp.allocs << " allocations, " << g_stats.itp_preds << " fetch predictions"
-    << "; RTL predecode: " << g_stats.pd_rtl_parcels << " parcels, " << g_stats.pd_rtl_agree << " agreed, "
-    << g_stats.pd_rtl_lost << " left incomplete, " << g_stats.pd_rtl_over << " complete where the model's is not, "
-    << g_stats.pd_rtl_wrong << " wrong, " << g_stats.pd_rtl_blocks_none << " filled blocks without it";
+    << "; general decoder: " << g_stats.gd_checked << " checked, " << g_stats.gd_unknown << " unknown, "
+    << g_stats.gd_wrong << " wrong, " << g_stats.gd_full << " with a full-format index word, " << g_stats.gd_skip
+    << " not at the pc given (a restart or a millicode exit that tick, or an odd pc), " << g_stats.gd_win_wrong << " windows wrong"
+    << "; record former: " << g_stats.gd_recs << " PLA records, " << g_stats.gd_preds << " prediction lookups, "
+    << g_stats.gd_dtgts << " direct targets, " << g_stats.gd_rec_wrong << " wrong"
+    << "; verify stage: " << g_stats.vf_checked << " checked, " << g_stats.vf_wrong << " wrong, " << g_stats.r3_rs_used
+    << " resteers and " << g_stats.r3_note_used << " notes its (" << g_stats.r3_rs_fb << " / " << g_stats.r3_note_fb
+    << " decode's)"
+    << "; fetch records: " << g_stats.fr_max << " most live, "
+    << (g_stats.fr_cycles ? static_cast<double>(g_stats.fr_occ) / static_cast<double>(g_stats.fr_cycles) : 0.0)
+    << " live on average, " << g_stats.fr_stalls << " lookups held for a full table, " << g_stats.fr_bad << " bad retires"
+    << "; record training: " << g_stats.trn_checked << " checked, " << g_stats.trn_wrong << " wrong, " << g_stats.trn_model
+    << " millicode / gexit (the model's)";
   o << "; uncached fetch: " << g_stats.nc_fetches << " lines, " << g_stats.nc_fetch_buserrs << " bus errors";
   o << "; l1i: " << g_stats.l1i_hits << " hits, " << g_stats.l1i_misses << " misses, " << g_stats.l1i_fills
     << " fills, " << g_stats.l1i_evictions << " evictions, " << g_stats.l1i_inv_lines
-    << " lines invalidated; predecode: " << g_stats.pd_dec_ok << " agreed, " << g_stats.pd_dec_inc
-    << " incomplete, " << g_stats.pd_mismatch << " mismatched, " << g_stats.pd_fetch_preds << " fetch predictions";
+    << " lines invalidated";
   return o.str();
 }
 
@@ -3498,7 +3609,7 @@ extern "C" void fe68k_f4_cmds(uint32_t *v) {
   for(int c = 0; c < m.f4_ncmd; c++) {
     const fe68k::model::f4_cmd_t &x = m.f4_cmds[c];
     v[8 + 4 * c] = static_cast<uint32_t>(x.op & 15) | ((x.k & 7u) << 4) | (x.taken ? 256u : 0u) | (x.incl ? 512u : 0u) |
-		   (static_cast<uint32_t>(x.hop & 3) << 10);
+		   (static_cast<uint32_t>(x.hop & 3) << 10) | (x.vf ? 4096u : 0u);
     v[9 + 4 * c] = x.end;
     v[10 + 4 * c] = x.tgt;
     v[11 + 4 * c] = x.val;
@@ -3514,7 +3625,7 @@ static uint64_t f4_bits(const uint32_t *v, int lsb, int w) {
 }
 
 /* F4c: fetch68k.sv's view for this tick's decode (before fe68k_tick):
- * stage A's queue (qn blocks, 635 bits each) and speculative history, the
+ * stage A's queue (qn blocks, 543 bits each) and speculative history, the
  * lookup it has out (answered this cycle: bp68k's shadow check), and last
  * cycle's fetch (st: {translation miss, faulted block, untranslated, ITLB
  * hit, fill requested, L1I miss, L1I hit, uncached}) */
@@ -3523,7 +3634,7 @@ extern "C" void fe68k_f4_view(int qn, const uint32_t *q, const uint32_t *spec, i
   fe68k::model &m = fe68k::g_model;
   m.blocks.clear();
   for(int i = 0; i < qn; i++) {
-    const int b0 = 635 * i;
+    const int b0 = 543 * i;
     fe68k::fblock b;
     b.line = static_cast<uint32_t>(f4_bits(q, b0 + 506, 32));
     b.start = static_cast<uint32_t>(f4_bits(q, b0 + 474, 32));
@@ -3534,70 +3645,18 @@ extern "C" void fe68k_f4_view(int qn, const uint32_t *q, const uint32_t *spec, i
     b.nc = f4_bits(q, b0 + 376, 1) != 0;
     b.fault = f4_bits(q, b0 + 375, 1) != 0;
     b.filled = f4_bits(q, b0 + 374, 1) != 0;
+    /* R1: the block's fetch record: a block's is the one before it's + 1 */
+    b.frec = static_cast<int>(f4_bits(q, b0 + 538, 5));
+    if(i > 0 and b.frec != ((m.blocks.back().frec + 1) & 31)) {
+      fprintf(stderr, "fe68k: FREC: block %d at %08x has record %d after %d\n", i, b.start, b.frec, m.blocks.back().frec);
+      abort();
+    }
     if(b.filled) {
       for(int k = 0; k < 4; k++) {
 	const uint32_t w = static_cast<uint32_t>(f4_bits(q, b0 + 246 + 32 * k, 32));
 	for(int j = 0; j < 4; j++) {
 	  b.b[4 * k + j] = static_cast<uint8_t>(w >> (24 - 8 * j));
 	}
-      }
-      for(int k = 0; k < 8; k++) {
-	b.pd[k] = fe68k::predecode_one(b.pa, b.b, k);
-      }
-      /* F5a: the RTL's predecode (l1i68k.sv, ild68k.vh), checked against
-       * the model's parcel by parcel: a length it claims must be the
-       * model's (FE68K_PD_LAX=1: counted, not fatal).  F5b: decode uses
-       * the RTL's, and a block without it (its line came from a fill, or
-       * its predecode was not ready) has none: every parcel incomplete
-       * (FE68K_PD_MODEL=1: the model's, as before F5b) */
-      static const bool pd_model = getenv("FE68K_PD_MODEL") != nullptr;
-      const bool rtl_pd = f4_bits(q, b0 + 538, 1) != 0;
-      fe68k::pd_t rpd[8];
-      if(rtl_pd) {
-	static const bool lax = getenv("FE68K_PD_LAX") != nullptr;
-	for(int k = 0; k < 8; k++) {
-	  const uint32_t r = static_cast<uint32_t>(f4_bits(q, b0 + 539 + 12 * k, 12));
-	  const uint32_t rlen = r >> 7, rcls = (r >> 2) & 15u, rroute = r & 3u;
-	  const bool rinc = ((r >> 6) & 1u) != 0;
-	  const fe68k::pd_t &m = b.pd[k];
-	  rpd[k].len = static_cast<uint8_t>(rlen);
-	  rpd[k].inc = rinc;
-	  rpd[k].cls = static_cast<uint8_t>(rcls);
-	  rpd[k].route = static_cast<uint8_t>(rroute);
-	  ++fe68k::g_stats.pd_rtl_parcels;
-	  if(rinc) {
-	    fe68k::g_stats.pd_rtl_lost += m.inc ? 0 : 1;
-	    continue;
-	  }
-	  if(m.inc) {
-	    ++fe68k::g_stats.pd_rtl_over;   /* (the model's is incomplete: decode's full decode checks it) */
-	    continue;
-	  }
-	  if(rlen == m.len and rcls == m.cls and rroute == m.route) {
-	    ++fe68k::g_stats.pd_rtl_agree;
-	    continue;
-	  }
-	  ++fe68k::g_stats.pd_rtl_wrong;
-	  if(not lax or fe68k::g_stats.pd_rtl_wrong <= 20) {
-	    const uint16_t op = static_cast<uint16_t>((b.b[2 * k] << 8) | b.b[2 * k + 1]);
-	    fprintf(stderr, "fe68k: PD MISMATCH %08x op %04x: rtl len %u cls %u route %u, model len %u inc %d cls %u route %u\n",
-		    b.line + 2 * static_cast<uint32_t>(k), op, rlen, rcls, rroute, m.len, m.inc ? 1 : 0, m.cls, m.route);
-	  }
-	  if(not lax) {
-	    abort();
-	  }
-	}
-      }
-      if(not pd_model) {
-	for(int k = 0; k < 8; k++) {
-	  if(rtl_pd) {
-	    b.pd[k] = rpd[k];
-	  }
-	  else {
-	    b.pd[k] = fe68k::pd_t();   /* (incomplete) */
-	  }
-	}
-	fe68k::g_stats.pd_rtl_blocks_none += rtl_pd ? 0 : 1;
       }
     }
     b.before.ghr = f4_bits(q, b0 + 39, 48);
@@ -3693,7 +3752,7 @@ static int fuop_field(fe68k::fuop &u, int f) {
   case FO_EOI: return u.eoi;
   case FO_PRED: return u.pred;
   case FO_PTGT: return static_cast<int>(u.ptgt);
-  case FO_BPU: return u.bpu;
+  case FO_BPU: return u.bpu | ((u.frec >= 0) ? (0x800 | ((u.frec & 31) << 6)) : 0);   /* R1: {valid, frec} in 11:6 */
   case FO_MC: return u.mc;
   case FO_END: return u.end;
   case FO_BWB: return (u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0) | (static_cast<int>(u.mis & 15) << 17) |
@@ -3791,4 +3850,281 @@ extern "C" int fe68k_out(int idx) {
   case FO_IWALK_SUP: return g_model.iw_sup;
   default: return 0;
   }
+}
+
+/* G2b: the decode pc for the next tick (after fe68k_tick), for align68k.sv:
+ * bits [31:0] the pc, [32] valid (decode is in the 68k stream: running, not
+ * in a millicode routine) */
+extern "C" void fe68k_gd_cmd(uint32_t *v) {
+  fe68k::model &m = fe68k::g_model;
+  m.gd_pc_v = m.running and not m.in_mc;
+  m.gd_pc = m.dpc;
+  v[0] = m.dpc;
+  v[1] = m.gd_pc_v ? 1u : 0u;
+  m.gd_sent[0] = m.gd_now;
+  m.gd_now = fe68k::model::gd_rec();
+}
+
+/* G2a / G2b: align68k.sv's window and gdec68k.sv's answer (before
+ * fe68k_tick) for the last tick's decode pc: when decode took a 68k
+ * instruction at that pc last tick, the window must be its run's first bytes
+ * (n of them, the run up to 22), and a length, route and class the decoder
+ * claims (known) must be decode's (an out-of-slice instruction's length is
+ * decode's business only: decode stops there; with a full-format index word
+ * (full), a PLA flow and a long one are the flow expansion's choice, one
+ * route here).  FE68K_GD_LAX=1: counted, not fatal */
+static uint32_t gd_bits(const uint32_t *v, int lsb, int w) {
+  uint64_t x = 0;
+  for(int i = 0; i < w; i++) {
+    x |= static_cast<uint64_t>((v[(lsb + i) / 32] >> ((lsb + i) % 32)) & 1u) << i;
+  }
+  return static_cast<uint32_t>(x);
+}
+/* G2c: rec68k.sv's record for the same instruction (rec: {op, w[63:0], npc,
+ * rec_v, rec_cls[2:0], rec_tk, rec_tgt, dtgt_v, dtgt}, MSB first from bit
+ * 181): a PLA record's body must be the one decode hands dec68k, and the
+ * prediction lookup and a direct branch's target decode's */
+static void gd_rec_check(const fe68k::model::gd_rec &r, const uint32_t *rec, const uint32_t *ver, bool lax) {
+  const uint32_t dtgt = gd_bits(rec, 0, 32), rtgt = gd_bits(rec, 33, 32), npc = gd_bits(rec, 70, 32);
+  const bool dtgt_v = gd_bits(rec, 32, 1) != 0, rtk = gd_bits(rec, 65, 1) != 0, rv = gd_bits(rec, 69, 1) != 0;
+  const int rcls = static_cast<int>(gd_bits(rec, 66, 3));
+  const uint16_t op = static_cast<uint16_t>(gd_bits(rec, 166, 16));
+  uint16_t w[4];
+  for(int i = 0; i < 4; i++) {
+    w[i] = static_cast<uint16_t>(gd_bits(rec, 102 + 16 * i, 16));
+  }
+  std::string bad;
+  if(r.pla) {
+    ++fe68k::g_stats.gd_recs;
+    if(op != r.op or npc != r.npc or w[0] != r.pw[0] or w[1] != r.pw[1] or w[2] != r.pw[2] or w[3] != r.pw[3]) {
+      char t[200];
+      snprintf(t, sizeof(t), " record rtl %04x %04x %04x %04x %04x npc %08x, model %04x %04x %04x %04x %04x npc %08x;", op,
+	       w[0], w[1], w[2], w[3], npc, r.op, r.pw[0], r.pw[1], r.pw[2], r.pw[3], r.npc);
+      bad += t;
+    }
+  }
+  if(r.pv) {
+    ++fe68k::g_stats.gd_preds;
+    if(rv != r.have_rec or (rv and (rcls != r.rcls or rtk != r.tk or rtgt != r.tgt))) {
+      char t[200];
+      snprintf(t, sizeof(t), " prediction rtl %d cls %d tk %d tgt %08x, model %d cls %d tk %d tgt %08x;", rv ? 1 : 0, rcls,
+	       rtk ? 1 : 0, rtgt, r.have_rec ? 1 : 0, r.rcls, r.tk ? 1 : 0, r.tgt);
+      bad += t;
+    }
+    if(r.direct) {
+      ++fe68k::g_stats.gd_dtgts;
+      if(not dtgt_v or dtgt != r.dtgt) {
+	char t[120];
+	snprintf(t, sizeof(t), " direct target rtl %d %08x, model %08x;", dtgt_v ? 1 : 0, dtgt, r.dtgt);
+	bad += t;
+      }
+    }
+  }
+  /* R3: the verify stage's decision, where decode made one (the branch path) */
+  if(r.pv) {
+    ++fe68k::g_stats.vf_checked;
+    const bool rts = gd_bits(ver, 0, 1), ind = gd_bits(ver, 1, 1), pht = gd_bits(ver, 2, 1), btb = gd_bits(ver, 3, 1);
+    const int slot = static_cast<int>(gd_bits(ver, 4, 3)), frec = static_cast<int>(gd_bits(ver, 7, 5));
+    const bool bogus = gd_bits(ver, 12, 1);
+    const int hop = static_cast<int>(gd_bits(ver, 13, 2));
+    const bool incl = gd_bits(ver, 15, 1);
+    const uint32_t rtgt = gd_bits(ver, 16, 32);
+    const bool rtk = gd_bits(ver, 48, 1), rsv = gd_bits(ver, 49, 1);
+    const int bi = static_cast<int>(gd_bits(ver, 50, 2));
+    const uint32_t ptgt = gd_bits(ver, 52, 32);
+    const bool pred = gd_bits(ver, 84, 1), direct = gd_bits(ver, 85, 1);
+    const int cls = static_cast<int>(gd_bits(ver, 86, 3));
+    bool ok = cls == r.vcls and bogus == r.vbogus and rsv == r.rs_v;
+    if(r.vcls != fe68k::BC_NONE) {
+      ok = ok and direct == r.vdirect and pred == r.vpred and ptgt == r.vptgt;
+      ok = ok and frec == (r.n_frec & 31) and slot == r.n_slot and btb == r.n_btb and pht == r.n_pht and ind == r.n_ind and
+	   rts == r.n_rts;
+    }
+    if(rsv and r.rs_v) {
+      ok = ok and bi == r.rs_bi and rtk == r.rs_tk and (not rtk or rtgt == r.rs_tgt) and incl == r.rs_incl and hop == r.rs_hop;
+    }
+    if(not ok) {
+      ++fe68k::g_stats.vf_wrong;
+      char t[400];
+      snprintf(t, sizeof(t), " verify rtl cls %d direct %d pred %d ptgt %08x bogus %d rs %d bi %d tk %d tgt %08x incl %d hop %d "
+	       "note %d/%d btb %d pht %d ind %d rts %d; model cls %d direct %d pred %d ptgt %08x bogus %d rs %d bi %d tk %d tgt %08x "
+	       "incl %d hop %d note %d/%d btb %d pht %d ind %d rts %d;", cls, direct, pred, ptgt, bogus, rsv, bi, rtk, rtgt, incl, hop,
+	       frec, slot, btb, pht, ind, rts, r.vcls, r.vdirect, r.vpred, r.vptgt, r.vbogus, r.rs_v, r.rs_bi, r.rs_tk, r.rs_tgt,
+	       r.rs_incl, r.rs_hop, r.n_frec & 31, r.n_slot, r.n_btb, r.n_pht, r.n_ind, r.n_rts);
+      bad += t;
+    }
+  }
+  if(bad.empty()) {
+    return;
+  }
+  ++fe68k::g_stats.gd_rec_wrong;
+  if(not lax or fe68k::g_stats.gd_rec_wrong <= 40) {
+    fprintf(stderr, "fe68k: REC MISMATCH %08x:%s\n", r.pc, bad.c_str());
+  }
+  if(not lax) {
+    abort();
+  }
+}
+
+extern "C" void fe68k_gd_rsp(int v, int known, int full, int len, int route, int cls, int n, const uint32_t *win,
+			     const uint32_t *rec, const uint32_t *ver) {
+  fe68k::model &m = fe68k::g_model;
+  const fe68k::model::gd_rec &r = m.gd_sent[0];
+  if(not r.v) {
+    return;
+  }
+  if(not r.chk) {
+    ++fe68k::g_stats.gd_skip;
+    return;
+  }
+  static const bool lax = getenv("FE68K_GD_LAX") != nullptr;
+  uint8_t wb[22];
+  for(int i = 0; i < 22; i++) {
+    const int lsb = 175 - 8 * i - 7;
+    wb[i] = static_cast<uint8_t>(win[lsb / 32] >> (lsb % 32));
+  }
+  bool win_ok = (v != 0) and (n == r.n);
+  for(int i = 0; i < r.n and win_ok; i++) {
+    win_ok = (wb[i] == r.b[i]);
+  }
+  if(not win_ok) {
+    ++fe68k::g_stats.gd_win_wrong;
+    if(not lax or fe68k::g_stats.gd_win_wrong <= 20) {
+      fprintf(stderr, "fe68k: ALIGN MISMATCH %08x: rtl v %d n %d:", r.pc, v, n);
+      for(int i = 0; i < n; i++) {
+	fprintf(stderr, "%s%02x", (i & 1) ? "" : " ", wb[i]);
+      }
+      fprintf(stderr, ", model n %d:", r.n);
+      for(int i = 0; i < r.n; i++) {
+	fprintf(stderr, "%s%02x", (i & 1) ? "" : " ", r.b[i]);
+      }
+      fprintf(stderr, "\n");
+    }
+    if(not lax) {
+      abort();
+    }
+    return;
+  }
+  ++fe68k::g_stats.gd_checked;
+  /* (the record former uses the decoder's length: checked where it is
+   * decode's) */
+  if(known and static_cast<uint32_t>(len) == r.len) {
+    gd_rec_check(r, rec, ver, lax);
+  }
+  if(not known) {
+    ++fe68k::g_stats.gd_unknown;
+    return;
+  }
+  const bool len_ok = (static_cast<uint32_t>(len) == r.len) or (route == fe68k::PDR_OUT and r.route == fe68k::PDR_OUT);
+  const bool pla_long = full and (route == fe68k::PDR_PLA or route == fe68k::PDR_LONG) and
+			(r.route == fe68k::PDR_PLA or r.route == fe68k::PDR_LONG);
+  fe68k::g_stats.gd_full += full ? 1 : 0;
+  if(len_ok and (route == r.route or pla_long) and cls == r.cls) {
+    return;
+  }
+  ++fe68k::g_stats.gd_wrong;
+  if(not lax or fe68k::g_stats.gd_wrong <= 40) {
+    fprintf(stderr, "fe68k: GD MISMATCH %08x:", r.pc);
+    for(int i = 0; i < r.n; i += 2) {
+      fprintf(stderr, " %02x%02x", r.b[i], (i + 1 < r.n) ? r.b[i + 1] : 0);
+    }
+    fprintf(stderr, " (%d bytes): rtl len %d route %s class %s, decode len %u route %s class %s\n", r.n, len,
+	    fe68k::PDR_NAMES[route & 3], fe68k::PD_NAMES[cls % fe68k::PD_NUM], r.len, fe68k::PDR_NAMES[r.route & 3],
+	    fe68k::PD_NAMES[r.cls % fe68k::PD_NUM]);
+  }
+  if(not lax) {
+    abort();
+  }
+}
+
+/* R1: fetch68k.sv's fetch-record table (before fe68k_tick): {head, tail}
+ * (5 bits each, wrap bits included), a lookup held for a full table, and a
+ * retired index outside [head, tail) -- a record freed under an instruction
+ * in flight, or never given (FE68K_FR_LAX=1: counted, not fatal) */
+extern "C" void fe68k_fr(int ht, int stall, int bad, int ret) {
+  const int head = (ht >> 5) & 31, tail = ht & 31, n = (tail - head) & 31;
+  static const bool frt = getenv("FE68K_FR_TRACE") != nullptr;
+  if(frt and (ret & 32)) {
+    fprintf(stderr, "[FR] tick %llu retire %d table [%d, %d)\n", static_cast<unsigned long long>(fe68k::g_model.f4c_tick),
+	    ret & 31, head, tail);
+  }
+  fe68k::g_stats.fr_max = std::max<uint64_t>(fe68k::g_stats.fr_max, static_cast<uint64_t>(n));
+  fe68k::g_stats.fr_stalls += stall ? 1 : 0;
+  fe68k::g_stats.fr_occ += static_cast<uint64_t>(n);
+  ++fe68k::g_stats.fr_cycles;
+  if(bad) {
+    ++fe68k::g_stats.fr_bad;
+    static const bool lax = getenv("FE68K_FR_LAX") != nullptr;
+    if(not lax or fe68k::g_stats.fr_bad <= 20) {
+      fprintf(stderr, "fe68k: FREC: a retired uop's record %d is outside the table [%d, %d) (tick %llu)\n", ret & 31, head, tail,
+	      static_cast<unsigned long long>(fe68k::g_model.f4c_tick));
+    }
+    if(not lax) {
+      abort();
+    }
+  }
+}
+
+/* R2: decode's note of the branch it took this tick (after fe68k_tick), for
+ * trn68k.sv: [31:0] its final predicted target, [36:32] its fetch record,
+ * [39:37] its end's parcel in the record's line, [42:40] its class (BC_*),
+ * [43] predicted taken, [44] fetch predicted it (a BTB hit, after decode's
+ * class check), [45] fetch predicted its direction, [46] indirect (the
+ * indirect-target predictor trains), [47] valid, [48] a return (the
+ * jump-return table trains on it) */
+extern "C" void fe68k_note_cmd(uint32_t *v) {
+  fe68k::model &m = fe68k::g_model;
+  v[0] = m.note_ptgt;
+  v[1] = static_cast<uint32_t>(m.note_frec & 31) | (static_cast<uint32_t>(m.note_slot & 7) << 5) |
+	 (static_cast<uint32_t>(m.note_cls & 7) << 8) | (m.note_ppred ? (1u << 11) : 0) | (m.note_btb ? (1u << 12) : 0) |
+	 (m.note_pht ? (1u << 13) : 0) | (m.note_ind ? (1u << 14) : 0) | (m.note_v ? (1u << 15) : 0) |
+	 (m.note_rts ? (1u << 16) : 0) | (m.gd_now.chk ? (1u << 17) : 0);
+  m.note_v = false;
+}
+
+/* R2: trn68k.sv's training command for this tick's retired branch (after
+ * fe68k_tick, from the core's report and the branch's fetch record): a 68k
+ * branch's must be the model's (up); a millicode branch's or a gexit's is the
+ * model's alone (FE68K_TRN_LAX=1: counted, not fatal) */
+extern "C" void fe68k_trn_chk(int v, int flags, int cls, int end, int target, int ghr_lo, int ghr_hi) {
+  fe68k::model &m = fe68k::g_model;
+  if(not m.trn_chk) {
+    fe68k::g_stats.trn_model += m.trn_v ? 1 : 0;
+    return;
+  }
+  ++fe68k::g_stats.trn_checked;
+  const fe68k::model::bp_upd &u = m.trn;
+  const bool cond = flags & 1, took = flags & 2, btb = flags & 4, ind = flags & 8, mis = flags & 16;
+  const uint64_t ghr = (static_cast<uint64_t>(static_cast<uint32_t>(ghr_hi) & 0xffff) << 32) | static_cast<uint32_t>(ghr_lo);
+  bool ok = (v != 0) == m.trn_v;
+  if(ok and m.trn_v) {
+    ok = cond == u.cond and took == u.took and btb == u.btb and ind == u.ind and static_cast<uint32_t>(end) == u.end;
+    ok = ok and (not(u.cond or u.ind) or ghr == (u.ghr & 0xffffffffffffull));
+    ok = ok and (not btb or (cls == u.cls and static_cast<uint32_t>(target) == u.target));
+    ok = ok and (not ind or (mis == u.mis and static_cast<uint32_t>(target) == u.target));
+  }
+  if(ok) {
+    return;
+  }
+  ++fe68k::g_stats.trn_wrong;
+  static const bool lax = getenv("FE68K_TRN_LAX") != nullptr;
+  if(not lax or fe68k::g_stats.trn_wrong <= 40) {
+    fprintf(stderr, "fe68k: TRN MISMATCH end %08x: rtl v %d cond %d took %d btb %d ind %d mis %d cls %d target %08x ghr %012llx; "
+	    "model v %d cond %d took %d btb %d ind %d mis %d cls %d target %08x ghr %012llx\n", u.end, v, cond, took, btb, ind,
+	    mis, cls, target, static_cast<unsigned long long>(ghr), m.trn_v ? 1 : 0, u.cond, u.took, u.btb, u.ind, u.mis, u.cls,
+	    u.target, static_cast<unsigned long long>(u.ghr & 0xffffffffffffull));
+  }
+  if(not lax) {
+    abort();
+  }
+}
+
+/* R3b: this cycle's hand-over to the verify stage (before fe68k_tick): a
+ * branch-path resteer fetch68k took from rec68k.sv, or fell back to decode's;
+ * a branch note trn68k took from rec68k.sv, or from decode */
+extern "C" void fe68k_r3(int rs_used, int rs_fb, int note_used, int note_fb) {
+  fe68k::g_stats.r3_rs_used += rs_used ? 1 : 0;
+  fe68k::g_stats.r3_rs_fb += rs_fb ? 1 : 0;
+  fe68k::g_stats.r3_note_used += note_used ? 1 : 0;
+  fe68k::g_stats.r3_note_fb += note_fb ? 1 : 0;
 }

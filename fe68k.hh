@@ -29,8 +29,11 @@ struct stats_t {
   uint64_t restarts = 0;
   uint64_t fetches = 0;      /* fetch-port lines requested */
   uint64_t jret_preds = 0;   /* RTSes predicted as jumps (fe68k.cc jret_t) */
-  uint64_t pd_rtl_parcels = 0, pd_rtl_agree = 0, pd_rtl_lost = 0, pd_rtl_over = 0, pd_rtl_wrong = 0;   /* F5a */
-  uint64_t pd_rtl_blocks_none = 0;   /* F5b: filled blocks decode saw without the RTL's predecode */
+  uint64_t gd_checked = 0, gd_unknown = 0, gd_wrong = 0, gd_multi = 0, gd_full = 0, gd_skip = 0, gd_win_wrong = 0;
+  uint64_t vf_checked = 0, vf_wrong = 0, r3_rs_used = 0, r3_rs_fb = 0, r3_note_used = 0, r3_note_fb = 0;   /* R3: rec68k.sv's verify stage */
+  uint64_t trn_checked = 0, trn_wrong = 0, trn_model = 0;   /* R2: trn68k.sv's training */
+  uint64_t fr_max = 0, fr_stalls = 0, fr_occ = 0, fr_cycles = 0, fr_bad = 0;   /* R1: fetch68k.sv's record table */
+  uint64_t gd_recs = 0, gd_preds = 0, gd_dtgts = 0, gd_rec_wrong = 0;   /* G2c: rec68k.sv's records */   /* G2a: gdec68k.sv's answers */
   uint64_t itp_preds = 0;   /* fetch's lookups the indirect-target predictor answered (bp68k.sv) */
   uint64_t linea_pushes = 0; /* line-A entries that pushed the RAS */
   uint64_t nc_fetches = 0;   /* of them uncached (a cache-inhibited ITT or page) */
@@ -81,7 +84,6 @@ struct stats_t {
   uint64_t l1i_hits = 0, l1i_misses = 0, l1i_fills = 0, l1i_evictions = 0, l1i_inv_lines = 0;
   uint64_t l1i_l2_drops = 0;
   uint64_t l1i_l2_drop_lines = 0;   /* F1: the valid lines those drops cleared (l1i68k.sv) */   /* FETCH-L2: lines the L2's L1I drops took */
-  uint64_t pd_inc = 0, pd_dec_ok = 0, pd_dec_inc = 0, pd_mismatch = 0, pd_fetch_preds = 0;
   /* S7: base updates folded into their accesses at decode (fold_bwb) */
   uint64_t fold_post = 0, fold_pre = 0;
   /* MA: misaligned-access re-runs the core asked for (exc_req 4 / 5; of

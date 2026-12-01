@@ -4,10 +4,10 @@
 `define ILD_MAP_HEX "ild68k_map.hex"
 `endif
 module ild68k_rom #(parameter ROM_STYLE = "block") (input logic clk, input logic en, input logic [15:0] op,
-						   output logic [11:0] q);
-   (* rom_style = ROM_STYLE *) logic [11:0] rom [0:65535];
+						   output logic [12:0] q);
+   (* rom_style = ROM_STYLE *) logic [12:0] rom [0:65535];
    initial $readmemh(`ILD_MAP_HEX, rom);
-   logic [11:0] r_q;
+   logic [12:0] r_q;
    assign q = r_q;
    always_ff@(posedge clk)
      begin

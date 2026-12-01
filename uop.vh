@@ -565,6 +565,10 @@ typedef struct packed {
    ucache_t 	       ucache;     /* uisa cpush / cinv (cache_act CA_UISA) */
    logic 		       is_fp;   /* compute FP op (routes to the FP issue queue) */
    logic [`LG_BPU_TBL_SZ-1:0]      bpu_idx;
+   /* R2 (FE68K.md "fetch records"): the 68k front end's fetch record this
+    * uop came from, {valid, index with its wrap bit} (fetch68k.sv): retire
+    * reports it, which frees the records before it */
+   logic [5:0] 		       frec;
    logic [1:0] 	       usp;        /* uisa memory ops: the address space (uisa_pkg space: 0 h, 1 gd, 2 gp, 3 ga) */
    mmu_fault_t 	       mmu;        /* instruction_access_exception: the FSR fields */
 `ifdef VERILATOR

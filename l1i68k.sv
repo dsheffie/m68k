@@ -17,16 +17,7 @@
  * edge reaches the lookup through a bypass.  The tags, valid bits and LRU
  * ranks stay flops: an invalidate of a page or of everything compares every
  * line's tag in its cycle.
- *
- * F5a: the predecode (ild68k.vh), 12 bits a parcel, is computed when a line
- * is installed and kept beside its data (a ram1r1w a way, read with the data;
- * lk_pd, valid when lk_pd_ok).  An installed line goes into a queue of 4 (a
- * line installed with it full gets no predecode); the engine reads the
- * length decoder's ROM for one parcel a cycle and writes the line's predecode
- * when its 8 parcels are done, marking it ready if the line is still there
- * (a ready bit a line, cleared when one is installed).  A lookup of a line
- * not ready has no predecode (decode takes its full path). */
-`include "ild68k.vh"
+ */
 
 module l1i68k(input logic clk,
 	      input logic 	  reset,
@@ -36,8 +27,6 @@ module l1i68k(input logic clk,
 	      input logic [31:0]  lk_pa,
 	      output logic 	  lk_hit,
 	      output logic [127:0] lk_data,
-	      output logic [95:0]  lk_pd,
-	      output logic 	  lk_pd_ok,
 	      input logic 	  fill_valid,
 	      input logic 	  fill_install,
 	      input logic [31:0]  fill_addr,
@@ -92,143 +81,6 @@ module l1i68k(input logic clk,
       drop_covers = ln ? (line[31:4] == a[31:4]) : (line[31:7] == a[31:7]);
    endfunction
 
-   /* ---- F5a: the predecode ---- */
-   localparam PQ = 4;
-   logic 		  r_pdr[SETS][WAYS], n_pdr[SETS][WAYS];   /* the line's predecode is ready */
-   logic [95:0] 	  w_pdata[WAYS];
-   /* the queue of lines to predecode, the head the engine's */
-   logic 		  r_pq_v[PQ], n_pq_v[PQ];
-   logic [LG_SETS-1:0] 	  r_pq_set[PQ], n_pq_set[PQ];
-   logic [LG_WAYS-1:0] 	  r_pq_way[PQ], n_pq_way[PQ];
-   logic [TAG_W-1:0] 	  r_pq_tag[PQ], n_pq_tag[PQ];
-   logic [127:0] 	  r_pq_b[PQ], n_pq_b[PQ];   /* big-endian: the line's first byte in [127:120] */
-   logic 		  r_pe_qv, n_pe_qv;         /* a ROM answer is due, for parcel r_pe_qk */
-   logic [2:0] 		  r_pe_k, n_pe_k, r_pe_qk, n_pe_qk;
-   logic [95:0] 	  r_pe_acc, n_pe_acc;
-   logic [11:0] 		  w_ild_q;
-   logic [15:0] 	  t_pe_op;
-   logic [11:0] 	  t_pe_pd;
-   logic 		  t_pe_done, t_pe_wr, t_pushed;
-   logic [127:0] 	  t_fill_be;
-   logic [95:0] 	  t_pe_line;
-   /* the predecode written at the edge the lookup read it */
-   logic 		  r_pb_v;
-   logic [LG_WAYS-1:0] 	  r_pb_way;
-   logic [95:0] 	  r_pb_data;
-
-   always_comb
-     begin
-	for(int i = 0; i < 16; i++)
-	  begin
-	     t_fill_be[127 - 8 * i -: 8] = fill_data[8 * i +: 8];
-	  end
-	/* the parcel read now, and the one whose ROM answer is here */
-	t_pe_op = r_pq_b[0][127 - 16 * r_pe_k -: 16];
-	t_pe_op = (t_pe_op == 16'h4e72) ? 16'h46fc : t_pe_op;
-	t_pe_pd = ild68k_pd(r_pq_b[0], r_pe_qk, w_ild_q);
-	t_pe_line = r_pe_acc;
-	t_pe_line[12 * r_pe_qk +: 12] = t_pe_pd;
-	t_pe_done = r_pe_qv && (r_pe_qk == 3'd7);
-	/* written if the line is still the one predecoded, and not installed over at this edge */
-	t_pe_wr = t_pe_done && r_v[r_pq_set[0]][r_pq_way[0]] && (r_tag[r_pq_set[0]][r_pq_way[0]] == r_pq_tag[0]) &&
-		  !(t_fill_inst && (w_fill_set == r_pq_set[0]) && (t_fill_way == r_pq_way[0]));
-	/* the engine */
-	n_pe_acc = r_pe_qv ? t_pe_line : r_pe_acc;
-	n_pe_qk = r_pe_k;
-	n_pe_qv = r_pq_v[0] && !t_pe_done;
-	n_pe_k = t_pe_done ? 3'd0 : (r_pq_v[0] && (r_pe_k != 3'd7)) ? r_pe_k + 3'd1 : r_pe_k;
-	if(t_pe_done)
-	  begin
-	     n_pe_qv = 1'b0;
-	  end
-	/* the queue: the head goes when done, then an installed line joins */
-	for(int i = 0; i < PQ; i++)
-	  begin
-	     n_pq_v[i] = r_pq_v[i];
-	     n_pq_set[i] = r_pq_set[i];
-	     n_pq_way[i] = r_pq_way[i];
-	     n_pq_tag[i] = r_pq_tag[i];
-	     n_pq_b[i] = r_pq_b[i];
-	  end
-	if(t_pe_done)
-	  begin
-	     for(int i = 0; i < PQ - 1; i++)
-	       begin
-		  n_pq_v[i] = r_pq_v[i + 1];
-		  n_pq_set[i] = r_pq_set[i + 1];
-		  n_pq_way[i] = r_pq_way[i + 1];
-		  n_pq_tag[i] = r_pq_tag[i + 1];
-		  n_pq_b[i] = r_pq_b[i + 1];
-	       end
-	     n_pq_v[PQ - 1] = 1'b0;
-	  end
-	t_pushed = 1'b0;
-	for(int i = 0; i < PQ; i++)
-	  begin
-	     if(t_fill_inst && !t_pushed && !n_pq_v[i])
-	       begin
-		  n_pq_v[i] = 1'b1;
-		  n_pq_set[i] = w_fill_set;
-		  n_pq_way[i] = t_fill_way;
-		  n_pq_tag[i] = w_fill_tag;
-		  n_pq_b[i] = t_fill_be;
-		  t_pushed = 1'b1;
-	       end
-	  end
-	/* the ready bits: set by the engine's write, cleared by an install */
-	for(int s = 0; s < SETS; s++)
-	  begin
-	     for(int w = 0; w < WAYS; w++)
-	       begin
-		  n_pdr[s][w] = r_pdr[s][w];
-	       end
-	  end
-	if(t_pe_wr)
-	  begin
-	     n_pdr[r_pq_set[0]][r_pq_way[0]] = 1'b1;
-	  end
-	if(t_fill_inst)
-	  begin
-	     n_pdr[w_fill_set][t_fill_way] = 1'b0;
-	  end
-     end
-
-   ild68k_rom ild(.clk(clk), .en(1'b1), .op(t_pe_op), .q(w_ild_q));
-   generate
-      for(genvar w = 0; w < WAYS; w++)
-	begin : g_pd
-	   ram1r1w #(.WIDTH(96), .LG_DEPTH(LG_SETS)) pd
-	     (.clk(clk), .rd_addr(rd_set), .wr_addr(r_pq_set[0]), .wr_data(t_pe_line),
-	      .wr_en(t_pe_wr && (r_pq_way[0] == LG_WAYS'(w))), .rd_data(w_pdata[w]));
-	end
-   endgenerate
-
-   always_ff@(posedge clk)
-     begin
-	r_pb_v <= !reset && t_pe_wr && rd_valid && (rd_set == r_pq_set[0]);
-	r_pb_way <= r_pq_way[0];
-	r_pb_data <= t_pe_line;
-	r_pe_acc <= n_pe_acc;
-	r_pe_qk <= n_pe_qk;
-	r_pe_k <= reset ? 3'd0 : n_pe_k;
-	r_pe_qv <= !reset && n_pe_qv;
-	for(int i = 0; i < PQ; i++)
-	  begin
-	     r_pq_v[i] <= !reset && n_pq_v[i];
-	     r_pq_set[i] <= n_pq_set[i];
-	     r_pq_way[i] <= n_pq_way[i];
-	     r_pq_tag[i] <= n_pq_tag[i];
-	     r_pq_b[i] <= n_pq_b[i];
-	  end
-	for(int s = 0; s < SETS; s++)
-	  begin
-	     for(int w = 0; w < WAYS; w++)
-	       begin
-		  r_pdr[s][w] <= !reset && n_pdr[s][w];
-	       end
-	  end
-     end
-
    /* the lookup: a hit in the set */
    always_comb
      begin
@@ -245,8 +97,6 @@ module l1i68k(input logic clk,
      end
    assign lk_hit = lk_valid & t_lk_hit;
    assign lk_data = (r_byp_v && (r_byp_set == w_lk_set) && (r_byp_way == t_lk_way)) ? r_byp_data : w_rdata[t_lk_way];
-   assign lk_pd = (r_pb_v && (r_pb_way == t_lk_way)) ? r_pb_data : w_pdata[t_lk_way];
-   assign lk_pd_ok = lk_hit && r_pdr[w_lk_set][t_lk_way];
 
    /* this cycle's next state: invalidates and drops, the lookup's LRU touch,
     * then the fill's install (an invalid way, else the LRU one; a line already

@@ -121,6 +121,7 @@ function automatic uop_t cf_strip(input uop_t u, input logic [8:0] keep);
       x.pred_target = '0;
       x.br_pred = 1'b0;
       x.bpu_idx = '0;
+      x.frec = '0;
       x.rob_ptr = '0;
       x.eoi = 1'b0;
       x.in_flow = 1'b0;
@@ -200,6 +201,7 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
       u.br_pred = pred;
       u.pred_target = pred ? rec.ptgt : rec.npc;
       u.bpu_idx = plast ? rec.bpu : '0;
+      u.frec = rec.frec;
       if(pred & c.pser)
 	begin
 	   u.serializing_op = 1'b1;

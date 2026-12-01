@@ -1,0 +1,80 @@
+/* R3: the 68k front end's fetch block and history types and the history
+ * operations (fetch68k.sv's, shared with rec68k.sv's verify stage).  The
+ * includer defines NR, RAS and BC_COND / BC_CALL / BC_RET first. */
+   typedef struct packed {
+      logic [47:0] ghr;
+      logic [2:0]  tos;
+      logic [3:0]  n;
+      logic [RAS-1:0][31:0] ras;
+   } hist_t;
+
+   typedef struct packed {
+      logic [4:0]  frec;     /* R1: its fetch record (index and wrap bit) */
+      logic [31:0] line;
+      logic [31:0] start;
+      logic [31:0] fin;      /* the model's end */
+      logic [31:0] target;
+      logic [31:0] pa;
+      logic 	   taken;
+      logic 	   nc;
+      logic 	   fault;
+      logic 	   filled;
+      logic [127:0] w;       /* the line, as the model's words: word k = bytes 4k..4k+3, big-endian */
+      logic [2:0]   nr;
+      logic [NR-1:0][2:0] rslot;
+      logic [NR-1:0][2:0] rcls;
+      logic [NR-1:0] rtk;
+      logic [NR-1:0][31:0] rtgt;
+      /* the history checkpoint before its predictions */
+      logic [47:0]  cghr;
+      logic [2:0]   ctos;
+      logic [3:0]   cn;
+      logic [31:0]  ctop;
+   } blk_t;
+
+   /* ---- the history ops (fe68k.cc hist_t) ---- */
+   function automatic hist_t h_shift(input hist_t h, input logic t);
+      h_shift = h;
+      h_shift.ghr = {h.ghr[46:0], t};
+   endfunction
+   function automatic hist_t h_push(input hist_t h, input logic [31:0] v);
+      h_push = h;
+      h_push.tos = h.tos + 3'd1;
+      h_push.ras[h.tos + 3'd1] = v;
+      h_push.n = (h.n == 4'd8) ? h.n : h.n + 4'd1;
+   endfunction
+   function automatic hist_t h_pop(input hist_t h);
+      h_pop = h;
+      h_pop.tos = h.tos - 3'd1;
+      h_pop.n = (h.n == 4'd0) ? h.n : h.n - 4'd1;
+   endfunction
+   /* a block's prediction applied (fe68k.cc apply) */
+   function automatic hist_t h_apply(input hist_t h, input logic [2:0] cls, input logic tk, input logic [31:0] e);
+      h_apply = (cls == BC_COND) ? h_shift(h, tk) : (cls == BC_CALL) ? h_push(h, e) : (cls == BC_RET) ? h_pop(h) : h;
+   endfunction
+   /* a block's checkpoint over the history fetch has now (fe68k.cc ras_repair) */
+   function automatic hist_t h_repair(input hist_t cur, input blk_t b);
+      h_repair = cur;
+      h_repair.ghr = b.cghr;
+      h_repair.tos = b.ctos;
+      h_repair.n = b.cn;
+      h_repair.ras[b.ctos] = b.ctop;
+   endfunction
+   function automatic logic [31:0] r_end(input blk_t b, input int i);
+      r_end = b.line + {28'd0, b.rslot[i], 1'b0} + 32'd2;
+   endfunction
+   /* the history after block b's predictions ending before e (with incl, at e too) */
+   function automatic hist_t h_at(input hist_t cur, input blk_t b, input logic [31:0] e, input logic incl);
+      hist_t h;
+      begin
+	 h = h_repair(cur, b);
+	 for(int i = 0; i < NR; i++)
+	   begin
+	      if((3'(i) < b.nr) && ((r_end(b, i) < e) || (incl && (r_end(b, i) == e))))
+		begin
+		   h = h_apply(h, b.rcls[i], b.rtk[i], r_end(b, i));
+		end
+	   end
+	 h_at = h;
+      end
+   endfunction

@@ -183,6 +183,10 @@ module fe_cxx(clk,
 	      branch_type,
 	      branch_fault,
 	      branch_bpu_idx,
+	      retire_frec,
+	      branch_npc,
+	      branch_frec,
+	      branch_mc,
 	      /* the restart handshake (the l1i's in uisa mode) */
 	      restart_pc,
 	      restart_mc,
@@ -289,6 +293,12 @@ module fe_cxx(clk,
    input br_type_t    branch_type;
    input logic	      branch_fault;
    input logic [`LG_BPU_TBL_SZ-1:0] branch_bpu_idx;
+   /* R1: the youngest retired uop's fetch record (core.sv retire_frec) */
+   input logic [5:0] retire_frec;
+   /* R2: the retired branch's end, fetch record and millicode bit */
+   input logic [`M_WIDTH-1:0] branch_npc;
+   input logic [5:0] branch_frec;
+   input logic branch_mc;
 
    input logic [`M_WIDTH-1:0] restart_pc;
    input logic	      restart_mc;   /* restart_pc is a millicode-ROM address (decision 5) */
@@ -322,9 +332,26 @@ module fe_cxx(clk,
    /* F4b: the tick's fetch commands, for fetch68k (after fe68k_tick) */
    import "DPI-C" function void fe68k_f4_cmds(output bit [1023:0] v);
    /* F4c: fetch68k's view for decode, before fe68k_tick */
-   import "DPI-C" function void fe68k_f4_view(input int qn, input bit [4*635-1:0] q, input bit [310:0] spec, input int lk,
+   import "DPI-C" function void fe68k_f4_view(input int qn, input bit [4*543-1:0] q, input bit [310:0] spec, input int lk,
 					     input int lk_start, input int lk_ghr_lo, input int lk_ghr_hi, input int st,
 					     input int st_line, input int st_sup, input int fpc);
+   /* G2b: the decode pc for the next tick (after fe68k_tick), and
+    * align68k's window and gdec68k's answer for last tick's (before it) */
+   import "DPI-C" function void fe68k_gd_cmd(output bit [63:0] v);
+   import "DPI-C" function void fe68k_gd_rsp(input int v, input int known, input int full, input int len,
+					     input int route, input int cls, input int n, input bit [175:0] win,
+					     input bit [191:0] rec, input bit [127:0] ver);
+   /* R1: fetch68k's record table ({head, tail}), a lookup it held for a full
+    * table, a retired index outside it (before fe68k_tick) */
+   import "DPI-C" function void fe68k_fr(input int ht, input int stall, input int bad, input int ret);
+   /* R2: decode's branch note for trn68k (after fe68k_tick), and trn68k's
+    * training command for the check (after fe68k_tick, which made the
+    * model's from the same report) */
+   import "DPI-C" function void fe68k_note_cmd(output bit [63:0] v);
+   /* R3b: the verify stage's hand-over this cycle (before fe68k_tick) */
+   import "DPI-C" function void fe68k_r3(input int rs_used, input int rs_fb, input int note_used, input int note_fb);
+   import "DPI-C" function void fe68k_trn_chk(input int v, input int flags, input int cls, input int end_, input int target,
+					     input int ghr_lo, input int ghr_hi);
    /* F3c: bp68k's answer to last tick's lookup, before fe68k_tick */
    import "DPI-C" function void fe68k_bp_rsp(input int hit, input int slot, input int cls, input int t0, input int t1,
 					    input int t2, input int t3, input int dir, input int itp, input int itp_slot,
@@ -436,6 +463,48 @@ module fe_cxx(clk,
     * for the model's decode, and the commands the model's last tick made */
    logic 	 r_f4_v;
    logic [1023:0] r_f4_cmd;
+   /* G2b: the decode pc (fe68k_gd_cmd), the aligner's window from fetch68k's
+    * blocks (stage A's view, the one decode sees), the general decoder's
+    * answer, and the window it decoded (for the check) */
+   logic 	 r_gd_pc_v;
+   logic [31:0]  r_gd_pc;
+   logic [175:0] w_al_win, r_al_win;
+   logic [4:0] 	 w_al_n, r_al_n;
+   logic 	 w_al_taken_end, w_al_fault_end;
+   logic [5:0] 	 w_al_n0, w_al_n1, r_al_n0, r_al_n1;
+   /* G2c: the record former's inputs (the decode stage's registers: the
+    * pc, the window's first three blocks) and its record */
+   logic [31:0]  r_gd_pc2;
+   logic [3*543-1:0] r_al_blk;
+   logic [15:0]  w_rc_op;
+   logic [63:0]  w_rc_w;
+   logic [31:0]  w_rc_npc, w_rc_rec_tgt, w_rc_dtgt;
+   logic 	 w_rc_rec_v, w_rc_rec_tk, w_rc_dtgt_v;
+   logic [2:0] 	 w_rc_rec_cls;
+   /* R3: the verify stage's decision (rec68k), with stage A's history
+    * registered beside the blocks */
+   logic [310:0] r_al_spec;
+   logic [2:0] 	 w_vf_cls;
+   logic 	 w_vf_direct, w_vf_pred, w_vf_rs_v, w_vf_rs_tk, w_vf_rs_incl, w_vf_bogus;
+   logic 	 w_vf_btb, w_vf_pht, w_vf_ind, w_vf_rts, w_jr_jump;
+   logic [31:0]  w_vf_ptgt, w_vf_rs_tgt;
+   logic [1:0] 	 w_vf_bi, w_vf_rs_hop;
+   logic [4:0] 	 w_vf_frec;
+   logic [2:0] 	 w_vf_slot;
+   logic [31:0]  w_ret_top;
+   logic 	 w_ret_top_v;
+   /* R3b: the verify stage's decision is this cycle's when the general
+    * decoder answered for the pc decode took (the model's chk, on its note
+    * and resteer); its note then goes to the record */
+   logic 	 w_vf_ok, w_vf_used, w_vf_fb, w_nt_rtl;
+   logic [4:0] 	 w_nt_frec;
+   logic [2:0] 	 w_nt_slot, w_nt_cls;
+   logic 	 w_nt_ppred, w_nt_btb, w_nt_pht, w_nt_ind, w_nt_rts;
+   logic [31:0]  w_nt_ptgt;
+   logic 	 w_gd_v, w_gd_known, w_gd_full;
+   logic [4:0] 	 w_gd_len;
+   logic [1:0] 	 w_gd_route;
+   logic [3:0] 	 w_gd_cls;
    logic 	 w_lk_valid, w_lk_sup;
    logic [31:0]  w_lk_va;
    logic [47:0]  w_lk_ghr;
@@ -446,9 +515,7 @@ module fe_cxx(clk,
    logic [3:0] 	 w_req_tag;
    logic [31:0]  w_req_addr;
    logic [2:0] 	 w_f4_qn;
-   logic [4*635-1:0] w_f4_q;
-   logic [95:0]  w_lk_pd;
-   logic 	 w_lk_pd_ok;
+   logic [4*543-1:0] w_f4_q;
    logic [310:0] w_f4_spec;
    logic [31:0]  w_f4_fpc;
    logic [8:0] 	 w_f4_st;
@@ -542,7 +609,7 @@ module fe_cxx(clk,
    l1i68k l1i(.clk(clk), .reset(reset),
 	      .rd_valid(w_nlk_valid), .rd_set(w_nlk_start[9:4]),
 	      .lk_valid(m68k_mode & w_lk_valid & w_tr_hit & !w_tr_nc), .lk_pa(w_tr_pa),
-	      .lk_hit(w_lk_hit), .lk_data(w_lk_data), .lk_pd(w_lk_pd), .lk_pd_ok(w_lk_pd_ok),
+	      .lk_hit(w_lk_hit), .lk_data(w_lk_data),
 	      .fill_valid(t_ifq_pop), .fill_install(!r_ifq_nc[0] & !r_ifq_noinst[0] & !r_inv_valid),
 	      .fill_addr({r_ifq_addr[0][31:4], 4'd0}), .fill_data(ifill_rsp_data),
 	      .inv_valid(m68k_mode & r_inv_valid), .inv_op(r_inv_op), .inv_addr(r_inv_addr),
@@ -568,9 +635,67 @@ module fe_cxx(clk,
 	     w_lk_words[32*k +: 32] = bswap32(w_lk_data[32*k +: 32]);
 	  end
      end
+   /* R1: the fetch-record table's state (fe68k_fr) */
+   logic [9:0] 	 w_fr_ht;
+   logic 	 w_fr_stall, w_fr_bad;
+   /* R2: records given, decode's branch notes, the training from records */
+   logic 	 w_al_v;
+   logic [4:0] 	 w_al_frec;
+   logic [31:0]  w_al_line;
+   logic [47:0]  w_al_ghr, w_ret_ghr, w_tu_ghr;
+   logic [63:0]  r_note;
+   logic 	 w_tu_v, w_tu_cond, w_tu_took, w_tu_btb, w_tu_ind, w_tu_mis;
+   logic [2:0] 	 w_tu_cls;
+   logic [31:0]  w_tu_end, w_tu_target;
+   trn68k trn(.clk(clk), .reset(reset | !m68k_mode), .al_v(w_al_v), .al_frec(w_al_frec), .al_line(w_al_line),
+	      .al_ghr(w_al_ghr), .note_v(r_note[47]), .note_frec(w_nt_frec), .note_slot(w_nt_slot),
+	      .note_cls(w_nt_cls), .note_ppred(w_nt_ppred), .note_btb(w_nt_btb), .note_pht(w_nt_pht),
+	      .note_ind(w_nt_ind), .note_rts(w_nt_rts), .note_ptgt(w_nt_ptgt),
+	      .rep_v(m68k_mode & branch_pc_valid), .rep_npc(32'(branch_npc)), .rep_target(32'(branch_target)),
+	      .rep_took(took_branch), .rep_frec(branch_frec), .rep_mc(branch_mc), .ret_ghr(w_ret_ghr),
+	      .ret_top(w_ret_top), .ret_top_v(w_ret_top_v), .jr_idx(w_rc_npc), .jr_jump(w_jr_jump),
+	      .up_v(w_tu_v), .up_cond(w_tu_cond), .up_took(w_tu_took), .up_btb(w_tu_btb), .up_ind(w_tu_ind),
+	      .up_mis(w_tu_mis), .up_cls(w_tu_cls), .up_end(w_tu_end), .up_target(w_tu_target), .up_ghr(w_tu_ghr));
+   /* G2a: the general decoder, a shadow of the model's decode (fe68k_gd_rsp) */
+   align68k al(.qn(w_f4_qn), .q(w_f4_q), .pc_v(r_gd_pc_v), .pc(r_gd_pc), .win(w_al_win), .n(w_al_n),
+	       .n0(w_al_n0), .n1(w_al_n1), .taken_end(w_al_taken_end), .fault_end(w_al_fault_end));
+   always_ff@(posedge clk)
+     begin
+	r_al_win <= w_al_win;
+	r_al_n <= w_al_n;
+	r_al_n0 <= w_al_n0;
+	r_al_n1 <= w_al_n1;
+	r_al_blk <= w_f4_q[3*543-1:0];
+	r_al_spec <= w_f4_spec;
+	r_gd_pc2 <= r_gd_pc;
+     end
+   always_comb
+     begin
+	w_vf_ok = w_gd_v && w_gd_known;
+	w_nt_rtl = r_note[49] && w_vf_ok && (w_vf_cls != 3'd0) && (w_vf_frec == r_note[36:32]) && (w_vf_slot == r_note[39:37]);
+	w_nt_frec = w_nt_rtl ? w_vf_frec : r_note[36:32];
+	w_nt_slot = w_nt_rtl ? w_vf_slot : r_note[39:37];
+	w_nt_cls = w_nt_rtl ? w_vf_cls : r_note[42:40];
+	w_nt_ppred = w_nt_rtl ? w_vf_pred : r_note[43];
+	w_nt_btb = w_nt_rtl ? w_vf_btb : r_note[44];
+	w_nt_pht = w_nt_rtl ? w_vf_pht : r_note[45];
+	w_nt_ind = w_nt_rtl ? w_vf_ind : r_note[46];
+	w_nt_rts = w_nt_rtl ? w_vf_rts : r_note[48];
+	w_nt_ptgt = w_nt_rtl ? w_vf_ptgt : r_note[31:0];
+     end
+   rec68k rc(.blk(r_al_blk), .spec(r_al_spec), .win(r_al_win), .n0(r_al_n0), .n1(r_al_n1), .pc(r_gd_pc2), .len(w_gd_len),
+	     .route(w_gd_route), .pdcls(w_gd_cls), .jr_jump(w_jr_jump),
+	     .op(w_rc_op), .w(w_rc_w), .npc(w_rc_npc), .rec_v(w_rc_rec_v), .rec_cls(w_rc_rec_cls),
+	     .rec_tk(w_rc_rec_tk), .rec_tgt(w_rc_rec_tgt), .dtgt_v(w_rc_dtgt_v), .dtgt(w_rc_dtgt),
+	     .cls(w_vf_cls), .direct(w_vf_direct), .pred(w_vf_pred), .ptgt(w_vf_ptgt), .bi(w_vf_bi), .rs_v(w_vf_rs_v),
+	     .rs_tk(w_vf_rs_tk), .rs_tgt(w_vf_rs_tgt), .rs_incl(w_vf_rs_incl), .rs_hop(w_vf_rs_hop), .bogus(w_vf_bogus),
+	     .note_frec(w_vf_frec), .note_slot(w_vf_slot), .note_btb(w_vf_btb), .note_pht(w_vf_pht), .note_ind(w_vf_ind),
+	     .note_rts(w_vf_rts));
+   gdec68k gd(.clk(clk), .reset(reset | !m68k_mode), .in_v(r_gd_pc_v), .in_b(w_al_win), .in_n(w_al_n),
+	      .out_v(w_gd_v), .out_known(w_gd_known), .out_full(w_gd_full), .out_len(w_gd_len), .out_route(w_gd_route), .out_cls(w_gd_cls));
    fetch68k f4(.clk(clk), .reset(reset), .cmd_v(m68k_mode & r_f4_v), .cmd(r_f4_cmd),
 	       .core_rs_v(m68k_mode & restart_valid), .core_rs_pc(32'(restart_pc)), .core_rs_mc(restart_mc),
-	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words), .a_pd(w_lk_pd), .a_pd_ok(w_lk_pd_ok),
+	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words),
 	       .a_bp_hit(w_bp_hit), .a_bp_slot(w_bp_slot), .a_bp_cls(w_bp_cls), .a_bp_tgt(w_bp_tgt), .a_bp_dir(w_bp_dir),
 	       .a_itp_hit(w_itp_hit), .a_itp_slot(w_itp_slot), .a_itp_tgt(w_itp_tgt),
 	       .f_v(m68k_mode & r_rsp_valid), .f_tag({r_rsp_bad, r_rsp_tag}), .f_w({r_rsp_w[3], r_rsp_w[2], r_rsp_w[1], r_rsp_w[0]}),
@@ -580,6 +705,11 @@ module fe_cxx(clk,
 	       .nlk_valid(w_nlk_valid), .nlk_start(w_nlk_start), .nlk_ghr(w_nlk_ghr),
 	       .req_valid(w_req_valid), .req_tag(w_req_tag), .req_addr(w_req_addr), .req_nc(w_req_nc),
 	       .view_qn(w_f4_qn), .view_q(w_f4_q), .view_spec(w_f4_spec), .view_fpc(w_f4_fpc),
+	       .ret_frec(m68k_mode ? retire_frec : 6'd0), .fr_ht(w_fr_ht), .fr_stall(w_fr_stall), .fr_bad(w_fr_bad),
+	       .vf_ok(w_vf_ok), .vf_end(w_rc_npc), .vf_rs_v(w_vf_rs_v), .vf_rs_tk(w_vf_rs_tk), .vf_rs_tgt(w_vf_rs_tgt),
+	       .vf_rs_incl(w_vf_rs_incl), .vf_rs_hop(w_vf_rs_hop), .vf_used(w_vf_used), .vf_fb(w_vf_fb),
+	       .al_v(w_al_v), .al_frec(w_al_frec), .al_line(w_al_line), .al_ghr(w_al_ghr), .ret_ghr(w_ret_ghr),
+	       .ret_top(w_ret_top), .ret_top_v(w_ret_top_v),
 	       .st(w_f4_st), .st_line(w_f4_st_line), .st_sup(w_f4_st_sup));
    function automatic logic [31:0] bswap32(input logic [31:0] x);
       bswap32 = {x[7:0], x[15:8], x[23:16], x[31:24]};
@@ -734,6 +864,15 @@ module fe_cxx(clk,
 	 cs_fill = u;
       end
    endfunction
+   /* R2: a uop with its fetch record (uisa_uop.sv knows none) */
+   function automatic uop_t with_frec(input uop_t u, input logic [5:0] f);
+      uop_t x;
+      begin
+	 x = u;
+	 x.frec = f;
+	 with_frec = x;
+      end
+   endfunction
    /* the external flush op in place of lane 0 (uisa_uop.sv xflush): it
     * restarts at the lane's pc */
    function automatic uop_t cs_flush(input uop_t l, input opcode_t op);
@@ -752,6 +891,7 @@ module fe_cxx(clk,
 	 x.pred_target = l.pred_target;
 	 x.br_pred = l.br_pred;
 	 x.bpu_idx = l.bpu_idx;
+	 x.frec = l.frec;
 	 x.usp = l.usp;
 	 x.cache_act = CA_NONE;
 `ifdef VERILATOR
@@ -780,8 +920,8 @@ module fe_cxx(clk,
       for(genvar g = 0; g < 4; g++)
 	begin : cu
 	   uop_t u, wb, cc;
-	   assign t_cu[g] = u;
-	   assign t_cwb[g] = wb;
+	   assign t_cu[g] = with_frec(u, w_s[g].fl.frec);
+	   assign t_cwb[g] = with_frec(wb, w_s[g].fl.frec);
 	   uisa_uop #(.GUEST_JR(1)) c (.xflush((g == 0) ? w_xflush0 : 1'b0), .xflush_op(be_xflush_op),
 				       .iacc_exc(w_s[g].fl.ifault), .iacc_mmu(ifault_mmu(w_s[g].fl.isup)),
 				       .gidx_valid(w_gidx[g]), .gidx(r_gidx),
@@ -860,9 +1000,9 @@ module fe_cxx(clk,
 	begin : hu
 	   localparam int F = g / 4, K = g % 4;
 	   uop_t u, wb, cc;
-	   assign t_hu[F][K] = u;
-	   assign t_hwb[F][K] = wb;
-	   assign t_hc[F][K] = cc;
+	   assign t_hu[F][K] = with_frec(u, r_hand[F][K].frec);
+	   assign t_hwb[F][K] = with_frec(wb, r_hand[F][K].frec);
+	   assign t_hc[F][K] = with_frec(cc, r_hand[F][K].frec);
 	   uisa_uop #(.GUEST_JR(1)) c (.xflush(1'b0), .xflush_op(be_xflush_op),
 				       .iacc_exc(r_hand[F][K].ifault), .iacc_mmu(ifault_mmu(r_hand[F][K].isup)),
 				       .gidx_valid(1'b0), .gidx(5'd0),
@@ -1099,6 +1239,7 @@ module fe_cxx(clk,
 	 x.pred = f9 != 0;
 	 x.ptgt = f10;
 	 x.bpu = `LG_BPU_TBL_SZ'(f11);
+	 x.frec = 6'(f11 >> 6);
 	 x.mc = f12 != 0;
 	 x.iend = f13 != 0;
 	 x.tag = {32'(f16), 32'(f14)};
@@ -1133,6 +1274,7 @@ module fe_cxx(clk,
 	 r.pred = fe68k_hand(f, last, FO_PRED) != 0;
 	 r.ptgt = fe68k_hand(f, last, FO_PTGT);
 	 r.bpu = `LG_BPU_TBL_SZ'(fe68k_hand(f, last, FO_BPU));
+	 r.frec = 6'(fe68k_hand(f, 0, FO_BPU) >> 6);
 	 r.tag = {32'(fe68k_hand(f, 0, FO_TAG_HI)), 32'(fe68k_hand(f, 0, FO_TAG))};
 	 r.base = m.base;
 	 r.len = m.len;
@@ -1231,6 +1373,14 @@ module fe_cxx(clk,
 		  shadow_check();
 	       end
 `endif
+	     fe68k_r3(w_vf_used ? 1 : 0, w_vf_fb ? 1 : 0, (r_note[47] && w_nt_rtl) ? 1 : 0, (r_note[47] && !w_nt_rtl) ? 1 : 0);
+	     fe68k_fr(int'(w_fr_ht), w_fr_stall ? 1 : 0, w_fr_bad ? 1 : 0, m68k_mode ? int'(retire_frec) : 0);
+	     fe68k_gd_rsp(w_gd_v ? 1 : 0, w_gd_known ? 1 : 0, w_gd_full ? 1 : 0, int'(w_gd_len), int'(w_gd_route), int'(w_gd_cls),
+			  int'(r_al_n), r_al_win,
+			  {10'd0, w_rc_op, w_rc_w, w_rc_npc, w_rc_rec_v, w_rc_rec_cls, w_rc_rec_tk, w_rc_rec_tgt,
+			   w_rc_dtgt_v, w_rc_dtgt},
+			  {39'd0, w_vf_cls, w_vf_direct, w_vf_pred, w_vf_ptgt, w_vf_bi, w_vf_rs_v, w_vf_rs_tk, w_vf_rs_tgt,
+			   w_vf_rs_incl, w_vf_rs_hop, w_vf_bogus, w_vf_frec, w_vf_slot, w_vf_btb, w_vf_pht, w_vf_ind, w_vf_rts});
 	     fe68k_tick(reset ? 1 : 0, (w_dwr & !be_dq_clear) ? int'(w_dnfield) : 0, 0,
 			be_dq_clear ? 1 : 0, be_dec_active ? 1 : 0, be_dec_hold ? 1 : 0,
 			restart_valid ? 1 : 0, 32'(restart_pc), (restart_mc ? 1 : 0) | (restart_irq ? 2 : 0),
@@ -1269,16 +1419,30 @@ module fe_cxx(clk,
 	     r_if_valid <= fe68k_out(FO_IF_VALID) != 0;
 	     r_if_va <= fe68k_out(FO_IF_VA);
 	     r_if_pa <= fe68k_out(FO_IF_PA);
-	     r_up_ctl <= 9'(fe68k_out(FO_UP_CTL));
-	     r_up_end <= fe68k_out(FO_UP_END);
-	     r_up_ghr <= {16'(fe68k_out(FO_UP_GHR_HI)), 32'(fe68k_out(FO_UP_GHR_LO))};
-	     r_up_tgt <= fe68k_out(FO_UP_TGT);
+	     /* R2b: bp68k trains from the fetch records (trn68k), not the
+	      * model's command (FO_UP_*: the model's shadow tables still train
+	      * from it, so any difference shows as a BTB / TAGE / ITP mismatch) */
+	     r_up_ctl <= w_tu_v ? {w_tu_mis, w_tu_ind, w_tu_cls, w_tu_btb, w_tu_took, w_tu_cond, 1'b1} : 9'd0;
+	     r_up_end <= w_tu_end;
+	     r_up_ghr <= w_tu_ghr;
+	     r_up_tgt <= w_tu_target;
 	     begin
 		bit [1023:0] f4c;
 		fe68k_f4_cmds(f4c);
 		r_f4_cmd <= f4c;
 	     end
 	     r_f4_v <= !reset;
+	     begin
+		bit [63:0] gdc, nt;
+		fe68k_trn_chk(w_tu_v ? 1 : 0, (w_tu_cond ? 1 : 0) | (w_tu_took ? 2 : 0) | (w_tu_btb ? 4 : 0) | (w_tu_ind ? 8 : 0) |
+			      (w_tu_mis ? 16 : 0), int'(w_tu_cls), int'(w_tu_end), int'(w_tu_target), int'(w_tu_ghr[31:0]),
+			      int'(w_tu_ghr[47:32]));
+		fe68k_note_cmd(nt);
+		r_note <= nt;
+		fe68k_gd_cmd(gdc);
+		r_gd_pc_v <= !reset && gdc[32];
+		r_gd_pc <= gdc[31:0];
+	     end
 	  end
 	else
 	  begin
@@ -1298,6 +1462,8 @@ module fe_cxx(clk,
 	     r_up_ghr <= 48'd0;
 	     r_up_tgt <= 32'd0;
 	     r_f4_v <= 1'b0;
+	     r_gd_pc_v <= 1'b0;
+	     r_note <= 64'd0;
 	  end
 	/* FETCH-L2: the L2's L1I drops reach the model's L1I */
 	if(m68k_mode & !reset & l2_drop_req)

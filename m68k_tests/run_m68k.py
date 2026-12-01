@@ -77,15 +77,13 @@ LONG_RE = (r"^M68K LONG: (\d+) long-flow instructions retired, (\d+) restarted a
 LONG_KEYS = ["long_insns", "long_restarts", "pnr_probes"]
 FE_LONG_RE = r"long flows: (\d+) instructions as (\d+) ICQ instructions, (\d+) movem"
 FE_LONG_KEYS = ["fe_long", "fe_long_icq", "fe_movem"]
-# S6: the front end's exceptions and L1I / predecode counts (M68K BP line), and
+# S6: the front end's exceptions and L1I counts (M68K BP line), and
 # top.cc's interrupt line
 EXC_RE = (r"exceptions: (\d+) at decode, (\d+) gfault, (\d+) assists, (\d+) interrupts entered, (\d+) acknowledged, "
           r"(\d+) I-cache invalidates(?:, (\d+) cycles an interrupt waited)?")
 EXC_KEYS = ["exc_decode", "exc_gfault", "assists", "irqs_entered", "irq_acks", "ic_invals", "irq_waits"]
-L1I_RE = (r"l1i: (\d+) hits, (\d+) misses, (\d+) fills, (\d+) evictions, (\d+) lines invalidated; predecode: (\d+) agreed, "
-          r"(\d+) incomplete, (\d+) mismatched, (\d+) fetch predictions")
-L1I_KEYS = ["l1i_hits", "l1i_misses", "l1i_fills", "l1i_evictions", "l1i_inv_lines", "pd_dec_ok", "pd_dec_inc",
-            "pd_mismatch", "pd_fetch_preds"]
+L1I_RE = r"l1i: (\d+) hits, (\d+) misses, (\d+) fills, (\d+) evictions, (\d+) lines invalidated"
+L1I_KEYS = ["l1i_hits", "l1i_misses", "l1i_fills", "l1i_evictions", "l1i_inv_lines"]
 IRQ_RE = r"^M68K IRQ: (\d+) interrupt requests raised, (\d+) taken, (\d+) acknowledged"
 IRQ_KEYS = ["irqs_raised", "irqs_taken", "irqs_acked"]
 # W5: the front end's access-fault assists (M68K BP line)

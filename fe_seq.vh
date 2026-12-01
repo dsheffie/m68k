@@ -18,6 +18,7 @@ typedef struct packed {
    logic       pred;
    logic [31:0] ptgt;
    logic [`LG_BPU_TBL_SZ-1:0] bpu;
+   logic [5:0] frec;     /* R2: uop.vh frec (FO_BPU bits 11:6) */
    logic       mc;       /* uop.vh mc: pc / npc are millicode addresses */
    logic       iend;     /* uop.vh insn_end: the 68k instruction ends here */
    logic [63:0] tag;     /* the pipetrace tag (Verilator debug; raw_insn is its low half):
@@ -61,6 +62,7 @@ typedef struct packed {
    logic       pred;
    logic [31:0] ptgt;
    logic [`LG_BPU_TBL_SZ-1:0] bpu;
+   logic [5:0] frec;     /* R2: uop.vh frec */
    logic [63:0] tag;
    logic [PLA_ROW_A-1:0] base;
    logic [2:0] len;

@@ -123,6 +123,10 @@ module core(clk,
 	    branch_fault,
 	    took_branch,
 	    branch_bpu_idx,
+	    retire_frec,
+	    branch_npc,
+	    branch_frec,
+	    branch_mc,
 	    branch_type,
 	    restart_pc,
 	    restart_mc,
@@ -407,6 +411,15 @@ module core(clk,
    output logic 		 branch_fault;
    output logic 		 took_branch;
    output logic [`LG_BPU_TBL_SZ-1:0] branch_bpu_idx;
+   /* R2: the fetch record of the youngest uop retired this cycle that has
+    * one (uop.vh frec; bit 5 valid), registered: the 68k front end frees the
+    * records before it */
+   output logic [5:0] retire_frec;
+   /* R2: the retired branch's fall-through (its end), fetch record and
+    * millicode bit, with the branch report */
+   output logic [`M_WIDTH-1:0] branch_npc;
+   output logic [5:0] branch_frec;
+   output logic branch_mc;
    output br_type_t		 branch_type;
    
    /* mem port */
@@ -699,6 +712,7 @@ module core(clk,
       r.ucache = e.ucache;
       r.opcode = e.opcode;
       r.bpu_idx = e.bpu_idx;
+      r.frec = e.frec;
       r.br_pred = e.br_pred;
       r.oldest_first = e.oldest_first;
       r.eoi = e.eoi;
@@ -790,6 +804,7 @@ module core(clk,
       r.data = `MEM_WIDTH'(c.data);
       r.opcode = m.opcode;
       r.bpu_idx = m.bpu_idx;
+      r.frec = m.frec;
       r.br_pred = m.br_pred;
       r.oldest_first = m.oldest_first;
       r.eoi = m.eoi;
@@ -1128,6 +1143,10 @@ module core(clk,
    logic 		     n_branch_valid, r_branch_valid;
    logic 		     n_branch_fault,r_branch_fault;
    logic [`LG_BPU_TBL_SZ-1:0] n_branch_bpu_idx, r_branch_bpu_idx;
+   logic [5:0] n_retire_frec, r_retire_frec;
+   logic [`M_WIDTH-1:0] n_branch_npc, r_branch_npc;
+   logic [5:0] n_branch_frec, r_branch_frec;
+   logic n_branch_mc, r_branch_mc;
    br_type_t 		     n_branch_type, r_branch_type;
          
    logic 		     n_restart_valid,r_restart_valid;
@@ -2139,6 +2158,10 @@ module core(clk,
    assign branch_pc_valid = r_branch_valid;
    assign branch_fault = r_branch_fault;
    assign branch_bpu_idx = r_branch_bpu_idx;
+   assign retire_frec = r_retire_frec;
+   assign branch_npc = r_branch_npc;
+   assign branch_frec = r_branch_frec;
+   assign branch_mc = r_branch_mc;
    assign branch_type = r_branch_type;
    
    assign took_branch = r_took_branch;
@@ -2213,6 +2236,10 @@ module core(clk,
 	     r_branch_valid <= 1'b0;
 	     r_branch_fault <= 1'b0;
 	     r_branch_bpu_idx <= 'd0;
+	     r_retire_frec <= 6'd0;
+	     r_branch_npc <= 'd0;
+	     r_branch_frec <= 6'd0;
+	     r_branch_mc <= 1'b0;
 	     r_branch_type <= BT_NONE;
 	     r_restart_valid <= 1'b0;
 	     r_got_break <= 1'b0;
@@ -2262,6 +2289,10 @@ module core(clk,
 	     r_branch_valid <= n_branch_valid;
 	     r_branch_fault <= n_branch_fault;
 	     r_branch_bpu_idx <= n_branch_bpu_idx;
+	     r_retire_frec <= n_retire_frec;
+	     r_branch_npc <= n_branch_npc;
+	     r_branch_frec <= n_branch_frec;
+	     r_branch_mc <= n_branch_mc;
 	     r_branch_type <= n_branch_type;
 	     r_restart_valid <= n_restart_valid;
 	     r_got_break <= n_got_break;
@@ -3980,6 +4011,18 @@ module core(clk,
 	n_branch_fault = 1'b0;
 	n_branch_bpu_idx = 'd0;
 	n_branch_type = BT_NONE;
+	n_retire_frec = 6'd0;
+	n_branch_npc = 'd0;
+	n_branch_frec = 6'd0;
+	n_branch_mc = 1'b0;
+	if(t_retire)
+	  begin
+	     n_retire_frec = t_rob_head.frec;
+	     if(t_retire_two && t_rob_next_head.frec[5])
+	       begin
+		  n_retire_frec = t_rob_next_head.frec;
+	       end
+	  end
 	
 	if(t_retire)
 	  begin
@@ -4080,6 +4123,9 @@ module core(clk,
 	     n_branch_type = t_next_head_br ? t_rob_next_head.br_type : t_rob_head.br_type;
 	     n_branch_fault = t_rob_head.faulted;
 	     n_branch_bpu_idx = t_next_head_br ? t_rob_next_head.bpu_idx : t_rob_head.bpu_idx;
+	     n_branch_npc = t_next_head_br ? t_rob_next_head.npc : t_rob_head.npc;
+	     n_branch_frec = t_next_head_br ? t_rob_next_head.frec : t_rob_head.frec;
+	     n_branch_mc = t_next_head_br ? t_rob_next_head.mc : t_rob_head.mc;
 	  end // if (t_retire)
 	/* in program order: the head's dst and base update (distinct arch
 	 * registers), then the second slot's */
@@ -4161,6 +4207,7 @@ module core(clk,
 	t_rob_tail.data = 'd0;
 	t_rob_tail.opcode = t_alloc_uop.op;
 	t_rob_tail.bpu_idx = t_alloc_uop.bpu_idx;
+	t_rob_tail.frec = t_alloc_uop.frec;
 	t_rob_tail.br_pred = t_alloc_uop.br_pred;
 	t_rob_tail.oldest_first = t_uop.oldest_first;
 	t_rob_tail.eoi = t_alloc_uop.eoi;
@@ -4222,6 +4269,7 @@ module core(clk,
 	
 	t_rob_next_tail.data = 'd0;
 	t_rob_next_tail.bpu_idx = t_alloc_uop2.bpu_idx;
+	t_rob_next_tail.frec = t_alloc_uop2.frec;
 	t_rob_next_tail.br_pred = t_alloc_uop2.br_pred;
 	t_rob_next_tail.oldest_first = t_uop2.oldest_first;
 	t_rob_next_tail.eoi = t_alloc_uop2.eoi;

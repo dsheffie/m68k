@@ -185,6 +185,10 @@ module core_l1d_l1i(clk,
    logic 			restart_ack;
    wire 			w_l1i_restart_ack, w_cxx_restart_ack;   /* the front ends' (m68k_mode mux) */
    logic [`LG_BPU_TBL_SZ-1:0] 	branch_bpu_idx;
+   logic [5:0] 			retire_frec;   /* R2: core.sv retire_frec */
+   logic [`M_WIDTH-1:0] 	branch_npc;    /* R2: the retired branch's end, record, millicode bit */
+   logic [5:0] 			branch_frec;
+   logic 			branch_mc;
    logic 			took_branch;
 
    logic [(`M_WIDTH-1):0] 	t_branch_pc;
@@ -1426,6 +1430,10 @@ module core_l1d_l1i(clk,
 	       .branch_type(t_branch_type),
 	       .branch_fault(t_branch_fault),
 	       .branch_bpu_idx(branch_bpu_idx),
+	       .retire_frec(retire_frec),
+	       .branch_npc(branch_npc),
+	       .branch_frec(branch_frec),
+	       .branch_mc(branch_mc),
 	       .restart_pc(restart_pc),
 	       .restart_mc(restart_mc),
 	       .restart_irq(restart_irq),
@@ -1538,6 +1546,10 @@ module core_l1d_l1i(clk,
 	     .branch_fault(t_branch_fault),
 	     .took_branch(took_branch),
 	     .branch_bpu_idx(branch_bpu_idx),
+	     .retire_frec(retire_frec),
+	     .branch_npc(branch_npc),
+	     .branch_frec(branch_frec),
+	     .branch_mc(branch_mc),
 	     .branch_type(t_branch_type),
 	     .restart_pc(restart_pc),
 	     .restart_mc(restart_mc),

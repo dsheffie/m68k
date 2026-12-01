@@ -6369,3 +6369,258 @@ the L1D, which has each store's physical line once it is issued, to answer
 "a retired store to this line is pending". Suites as before (176 of 177,
 `fe68k_unit` as before; control-flow, MMU, the ITLB random modes, uisa
 clean); `smc_l2` / `smc_l2_8k` pass; no mismatch in the windows.
+
+### Change of direction: a byte queue and a general decoder (2026-11-30)
+
+Measured with the RTL's predecode switched off (decode one 68k instruction a
+cycle; 40M / 57M cycles):
+
+| Window | IPC, predecode (f8b56bc) | IPC, one a cycle |
+|---|---|---|
+| Linux 818.65M | 0.277023 | 0.276752 (-0.10%) |
+| Mac 2.75B | 0.198137 | 0.198132 |
+| Mac 3.0B | 0.267884 | 0.267891 |
+
+Decode is not the limit at this IPC (Linux: about 18M decode decisions in
+57M cycles), so the second decode slot, the only thing predecode bought, is
+worth nothing measurable.  Predecode cost 96 bits a 16-byte line (75% over
+the L1I's data), a fill-time engine with a 64K-entry ROM, a block field of
+97 bits and the line-crossing (`inc`) cases.  It is replaced by the
+traditional arrangement: fetch blocks go into a byte queue, and one general
+decoder decodes the instruction at its head from up to 22 bytes (the longest
+68k instruction), whatever lines they came from.  Width, if a measurement
+ever asks for it, comes later from short "fast" decoders at fixed byte
+offsets behind the general one (2- and 4-byte instructions, the next
+offset chosen from each one's own length), not from stored predecode.
+
+### Status: G1, predecode removed (2026-11-30)
+
+- `l1i68k` keeps only the bytes: the predecode engine, its queue, the
+  per-way predecode RAM and the ready bits are gone.  `fetch68k`'s block
+  drops `pd` / `pd_ok` (635 -> 538 bits).  `ild68k_rom.sv`, `ild68k.vh`,
+  `ild68k_map.hex` and `gen_ild68k` stay in the tree, out of the RTL build,
+  for G2's length decode.
+- The model's decode takes one 68k instruction a cycle (millicode words
+  still up to `DECODE_WIDTH`); `pd_check`, the blocks' predecode and the
+  predecode counters are gone (`run_m68k.py`'s L1I line, and the
+  `smc` / `line_cross` / `pd_incomplete` expectations, follow).
+- IPC (fixed-cycle windows): Linux 0.276752, Mac 2.75B 0.198132, Mac 3.0B
+  0.267891: the predecode-off numbers above.
+
+### G2: the byte queue and the general decoder (plan, 2026-11-30)
+
+The C++ model still finds each instruction (`decode_one`: its start, its
+length, where it goes) and hands PLA records and flows to `dec68k`.  G2 moves
+the finding into RTL in three steps, each checked against the model first:
+
+| Step | What | Checked by |
+|---|---|---|
+| G2a | `gdec68k.sv`: the general decoder's length, route and class from a window of up to 22 bytes (the model sends the bytes it decoded from) | every 68k instruction decode takes, two ticks later (`fe68k_gd_rsp`) |
+| G2b | the byte queue: the window comes from `fetch68k`'s blocks and the decode pc, not from the model | the window's bytes against the model's run |
+| G2c | the RTL forms the PLA record (opword, extension words, pc, length) and advances the decode pc by the general decoder's length | `dec68k`'s records against the model's hand-over |
+
+A long flow, a millicode entry or an out-of-slice stop stays the model's
+until the long-flow and millicode ROMs are in RTL; the general decoder only
+has to say which it is and how long it is.
+
+### Status: G2a, the general decoder's length, route and class (2026-11-30)
+
+- `gdec68k.sv`: the window (22 bytes, how many valid) registered with the
+  length ROM's read; the answer the next cycle.  The ROM (`ild68k_rom`,
+  now 13 bits) gains `ix` (bit 12): the opword has an indexed EA whose
+  index word decode sizes (`gen_ild68k`: a full-format fill, 0x0120, makes
+  it longer; a millicode routine sizes its own, so none there).  The
+  decoder adds a full-format word's bd / od bytes (the source's, then a
+  MOVE's destination's after it), and a reserved one (uisa
+  `Machine::full_disp_bytes`: bd size 0, bit 3, I/IS 100, IS with I/IS
+  1xx) is an out-of-slice stop.
+- The model records, for the one 68k instruction decode takes a tick, the
+  run's bytes and decode's length / route / class (`gd_note`, where
+  `pd_check` was), sends them after the tick (`fe68k_gd_cmd`) and checks
+  `gdec68k`'s answer two ticks later (`fe68k_gd_rsp`; `FE68K_GD_LAX=1`
+  counts instead of aborting).  With a full-format index word a PLA flow and
+  a long one are the expansion's choice (decode's `L.ends`), taken as one.
+- Regression 176/177 (the long-standing `fe68k_unit`).  Windows (lax):
+
+| Window | Checked | Not known | Wrong | Full-format index words |
+|---|---|---|---|---|
+| Linux 818.65M | 17,860,343 | 41,838 (0.23%) | 0 | 68,938 |
+| Mac 2.75B | 12,506,474 | 54,528 (0.44%) | 0 | 16,439 |
+| Mac 3.0B | 12,086,717 | 3 | 0 | 96,225 |
+
+  IPC unchanged from G1 (nothing uses the answer yet).  "Not known" is the
+  ROM's `inc`: the 339 opwords whose selection depends on their extension
+  words (MULx.L / DIVx.L, MOVEM to registers, the bitfields, MOVE16) and
+  windows too short for the instruction.  Their length is the opword's in
+  most cases; their route needs a second-level decode of the first
+  extension word before G2c can take them.
+
+### Status: G2b, the aligner (2026-11-30)
+
+- The byte queue is `fetch68k`'s block queue: `align68k.sv` takes the
+  general decoder's window from it, as the model's `make_run` makes its
+  run.  A block after the head starts at its line's start (a block ends at
+  its line's end or a predicted-taken branch, and a taken one ends the run),
+  so the window is the head's line and the next two joined (48 bytes),
+  shifted by the decode pc's parcel (8 ways) and cut at the run's end (a
+  taken end, an unfilled block; a faulted one marked).  An odd decode pc --
+  only a wrong path has one, an address error -- has no window.
+- The model gives the RTL its decode pc after each tick (`fe68k_gd_cmd`:
+  valid while decode is in the 68k stream); the aligner reads stage A's
+  queue (the view decode sees) and feeds `gdec68k` directly.  The next tick
+  checks the window's bytes and count against decode's run, then the
+  decoder's answer (`fe68k_gd_rsp`).  An instruction decode took at another
+  pc that tick (after a restart or a millicode exit) is not checked.
+- Windows (lax; the odd-pc fix came after, and real code has none):
+
+| Window | Checked | Windows wrong | Decodes wrong | Not known | Not at the pc given |
+|---|---|---|---|---|---|
+| Linux 818.65M | 17,858,416 | 0 | 0 | 41,838 | 1,927 |
+| Mac 2.75B | 12,495,670 | 0 | 0 | 54,179 | 10,804 |
+| Mac 3.0B | 12,086,688 | 0 | 0 | 3 | 29 |
+
+  IPC unchanged (nothing uses the answer yet).
+
+### Status: G2c, the record former (2026-11-30)
+
+- `rec68k.sv`, the stage after the general decoder: from the window (and
+  the window's first three blocks, registered beside it), the decode pc and
+  the decoder's length it forms a PLA record's body -- the opword (STOP as
+  MOVE #imm,SR), the four extension words zero past the length, pc, npc --
+  and what fetch predicted for a branch ending at npc: the block holding
+  npc - 1 (the aligner's byte counts give first, second or third) and its
+  prediction record ending at npc, and a direct branch's target (Bcc / BRA /
+  BSR with an 8-, 16- or 32-bit displacement, DBcc, JMP / JSR abs.W, abs.L,
+  d16(PC)).
+- The model records its record body (where `pla_rec`), the lookup before
+  decode's class check, and `dtgt` where the lowered flow is direct
+  (`gd_now`), and checks `rec68k`'s with the general decoder's answer.
+  Decode's use of the lookup -- the class check, a stale target's resteer,
+  the branches decode predicts taken (a return's RAS top, the jump-return
+  table) -- is still the model's.
+- Regression 176/177 (the long-standing `fe68k_unit`).  Windows (lax), 0
+  wrong in every check; IPC unchanged:
+
+| Window | PLA records | Prediction lookups | Direct targets |
+|---|---|---|---|
+| Linux 818.65M | 16,402,598 | 17,690,553 | 3,024,357 |
+| Mac 2.75B | 11,100,625 | 12,367,309 | 3,088,557 |
+| Mac 3.0B | 10,564,655 | 11,605,079 | 2,387,869 |
+
+What the model still does at decode, in the order it could move: whether an
+instruction is a PLA record (the F6a probe, fold off), the extension-word
+route for the 339 opwords the ROM cannot settle, decode's branch policy
+(class check, resteers, RAS pops), and then the decode pc itself --
+advancing by the decoder's length and handing `dec68k` the RTL's records,
+the model keeping the long flows, millicode, exceptions and restarts.
+
+### Fetch records (plan, 2026-11-30)
+
+The unit of prediction from fetch to retire is the fetch record: one per
+fetch block, given an index from an in-order table when fetch makes the
+block.  Every uop decoded from the block carries the index to retire.
+Before an instruction is allocated in the back end, everything its record
+claims (a predicted branch ending inside it or at its end, its class, its
+target, its direction; a branch it missed) is checked against the decoded
+instruction; any disagreement flushes the front end, repairs the record and
+resteers fetch (Intel's BAClear).  Retire trains from the record and frees
+it.  Steps:
+
+| Step | What |
+|---|---|
+| R1 | The table in `fetch68k`, the index on every uop to retire, freed by the core's retire report |
+| R2 | Decode's verified branch view in the record; retire trains `bp68k` from the record (the model's per-branch `bpu` table goes, for 68k branches) |
+| R3 | The verify stage in RTL (`rec68k` and the checks) drives the flush and resteer |
+
+### Status: R1, the fetch-record table (2026-11-30)
+
+- `fetch68k`: an in-order table of 16 (`NFR`), head and tail with a wrap
+  bit; a block takes the tail's index when fetch makes it (`blk_t.frec`, at
+  the block's top), and a lookup goes out only with an index free for its
+  block.  Dropped blocks give theirs back: a resteer keeping blocks 0..k
+  rewinds the tail past k's; a steer or an invalidate keeps only the head
+  block's (instructions from it may be in flight).  A restart -- at the ROB's
+  head, nothing younger survives -- empties the table by moving the head to
+  the tail: the retire report of the uop that made the restart can arrive
+  after it, so indices are not reused across a restart, and a report behind
+  the head is stale (ignored) until the first retire inside the table.
+- The index rides every uop: the model tags each uop with its instruction's
+  block's index (a millicode routine's with its entering instruction's; -1,
+  none, after a restart into millicode), in `FO_BPU` bits 11:6;
+  `fe_lane_t` / `pla_rec_t` / `dec68k` / the core-row fill / `uop_t.frec` /
+  the ROB carry it; `core.sv` reports the youngest retired uop's
+  (`retire_frec`), which frees the records before it.  `uop_t` grew 6 bits,
+  so the core-row ROM was regenerated (`gen_cf` only: the field rows and
+  the map unchanged, byte for byte).
+- Checks: a block's index is the one before it's + 1 (the model's view); a
+  retired index outside the table is fatal (`fr_bad`).  Two xflush tests
+  caught the restart ordering above before it was fixed.
+- Regression 176/177 (the long-standing `fe68k_unit`).  Windows: IPC
+  unchanged (Linux 0.276752, Mac 2.75B 0.198132, Mac 3.0B 0.267891); 0 bad
+  retires; 16 records live at most, 6.3-6.5 on average; lookups held for a
+  full table: Linux 4,470, Mac 2.75B 2,190, Mac 3.0B 347 (of 40-57M cycles).
+
+### Status: R2, training from the fetch records (2026-11-30)
+
+- A uop carries the record of the block holding its instruction's last
+  byte (where its branch's prediction is), not its first: the freeing rules
+  of R1 still hold (an instruction in flight ends at or before the head
+  block).
+- `trn68k.sv` holds the records' contents: what fetch gave (`fetch68k`'s
+  `al_*`: the line and the history at the block's start, the one its
+  predictions used), and decode's verified view of each branch it took,
+  noted by its end's parcel (class -- after the jump-return table's
+  reclassification --, the prediction decode went with, whether fetch
+  predicted it and its direction, whether it is indirect).  The notes are the
+  model's for now (`fe68k_note_cmd`), as is the verify stage that makes them
+  (R3).
+- The core's branch report carries the branch's end, record and millicode
+  bit; `trn68k` makes `bp68k`'s training command from the record, as the
+  model's `retire_branch` does (a conditional's TAGE update on the record's
+  history, or the retired one if fetch did not predict it; the BTB on a
+  taken branch; the indirect-target predictor on the record's history, with
+  whether its prediction missed).
+- R2a checked it against the model's command on every retired 68k branch;
+  R2b trains `bp68k` from it.  The model's shadow tables still train from the
+  model's command, so a difference would show as a BTB / TAGE / ITP
+  mismatch: none.
+- Regression 176/177 (the long-standing `fe68k_unit`).  Windows: every
+  retired 68k branch checked, 0 wrong, none left to the model (Linux
+  3,053,961, Mac 2.75B 2,414,658, Mac 3.0B 2,984,094); IPC identical
+  (0.276752 / 0.198132 / 0.267891).
+- Still the model's at retire: the retired history's updates (shift, push,
+  pop: `f4_rh_set`), the jump-return table's training, millicode branches'
+  and gexits' bookkeeping (exception returns, interrupt acknowledges), and
+  the per-branch statistics -- so the `bpu` table stays, for those.
+
+### Status: R3, the verify stage in RTL (2026-11-30)
+
+- `rec68k.sv` gains decode's branch policy (BAClear), from the general
+  decoder's route and class, the window's blocks and stage A's speculative
+  history (registered beside them): the branch's class (Bcc / DBcc
+  conditional; BRA unconditional; BSR / JSR call; JMP unconditional when
+  direct, else indirect; RTS a return, or an indirect jump when the
+  jump-return table says so); fetch's record checked against it (another
+  class: dropped, and a taken end there undone); a predicted-taken direct
+  branch to the wrong target sent to its displacement's; with no record, an
+  unconditional, a direct call or a return predicted taken by decode (a
+  return to the return stack's top at the branch: `fetch68k`'s `h_at`, now
+  in `fe68k_blk.vh` with the block and history types); and the record's note
+  for retire.
+- The jump-return table moves to `trn68k.sv` (256 2-bit counters by a
+  return's end): read by the verify stage, trained by a retired return on
+  the retired return stack's top (`fetch68k`'s, exported).
+- R3a checked every decision against the model's (class, direct, the final
+  prediction, the resteer -- block, direction, target, history op --,
+  whether fetch's record was dropped, the note).  R3b hands them over: a
+  resteer decode makes on the branch path (flagged in its command) takes the
+  verify stage's direction, target, history op and incl in `fetch68k` when
+  it decided on the same end, and the record's note is the verify stage's
+  when it answered for the pc decode took.  Decode still says when (the
+  decode pc and the command stream's order are the model's until it moves).
+- Regression 176/177 (the long-standing `fe68k_unit`).  Windows: IPC
+  identical (0.276752 / 0.198132 / 0.267891); 41.7M decisions checked, 0
+  wrong; every branch-path resteer the verify stage's (Linux 159,294, Mac
+  2.75B 28,007, Mac 3.0B 33,380; none fell back); notes the verify stage's
+  but for decode taking an instruction at another pc than the one given
+  (Linux 1,328, Mac 2.75B 220, of 3.2-3.5M).
