@@ -6624,3 +6624,39 @@ it.  Steps:
   2.75B 28,007, Mac 3.0B 33,380; none fell back); notes the verify stage's
   but for decode taking an instruction at another pc than the one given
   (Linux 1,328, Mac 2.75B 220, of 3.2-3.5M).
+
+### Status: D1, the decode pc in RTL (2026-11-30)
+
+- `fe_cxx.sv` gains the decode pc's register (`r_dpc`; `n_dpc` its next
+  value, the pc the aligner and the general decoder take this cycle).  Each
+  cycle it moves as the model's last tick moved its `dpc`, sent with the
+  tick's command (`fe68k_gd_cmd`: held, a take, or a set with the model's
+  pc):
+  - a take -- decode took the one 68k instruction at the pc it was given,
+    and that was the tick's one move of `dpc` -- goes to the verify stage's
+    next pc: its prediction's target when it predicted the branch taken,
+    else npc (`rec68k`'s);
+  - a 68k restart goes to the core's restart pc (`restart_valid`'s first
+    cycle, as the model's tick takes it);
+  - the rest are the model's pc: a millicode restart (its instruction's
+    npc), a steer to an exception handler or RTE's return, a millicode
+    entry, a take the general decoder did not know (the extension-dependent
+    opwords), and an "unclean" tick (decode took more than one instruction,
+    or a take after another move).
+- D1a checked `n_dpc` against the model's pc each cycle decode was in the
+  68k stream (`fe68k_dp`, `FE68K_DP_LAX=1` counted); D1b drives the aligner
+  and the record former's pc from it (the model's pc only checks it).
+- The loop it closes -- the length ROM's answer, the verify stage's npc /
+  target, the pc mux, the aligner's shift, the general decoder's window and
+  ROM address -- is the front end's critical loop, one instruction a cycle
+  (timing deferred).
+- Still the model's: when decode takes an instruction (the uop queue's
+  room, a run too short, a stop), the millicode routines' pc and exits, and
+  exception / interrupt entry.
+- Regression 176/177 (the long-standing `fe68k_unit`) at D1a and D1b, the
+  check strict.  Windows (D1b): IPC identical (0.276752 / 0.198132 /
+  0.267891); the decode pc checked 52.3M / 37.0M / 21.3M cycles, 0 wrong.
+  Its source, Linux / Mac 2.75B / Mac 3.0B: the verify stage 17.69M /
+  12.37M / 11.61M, the core's restart 161K / 349K / 9.7K, the model's 43K /
+  53K / 29 (unknown takes 41K / 43K / 0, unclean 1.9K / 10.5K / 29), held
+  the rest.

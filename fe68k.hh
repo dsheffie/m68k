@@ -30,6 +30,7 @@ struct stats_t {
   uint64_t fetches = 0;      /* fetch-port lines requested */
   uint64_t jret_preds = 0;   /* RTSes predicted as jumps (fe68k.cc jret_t) */
   uint64_t gd_checked = 0, gd_unknown = 0, gd_wrong = 0, gd_multi = 0, gd_full = 0, gd_skip = 0, gd_win_wrong = 0;
+  uint64_t dp_checked = 0, dp_wrong = 0, dp_how[8] = {0}, dp_ev[8] = {0};   /* D1: the decode pc */
   uint64_t vf_checked = 0, vf_wrong = 0, r3_rs_used = 0, r3_rs_fb = 0, r3_note_used = 0, r3_note_fb = 0;   /* R3: rec68k.sv's verify stage */
   uint64_t trn_checked = 0, trn_wrong = 0, trn_model = 0;   /* R2: trn68k.sv's training */
   uint64_t fr_max = 0, fr_stalls = 0, fr_occ = 0, fr_cycles = 0, fr_bad = 0;   /* R1: fetch68k.sv's record table */

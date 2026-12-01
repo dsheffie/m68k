@@ -568,6 +568,8 @@ enum { PD_NONE = 0, PD_BCC, PD_BRA, PD_BSR, PD_JMP, PD_JSR, PD_RTS, PD_RTE, PD_D
 static const char *const PD_NAMES[PD_NUM] = {"none", "bcc", "bra", "bsr", "jmp", "jsr", "rts", "rte", "dbcc", "trap",
 					     "trapcc"};
 enum { PDR_PLA = 0, PDR_LONG, PDR_MC, PDR_OUT, PDR_NUM };
+/* D1: what moved the decode pc in a tick (fe68k_gd_cmd) */
+enum { DPE_NONE = 0, DPE_TAKE, DPE_RESTART, DPE_MC_RESTART, DPE_STEER, DPE_MC_ENTRY, DPE_UNCLEAN, DPE_NUM };
 static const char *const PDR_NAMES[PDR_NUM] = {"pla", "long", "millicode", "out"};
 struct pd_t {
   uint8_t len = 0;
@@ -1347,6 +1349,7 @@ struct model {
       mc_frec = -1;   /* (R1: the routine's record is retired or gone: its uops carry none) */
       mpc = pc;
       dpc = recs.front().npc;
+      dpc_mark(DPE_MC_RESTART);
       mc_start();   /* (q is empty: no head wait) */
       flush_fetch(dpc);
       f4_rs_pc = dpc;
@@ -1357,6 +1360,7 @@ struct model {
       in_mc = false;
       mc_arm = false;
       dpc = pc;
+      dpc_mark(DPE_RESTART);
       flush_fetch(pc);
       f4_rs_pc = pc;
       irq_hold = not restart_irq;
@@ -1414,6 +1418,7 @@ struct model {
     blocks.clear();
     r.npc = target;
     dpc = target;
+    dpc_mark(DPE_STEER);
     flush_fetch(target);
   }
   /* an exception (vec, irq 0) or an interrupt (irq = its level) entered at
@@ -1778,6 +1783,18 @@ struct model {
   gd_rec gd_now, gd_sent[1];
   bool gd_pc_v = false;
   uint32_t gd_pc = 0;
+  /* D1 (FE68K.md "the decode pc"): what moved dpc this tick, for the RTL's
+   * decode-pc register (fe_cxx.sv r_dpc; fe68k_gd_cmd): its writes (the
+   * last one's kind), and the instructions decode took at the pc it was
+   * given.  TAKE: dpc's one move is decode taking the instruction at the pc
+   * the RTL decoded (its next pc is the verify stage's); SET: anything else
+   * (the pc goes to the RTL); HOLD: dpc did not move */
+  int dpc_n = 0, dpc_why = 0, dpc_take_n = 0;
+  bool dpc_take_chk = false;
+  void dpc_mark(int why) {
+    ++dpc_n;
+    dpc_why = why;
+  }
   void gd_note(uint32_t len, int route, uint8_t cls) {
     g_stats.gd_multi += gd_now.v ? 1 : 0;
     gd_now = gd_rec();
@@ -2396,6 +2413,9 @@ struct model {
       pop_done(npc);
     }
     dpc = pred ? ptgt : npc;
+    dpc_mark(DPE_TAKE);
+    dpc_take_n++;
+    dpc_take_chk = gd_now.v and gd_now.chk;
     return true;
   }
 
@@ -2467,6 +2487,7 @@ struct model {
     /* the blocks decode is done with, as after any non-branch */
     pop_done(npc);
     dpc = npc;
+    dpc_mark(DPE_MC_ENTRY);
     if(recs.back().rte) {
       /* S6: RTE returns to the pc the newest exception stacked (the ERS) */
       steer_exit(recs.back(), ers_spec.pop());
@@ -3477,7 +3498,12 @@ std::string bp_summary() {
     << (g_stats.fr_cycles ? static_cast<double>(g_stats.fr_occ) / static_cast<double>(g_stats.fr_cycles) : 0.0)
     << " live on average, " << g_stats.fr_stalls << " lookups held for a full table, " << g_stats.fr_bad << " bad retires"
     << "; record training: " << g_stats.trn_checked << " checked, " << g_stats.trn_wrong << " wrong, " << g_stats.trn_model
-    << " millicode / gexit (the model's)";
+    << " millicode / gexit (the model's)"
+    << "; decode pc: " << g_stats.dp_checked << " checked, " << g_stats.dp_wrong << " wrong; held " << g_stats.dp_how[0]
+    << ", verify stage " << g_stats.dp_how[1] << ", unknown take " << g_stats.dp_how[2] << ", set " << g_stats.dp_how[3]
+    << ", restart " << g_stats.dp_how[4] << "; model events take " << g_stats.dp_ev[DPE_TAKE] << " restart "
+    << g_stats.dp_ev[DPE_RESTART] << " mc restart " << g_stats.dp_ev[DPE_MC_RESTART] << " steer " << g_stats.dp_ev[DPE_STEER]
+    << " mc entry " << g_stats.dp_ev[DPE_MC_ENTRY] << " unclean " << g_stats.dp_ev[DPE_UNCLEAN];
   o << "; uncached fetch: " << g_stats.nc_fetches << " lines, " << g_stats.nc_fetch_buserrs << " bus errors";
   o << "; l1i: " << g_stats.l1i_hits << " hits, " << g_stats.l1i_misses << " misses, " << g_stats.l1i_fills
     << " fills, " << g_stats.l1i_evictions << " evictions, " << g_stats.l1i_inv_lines
@@ -3859,8 +3885,18 @@ extern "C" void fe68k_gd_cmd(uint32_t *v) {
   fe68k::model &m = fe68k::g_model;
   m.gd_pc_v = m.running and not m.in_mc;
   m.gd_pc = m.dpc;
+  /* D1: bits [34:33] the event (0 hold, 1 take, 2 set), [38:35] its kind */
+  int why = (m.dpc_n == 0) ? fe68k::DPE_NONE : m.dpc_why;
+  if(why == fe68k::DPE_TAKE and (m.dpc_n != 1 or m.dpc_take_n != 1 or not m.dpc_take_chk)) {
+    why = fe68k::DPE_UNCLEAN;
+  }
+  const uint32_t ev = (why == fe68k::DPE_NONE) ? 0u : (why == fe68k::DPE_TAKE) ? 1u : 2u;
+  ++fe68k::g_stats.dp_ev[why];
+  m.dpc_n = 0;
+  m.dpc_take_n = 0;
+  m.dpc_take_chk = false;
   v[0] = m.dpc;
-  v[1] = m.gd_pc_v ? 1u : 0u;
+  v[1] = (m.gd_pc_v ? 1u : 0u) | (ev << 1) | (static_cast<uint32_t>(why) << 3);
   m.gd_sent[0] = m.gd_now;
   m.gd_now = fe68k::model::gd_rec();
 }
@@ -4122,6 +4158,30 @@ extern "C" void fe68k_trn_chk(int v, int flags, int cls, int end, int target, in
 /* R3b: this cycle's hand-over to the verify stage (before fe68k_tick): a
  * branch-path resteer fetch68k took from rec68k.sv, or fell back to decode's;
  * a branch note trn68k took from rec68k.sv, or from decode */
+/* D1: the RTL's decode pc (fe_cxx.sv w_dpc, before fe68k_tick) must be the
+ * one the model gave after the last tick (gd_pc), where decode is in the 68k
+ * stream; how: 0 held, 1 the verify stage's next pc, 2 a take the general
+ * decoder did not know (the model's pc), 3 the model's pc (a set), 4 the
+ * core's restart pc.  FE68K_DP_LAX=1: counted, not fatal */
+extern "C" void fe68k_dp(int pc, int how) {
+  const fe68k::model &m = fe68k::g_model;
+  if(not m.gd_pc_v) {
+    return;
+  }
+  static const bool lax = getenv("FE68K_DP_LAX") != nullptr;
+  ++fe68k::g_stats.dp_checked;
+  ++fe68k::g_stats.dp_how[how & 7];
+  if(static_cast<uint32_t>(pc) != m.gd_pc) {
+    ++fe68k::g_stats.dp_wrong;
+    if(not lax or fe68k::g_stats.dp_wrong <= 40) {
+      fprintf(stderr, "fe68k: DECODE PC MISMATCH rtl %08x (how %d), model %08x\n", static_cast<uint32_t>(pc), how, m.gd_pc);
+    }
+    if(not lax) {
+      abort();
+    }
+  }
+}
+
 extern "C" void fe68k_r3(int rs_used, int rs_fb, int note_used, int note_fb) {
   fe68k::g_stats.r3_rs_used += rs_used ? 1 : 0;
   fe68k::g_stats.r3_rs_fb += rs_fb ? 1 : 0;
