@@ -2341,6 +2341,18 @@ int main(int argc, char **argv) {
 			  static_cast<uint32_t>(v[3]), static_cast<uint32_t>(v[4])};
     }
     g_m68k_board->set_trace_unmapped(q800_buserr_log);
+    /* the disks first: q800sim's checkpoint holds the ESP's per-device state
+     * (sense, unit attention, block sizes) for each attached device, inside
+     * its record, so a restore with none attached reads the rest of the
+     * board from the wrong bytes (q800sim's main attaches, then restores) */
+    for(const std::string &spec : q8_scsi_disks) {
+      const size_t colon = spec.find(':');
+      const int id = (colon == std::string::npos) ? -1 : atoi(spec.substr(0, colon).c_str());
+      if(id < 0 or not g_m68k_board->attach_scsi(id, false, spec.substr(colon + 1))) {
+	std::cerr << "can't attach SCSI disk " << spec << "\n";
+	return -1;
+      }
+    }
     if(not q8_restore.empty()) {
       /* B8: the checkpoint into the board (its stand-in CPU takes the CPU
        * state; the reference gets it below) */
@@ -2350,14 +2362,6 @@ int main(int argc, char **argv) {
     }
     else if(not g_m68k_board->load_linux(q8_kernel, q8_initrd, q8_append)) {
       return -1;
-    }
-    for(const std::string &spec : q8_scsi_disks) {
-      const size_t colon = spec.find(':');
-      const int id = (colon == std::string::npos) ? -1 : atoi(spec.substr(0, colon).c_str());
-      if(id < 0 or not g_m68k_board->attach_scsi(id, false, spec.substr(colon + 1))) {
-	std::cerr << "can't attach SCSI disk " << spec << "\n";
-	return -1;
-      }
     }
     /* the board's RAM (and with a checkpoint its VRAM), nonzero pages, into
      * both images */
