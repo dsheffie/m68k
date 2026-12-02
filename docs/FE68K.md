@@ -6961,3 +6961,33 @@ request, IDLE -> LOOKUP -> DONE, the fill, the re-issue); go misses the
 The default stays 16 entries (`N_GATC_ENTRIES`, a knob: `make
 N_GATC_ENTRIES=64`) with the 256-entry second level (`LG_L2ATC_ENTRIES`,
 `make LG_L2ATC_ENTRIES=0` turns it and the lookup-only requests off).
+
+## gate_exec: what the head waits for (2026-12-01)
+
+`gate_exec` (the head is complete but a younger non-memory uop of its
+instruction is not) is 8-14% of the benchmark train windows' cycles. Most of it
+is two serial chains inside one 68k instruction:
+
+| benchmark | gate_exec | MOVE.L mem,Dn | MOVE.B/W mem,Dn | DBF |
+|---|---|---|---|---|
+| bench A | 11.5% | 7.9% | 0.0% | 0.0% |
+| bench B | 14.1% | ~13% (its hot loads do not disassemble in cpi68k.txt) | | 0.0% |
+| bench C | 7.9% | 3.0% | 1.2% | 0.0% |
+| bench D | 13.4% | 4.0% | 0.1% | 6.1% |
+| bench E | 10.3% | 2.1% | 2.4% | 0.0% |
+| bench F | 14.0% | 2.9% | 1.3% | 0.0% (MULS.L 4.0%) |
+| bench G | 10.9% | 3.9% | 1.7% | 0.0% |
+| bench H | 9.4% | 4.3% | 0.5% | 0.0% |
+
+- **A load into Dn** is `ld.N.gd x28` then `mov.N Dn, x28` (the mov sets
+  NZVC). The dependent mov issues the cycle after the load completes (90% of
+  a go trace's) and completes a cycle later, so the instruction retires two cycles
+  after its data returns. A load that writes NZVC itself (the memory pipe
+  already writes the `u` flag from a probe's response, exec.sv `w_mwb_u*`)
+  would remove both the uop and the tail; not done.
+- **DBF** (DBRA) was `subi.16.nf Dn, 1; addi T, Dn, 1; zext16 T, T; gbnz T`,
+  four deep. It branches unless the old Dn.W was 0, so the flow now reads it
+  before the decrement: `zext16 T, Dn; subi.16.nf Dn, 1; gbnz T` (uisa
+  `spec/flows.yaml`), two deep and one uop shorter. bench D 0.5232 ->
+  0.5401 IPC (+3.2%; its two hot DBRAs' gate_exec 904K -> 622K cycles), the
+  other seven unchanged, 0 checker mismatches.
