@@ -2792,7 +2792,8 @@ def t_unc_wrongpath():
     each behind a divide; the fall-through reads the test device inside a
     flow (TICK into a register, a TST, a MOVEM) and through a one-uop load
     (MOVEA: no flags), and stores to its ID (a reset).  No device access may
-    be made: the device's counts must stay 0"""
+    be made: the device's counts must stay 0.  The closing MOVE.L d16(An),Dn
+    is one uop (ld.32.f), so its device read runs at the head with no re-run"""
     c = unc_ttr_on() + [movea("l", imm(TDEV, "l"), 5), moveq(1, 3), moveq(9, 4)]
     for k in range(48):
         wrong = [[move("l", ind(5), Dn(1))], [tst("l", d16(8, 5))], [movem_ld("l", ind(5), "d0-d1")],
@@ -4391,7 +4392,7 @@ TESTS = {
                                           "_q800sim": {"re": r"T1 ticks=(\w+) X=(\w+)", "until": "DONE"}}),
     "q8_fp_restore": ("halt", t_q8_fp_restore, {"_q800": "fprestore", "_restore": RS_CKPT, "_console": r"DONE",
                                                   "_q800sim": {"re": r"((?: \w+)+)\r\nDONE", "until": "DONE"}}),
-    "unc_wrongpath": ("halt", t_unc_wrongpath, {"reruns": 1, "dev_reads": 1, "dev_writes": 0, "mis": (">=", 8)}),
+    "unc_wrongpath": ("halt", t_unc_wrongpath, {"reruns": 0, "dev_reads": 1, "dev_writes": 0, "mis": (">=", 8)}),
 }
 
 

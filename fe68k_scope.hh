@@ -619,6 +619,7 @@ static inline void fold_bwb(lowered &L, int *n_post = nullptr, int *n_pre = null
  *
  *   ld.32 rd, d(b)   ->  ld.8u T0, d(b) ; ld.8u T1, d+1(b) ; slli T0, T0, 8 ;
  *                        or T0, T0, T1 ; ... ; or rd, T0, T1          (10)
+ *                        (ld.32.f: then mov.32 x0, rd, MOVE.L's flags)
  *   ld.16s rd, d(b)  ->  ld.8s T0, d(b) ; ld.8u T1, d+1(b) ; slli T0, T0, 8 ;
  *                        or rd, T0, T1                                (4)
  *   st.32 rd, d(b)   ->  srli T0, rd, 24 ; srli T1, rd, 16 ; srli T2, rd, 8 ;
@@ -717,12 +718,18 @@ static inline void mis_split_one(const low_uop &u, std::vector<low_uop> &out) {
     out.push_back(p);
   };
   if(o.is_load) {
+    /* ld.32.f (writes NZVC): MOVE.L's flags from the value, by a flags-only
+     * guest mov.32 after the combine, as the flow was before the fold
+     * (mis_sink moves it past the flow's last access) */
     for(int i = 0; i < n; i++) {
       piece(mis_byte_op(u.op, i == 0 and o.load_signed), i == 0 ? MIS_T0 : MIS_T1, i);
       if(i > 0) {
 	out.push_back(low_uop{UISA_SLLI, MIS_T0, MIS_T0, 0, 8});
 	out.push_back(low_uop{UISA_OR, static_cast<uint8_t>(i + 1 == n ? u.rd : MIS_T0), MIS_T0, MIS_T1, 0});
       }
+    }
+    if(o.writes_nzvc) {
+      out.push_back(low_uop{UISA_MOV_32, 0, 0, u.rd, 0});
     }
     return;
   }

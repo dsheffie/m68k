@@ -1041,6 +1041,15 @@ module exec(clk, m68k_mode,
    assign w_mwb_uwr = w_mwb_probe & r_mem_sched_uops[w_mwb_idx].u_dst_valid;
    assign w_mwb_u_dst = r_mem_sched_uops[w_mwb_idx].u_dst;
    assign w_mwb_u = (r_mem_sched_uops[w_mwb_idx].u_src_valid ? r_u_prf[r_mem_sched_uops[w_mwb_idx].u_src] : 1'b1) & w_mwb_ok;
+   /* ld.32.f (uisa_uop.sv): a load that also writes NZVC, MOVE.L's flags from
+    * its data (N = bit 31, Z = zero, V = C = 0), written with the PRF at the
+    * response.  A load holds its LSU slot until its data returns (lsu_hold),
+    * so the slot is still the load's; a stale response has no dst_valid
+    * (l1d.sv w_rsp_stale).  A third icc write port beside ALU0's and ALU1's. */
+   wire 			   w_mwb_iccwr = mem_rsp_dst_valid & ~mem_rsp_fp_dst & mem_rsp_lsu_hold &
+					 r_mem_sched_valid[w_mwb_idx] & r_mem_sched_uops[w_mwb_idx].flags_dst_valid;
+   wire [`LG_ICC_PRF_ENTRIES-1:0]  w_mwb_icc_dst = r_mem_sched_uops[w_mwb_idx].icc_dst;
+   wire [3:0] 			   w_mwb_icc = {w_mem_rsp_int_data[31], (w_mem_rsp_int_data[31:0] == 32'd0), 2'b00};
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_u_rdy, t_alu_u_match;
    logic 			   t_alu_alloc_u_match, t_alu_alloc2_u_match;
 
@@ -1288,10 +1297,12 @@ module exec(clk, m68k_mode,
 				 (w_fpu_fcr_valid & (w_fpu_fcr_ptr == uq2.fcr_src));
 	t_alu_alloc_icc_match = uq.flags_src_valid &&
 				((t_iwb_flags & (t_iwb_icc_dst == uq.icc_src)) |
-				 (w_a1_flags & (w_a1_icc_dst == uq.icc_src)));
+				 (w_a1_flags & (w_a1_icc_dst == uq.icc_src)) |
+				 (w_mwb_iccwr & (w_mwb_icc_dst == uq.icc_src)));
 	t_alu_alloc2_icc_match = uq2.flags_src_valid &&
 				 ((t_iwb_flags & (t_iwb_icc_dst == uq2.icc_src)) |
-				  (w_a1_flags & (w_a1_icc_dst == uq2.icc_src)));
+				  (w_a1_flags & (w_a1_icc_dst == uq2.icc_src)) |
+				  (w_mwb_iccwr & (w_mwb_icc_dst == uq2.icc_src)));
 	t_alu_alloc_x_match = uq.x_src_valid && (w_iwb_xwr & (t_iwb_x_dst == uq.x_src));
 	t_alu_alloc2_x_match = uq2.x_src_valid && (w_iwb_xwr & (t_iwb_x_dst == uq2.x_src));
 	t_alu_alloc_u_match = uq.u_src_valid && ((w_iwb_uwr & (t_iwb_u_dst == uq.u_src)) |
@@ -1547,7 +1558,8 @@ module exec(clk, m68k_mode,
 				     (w_fpu_fcr_valid & (w_fpu_fcr_ptr == r_alu_sched_uops[i].fcr_src));
 		t_alu_icc_match[i] = r_alu_sched_uops[i].flags_src_valid &&
 				     ((t_iwb_flags & (t_iwb_icc_dst == r_alu_sched_uops[i].icc_src)) |
-				      (w_a1_flags & (w_a1_icc_dst == r_alu_sched_uops[i].icc_src)));
+				      (w_a1_flags & (w_a1_icc_dst == r_alu_sched_uops[i].icc_src)) |
+				      (w_mwb_iccwr & (w_mwb_icc_dst == r_alu_sched_uops[i].icc_src)));
 		t_alu_x_match[i] = r_alu_sched_uops[i].x_src_valid &&
 				   (w_iwb_xwr & (t_iwb_x_dst == r_alu_sched_uops[i].x_src));
 		t_alu_u_match[i] = r_alu_sched_uops[i].u_src_valid &&
@@ -4407,6 +4419,11 @@ module exec(clk, m68k_mode,
 	       begin
 		  r_icc_prf[w_a1_icc_dst] <= w_a1_icc;
 	       end
+	     /* ld.32.f's, at its response (w_mwb_icc*) */
+	     if(w_mwb_iccwr)
+	       begin
+		  r_icc_prf[w_mwb_icc_dst] <= w_mwb_icc;
+	       end
 	  end
      end // always_ff@ (posedge clk)
 
@@ -4502,6 +4519,10 @@ module exec(clk, m68k_mode,
 	  begin
 	     flags_prf_wr(0, 32'(w_a1_icc_dst), 32'(w_a1_icc));
 	  end
+	if(!reset && w_mwb_iccwr)
+	  begin
+	     flags_prf_wr(0, 32'(w_mwb_icc_dst), 32'(w_mwb_icc));
+	  end
 	if(!reset && w_iwb_xwr)
 	  begin
 	     flags_prf_wr(1, 32'(t_iwb_x_dst), 32'(t_iwb_x));
@@ -4570,6 +4591,10 @@ module exec(clk, m68k_mode,
 	if(w_a1_flags)
 	  begin
 	     n_icc_inflight[w_a1_icc_dst] = 1'b0;
+	  end
+	if(w_mwb_iccwr)
+	  begin
+	     n_icc_inflight[w_mwb_icc_dst] = 1'b0;
 	  end
      end
    always_ff@(posedge clk)

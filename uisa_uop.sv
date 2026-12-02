@@ -276,6 +276,7 @@ module uisa_uop #(
 	   UISA_LD_16U_H, UISA_LD_16U_GD, UISA_LD_16U_GP, UISA_LD_16U_GA: mem_op = LHU;
 	   UISA_LD_16S_H, UISA_LD_16S_GD, UISA_LD_16S_GP, UISA_LD_16S_GA: mem_op = LH;
 	   UISA_LD_32_H, UISA_LD_32_GD, UISA_LD_32_GP, UISA_LD_32_GA: mem_op = LW;
+	   UISA_LD_32_F_H, UISA_LD_32_F_GD, UISA_LD_32_F_GP, UISA_LD_32_F_GA: mem_op = LW;   /* + NZVC (exec.sv w_mwb_icc*) */
 	   /* CAS: the locked sequence (TAS, CAS, CAS2 millicode): ldl.N is the
 	    * plain load, stu.N the plain store, unlock a NOP (below).  The lock
 	    * holds off other bus masters, and the core has none (SCSI is the
@@ -917,6 +918,9 @@ module uisa_uop #(
 			 t_u.srcB_valid = t_dec.is_store;
 			 t_u.dst = w_rd;
 			 t_u.dst_valid = t_dec.is_load & (t_dec.rd != 6'd0);
+			 /* ld.32.f: the load also writes NZVC, from its data at the
+			  * response (exec.sv w_mwb_icc*); it needs a register result */
+			 t_u.flags_dst_valid = t_dec.writes_nzvc & t_dec.is_load & (t_dec.rd != 6'd0);
 			 /* S7: the 68k front end's folded base update */
 			 if(bwb && (t_dec.rs1 != 6'd0))
 			   begin

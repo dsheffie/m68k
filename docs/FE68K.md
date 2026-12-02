@@ -6982,12 +6982,48 @@ is two serial chains inside one 68k instruction:
 - **A load into Dn** is `ld.N.gd x28` then `mov.N Dn, x28` (the mov sets
   NZVC). The dependent mov issues the cycle after the load completes (90% of
   a go trace's) and completes a cycle later, so the instruction retires two cycles
-  after its data returns. A load that writes NZVC itself (the memory pipe
-  already writes the `u` flag from a probe's response, exec.sv `w_mwb_u*`)
-  would remove both the uop and the tail; not done.
+  after its data returns. Now a load that writes NZVC itself: below.
 - **DBF** (DBRA) was `subi.16.nf Dn, 1; addi T, Dn, 1; zext16 T, T; gbnz T`,
   four deep. It branches unless the old Dn.W was 0, so the flow now reads it
   before the decrement: `zext16 T, Dn; subi.16.nf Dn, 1; gbnz T` (uisa
   `spec/flows.yaml`), two deep and one uop shorter. bench D 0.5232 ->
   0.5401 IPC (+3.2%; its two hot DBRAs' gate_exec 904K -> 622K cycles), the
   other seven unchanged, 0 checker mismatches.
+
+### ld.32.f: MOVE.L's flags from the load (2026-12-01)
+
+uisa `ld.32.f` (major 49; 50-52 stay held for FP): ld.32, and N = bit 31,
+Z = (value == 0), V = C = 0, X kept, MOVE.L's flags. tools/flows.py's
+peephole (`flag_load`) folds `ld.32 T, ...` ... `mov.32 R, T` into it
+across flagless base ops: `MOVE.L <mem>,Dn` loads Dn directly (one uop for
+(An), (d16,An), abs; the (An)+ update after it), and MOVE.L to memory and
+TST.L keep T and drop the mov. NeXTSTEP boot mix: 1.62 -> 1.53 uops per
+68k instruction.
+
+- RTL: uisa_uop.sv decodes it as LW with `flags_dst_valid`. A load holds its
+  LSU slot until its data returns (lsu_hold), so exec.sv reads the slot's
+  icc_dst at the response (`w_mwb_icc*`, as the probe's `u`, `w_mwb_u*`) and
+  writes NZVC from the load data with the PRF: a third `r_icc_prf` write
+  port beside ALU0's and ALU1's, its wakeup in the ALU scheduler (allocation
+  and entries), the in-flight clear and the checker's `flags_prf_wr`. A stale
+  response carries no dst_valid (l1d.sv `w_rsp_stale`).
+- MA (fe68k_scope.hh `mis_split_one`): a misaligned ld.32.f splits into the
+  byte pieces and a plain `or`, then a flags-only `mov.32 x0, rd`, the
+  flow's old shape, which `mis_sink` moves past the last access (a flag
+  write ahead of a memory destination's store pieces breaks P1).
+- An uncached `MOVE.L d16(An),Dn` is now one uop and runs at the head with no
+  re-run (`unc_wrongpath` expects 0 re-runs).
+- MOVE.B / .W keep the load and `mov.N` (theirs merge into Dn).
+
+| benchmark | IPC, DBF | IPC, ld.32.f | gate_exec |
+|---|---|---|---|
+| bench A | 0.3738 | 0.4045 (+8.2%) | 11.5% -> 4.0% |
+| bench B | 0.5034 | 0.5232 (+3.9%) | 14.1% -> 11.8% |
+| bench C | 0.5188 | 0.5362 (+3.4%) | 7.9% -> 7.2% |
+| bench D | 0.5401 | 0.5741 (+6.3%) | 11.8% -> 7.1% |
+| bench E | 0.6337 | 0.6570 (+3.7%) | 10.3% -> 7.6% |
+| bench F | 0.5425 | 0.5620 (+3.6%) | 14.0% -> 12.3% |
+| bench G | 0.5416 | 0.5730 (+5.8%) | 10.9% -> 8.3% |
+| bench H | 0.4890 | 0.5173 (+5.8%) | 9.4% -> 4.0% |
+
+0 checker mismatches; regression 178/179, the random programs 168/168.
