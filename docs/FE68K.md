@@ -6992,7 +6992,7 @@ is two serial chains inside one 68k instruction:
 
 ### ld.32.f: MOVE.L's flags from the load (2026-12-01)
 
-uisa `ld.32.f` (major 49; 50-52 stay held for FP): ld.32, and N = bit 31,
+uisa `ld.32.f` (major 39, freed by moving the BF ops to ALU fn 96-98; FP keeps 49-52): ld.32, and N = bit 31,
 Z = (value == 0), V = C = 0, X kept, MOVE.L's flags. tools/flows.py's
 peephole (`flag_load`) folds `ld.32 T, ...` ... `mov.32 R, T` into it
 across flagless base ops: `MOVE.L <mem>,Dn` loads Dn directly (one uop for
