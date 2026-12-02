@@ -76,6 +76,8 @@ module core_l1d_l1i(clk,
 		    retire_mc,
 		    retire_two_mc,
 `ifdef VERILATOR
+		    retire_uop_valid,
+		    retire_uop_two_valid,
 		    retire_insn,
 		    retire_two_insn,
 `endif
@@ -297,6 +299,10 @@ module core_l1d_l1i(clk,
    output logic 			  retire_mc;
    output logic 			  retire_two_mc;
 `ifdef VERILATOR
+   /* every retiring uop (core.sv retired_rob_ptr_valid / _two_valid; retire_valid
+    * is only instruction ends): top.cc's CPI breakdown and UPC */
+   output logic 			  retire_uop_valid;
+   output logic 			  retire_uop_two_valid;
    output logic [31:0] 			  retire_insn;
    output logic [31:0] 			  retire_two_insn;
 `endif
@@ -416,6 +422,7 @@ module core_l1d_l1i(clk,
    logic 				  flush_cl_inval;
    logic 				  flush_pg_req;
    logic 				  flush_discard;   /* uisa cinv: drop dirty L1D lines, keep the L2's */
+   logic 				  flush_to_l2;     /* a CPUSHA stopping at the L2 (machine.vh CPUSH_TO_DRAM) */
    logic 				  flush_pg_8k;     /* the page op's page is 8 KB (TC.P) */
    wire 				  l1d_flush_complete;
    wire 				  l1i_flush_complete;
@@ -675,9 +682,22 @@ module core_l1d_l1i(clk,
 		 end
 	       else if(n_dn_l1d && n_dn_l1i)
 		 begin
-		    $display("flush l2");
-		    n_flush_state = FLUSH_L2;
-		    n_flush_l2 = 1'b1;
+		    if(flush_to_l2 && !r_ext_cov)
+		      begin
+			 /* a uisa cpush that stops at the L2: no L2 flush */
+			 n_flush = 1'b0;
+			 n_flush_state = FLUSH_IDLE;
+			 n_req_l1i_l = 1'b0;
+			 n_req_l1d_l = 1'b0;
+			 n_dn_l1i = 1'b0;
+			 n_dn_l1d = 1'b0;
+		      end
+		    else
+		      begin
+			 $display("flush l2");
+			 n_flush_state = FLUSH_L2;
+			 n_flush_l2 = 1'b1;
+		      end
 		 end
 	    end
 	  GOT_L1D:
@@ -700,9 +720,22 @@ module core_l1d_l1i(clk,
 	    begin
 	       if(n_dn_l1d)
 		 begin
-		    $display("flush l2");
-		    n_flush_state = FLUSH_L2;
-		    n_flush_l2 = 1'b1;
+		    if(flush_to_l2 && !r_ext_cov)
+		      begin
+			 /* a uisa cpush that stops at the L2: no L2 flush */
+			 n_flush = 1'b0;
+			 n_flush_state = FLUSH_IDLE;
+			 n_req_l1i_l = 1'b0;
+			 n_req_l1d_l = 1'b0;
+			 n_dn_l1i = 1'b0;
+			 n_dn_l1d = 1'b0;
+		      end
+		    else
+		      begin
+			 $display("flush l2");
+			 n_flush_state = FLUSH_L2;
+			 n_flush_l2 = 1'b1;
+		      end
 		 end
 	    end
 	  FLUSH_L2:
@@ -811,6 +844,7 @@ module core_l1d_l1i(clk,
    logic w_be_exc_req;
    logic [1:0] w_be_exc_acc;
    logic [`M_WIDTH-1:0] w_be_exc_upc;   /* W5: the access-fault assist (core.sv be_exc_acc) */
+   logic w_be_exc_unc;   /* U1: B0's re-run of a 68k instruction (core.sv be_exc_unc) */
    logic w_be_exc_mis;   /* MA: the misaligned-access re-run (core.sv be_exc_mis) */
    logic [`M_WIDTH-1:0] w_be_exc_pc;
    logic [2:0] w_be_irq_level;
@@ -1006,6 +1040,8 @@ module core_l1d_l1i(clk,
 		* sequence in FLUSH_L2 forever. */
 	       .l1i_flush_req(flush_req_l1i ),
 	       .l1d_flush_req(flush_req_l1d ),
+	       /* a CPUSHA that stops at the L2 (machine.vh CPUSH_TO_DRAM): no walk */
+	       .flush_no_l2(flush_to_l2 & !r_ext_cov),
 	       .l1i_flush_complete(l1i_flush_complete),
 	       .l1d_flush_complete(l1d_flush_complete),
 	       
@@ -1101,6 +1137,7 @@ module core_l1d_l1i(clk,
    wire 			  w_gwalk_rsp_valid, w_gwalk_rsp_fault, w_gwalk_busy, w_gwalk_stale;
    wire [31:0] 			  w_gwalk_rsp_mmusr, w_gwalk_rsp_pa;
    wire 			  w_gwalk_rsp_wp, w_gwalk_rsp_m;
+   wire 			  w_gwalk_req_look, w_gwalk_rsp_nohit;
    /* W6: the walker is shared by the l1d (D-ATC fills, walked probes) and
     * the front end's ITLB (fe_cxx.sv).  One walk at a time: the I side is
     * granted when the walker and the l1d are idle (no D walk pending or in
@@ -1149,6 +1186,8 @@ module core_l1d_l1i(clk,
 		  .req_write(w_gwalk_req_write & !w_iwalk_grant),
 		  .req_probe(w_gwalk_req_probe & !w_iwalk_grant),
 		  .req_insn(w_iwalk_grant),
+		  .req_look(w_gwalk_req_look & !w_iwalk_grant),
+		  .flush(w_atc_flush.valid),
 		  .busy(w_gwalk_busy),
 		  .rsp_valid(w_gwalk_rsp_valid),
 		  .stale(r_iwalk_own ? (r_iwalk_stale | restart_valid) : w_gwalk_stale),
@@ -1157,6 +1196,7 @@ module core_l1d_l1i(clk,
 		  .rsp_pa(w_gwalk_rsp_pa),
 		  .rsp_wp(w_gwalk_rsp_wp),
 		  .rsp_m(w_gwalk_rsp_m),
+		  .rsp_nohit(w_gwalk_rsp_nohit),
 		  .mem_req_valid(w_mmu_mem_req_valid),
 		  .mem_req_addr(w_mmu_mem_req_addr),
 		  .mem_req_data(w_mmu_mem_req_data),
@@ -1261,6 +1301,8 @@ module core_l1d_l1i(clk,
 	       .gwalk_rsp_pa(w_gwalk_rsp_pa),
 	       .gwalk_rsp_wp(w_gwalk_rsp_wp),
 	       .gwalk_rsp_m(w_gwalk_rsp_m),
+	       .gwalk_req_look(w_gwalk_req_look),
+	       .gwalk_rsp_nohit(w_gwalk_rsp_nohit),
 	       .gatc_flush(w_atc_flush.valid),
 	       .tlb_busy(w_tlb_busy)
 	       );
@@ -1390,6 +1432,7 @@ module core_l1d_l1i(clk,
 	       .be_exc_acc(w_be_exc_acc),
 	       .be_exc_upc(w_be_exc_upc),
 	       .be_exc_mis(w_be_exc_mis),
+	       .be_exc_unc(w_be_exc_unc),
 	       .be_irq_level(w_be_irq_level),
 	       .irq_ack(m68k_irq_ack),
 	       .irq_ack_level(m68k_irq_ack_level),
@@ -1506,6 +1549,7 @@ module core_l1d_l1i(clk,
 	     .flush_cl_inval(flush_cl_inval),
 	     .flush_pg_req(flush_pg_req),
 	     .flush_discard(flush_discard),
+	     .flush_to_l2(flush_to_l2),
 	     .flush_pg_8k(flush_pg_8k),
 	     .l1d_flush_complete(l1d_flush_complete),
 	     .l1i_flush_complete(l1i_flush_complete),
@@ -1533,6 +1577,7 @@ module core_l1d_l1i(clk,
 	     .be_exc_acc(w_be_exc_acc),
 	     .be_exc_upc(w_be_exc_upc),
 	     .be_exc_mis(w_be_exc_mis),
+	     .be_exc_unc(w_be_exc_unc),
 	     .m68k_mode(m68k_mode),
 	     .m68k_ipl(m68k_ipl),
 	     .be_irq_level(w_be_irq_level),
@@ -1908,6 +1953,10 @@ module core_l1d_l1i(clk,
 	$display("[XLAT] cycles %0d: walk in flight D %0d I %0d any %0d; no-retire %0d, of which walk in flight D %0d I %0d any %0d",
 		 c_cyc, c_dwalk, c_iwalk, c_anywalk, c_nr, c_nr_dwalk, c_nr_iwalk, c_nr_anywalk);
      end
+`endif
+`ifdef VERILATOR
+   assign retire_uop_valid = retired_rob_ptr_valid;
+   assign retire_uop_two_valid = retired_rob_ptr_two_valid;
 `endif
 endmodule // core_l1d_l1i
 

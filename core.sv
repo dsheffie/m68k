@@ -82,6 +82,7 @@ module core(clk,
 	    flush_cl_inval,
 	    flush_pg_req,
 	    flush_discard,
+	    flush_to_l2,
 	    flush_pg_8k,
 	    l1d_flush_complete,
 	    l1i_flush_complete,
@@ -110,6 +111,7 @@ module core(clk,
 	    be_exc_acc,
 	    be_exc_upc,
 	    be_exc_mis,
+	    be_exc_unc,
 	    m68k_mode,
 	    m68k_ipl,
 	    be_irq_level,
@@ -282,6 +284,10 @@ module core(clk,
     * back, and leave the L2 / memory copy (MEM_INVL, not MEM_PGDROP); held with the
     * request like flush_cl_inval */
    output logic flush_discard;
+   /* a uisa CPUSHA stopping at the L2 (machine.vh CPUSH_TO_DRAM): the whole-L1D
+    * push (dirty lines to the L2, MEM_SW) chains no L2 flush.  Held with the
+    * request */
+   output logic flush_to_l2;
    /* a page op's page is 8 KB (68040 CPUSHP / CINVP: TC.P), else 4 KB; held with
     * flush_cl_addr for the walk */
    output logic flush_pg_8k;
@@ -362,6 +368,11 @@ module core(clk,
     * word), be_exc_acc[1] whether it is a millicode pc.  The front end splits
     * the re-run's accesses into byte pieces (fe68k.cc mis_mode) */
    output logic be_exc_mis;
+   /* U1 (FE68K.md "Uncached instructions in millicode"): B0's serialized
+    * re-run of a 68k instruction (w_m68k_gflow at a PLA uop, not millicode):
+    * the front end learns the pc (be_exc_pc) for its uncached predictor and
+    * the uncached routine */
+   output logic be_exc_unc;
    /* ooo_core --m68k (fe_cxx.sv, docs/FE68K.md S6).  m68k_mode: held for the
     * run; 0 leaves the uisa machine exactly as it was.  m68k_ipl: the 68k
     * interrupt priority level pins (0: none; top.cc's test source).
@@ -870,6 +881,9 @@ module core(clk,
    logic 				  r_icq_mid, n_icq_mid;
    /* the window, rotated so bit 0 is the ROB head (see the ICQ logic) */
    logic [ICQ_W-1:0] 			  w_icq_v, w_icq_done, w_icq_flt, w_icq_end;
+   /* CPI breakdown (dbg_head_status): a window entry is a memory op; it has
+    * completed but waits for its store data */
+   logic [ICQ_W-1:0] 			  w_icq_mem, w_icq_sdw;
    logic [ICQ_W-1:0] 			  w_icq_h_in, w_icq_n_in;
    logic 				  w_icq_h_closed, w_icq_h_ready, w_icq_h_xcpt;
    logic 				  w_flow_wait, w_flow_disc, w_rob_only_open_flow, w_icq_n_ok;
@@ -887,6 +901,13 @@ module core(clk,
     * (the next ICQ instruction, a long flow's next chunk, is already in the
     * decode queue). */
    logic 				  r_gflow_ser, n_gflow_ser;
+   /* U2: the re-run is B0's at a 68k pc (not millicode, not MA's): when the
+    * front end runs it as its uncached routine (the first uop at the dq
+    * head is millicode), the re-run is not serialized -- the routine's
+    * accesses are one-uop words, which wait for the ROB head anyway.
+    * t_gflow_ser: r_gflow_ser as the dq head's uop sees it */
+   logic 				  r_gflow_68k, n_gflow_68k;
+   logic 				  t_gflow_ser;
    logic 				  gflow_ser;
    logic 				  r_ser_own, n_ser_own;
    logic 				  w_m68k_gflow;
@@ -1230,6 +1251,7 @@ module core(clk,
    logic 		     n_flush_cl_inval, r_flush_cl_inval;
    logic 		     n_flush_pg_req, r_flush_pg_req;
    logic 		     n_flush_discard, r_flush_discard;
+   logic 		     n_flush_to_l2, r_flush_to_l2;
    logic 		     n_flush_pg_8k, r_flush_pg_8k;
    logic 		     r_ds_done, n_ds_done;
    
@@ -1412,6 +1434,7 @@ module core(clk,
    assign flush_cl_inval = r_flush_cl_inval;
    assign flush_pg_req = r_flush_pg_req;
    assign flush_discard = r_flush_discard;
+   assign flush_to_l2 = r_flush_to_l2;
    assign flush_pg_8k = r_flush_pg_8k;
 
    
@@ -1426,8 +1449,21 @@ module core(clk,
     * [1] head_complete (head done but not retiring => retire-gate blocked)
     * [2] can_retire   [3] faulted
     * [5:4] unused (were the delay-slot flags)
-    * [6] next_head_complete  [7] decode-queue empty */
-   assign dbg_head_status = { 24'd0,
+    * [6] next_head_complete  [7] decode-queue empty
+    * CPI breakdown (top.cc cpi_*): [8] the head is millicode, [13:9] r_state,
+    * [14] the head is a memory op, [15] B0's serialized re-run (r_gflow_ser),
+    * the head instruction (ICQ): [16] not closed (its last uop not allocated),
+    * [17] an incomplete memory op, [18] an incomplete non-memory op, [19] a
+    * store waiting for its data */
+   assign dbg_head_status = { 12'd0,
+			      |(w_icq_h_in & w_icq_sdw),
+			      |(w_icq_h_in & ~w_icq_done & ~w_icq_sdw & ~w_icq_mem),
+			      |(w_icq_h_in & ~w_icq_done & ~w_icq_sdw & w_icq_mem),
+			      !w_icq_h_closed,
+			      r_gflow_ser,
+			      r_rob_is_mem[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]],
+			      5'(r_state),
+			      t_rob_head.mc,
 			      t_dq_empty,
 			      w_rob_next_head_complete,
 			      2'b00,
@@ -2220,6 +2256,7 @@ module core(clk,
 	     r_flush_cl_inval <= 1'b0;
 	     r_flush_pg_req <= 1'b0;
 	     r_flush_discard <= 1'b0;
+	     r_flush_to_l2 <= 1'b0;
 	     r_flush_pg_8k <= 1'b0;
 	     r_restart_pc <= 'd0;
 	     r_restart_mc <= 1'b0;
@@ -2273,6 +2310,7 @@ module core(clk,
 	     r_flush_cl_inval <= n_flush_cl_inval;
 	     r_flush_pg_req <= n_flush_pg_req;
 	     r_flush_discard <= n_flush_discard;
+	     r_flush_to_l2 <= n_flush_to_l2;
 	     r_flush_pg_8k <= n_flush_pg_8k;
 	     r_restart_pc <= n_restart_pc;
 	     r_restart_mc <= n_restart_mc;
@@ -2795,6 +2833,7 @@ module core(clk,
 	n_flush_cl_inval = r_flush_cl_inval;
 	n_flush_pg_req = 1'b0;
 	n_flush_discard = r_flush_discard;
+	n_flush_to_l2 = r_flush_to_l2;
 	n_flush_pg_8k = r_flush_pg_8k;
 	n_got_break = r_got_break;
 	n_pending_break = r_pending_break;
@@ -2930,13 +2969,13 @@ module core(clk,
 		      end // if (t_rob_head.faulted)
 		    else if(!t_dq_empty)
 		      begin
-			 if(t_uop.serializing_op | r_gflow_ser)
+			 if(t_uop.serializing_op | t_gflow_ser)
 			   begin
 			      /* or only its own instruction's earlier uops are in the ROB:
 			       * a cracked instruction's last uop (decode_uisa.sv).  B0: a
 			       * re-run ICQ instruction goes alone into an empty ROB */
-			      if((/*r_inflight*/t_rob_empty | (w_rob_only_open_flow & !r_gflow_ser)) &
-				 (w_dq_head_whole | (r_gflow_ser & !t_uop.serializing_op)))
+			      if((/*r_inflight*/t_rob_empty | (w_rob_only_open_flow & !t_gflow_ser)) &
+				 (w_dq_head_whole | (t_gflow_ser & !t_uop.serializing_op)))
 				begin
 				   n_state = ALLOC_FOR_SERIALIZE;
 				   n_ser_own = t_uop.serializing_op;
@@ -3046,13 +3085,13 @@ module core(clk,
 		 end // if (t_can_retire_rob_head)
 	       else if(!t_dq_empty)
 		 begin
-		    if((t_uop.serializing_op | r_gflow_ser) && (t_rob_empty | (w_rob_only_open_flow & !r_gflow_ser)) &&
-		       (w_dq_head_whole | (r_gflow_ser & !t_uop.serializing_op)))
+		    if((t_uop.serializing_op | t_gflow_ser) && (t_rob_empty | (w_rob_only_open_flow & !t_gflow_ser)) &&
+		       (w_dq_head_whole | (t_gflow_ser & !t_uop.serializing_op)))
 		      begin
 			 n_state =  ALLOC_FOR_SERIALIZE;
 			 n_ser_own = t_uop.serializing_op;
 		      end // if (t_uop.serializing_op)
-		    else if(!t_uop.serializing_op & !r_gflow_ser)
+		    else if(!t_uop.serializing_op & !t_gflow_ser)
 		      begin
 			 t_possible_to_alloc = !t_rob_full
 					       && !t_uq_full
@@ -3266,10 +3305,16 @@ module core(clk,
 			      n_flush_cl_addr = t_rob_head.data[`M_WIDTH-1:0];
 			      n_flush_cl_inval = !t_rob_head.ucache.push;
 			      n_flush_discard = !t_rob_head.ucache.push;
+`ifdef CPUSH_TO_DRAM
+			      n_flush_to_l2 = 1'b0;
+`else
+			      n_flush_to_l2 = t_rob_head.ucache.push & t_rob_head.ucache.scope[1];   /* all (uisa scope 2 / 3) */
+`endif
 			      /* the 68040's page is TC.P's: 8 KB when set (Mac OS runs so) */
 			      n_flush_pg_8k = g_mmu_regs.tc[14];
-			      /* only a whole-L1D flush chains the L2 flush (core_l1d_l1i.sv) */
-			      if(!(t_rob_head.ucache.dcache && t_rob_head.ucache.scope[1]))
+			      /* only a whole-L1D flush chains the L2 flush (core_l1d_l1i.sv),
+			       * and not a push that stops at the L2 */
+			      if(!(t_rob_head.ucache.dcache && t_rob_head.ucache.scope[1]) || n_flush_to_l2)
 				begin
 				   n_l2_flush_complete = 1'b1;
 				end
@@ -3398,6 +3443,7 @@ module core(clk,
 			 n_l1d_flush_complete = 1'b0;
 			 n_l2_flush_complete = 1'b0;
 			 n_flush_discard = 1'b0;
+			 n_flush_to_l2 = 1'b0;
 			 if(is_xflush(t_rob_head.opcode))
 			   begin
 			      n_xflush_pend = 1'b0;
@@ -4553,6 +4599,8 @@ module core(clk,
 	     w_icq_done[k] = r_rob_complete[t_i] & r_rob_sd_complete[t_i] & !r_rob_xflt[t_i];
 	     w_icq_flt[k] = r_rob_xflt[t_i];
 	     w_icq_gaf[k] = r_rob_gaf[t_i];
+	     w_icq_mem[k] = r_rob_is_mem[t_i];
+	     w_icq_sdw[k] = r_rob_complete[t_i] & !r_rob_sd_complete[t_i];
 	     w_icq_end[k] = r_rob_eoi[t_i];
 	  end
      end // always_comb
@@ -4636,19 +4684,33 @@ module core(clk,
    always_comb
      begin
 	n_gflow_ser = r_gflow_ser;
+	n_gflow_68k = r_gflow_68k;
+	t_gflow_ser = r_gflow_ser & !(r_gflow_68k & !t_dq_empty & t_uop.mc);
 	if((t_retire & t_rob_head.eoi & t_rob_head.insn_end) |
 	   (t_retire_two & t_rob_next_head.eoi & t_rob_next_head.insn_end))
 	  begin
 	     n_gflow_ser = 1'b0;
 	  end
+	/* U2: the uncached routine's first uop reached the dq head (ACTIVE, the
+	 * ROB empty after the restart): the re-run is not serialized */
+	if((r_state == ACTIVE) & r_gflow_ser & r_gflow_68k & !t_dq_empty & t_uop.mc)
+	  begin
+	     n_gflow_ser = 1'b0;
+	  end
+	if(!n_gflow_ser)
+	  begin
+	     n_gflow_68k = 1'b0;
+	  end
 	if(w_m68k_gflow | w_m68k_misal)
 	  begin
 	     n_gflow_ser = 1'b1;
+	     n_gflow_68k = w_m68k_gflow & !t_rob_head.mc;
 	  end
      end
    always_ff@(posedge clk)
      begin
 	r_gflow_ser <= reset ? 1'b0 : n_gflow_ser;
+	r_gflow_68k <= reset ? 1'b0 : n_gflow_68k;
 	r_ser_own <= reset ? 1'b0 : n_ser_own;
      end
    /* exec.sv: the uops of a re-run ICQ instruction (the ROB holds nothing
@@ -5850,6 +5912,7 @@ module core(clk,
    assign be_exc_acc = r_exc_acc;
    assign be_exc_upc = r_trap_upc;
    assign be_exc_mis = w_m68k_misal;
+   assign be_exc_unc = w_m68k_gflow & !t_rob_head.mc;
 
 
 `ifdef VERILATOR

@@ -6660,3 +6660,304 @@ it.  Steps:
   12.37M / 11.61M, the core's restart 161K / 349K / 9.7K, the model's 43K /
   53K / 29 (unknown takes 41K / 43K / 0, unclean 1.9K / 10.5K / 29), held
   the rest.
+
+## Uncached instructions in millicode (design, 2026-12-01)
+
+**The problem.** Today an instruction that touches uncached memory runs its
+PLA flow until the access, takes `GFAULT_FLOW` (B0) with no access made,
+flushes, and re-runs serialized. Two costs:
+- **Correctness.** In the serialized re-run the device access happens, and a
+  later access of the same instruction can still restart it, repeating the
+  device read. The Mac OS SCSI driver hits this: `move.l (a1),(a2)+` reads
+  the ESP's pseudo-DMA port, then stores into a buffer at 2 mod 4. When the
+  store crosses a page (va 0xd3ffe, over 0xd4000), `exec.sv` gives it
+  `bad_addr`, and the MA re-run reads the port again (the boot stops,
+  "NOT IN SLICE"). The MA re-run also splits the port's aligned 4-byte read
+  into byte reads.
+- **Speed.** Every uncached instruction pays a flush and a serialized re-run.
+  In the boot windows this is most of the time: 924K re-runs in 4.4M
+  instructions at Mac 2.45B (IPC 0.110), 758K in 7.5M at 70M (0.187).
+
+**Measured: uncached access is fixed per pc.** `M68K_RERUN_HIST` counts B0
+re-runs and retirements by pc. In all six windows, every pc that took a B0
+re-run took one on (essentially) every retirement:
+
+| Window | PCs | B0 re-runs | Retirements at those pcs |
+|---|---|---|---|
+| Linux 818.65M | 67 | 1,182 | 1,182 |
+| Mac 70M | 68 | 757,776 | 757,775 |
+| Mac 2.45B | 51 | 924,265 | 924,272 |
+| Mac 2.75B | 159 | 118,499 | 118,508 |
+| Mac 3.0B | 35 | 4,928 | 4,928 |
+| Mac 3.5B | 36 | 4,929 | 4,929 |
+
+The instructions, by re-runs:
+- byte register accesses (VIA, SCC, ESP): loads `move.b`, `and.b`, `tst.b`,
+  `btst.b`; stores `move.b`; RMW `bclr.b`, `bset.b`, `eori.b`;
+- long loads from the pseudo-DMA port (`move.l (a0),d5`);
+- `move.l (a1),(a2)+`, the unrolled SCSI read loop;
+- uncached VRAM loops (`and.l (a1),d3` / `move.l d3,(a1)+`);
+- a few `move.b` mem,mem and `move16`.
+
+### The mechanism
+
+Three parts: a predictor in the front end, the B0 fault as its training
+and its fallback, and millicode routines that make every access once.
+
+**1. The front end's uncached predictor (`unc_pred`).** 64 entries,
+direct-mapped by pc[6:1], tagged with pc[31:7], one valid bit each.
+- Set when the core reports a B0 fault at a 68k pc (new: `exc_req` 6 with
+  `exc_pc`; `core.sv` `w_m68k_gflow` joins `be_exc_req` with its own code).
+- Read at decode: a hit on an opword that has an uncached routine
+  (`UNC_ENTRY[opword] >= 0`, in the slice) decodes the instruction as that
+  routine (`enter_mc`, as the zero-divide assist does). Otherwise the PLA
+  flow, as today.
+- No down-training in the first version: the data shows no pc that changes.
+  A wrong prediction costs only speed (the routine is correct for cached
+  memory too). The harness counts routine runs that made no uncached
+  access, so a false-positive problem would show up.
+- Model first (`fe68k.cc`), then RTL (a small module beside `trn68k.sv`,
+  shadowed against the model as R1-R3 were).
+
+**2. The B0 fault.** Unchanged in the core (no access made, flush, restart
+at the 68k pc). The front end now also learns of it:
+- trains `unc_pred` at that pc;
+- if the opword has an uncached routine, arms the uncached assist (as
+  `assist_armed`): the decode after the restart at that pc is the routine;
+- otherwise today's serialized re-run of the PLA flow.
+
+So the first execution of each pc pays one B0 fault, later executions none.
+
+**3. The uncached routines (`millicode/uncached.s`).** Each millicode word
+is its own ICQ instruction, and a one-uop `ld` / `st` waits for the ROB head
+and never traps (B0's rule), so a routine's accesses each happen exactly
+once, in order. The routine:
+1. decodes the operands and computes every EA with `ea.s` `ea_addr`
+   (saving the source's (An)+ / -(An) update for later; `commit_an`
+   conventions);
+2. probes every access, first and last byte (`probe.r.us` /
+   `probe.w.ua`...), so `u` = all would succeed. A RMW destination is
+   probed for write before its read;
+3. if `u`: makes each access with `ld.c` / `st.c` (ordered after the probes
+   by the `u` dependence). A spanning or misaligned access is split by the
+   routine into naturally aligned pieces, low address first (as the 68040's
+   bus does, and as q800sim's `crosses` does for page crossers). An aligned
+   access stays whole, so the ESP port gets its one 4-byte read;
+4. if not `u` (a real fault): makes the accesses in program order with
+   plain `ld` / `st`, so the first faulting one takes W5's access fault,
+   with its own size and direction for the frame. Earlier device accesses
+   in that order have happened, and the RTE re-runs the instruction: this
+   is q800sim's behaviour (`exec_one` restores registers, not the device,
+   and the re-execution reads it again), which the checker replays;
+5. sets the flags with the same uisa ops the PLA flows use, commits the
+   (An)+ / -(An) updates and the destination register, and exits (gexit).
+
+Routines, by what the measurement needs:
+- `unc_move`: MOVE.B / .W / .L, any source and destination (Dn, An, #imm,
+  memory; mem,mem). NZ set, VC cleared.
+- `unc_read`: one memory operand read into a register or the flags only:
+  AND / OR / ADD / SUB / CMP `<ea>,Dn`, TST, BTST, CMPI. A jump table on the
+  opword selects the ALU op.
+- `unc_rmw`: memory read-modify-write: BCLR / BSET / BCHG, ANDI / ORI / EORI
+  / ADDI / SUBI `#,<ea>`, ADDQ / SUBQ, AND / OR / EOR / ADD / SUB `Dn,<ea>`.
+- MOVE16 stays on the serialized re-run (one access, no repeat problem);
+  so does every opword without a routine.
+
+`UNC_ENTRY[opword]` comes from a new `uncached:` section of
+`dispatch.yaml` (op names as `handlers:`), generated into the front end's
+tables as `MC_ENTRY` is.
+
+### What it fixes and what it leaves
+
+- **Fixed:** the double device read for a page-crossing or misaligned
+  access after a device read (the routine splits it, both pages probed
+  first); the ESP port's byte-split read; and, for predicted pcs, the
+  flush and serialized re-run.
+- **Not changed:** cached misaligned page crossers on the fast path (the
+  2.75B window's `movem.l` on a stack at 2 mod 4: 325 MA re-runs of 338
+  executions) -- no device is involved; option B (the L1D translating the
+  second page) is the fix if their cost matters. TAS / CAS2 locking (see
+  the lock question below) is separate.
+- **Interrupts:** millicode is not interruptible, so a routine is one
+  instruction to interrupts, as the PLA flow was.
+
+### Open questions
+
+- RMW on a write-protected page: probe-for-write first faults before the
+  read. Does q800sim read first, then fault on the write (and re-read on
+  the RTE)? The routine must do what q800sim does; a directed test
+  decides.
+- Locked sequences (`ldl` / `stu`) are a plain load and store today, and
+  SONIC DMA (B7) can land between them. Holding the L2's snoop ack while a
+  lock flag is set (set at `ldl`'s retirement, cleared at `stu` / `unlock`'s)
+  would close it. Not part of this work.
+
+### Steps
+
+| Step | What | Check |
+|---|---|---|
+| U1 | `core.sv`: B0 reported to the front end (`exc_req` 6); `fe68k.cc`: `unc_pred` trained, not yet used | regression; the model's table matches `M68K_RERUN_HIST`'s pcs |
+| U2 | `uncached.s` `unc_move` and `dispatch.yaml` `uncached:`; the front end enters it on the armed B0 assist (fault path only) | `q8_mis_devfirst`, `q8_mis_devfirst8k`, new: a device read then a store across a true page boundary; a store into an invalid page after a device read (the frame, two reads as q800sim); Mac 2.75B past va 0xd3ffe |
+| U3 | decode enters the routine on an `unc_pred` hit | IPC on Mac 70M / 2.45B / 2.75B; B0 re-runs fall to about one per pc |
+| U4 | `unc_read`, `unc_rmw` | directed tests per op class (flags, (An)+, -(An), RMW on a WP page); the windows |
+| U5 | `unc_pred` in RTL, shadowed against the model | the shadow strict; IPC unchanged |
+| U6 | the Mac OS boot toward the Finder with `--fb-every` | frames |
+
+### Status: U1 and U2 (2026-12-01)
+
+**What changed from the design.**
+- **No probes.** A millicode word is its own ICQ instruction, so an MA
+  re-run restarts at the faulting word, after the earlier words (the
+  device read) retired: the routine needs no probe-first ordering for a
+  split. A real access fault (W5) re-runs the whole instruction and repeats
+  the device read, which is what q800sim does. The routine is one-uop
+  accesses in program order.
+- **Routines only for two-access instructions.** The routine costs about
+  170 cycles (each `rdg` / `wrg` serializes rename) against about 40 for
+  B0's serialized re-run of the PLA flow. An instruction with one access
+  cannot repeat one, so it keeps the serialized re-run. `unc_entry` is
+  MOVE.B / .W / .L memory to memory (the SCSI loop's `move.l (a1),(a2)+`).
+  With every MOVE through the routine Mac 2.45B ran at 0.026 IPC.
+- **The routine is not serialized.** B0's restart at a 68k pc sets
+  `r_gflow_ser`; when the first uop the front end delivers there is
+  millicode (`r_gflow_68k`), `core.sv` drops it (`t_gflow_ser`).
+
+**Changes.**
+- `core.sv`, `core_l1d_l1i.sv`, `fe_cxx.sv`: `be_exc_unc` (B0 at a 68k pc),
+  `exc_req` 6 to the model; `r_gflow_68k` / `t_gflow_ser`.
+- `fe68k.cc`: `unc_pred` (64 entries, trained, not yet read), the armed
+  uncached assist, `unc_entry`; `FE68K_NO_UNC` (A/B), `FE68K_UNC_LO` /
+  `_HI` (a pc range, for bisecting).
+- uisa `millicode/uncached.s` `unc_move`: `ea.s` for the EAs, the
+  destination after an (An)+ / -(An) source on the same An (base, brief
+  index, full-format index; `brk 7` only for a pre-indexed `[bd,Xi]` with
+  the base suppressed and Xi the updated An).
+- `top.cc`: a device write from a millicode word goes out before the
+  reference steps the instruction: it waits (`g_m68k_rtl_writes`) and is
+  matched as the reference writes. The MA double-read check skips a re-run
+  at a millicode word. `M68K_RERUN_HIST`.
+- Tests: `q8_unc_span` (new: a device read, then a store across a true 8K
+  page boundary; (An)+ forms); `q8_mis_devfirst` now halts (was "not in
+  slice"). Both fail on the pre-U2 binary.
+
+**Results.**
+- Regression 178/179 (`fe68k_unit`); `--unc` with `--mmu`, `--afault`,
+  `--misalign`, `--cf` and all four: 120/120 (24 seeds each), and
+  `--unc --misalign` 48/48. Found on the way: a full-format destination
+  whose base is suppressed and whose index is the updated An
+  (`misuncmmu_8`).
+- Windows (IPC; before U2 in brackets): Linux 0.276752 (0.276752), Mac 70M
+  0.1866 (0.1867), 2.45B 0.1101 (0.1101), 3.0B 0.2676 (0.2679), 2.75B
+  0.0935 (0.115, which stopped at 39.6M cycles; now the full 40M, 62K
+  routines).
+- The predictor: 4,099 writes at Mac 2.75B for 159 pcs (64 entries
+  thrash there). Sized at U3.
+
+## The CPI breakdown, and CPUSHA stopping at the L2 (2026-12-01)
+
+**The breakdown.** Every `--m68k` run writes `cpi.txt`, `cpi68k.txt` and
+`cpimc.txt`; `m68k_tests/cpi_report.py RUN_DIR` prints IPC, UPC (every
+retiring uop: `core_l1d_l1i.sv` `retire_uop_valid`), each cycle's category
+(top.cc `CPI_NAME`: retire, the front end, restarts, serialization, the
+head waiting on memory or execution, and the ICQ's atomic-commit gate split
+by what the rest of the instruction waits for), split into the 68k side
+and millicode, the millicode routines by label, and the costliest 68k
+instructions with a routine's cycles charged to the instruction that
+entered it.  The head status is a cycle ahead of the flopped retire
+signals, so the harness classifies with the previous cycle's.
+
+Linux 818.65M (IPC 0.277, UPC 0.547): retire 35.5%, the head on memory
+21.1%, the gate behind a younger memory op 11.8% / a younger non-memory op
+7.4%, restarts 10.8% (CPUSHP 9.7%), the front end 6.9%.  Mac 3.0B and 3.5B
+are Mac OS's idle loop (the same instruction counts, re-runs and hot pcs
+500M instructions apart; Mac OS never STOPs).  An early-commit experiment
+(an instruction commits once its incomplete uops cannot fault) gave Linux
++0.2% and Mac boot +0.3-2.2% and was dropped: in-order retirement still
+waits for the same latency.
+
+**CPUSHA.** A whole-L1D push chained the core's L2 flush, and the L2 also
+starts its own walk of every line whenever the L1D flushes (`l2.sv`
+`WAIT_FOR_L1_FLUSH_DONE`): about 67K cycles a CPUSHA in the sim build, 26.5%
+of Mac 2.75B.  `machine.vh` `CPUSH_TO_DRAM` (undefined by default; `make
+CPUSH_TO_DRAM=1`): undefined, a CPUSHA stops at the L2 -- the core's
+sequencer and the L2 (`flush_no_l2`) skip the walk.  The L2 is the
+coherence point here (DMA snoops it, the L1I fills through it).  One
+difference, noted in machine.vh: a dirty line of write-ignoring memory
+(ROM on a copyback page) stays in the L2.  CPUSHL / CPUSHP still go to
+DRAM: stopping them at the L2 gained Linux about 1% and broke `smc` and
+`q8_rom_cb` (the ROM's dropped store).
+- Regression 178/179 in both modes, the random `--unc`, `--mmu --cf`,
+  `--afault --cf` programs 192/192.
+- IPC: Mac 2.75B 0.0935 -> 0.1152 (+23%; CPUSHA 26.5% -> 2.5% of
+  cycles), Mac 70M 0.1866 -> 0.1905, Linux 0.2768 -> 0.2774, Mac 2.45B
+  and 3.0B unchanged.
+
+### The D-ATC's size (2026-12-01)
+
+On the benchmark train windows the L1D's own counters show a 33-43% hit rate,
+but that is how they count: `cache_accesses` counts every port-2 pass, and a
+plain store makes two (the address pass and the commit), neither a hit.
+Sim-only `[P2STAT]` counters (l1d.sv, `final`) sort each pass by outcome:
+loads hit 97-99%, real misses are about 0.3-1% of passes, and port 2 is busy
+27-46% of cycles. The memory-side cost is the D-ATC instead. With 16
+entries, bench A and bench H had a walk in flight (about 22 cycles: three
+descriptor reads that hit in the L2) on 24% and 19% of cycles with nothing
+retiring. 64 entries, the 68040's D-ATC size (still fully associative, a
+flip-flop CAM: about 4x the 16-entry LUT cost), measures:
+
+| benchmark | ATC fills 16 -> 64 | IPC 16 | IPC 64 |
+|---|---|---|---|
+| bench A | 153,744 -> 3,129 | 0.296 | 0.405 (+37%) |
+| bench H | 126,976 -> 11,451 | 0.406 | 0.524 (+29%) |
+| bench G | 44,454 -> 3,729 | 0.504 | 0.547 (+8.5%) |
+| bench C | 34,745 -> 2,472 | 0.489 | 0.515 (+5.5%) |
+| bench E / bench F / bench D / bench B | | | +0.7-1.8% |
+
+(One train checkpoint per benchmark, 15M cycles each.)
+
+### The second-level ATC (2026-12-01)
+
+`mmu040.sv` now has a second-level ATC: sparc `mmu.sv`'s second-level TLB,
+256 direct-mapped entries (`LG_L2ATC_ENTRIES`, 0 disables), behind both the
+D-ATC and the front end's ITLB. A walk looks it up in LOOKUP, the cycle
+after the request. A hit is taken only when the full walk would write no
+U / M bit: the filling walk set every U, and a write hits only an entry with
+M set and no write protect, so the checker's U / M comparison is unchanged
+(bench A: 185,783 fill walks' U / M checked, 0 mismatched). Every ATC flush clears it.
+
+| benchmark | D-ATC 16 | 16 + L2 | 64 | 64 + L2 |
+|---|---|---|---|---|
+| bench A | 0.296 | 0.349 | 0.405 | 0.406 |
+| bench H | 0.406 | 0.462 | 0.524 | 0.533 |
+| bench G | 0.504 | 0.531 | 0.547 | 0.557 |
+| bench C | 0.489 | 0.513 | 0.515 | 0.526 |
+
+Behind 16 entries it hits 99% of bench A's walks yet recovers only half the
+64-entry gain: a D-ATC miss still waits at `w_gx_may_walk2` (l1d.sv) for
+its older plain stores to drain before it may walk, and that wait is not
+needed when the second level hits (it reads no descriptor).
+
+**Lookup-only requests.** So a D-ATC miss now asks the walker for a
+lookup-only answer first (l1d.sv `t_glook_start`, mmu040.sv `req_look`),
+ahead of both waits (port 2's older-store hold and the drain rule). A hit
+fills the D-ATC; a miss (`rsp_nohit`: nothing read or written, no checker
+hook) is remembered by the access's LSU slot (`r_glm`), and its replay takes
+the full walk as before. (A first version remembered the miss in one
+register for all accesses: two accesses missing in turn cleared each other's
+and looked up forever, a livelock in 60 of the random programs.)
+
+| benchmark | 16 | 16 + L2 | 16 + L2, lookup first | 64 | 64 + L2, lookup first |
+|---|---|---|---|---|---|
+| bench A | 0.296 | 0.349 | 0.374 | 0.405 | 0.407 |
+| bench H | 0.406 | 0.462 | 0.489 | 0.524 | 0.533 |
+| bench G | 0.504 | 0.531 | 0.542 | 0.547 | 0.557 |
+| bench C | 0.489 | 0.513 | 0.519 | 0.515 | 0.526 |
+
+Behind 16 entries a D-ATC miss that hits the second level still costs about
+four cycles with nothing retiring (back to the LSU with BLK_TLB, the
+request, IDLE -> LOOKUP -> DONE, the fill, the re-issue); go misses the
+16-entry D-ATC 214K times in 15M cycles.
+
+The default stays 16 entries (`N_GATC_ENTRIES`, a knob: `make
+N_GATC_ENTRIES=64`) with the 256-entry second level (`LG_L2ATC_ENTRIES`,
+`make LG_L2ATC_ENTRIES=0` turns it and the lookup-only requests off).

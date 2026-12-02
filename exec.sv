@@ -3976,12 +3976,21 @@ module exec(clk, m68k_mode,
    /* Unaligned guest accesses: the L1D makes one at any alignment -- in its
     * line by a byte shift, across two lines of a page in two port-1 passes
     * (l1d.sv w_x1, rv64core's in-line rule plus a second pass).  Only one
-    * that crosses a 4K page faults (bad_addr: two translations; the MA re-run
+    * that crosses a page faults (bad_addr: two translations; the MA re-run
     * of core.sv w_m68k_misal splits it into bytes, the second page's fault
-    * with SSW.MA).  An unaligned guest access the l1d finds uncached faults
-    * there too (l1d.sv w_unal2).  Hidden-space accesses (uisa mode, millicode
-    * temporaries) and locked ones (CAS) still need natural alignment. */
-   wire        w_pgend = &w_agu[11:4];   /* the last line of a 4K page */
+    * with SSW.MA).  The page is the MMU's: 8K when TC enables translation
+    * with 8K pages (TC.E, TC.P), else 4K.  A 4K boundary inside an 8K page
+    * has one translation, so the l1d's second pass (the first's physical
+    * line + 16) is right there, and q800sim's byte pieces there fault as one
+    * access would (byte 0 first, FA = the address, MA clear).  Not re-running
+    * it also keeps an instruction's device read ahead of it from being made
+    * twice (Mac OS's SCSI driver: move.l from the ESP's pseudo-DMA port to a
+    * buffer at 2 mod 4).  An unaligned guest access the l1d finds uncached
+    * faults there too (l1d.sv w_unal2).  Hidden-space accesses (uisa mode,
+    * millicode temporaries) and locked ones (CAS) still need natural
+    * alignment. */
+   wire        w_pg8k = r_csr[8'h04][15] & r_csr[8'h04][14];
+   wire        w_pgend = (&w_agu[11:4]) & (!w_pg8k | w_agu[12]);   /* the last line of a page */
    wire        w_x16 = &w_agu[3:0];
    wire        w_x32 = (&w_agu[3:2]) & (|w_agu[1:0]);
    wire        w_x64 = w_agu[3] & (|w_agu[2:0]);

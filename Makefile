@@ -86,6 +86,19 @@ CXXFLAGS += -DSTORE_CHECK
 VFLAGS_EXTRA += +define+ENABLE_STORE_CHECK
 endif
 
+# CPUSH_TO_DRAM=1: machine.vh's CPUSH_TO_DRAM without editing it (a CPUSH
+# pushes through the L2 to DRAM; top.cc then checks DRAM after each push)
+ifeq ($(CPUSH_TO_DRAM),1)
+VFLAGS_EXTRA += +define+CPUSH_TO_DRAM
+endif
+# the guest D-ATC's entries and the second-level ATC's log2 entries (machine.vh)
+ifneq ($(N_GATC_ENTRIES),)
+VFLAGS_EXTRA += +define+N_GATC_ENTRIES=$(N_GATC_ENTRIES)
+endif
+ifneq ($(LG_L2ATC_ENTRIES),)
+VFLAGS_EXTRA += +define+LG_L2ATC_ENTRIES=$(LG_L2ATC_ENTRIES)
+endif
+
 # R1 (docs/FE68K_RTL.md): the uop sequencer's lanes are checked against the
 # C++ model's every cycle (fe_cxx.sv FE_SHADOW); FE_SHADOW=0 turns it off
 ifneq ($(FE_SHADOW),0)

@@ -5,6 +5,7 @@ module l2(clk,
 	  state,
 	  rsp_state,
 	  l1i_flush_req,
+	  flush_no_l2,
 	  l1d_flush_req,
 
 	  l1i_flush_complete,
@@ -77,6 +78,10 @@ module l2(clk,
    output logic [3:0] rsp_state;
    
    input logic l1i_flush_req;
+   /* a CPUSHA that stops at the L2 (machine.vh CPUSH_TO_DRAM): the L1 flushes
+    * fire no L2 flush.  Held by the core until its restart, past the L1
+    * completions */
+   input logic flush_no_l2;
    input logic l1d_flush_req;
    input logic l1i_flush_complete;
    input logic l1d_flush_complete;
@@ -1363,7 +1368,13 @@ module l2(clk,
 		    n_need_l1i = 1'b0;
 		 end
 	       
-	       if((n_need_l1d==1'b0) && (n_need_l1i==1'b0))
+	       if((n_need_l1d==1'b0) && (n_need_l1i==1'b0) && flush_no_l2)
+		 begin
+		    /* a CPUSHA that stops at the L2: no flush */
+		    n_flush_state = WAIT_FOR_FLUSH;
+		    n_had_l1d = 1'b0;
+		 end
+	       else if((n_need_l1d==1'b0) && (n_need_l1i==1'b0))
 		 begin
 		    //$display("-> firing l2 flush at cycle %d", r_cycle);
 		    n_flush_state = WAIT_FOR_FLUSH;

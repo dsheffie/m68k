@@ -11,6 +11,9 @@
 #include "m68k_board.hh"
 #include "m68k_console.hh"
 #include <map>
+#include <array>
+#include <algorithm>
+#include <vector>
 #include <sstream>
 
 /* uisa Verilator testbench.  s holds the memory image the RTL's
@@ -73,6 +76,28 @@ static uint32_t g_rtl_r[64] = {0};
  * supervisor mode (SR 0x2700), translation off (TC 0), no TTRs, as the core's
  * CSRs reset (the core's gsr is 0: no S1 flow reads it, fe68k_scope.hh). */
 static bool g_m68k = false;
+/* the m68k CPI breakdown (cpi.txt, cpi68k.txt, cpimc.txt; m68k_tests/
+ * cpi_report.py): every cycle in one category, charged to the 68k side or to
+ * millicode (the retiring uop's mc bit, or the stalled ROB head's) */
+enum { CPI_RETIRE = 0, CPI_FE, CPI_ALLOC, CPI_RESTART, CPI_SER_B0, CPI_SER_OP, CPI_STOPPED, CPI_HEAD_MEM,
+       CPI_HEAD_EXEC, CPI_GATE_OPEN, CPI_GATE_MEM, CPI_GATE_EXEC, CPI_GATE_SD, CPI_GATE_OTHER, CPI_N };
+static const char *const CPI_NAME[CPI_N] = {
+  "retire",        /* a uop retired (split by the retiring uops) */
+  "fe_empty",      /* ROB empty, ACTIVE, the decode queue empty: the front end */
+  "alloc",         /* ROB empty, ACTIVE, uops in the decode queue: allocation blocked */
+  "restart",       /* a restart / flush / exception sequence (DRAIN, RAT, ARCH_FAULT, ...) */
+  "ser_b0",        /* B0's serialized re-run (ALLOC_FOR_SERIALIZE / WAIT_..., r_gflow_ser) */
+  "ser_op",        /* a serializing uop's (rdg, wrg, CSR writes, ...) */
+  "stopped",       /* STOP: waiting for an interrupt */
+  "head_mem",      /* the head is an incomplete memory op */
+  "head_exec",     /* the head is an incomplete non-memory op */
+  /* the head is complete but may not retire (the ICQ's atomic commit), its
+   * instruction: */
+  "gate_open",     /* not closed: its last uop not allocated yet */
+  "gate_mem",      /* a younger memory op incomplete */
+  "gate_exec",     /* a younger non-memory op incomplete */
+  "gate_sd",       /* a store waiting for its data */
+  "gate_other"};   /* none of those (a fault, the step gate, ...) */
 static m68k_ref *g_ref = nullptr;
 /* the checker's 68k instruction boundary (S4): a uop of the instruction the
  * reference is at has retired, and its insn_end has not */
@@ -189,10 +214,59 @@ static bool m68k_replay_read(uint32_t pa, int size, uint32_t &v) {
   v = r.v;
   return r.ok;
 }
+/* the RTL's device write of n bytes = v at pa against the reference's next
+ * one (false: a FAIL) */
+static bool m68k_dev_write_cmp(uint32_t a, int n, uint32_t v) {
+  if(n == 1 and g_m68k_dev_writes.front().size > 1 and g_m68k_dev_writes.front().pa == a) {
+    /* MA: the RTL makes the reference's write as byte pieces, ascending */
+    const m68k_dev_rec w0 = g_m68k_dev_writes.front();
+    g_m68k_dev_writes.pop_front();
+    m68k_dev_split_check(a);
+    for(int i = w0.size - 1; i >= 0; i--) {
+      g_m68k_dev_writes.push_front(m68k_dev_rec{w0.pa + static_cast<uint32_t>(i), 1,
+						(w0.v >> (8 * (w0.size - 1 - i))) & 0xffu, w0.ok});
+    }
+  }
+  const m68k_dev_rec w = g_m68k_dev_writes.front();
+  g_m68k_dev_writes.pop_front();
+  if(w.pa != a or w.size != n or w.v != v) {
+    m68k_dev_desync("the RTL writes " + std::to_string(n) + " bytes = " + hexs(v) + " at pa " + hexs(a) +
+		    ", the reference stored " + std::to_string(w.size) + " bytes = " + hexs(w.v) + " at pa " + hexs(w.pa));
+  }
+  if(not w.ok) {
+    std::cout << "FAIL: a device write bus error (pa " << std::hex << a << std::dec << "): not modelled in the core\n";
+    return false;
+  }
+  return true;
+}
+/* U2: the RTL's device writes made before the reference's (a millicode
+ * routine's store words retire before its gexit), compared as the
+ * reference makes its own.  Any left when the reference has stepped the
+ * instruction were never stored by it (m68k_dev_writes_unmatched) */
+static std::deque<m68k_dev_rec> g_m68k_rtl_writes;
+static bool g_m68k_rtl_write_fail = false;
+static void m68k_dev_writes_settle() {
+  while(not g_m68k_rtl_writes.empty() and not g_m68k_dev_writes.empty()) {
+    const m68k_dev_rec r = g_m68k_rtl_writes.front();
+    g_m68k_rtl_writes.pop_front();
+    if(not m68k_dev_write_cmp(r.pa, r.size, r.v)) {
+      g_m68k_rtl_write_fail = true;
+    }
+  }
+}
+static void m68k_dev_writes_unmatched() {
+  if(not g_m68k_rtl_writes.empty()) {
+    const m68k_dev_rec r = g_m68k_rtl_writes.front();
+    m68k_dev_desync("the RTL writes " + std::to_string(r.size) + " bytes = " + hexs(r.v) + " at pa " + hexs(r.pa) +
+		    " that the reference never stored");
+    g_m68k_rtl_writes.clear();
+  }
+}
 /* the reference's device write: made on the board, kept for the RTL's */
 static bool m68k_ref_write(uint32_t pa, int size, uint32_t v) {
   const bool ok = g_m68k_board->write(pa, size, v);
   g_m68k_dev_writes.push_back(m68k_dev_rec{pa, size, v, ok});
+  m68k_dev_writes_settle();
   return ok;
 }
 
@@ -1143,11 +1217,47 @@ static uint64_t g_dev_reads = 0, g_dev_writes = 0;
 /* B0: core.sv's serialized re-runs (GFAULT_FLOW at the ROB head, m68k mode),
  * and how many restarted at a millicode pc */
 static uint64_t g_m68k_gflow_reruns = 0, g_m68k_gflow_mc = 0;
+/* M68K_RERUN_HIST (env): count B0 and MA re-runs by pc (a 68k pc, or a
+ * millicode pc), with the instruction's text at its first re-run, for the
+ * end-of-run table (which instructions reach uncached memory) */
+struct rerun_hist_t {
+  uint64_t gflow = 0, misal = 0;
+  std::string text;
+};
+static bool g_rerun_hist_on = getenv("M68K_RERUN_HIST") != nullptr;
+static std::map<std::pair<uint32_t, int>, rerun_hist_t> g_rerun_hist;
+static std::map<uint32_t, uint64_t> g_rerun_exec;   /* retired instructions by pc */
+static std::string m68k_dis(uint32_t pc);
+static rerun_hist_t &rerun_hist_at(int pc, int mc) {
+  rerun_hist_t &h = g_rerun_hist[{static_cast<uint32_t>(pc), mc}];
+  if(h.text.empty()) {
+    h.text = mc ? std::string("(millicode)") : m68k_dis(static_cast<uint32_t>(pc));
+  }
+  return h;
+}
+static void rerun_hist_print() {
+  if(not g_rerun_hist_on) {
+    return;
+  }
+  std::vector<std::pair<std::pair<uint32_t, int>, rerun_hist_t>> v(g_rerun_hist.begin(), g_rerun_hist.end());
+  std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) {
+    return (a.second.gflow + a.second.misal) > (b.second.gflow + b.second.misal);
+  });
+  std::cout << "M68K RERUN HIST: " << v.size() << " pcs (gflow misal retired mc pc text)\n";
+  for(const auto &e : v) {
+    const auto x = g_rerun_exec.find(e.first.first);
+    std::cout << "RERUN " << e.second.gflow << " " << e.second.misal << " "
+	      << ((e.first.second == 0 and x != g_rerun_exec.end()) ? x->second : 0) << " " << e.first.second << " " << std::hex
+	      << e.first.first << std::dec << " " << e.second.text << "\n";
+  }
+}
 extern "C" void m68k_gflow_rerun(int pc, int mc) {
-  (void)pc;
   ++g_m68k_gflow_reruns;
   if(mc) {
     ++g_m68k_gflow_mc;
+  }
+  if(g_rerun_hist_on) {
+    ++rerun_hist_at(pc, mc).gflow;
   }
 }
 /* MA: core.sv's misaligned-access re-runs (a misaligned guest access at the
@@ -1163,8 +1273,14 @@ static uint64_t g_m68k_xpass = 0;
 extern "C" void l1d_xpass() { ++g_m68k_xpass; }
 static void m68k_misal_devread_check();
 extern "C" void m68k_misal_rerun(int pc, int mc, int va) {
-  (void)pc;
-  m68k_misal_devread_check();
+  /* (a re-run at a millicode word: the routine's earlier words retired and
+   * are not repeated -- U2's uncached routines read the device once) */
+  if(not mc) {
+    m68k_misal_devread_check();
+  }
+  if(g_rerun_hist_on) {
+    ++rerun_hist_at(pc, mc).misal;
+  }
   ++g_m68k_misal_reruns;
   g_m68k_misal_mc += mc ? 1 : 0;
   const uint32_t a = static_cast<uint32_t>(va);
@@ -1262,28 +1378,13 @@ static bool m68k_dev_access(bool store, bool uncached, uint64_t line, uint16_t m
     }
     ++g_m68k_dev_nwrites;
     if(g_m68k_dev_writes.empty()) {
-      m68k_dev_desync("the RTL writes " + std::to_string(n) + " bytes = " + hexs(v) + " at pa " + hexs(a) +
-		      " that the reference never stored");
+      /* U2: a millicode word's store retires (and goes out) before the
+       * routine's gexit, so before the reference steps the instruction: it
+       * waits for the reference's write (m68k_dev_writes_settle) */
+      g_m68k_rtl_writes.push_back(m68k_dev_rec{a, n, v, true});
       return true;
     }
-    if(n == 1 and g_m68k_dev_writes.front().size > 1 and g_m68k_dev_writes.front().pa == a) {
-      /* MA: the RTL makes the reference's write as byte pieces, ascending */
-      const m68k_dev_rec w0 = g_m68k_dev_writes.front();
-      g_m68k_dev_writes.pop_front();
-      m68k_dev_split_check(a);
-      for(int i = w0.size - 1; i >= 0; i--) {
-	g_m68k_dev_writes.push_front(m68k_dev_rec{w0.pa + static_cast<uint32_t>(i), 1,
-						  (w0.v >> (8 * (w0.size - 1 - i))) & 0xffu, w0.ok});
-      }
-    }
-    const m68k_dev_rec w = g_m68k_dev_writes.front();
-    g_m68k_dev_writes.pop_front();
-    if(w.pa != a or w.size != n or w.v != v) {
-      m68k_dev_desync("the RTL writes " + std::to_string(n) + " bytes = " + hexs(v) + " at pa " + hexs(a) +
-		      ", the reference stored " + std::to_string(w.size) + " bytes = " + hexs(w.v) + " at pa " + hexs(w.pa));
-    }
-    if(not w.ok) {
-      std::cout << "FAIL: a device write bus error (pa " << std::hex << a << std::dec << "): not modelled in the core\n";
+    if(not m68k_dev_write_cmp(a, n, v)) {
       return false;
     }
   }
@@ -2202,6 +2303,22 @@ int main(int argc, char **argv) {
   std::string q8_kernel, q8_initrd, q8_append;
   uint32_t q8_ram_mb = 128, q8_rtc = 0xd8000000u;
   std::map<uint64_t, double> tip_map;          /* full per-cycle attribution (TIP, ported from rv64core) */
+  /* the m68k CPI breakdown: cycles by (pc, mc) and by 68k instruction (a
+   * routine's cycles charged to the 68k pc that entered it: the last retired
+   * non-millicode uop's), routine entries by entry pc, categories, uops */
+  std::map<uint64_t, double> cpi_tip;
+  std::map<uint32_t, double> cpi_tip68k;
+  std::map<uint32_t, std::array<double, CPI_N>> cpi_cat68k;
+  std::map<uint32_t, uint64_t> cpi_mcent;
+  double cpi_cat[2][CPI_N] = {};
+  uint64_t cpi_uops[2] = {0, 0};
+  uint32_t cpi_gpc = 0;
+  bool cpi_last_mc = false;
+  uint64_t cpi_last_key = 0;
+  /* the head's status and pc a cycle ago: retire_valid / retire_pc are core.sv
+   * flops, a cycle behind the combinational head status */
+  uint32_t cpi_prev_hs = 1;
+  uint32_t cpi_prev_head_pc = 0;
   int64_t mem_reply_cycle = -1L;
   try {
     po::options_description desc("Options");
@@ -2787,6 +2904,80 @@ int main(int argc, char **argv) {
 	tip_map[tb->retire_two_pc] += 1.0 / total;
       }
     }
+    if(g_m68k) {
+      const uint32_t hs = cpi_prev_hs;
+      const uint32_t head_pc = cpi_prev_head_pc;
+      cpi_prev_hs = tb->dbg_head_status;
+      cpi_prev_head_pc = tb->dbg_head_pc;
+      const bool rob_empty = hs & 1, head_done = (hs >> 1) & 1, dq_empty = (hs >> 7) & 1, head_mc = (hs >> 8) & 1,
+		 head_mem = (hs >> 14) & 1, gser = (hs >> 15) & 1;
+      const int st = (hs >> 9) & 31;   /* core.sv state_t */
+      auto charge = [&](uint64_t key, double w, int cat) {
+	const bool mc = key >> 32;
+	const uint32_t pc = static_cast<uint32_t>(key);
+	const uint32_t g = mc ? cpi_gpc : pc;
+	cpi_tip[key] += w;
+	cpi_tip68k[g] += w;
+	cpi_cat68k[g][cat] += w;
+	cpi_cat[mc ? 1 : 0][cat] += w;
+      };
+      /* every retiring uop (retire_valid is only instruction ends) */
+      const int n = (tb->retire_uop_valid ? 1 : 0) + (tb->retire_uop_two_valid ? 1 : 0);
+      if(n != 0) {
+	for(int i = 0; i < 2; i++) {
+	  if(not (i == 0 ? tb->retire_uop_valid : tb->retire_uop_two_valid)) {
+	    continue;
+	  }
+	  const bool mc = (i == 0) ? tb->retire_mc : tb->retire_two_mc;
+	  const uint32_t pc = static_cast<uint32_t>(i == 0 ? tb->retire_pc : tb->retire_two_pc);
+	  if(not mc) {
+	    cpi_gpc = pc;
+	  }
+	  else if(not cpi_last_mc) {
+	    ++cpi_mcent[pc];
+	  }
+	  cpi_last_mc = mc;
+	  ++cpi_uops[mc ? 1 : 0];
+	  cpi_last_key = (static_cast<uint64_t>(mc) << 32) | pc;
+	  charge(cpi_last_key, 1.0 / n, CPI_RETIRE);
+	}
+      }
+      else {
+	int cat;
+	if(st == 6 or st == 8) {   /* ALLOC_FOR_SERIALIZE, WAIT_FOR_SERIALIZE_AND_RESTART */
+	  cat = gser ? CPI_SER_B0 : CPI_SER_OP;
+	}
+	else if(st == 5) {
+	  cat = CPI_STOPPED;
+	}
+	else if(st != 2) {         /* not ACTIVE */
+	  cat = CPI_RESTART;
+	}
+	else if(rob_empty) {
+	  cat = dq_empty ? CPI_FE : CPI_ALLOC;
+	}
+	else if(not head_done) {
+	  cat = head_mem ? CPI_HEAD_MEM : CPI_HEAD_EXEC;
+	}
+	else if((hs >> 16) & 1) {
+	  cat = CPI_GATE_OPEN;
+	}
+	else if((hs >> 17) & 1) {
+	  cat = CPI_GATE_MEM;
+	}
+	else if((hs >> 18) & 1) {
+	  cat = CPI_GATE_EXEC;
+	}
+	else if((hs >> 19) & 1) {
+	  cat = CPI_GATE_SD;
+	}
+	else {
+	  cat = CPI_GATE_OTHER;
+	}
+	const uint64_t key = rob_empty ? cpi_last_key : ((static_cast<uint64_t>(head_mc) << 32) | head_pc);
+	charge(key, 1.0, cat);
+      }
+    }
 
     /* the m68k architectural compare: d0-d7, a0-a7 (arch registers 32..47),
      * the CCR and the SR's system byte (gsr, arch register 49), the inactive
@@ -3029,6 +3220,9 @@ int main(int argc, char **argv) {
 	    break;
 	  }
 	  last_match_pc = g_ref->pc();
+	  if(g_rerun_hist_on) {
+	    ++g_rerun_exec[static_cast<uint32_t>(last_match_pc)];
+	  }
 	  /* (the first instruction ends after the reset sequence, an ICQ
 	   * instruction at its pc: not a restart) */
 	  if(g_m68k_cur_mc_entry < 0 and m68k_steps_total != 0) {
@@ -3081,7 +3275,9 @@ int main(int argc, char **argv) {
 	     * retired, the RTL's memory image -- DRAM, what another bus master
 	     * reads -- must hold every older store to those lines.  (Nothing
 	     * else in the run reads DRAM around the caches: the SONIC reads the
-	     * reference's memory, the halt flush pushes everything) */
+	     * reference's memory, the halt flush pushes everything.)  (CPUSHA,
+	     * which machine.vh's CPUSH_TO_DRAM lets stop at the L2, is not
+	     * checked here) */
 	    uint32_t cp_pa = 0, cp_len = 0, cp_op = 0;
 	    {
 	      uint32_t mmusr = 0, ppc = 0;
@@ -3127,6 +3323,13 @@ int main(int argc, char **argv) {
 		break;
 	      }
 	    }
+	  }
+	  /* U2: the routine's device writes that went out before the
+	   * reference stepped it are matched by now */
+	  m68k_dev_writes_unmatched();
+	  if(g_m68k_rtl_write_fail) {
+	    incorrect = true;
+	    break;
 	  }
 	  ++n_checks;
 	  last_check = 0;
@@ -3831,6 +4034,7 @@ int main(int argc, char **argv) {
       fb_dump(sm0, fb_geom, fb_dir, globals::cycle, g_ref ? g_ref->icnt() : 0);
       std::cout << "fb: " << g_fb_frames << " frames written to " << fb_dir << ", " << g_fb_skipped << " unchanged skipped\n";
     }
+    rerun_hist_print();
     /* B3-B8: however the run ended */
     std::cout << "M68K Q800 RUN: " << n_checks << " instructions checked in " << globals::cycle << " cycles ("
 	      << (globals::cycle ? static_cast<double>(n_checks) / globals::cycle : 0.0) << " per cycle), reference at instruction "
@@ -4017,6 +4221,44 @@ int main(int argc, char **argv) {
 	   << (insns_retired ? (p.second / insns_retired) * 1000.0 : 0.0) << "\n";
       }
       tf.close();
+    }
+    /* the m68k CPI breakdown (m68k_tests/cpi_report.py reads these) */
+    if(g_m68k) {
+      double cyc = 0.0;
+      for(int m = 0; m < 2; m++) for(int c = 0; c < CPI_N; c++) cyc += cpi_cat[m][c];
+      std::ofstream cf("cpi.txt");
+      cf << "cycles " << static_cast<uint64_t>(cyc + 0.5) << "\n";
+      cf << "insns68k " << n_checks << "\n";
+      cf << "uops68k " << cpi_uops[0] << "\nuopsmc " << cpi_uops[1] << "\n";
+      cf << "ipc " << (cyc > 0 ? n_checks / cyc : 0.0) << "\n";
+      cf << "upc " << (cyc > 0 ? (cpi_uops[0] + cpi_uops[1]) / cyc : 0.0) << "\n";
+      for(int c = 0; c < CPI_N; c++) {
+	cf << "cat " << CPI_NAME[c] << " " << cpi_cat[0][c] << " " << cpi_cat[1][c] << "\n";
+      }
+      cf.close();
+      std::vector<std::pair<uint32_t, double>> v(cpi_tip68k.begin(), cpi_tip68k.end());
+      std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+      std::ofstream gf("cpi68k.txt");   /* pc cycles <category cycles...> ; disassembly */
+      for(size_t i = 0; i < v.size() and i < 2000; i++) {
+	gf << std::hex << v[i].first << std::dec << " " << v[i].second;
+	for(int c = 0; c < CPI_N; c++) gf << " " << cpi_cat68k[v[i].first][c];
+	gf << " ; " << m68k_dis(v[i].first) << "\n";
+      }
+      gf.close();
+      std::ofstream mf("cpimc.txt");    /* millicode pc cycles entries */
+      for(auto &p : cpi_tip) {
+	if(p.first >> 32) {
+	  const uint32_t pc = static_cast<uint32_t>(p.first);
+	  auto e = cpi_mcent.find(pc);
+	  mf << std::hex << pc << std::dec << " " << p.second << " " << (e == cpi_mcent.end() ? 0 : e->second) << "\n";
+	}
+      }
+      for(auto &e : cpi_mcent) {
+	if(cpi_tip.count((1ULL << 32) | e.first) == 0) {
+	  mf << std::hex << e.first << std::dec << " 0 " << e.second << "\n";
+	}
+      }
+      mf.close();
     }
 
     //std::ofstream branch_info("retire_info.csv");

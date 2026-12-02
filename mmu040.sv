@@ -59,6 +59,23 @@ import "DPI-C" function void m68k_walk_done(input int va, input int fc_s, input 
  * L2 to have written is mirrored into the checker (m68k_walk_set).  A probe
  * (PTEST) writes nothing.
  *
+ * The second-level ATC (sparc mmu.sv's second-level TLB, LG_L2ATC_ENTRIES):
+ * a direct-mapped table of completed walks, indexed by VA[19:12] ^ S and
+ * tagged {S, VA[31:12]}, one entry per 4K (an 8K page fills one per half, as
+ * the D-ATC does). It is looked up in LOOKUP (the cycle after the request:
+ * its read is registered). A hit answers the walk without reading memory,
+ * and is taken only when a full walk would write nothing: the walk that
+ * filled the entry set every U bit, so a read hits, and a write hits only an
+ * entry with M set and no write protect (otherwise the full walk sets M or
+ * faults). Probes (PTEST) neither look up nor fill. A walk that faults does
+ * not fill. Every flush (any PFLUSH, a TC / TTR / URP / SRP write) and reset
+ * clear it, and a walk in flight across a flush fills nothing (r_nofill).
+ *
+ * A lookup-only request (req_look, l1d.sv: a D-ATC miss that has not
+ * waited for its older stores) answers from the second level or, on a miss,
+ * with rsp_nohit and nothing read or written: the requester then makes the
+ * full walk under its drain rules. The checker hook is not called for it.
+ *
  * One walk at a time; requests are pulses, the requester holds nothing (the
  * request is latched).  The memory port is mmu.sv's (GNT_MMU on the L1 -> L2
  * port, core_l1d_l1i.sv), which the SRMMU leaves idle in m68k / uisa mode. */
@@ -73,6 +90,8 @@ module mmu040(clk,
 	      req_write,
 	      req_probe,
 	      req_insn,
+	      req_look,
+	      flush,
 	      busy,
 	      rsp_valid,
 	      stale,
@@ -81,6 +100,7 @@ module mmu040(clk,
 	      rsp_pa,
 	      rsp_wp,
 	      rsp_m,
+	      rsp_nohit,
 	      mem_req_valid,
 	      mem_req_addr,
 	      mem_req_data,
@@ -101,6 +121,8 @@ module mmu040(clk,
    /* W6: the walk is the front end's ITLB's (instruction space: only the
     * checker hook's function code differs -- the table search is the same) */
    input logic 	      req_insn;
+   input logic 	      req_look;   /* lookup only: the second level, no table read */
+   input logic 	      flush;   /* the ATC flush: clears the second-level ATC */
    output logic       busy;
    output logic       rsp_valid;
    input logic 	      stale;   /* W5: l1d.sv gwalk_stale (the checker hook only) */
@@ -111,6 +133,7 @@ module mmu040(clk,
     * pointer and page descriptors, and the page's M after the walk */
    output logic        rsp_wp;
    output logic        rsp_m;
+   output logic        rsp_nohit;   /* a lookup-only request missed: no answer */
 
    output logic        mem_req_valid;
    output logic [`PA_WIDTH-1:0] mem_req_addr;   /* line aligned */
@@ -119,8 +142,9 @@ module mmu040(clk,
    input logic 			mem_rsp_valid;
    input logic [127:0] 		mem_rsp_data;
 
-   typedef enum logic [1:0] {
+   typedef enum logic [2:0] {
 			     IDLE,
+			     LOOKUP,
 			     RD,
 			     RD_WAIT,
 			     DONE
@@ -138,6 +162,35 @@ module mmu040(clk,
    logic 	r_m, n_m;
    logic 	r_mem_req, n_mem_req;
    logic 	r_rsp, n_rsp;
+
+   /* the second-level ATC */
+   localparam LG_L2A = `LG_L2ATC_ENTRIES;
+   localparam L2A_ON = (LG_L2A != 0);
+   localparam LG_L2A_A = L2A_ON ? LG_L2A : 1;
+   typedef struct packed {
+      logic 	   sup;
+      logic [19:0] tag;     /* VA[31:12] */
+      logic [19:0] ppn;     /* PA[31:12] */
+      logic [11:0] mmusr;   /* the walk's MMUSR low bits (the high ones are PA's under pmask) */
+      logic 	   wp;
+      logic 	   m;
+   } l2a_ent_t;
+   l2a_ent_t r_l2a[(1<<LG_L2A_A)-1:0];
+   l2a_ent_t r_l2a_q;
+   logic [(1<<LG_L2A_A)-1:0] r_l2a_v;
+   logic 	r_l2a_qv;
+   logic 	r_nofill, n_nofill;
+   logic 	r_walked, n_walked;   /* this answer came from memory (it may fill) */
+   logic 	r_look, n_look, r_nohit, n_nohit;
+   logic 	t_l2a_wr;
+   function automatic logic [LG_L2A_A-1:0] l2a_idx(input logic [31:0] va, input logic s);
+      begin
+	 l2a_idx = LG_L2A_A'(va[31:12]) ^ LG_L2A_A'({s, {(LG_L2A_A-1){1'b0}}});
+      end
+   endfunction
+   wire 	w_l2a_hit = L2A_ON & r_l2a_qv & (r_l2a_q.sup == r_sup) & (r_l2a_q.tag == r_va[31:12]) &
+			    !(r_nofill | flush) &
+			    (!r_write | (r_l2a_q.m & !r_l2a_q.wp));
 
    /* --walk-um (top.cc): probes walk as accesses do (sim only) */
    logic 	r_um;
@@ -197,6 +250,7 @@ module mmu040(clk,
    assign rsp_pa = r_pa;
    assign rsp_wp = r_wp;
    assign rsp_m = r_m;
+   assign rsp_nohit = r_nohit;
    assign mem_req_valid = r_mem_req;
    assign mem_req_addr = {{(`PA_WIDTH-32){1'b0}}, r_ea[31:4], 4'd0};
    assign mem_req_data = {(r_ea[3:2] == 2'd3) ? w_set_word : 32'd0,
@@ -220,6 +274,11 @@ module mmu040(clk,
 	n_m = r_m;
 	n_mem_req = r_mem_req & !mem_req_ack;
 	n_rsp = 1'b0;
+	n_nofill = r_nofill | flush;
+	n_walked = r_walked;
+	n_look = r_look;
+	n_nohit = r_nohit;
+	t_l2a_wr = 1'b0;
 	case(r_state)
 	  IDLE:
 	    begin
@@ -236,6 +295,40 @@ module mmu040(clk,
 		    n_m = 1'b0;
 		    n_level = 2'd0;
 		    n_ea = ((req_sup ? srp : urp) & 32'hfffffe00) + {23'd0, req_va[31:25], 2'd0};
+		    n_nofill = flush;
+		    n_walked = 1'b1;
+		    n_look = req_look & !req_probe;
+		    n_nohit = 1'b0;
+		    n_state = (L2A_ON & !req_probe) ? LOOKUP : RD;
+		    if(req_look & !req_probe & !L2A_ON)
+		      begin
+			 n_walked = 1'b0;
+			 n_nohit = 1'b1;
+			 n_state = DONE;
+		      end
+		 end
+	    end
+	  LOOKUP:
+	    begin
+	       /* r_l2a_q was read with this walk's VA */
+	       if(w_l2a_hit)
+		 begin
+		    n_walked = 1'b0;
+		    n_pa = {r_l2a_q.ppn, r_va[11:0]};
+		    n_mmusr = ({r_l2a_q.ppn, 12'd0} & w_pmask) | {20'd0, r_l2a_q.mmusr};
+		    n_wp = r_l2a_q.wp;
+		    n_m = r_l2a_q.m;
+		    n_fault = 1'b0;
+		    n_state = DONE;
+		 end
+	       else if(r_look)
+		 begin
+		    n_walked = 1'b0;
+		    n_nohit = 1'b1;
+		    n_state = DONE;
+		 end
+	       else
+		 begin
 		    n_state = RD;
 		 end
 	    end
@@ -295,6 +388,10 @@ module mmu040(clk,
 	    begin
 	       n_rsp = 1'b1;
 	       n_state = IDLE;
+	       /* a full access walk that did not fault fills the second level
+		* (not one outstanding across a pipeline restart: the D-ATC drops
+		* that fill too, W5) */
+	       t_l2a_wr = L2A_ON & r_walked & !r_probe & !r_fault & !r_nofill & !flush & !stale;
 	    end
 	  default:
 	    begin
@@ -331,17 +428,48 @@ module mmu040(clk,
 	r_mmusr <= n_mmusr;
 	r_pa <= n_pa;
 	r_m <= n_m;
+	r_walked <= n_walked;
+	r_look <= n_look;
+	r_nohit <= reset ? 1'b0 : n_nohit;
      end // always_ff@ (posedge clk)
+
+   /* the second-level ATC: a registered read (RAM), its valid bits in flops */
+   always_ff@(posedge clk)
+     begin
+	r_l2a_q <= r_l2a[l2a_idx(n_va, n_sup)];
+	if(t_l2a_wr)
+	  begin
+	     r_l2a[l2a_idx(r_va, r_sup)] <= '{sup: r_sup, tag: r_va[31:12], ppn: r_pa[31:12],
+					    mmusr: r_mmusr[11:0], wp: r_wp, m: r_m};
+	  end
+     end
+   always_ff@(posedge clk)
+     begin
+	if(reset | flush)
+	  begin
+	     r_l2a_v <= 'd0;
+	     r_l2a_qv <= 1'b0;
+	  end
+	else
+	  begin
+	     r_l2a_qv <= r_l2a_v[l2a_idx(n_va, n_sup)];
+	     if(t_l2a_wr)
+	       begin
+		  r_l2a_v[l2a_idx(r_va, r_sup)] <= 1'b1;
+	       end
+	  end
+	r_nofill <= reset ? 1'b1 : n_nofill;
+     end
 
 `ifdef VERILATOR
    /* the checker: each U / M write the L2 made with a read (the bits it did
     * not already hold), and the walk's end */
-   longint unsigned c_walks, c_reads, c_sets, c_faults, c_indirect;
+   longint unsigned c_walks, c_reads, c_sets, c_faults, c_indirect, c_l2a_hits, c_looks, c_look_miss;
    always_ff@(posedge clk)
      begin
 	if(reset)
 	  begin
-	     c_walks <= 0; c_reads <= 0; c_sets <= 0; c_faults <= 0; c_indirect <= 0;
+	     c_walks <= 0; c_reads <= 0; c_sets <= 0; c_faults <= 0; c_indirect <= 0; c_l2a_hits <= 0; c_looks <= 0; c_look_miss <= 0;
 	  end
 	else
 	  begin
@@ -358,7 +486,16 @@ module mmu040(clk,
 		       c_indirect <= c_indirect + 1;
 		    end
 	       end
-	     if(r_state == DONE)
+	     if((r_state == LOOKUP) && w_l2a_hit)
+	       begin
+		  c_l2a_hits <= c_l2a_hits + 1;
+	       end
+	     if((r_state == DONE) && r_look)
+	       begin
+		  c_looks <= c_looks + 1;
+		  if(r_nohit) c_look_miss <= c_look_miss + 1;
+	       end
+	     if((r_state == DONE) && !r_nohit)
 	       begin
 		  c_walks <= c_walks + 1;
 		  if(r_fault) c_faults <= c_faults + 1;
@@ -368,8 +505,9 @@ module mmu040(clk,
      end
    final
      begin
-	$display("[WALK040] walks %0d (faulted %0d), descriptor reads %0d (indirect %0d), U/M writes %0d",
-		 c_walks, c_faults, c_reads, c_indirect, c_sets);
+	$display("[WALK040] lookup-only requests %0d (missed %0d)", c_looks, c_look_miss);
+	$display("[WALK040] walks %0d (faulted %0d), second-level ATC hits %0d, descriptor reads %0d (indirect %0d), U/M writes %0d",
+		 c_walks, c_faults, c_l2a_hits, c_reads, c_indirect, c_sets);
      end
 `endif
 endmodule // mmu040

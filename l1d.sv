@@ -150,6 +150,8 @@ module l1d(clk,
 	   gwalk_rsp_pa,
 	   gwalk_rsp_wp,
 	   gwalk_rsp_m,
+	   gwalk_req_look,
+	   gwalk_rsp_nohit,
 	   gatc_flush,
 	   tlb_busy
 	   );
@@ -176,6 +178,10 @@ module l1d(clk,
     * request waits; and the drain rule's condition, for that grant */
    input logic iwalk_busy;
    output logic gwalk_drained;
+   /* the second-level ATC first (mmu040.sv req_look): a lookup-only request,
+    * and its miss */
+   output logic gwalk_req_look;
+   input logic gwalk_rsp_nohit;
    input logic [31:0] gwalk_rsp_mmusr;
    /* W4: a fill walk's answer for the guest D-ATC (atc040.sv), and the ATC
     * flush (exec.sv atc_flush: any PFLUSH, or a TC / TTR / URP / SRP write) */
@@ -2680,6 +2686,21 @@ endfunction
     * under that rule it deadlocked behind another access's fault. */
    logic 		t_gfill_start, t_gfc_use;
    logic 		n_gwalk_fill, n_gwalk_prog;
+   /* The second-level ATC first: a D-ATC miss asks the walker for a
+    * lookup-only answer (r_gwalk_look) before either wait above -- port 2's
+    * older-store hold and the drain rule -- since a hit reads no descriptor
+    * (the second level holds what earlier walks read; like the D-ATC it is
+    * flushed by every PFLUSH and TC / URP / SRP write). A hit fills the D-ATC
+    * as a walk does. A miss (gwalk_rsp_nohit) is remembered for the access
+    * that looked, by its LSU slot (r_glm[lsu_idx], as the walk faults are:
+    * one register for all accesses livelocked two of them taking turns), so
+    * its replay takes the full walk under the rules above; the slot's full
+    * walk, a restart or a flush clears it */
+   logic 		t_glook_start;
+   logic 		r_gwalk_look, n_gwalk_look;
+   logic [N_LSU-1:0] 	r_glm, n_glm;
+   localparam GLOOK_ON = (`LG_L2ATC_ENTRIES != 0);
+   wire 		w_glook2 = GLOOK_ON & !r_glm[r_req2.lsu_idx];
    logic 		r_gfill_flushed, n_gfill_flushed;
    logic [N_LSU-1:0] 	r_gfc_valid, n_gfc_valid;
    logic [1:0] 		r_gfc_kind[N_LSU-1:0];
@@ -2724,6 +2745,7 @@ endfunction
    assign gwalk_req_sup = r_gwalk_sup;
    assign gwalk_req_write = r_gwalk_write;
    assign gwalk_req_probe = !r_gwalk_fill;
+   assign gwalk_req_look = r_gwalk_look;
    assign tlb_busy = r_walk_busy;
    assign gwalk_stale = r_gwalk_stale | restart_valid;
 
@@ -2743,8 +2765,10 @@ endfunction
 	n_gfc_valid = r_gfc_valid & ~((N_LSU)'(t_gfc_use) << r_req2.lsu_idx);
 	n_gwalk_lsu = r_gwalk_lsu;
 	n_gwalk_safe = r_gwalk_safe;
+	n_gwalk_look = r_gwalk_look;
+	n_glm = r_glm;
 	t_gatc_fill = 1'b0;
-	if(t_gwalk_start | t_gfill_start)
+	if(t_gwalk_start | t_gfill_start | t_glook_start)
 	  begin
 	     n_walk_busy = 1'b1;
 	     n_walk_va = r_req2.addr[31:0];
@@ -2753,13 +2777,18 @@ endfunction
 	     n_gwalk_write = r_req2.gw_write;
 	     n_gwalk_stale = restart_valid;
 	     n_gprb_valid = 1'b0;
-	     n_gwalk_fill = t_gfill_start;
+	     n_gwalk_fill = t_gfill_start | t_glook_start;
+	     n_gwalk_look = t_glook_start;
+	     if(t_gfill_start)
+	       begin
+		  n_glm[r_req2.lsu_idx] = 1'b0;
+	       end
 	     n_gwalk_prog = r_req2.gprog;
 	     n_gwalk_lsu = r_req2.lsu_idx;
 	     n_gwalk_safe = w_gx_safe2;
 	     n_gfill_flushed = gatc_flush;
 	  end
-	else if(r_gwalk_pend && w_gwalk_drained && !iwalk_busy)
+	else if(r_gwalk_pend && (w_gwalk_drained | r_gwalk_look) && !iwalk_busy)
 	  begin
 	     n_gwalk_pend = 1'b0;
 	     n_gwalk_req = 1'b1;
@@ -2773,7 +2802,11 @@ endfunction
 	      * may be gone, and stores after the restart may have changed the
 	      * tables since it read them; the replay walks again) */
 	     t_gatc_fill = r_gwalk_fill & !gwalk_rsp_fault & !r_gfill_flushed & !gatc_flush &
-			   !r_gwalk_stale & !restart_valid;
+			   !r_gwalk_stale & !restart_valid & !(r_gwalk_look & gwalk_rsp_nohit);
+	     if(r_gwalk_look & gwalk_rsp_nohit & !r_gwalk_stale & !restart_valid)
+	       begin
+		  n_glm[r_gwalk_lsu] = 1'b1;
+	       end
 	     if(r_gwalk_fill & gwalk_rsp_fault & !r_gwalk_stale & !r_gfill_flushed)
 	       begin
 		  n_gfc_valid[r_gwalk_lsu] = 1'b1;
@@ -2782,6 +2815,10 @@ endfunction
 	if(restart_valid | gatc_flush)
 	  begin
 	     n_gfc_valid = 'd0;
+	  end
+	if(restart_valid | gatc_flush)
+	  begin
+	     n_glm = 'd0;
 	  end
      end // always_comb
 
@@ -2801,6 +2838,8 @@ endfunction
 	r_gfc_valid <= reset ? 'd0 : n_gfc_valid;
 	r_gwalk_lsu <= n_gwalk_lsu;
 	r_gwalk_safe <= n_gwalk_safe;
+	r_gwalk_look <= reset ? 1'b0 : n_gwalk_look;
+	r_glm <= reset ? 'd0 : n_glm;
 	if(gwalk_rsp_valid)
 	  begin
 	     r_gfc_prov[r_gwalk_lsu] <= !r_gwalk_safe;
@@ -2942,6 +2981,7 @@ endfunction
 	t_gwalk_start = 1'b0;
 	t_gprb_use = 1'b0;
 	t_gfill_start = 1'b0;
+	t_glook_start = 1'b0;
 	t_gfc_use = 1'b0;
 	t_sb_unres_clr = 1'b0;
 	n_core_mem_rsp.blk_st = 'd0;
@@ -3148,6 +3188,17 @@ endfunction
 			 n_core_mem_rsp.mmu.level = r_gfc_kind[r_req2.lsu_idx];
 			 n_core_mem_rsp.mmu.at = r_req2.gfc;
 			 n_core_mem_rsp_valid = 1'b1;
+		      end
+		    else if(w_gx_miss2 & w_glook2)
+		      begin
+			 /* the second-level ATC first, with no wait (r_gwalk_look);
+			  * the replay finds the D-ATC filled, or this page's
+			  * lookup missed (r_glm_*) and takes the arms below */
+			 t_pt2 = "G";
+			 t_glook_start = !r_walk_busy;
+			 t_sb_unres_clr = r_req2.is_store;
+			 n_core_mem_blk_valid = 1'b1;
+			 n_core_mem_rsp.blk = BLK_TLB;
 		      end
 		    else if(w_gx_miss2 & !w_gx_may_walk2 & r_req2.flow_nf)
 		      begin
@@ -4567,5 +4618,59 @@ endfunction
      end // always_ff
 `endif
 
-endmodule // l1d
+`ifdef VERILATOR
+   /* port-2 outcome accounting (sim only): what each pass that cache_accesses
+    * counts became.  A load handed back (blk) re-issues and counts again */
+   localparam P2S_N = 20;
+   longint unsigned r_p2s[P2S_N];
+   longint unsigned r_p2s_nack, r_p2s_offer;
+   logic [4:0] t_p2s;
+   always_comb
+     begin
+	t_p2s = 5'd19;
+	if(r_req2.commit) t_p2s = 5'd0;
+	else if(t_sb_wr) t_p2s = 5'd1;
+	else if(n_core_mem_rsp_valid && (t_pt2 == "H")) t_p2s = 5'd2;
+	else if(n_core_mem_rsp_valid && (t_pt2 == "V")) t_p2s = 5'd3;
+	else if(t_direct_fill) t_p2s = 5'd4;
+	else if(n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_MISS) && !t_port2_hit_cache) t_p2s = 5'd5;
+	else if(n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_MISS)) t_p2s = 5'd6;
+	else if(n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_ST_CONFLICT)) t_p2s = r_hit_busy_addr2 ? 5'd7 : 5'd8;
+	else if(n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_SB_CONFLICT)) t_p2s = 5'd9;
+	else if(n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_SB_DATA)) t_p2s = 5'd10;
+	else if(n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_UNCACHEABLE)) t_p2s = 5'd11;
+	else if(n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_TLB)) t_p2s = 5'd12;
+	else if(n_core_mem_blk_valid) t_p2s = 5'd13;
+	else if(t_push_miss && !r_req2.is_store && t_port2_hit_cache) t_p2s = 5'd14;
+	else if(t_push_miss && !r_req2.is_store) t_p2s = 5'd15;
+	else if(t_push_miss) t_p2s = 5'd16;
+	else if(n_core_mem_rsp_valid) t_p2s = 5'd17;
+	else if(!((r_state == ACTIVE) || (r_state == INJECT_RELOAD))) t_p2s = 5'd18;
+     end
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     for(integer i = 0; i < P2S_N; i = i + 1) r_p2s[i] <= 0;
+	     r_p2s_nack <= 0;
+	     r_p2s_offer <= 0;
+	  end
+	else
+	  begin
+	     if(r_got_req2) r_p2s[t_p2s] <= r_p2s[t_p2s] + 1;
+	     r_p2s_offer <= r_p2s_offer + 64'(core_mem_req_valid);
+	     r_p2s_nack <= r_p2s_nack + 64'(core_mem_req_valid & !t_p2_accept);
+	  end
+     end
+   final
+     begin
+	$display("[P2STAT] accepted %0d (offered %0d cycles, not accepted %0d)", r_cache_accesses, r_p2s_offer, r_p2s_nack);
+	$display("[P2STAT] commit_store %0d st_addr %0d ld_hit %0d ld_fwd %0d direct_fill %0d", r_p2s[0], r_p2s[1], r_p2s[2], r_p2s[3], r_p2s[4]);
+	$display("[P2STAT] blk_miss %0d blk_miss_fillconf %0d blk_hit_busy %0d blk_hit_other %0d blk_sb_conf %0d blk_sb_data %0d blk_unc %0d blk_tlb %0d blk_else %0d",
+		 r_p2s[5], r_p2s[6], r_p2s[7], r_p2s[8], r_p2s[9], r_p2s[10], r_p2s[11], r_p2s[12], r_p2s[13]);
+	$display("[P2STAT] mq_ld_hit %0d mq_ld_miss %0d mq_store %0d rsp_other %0d not_active %0d none %0d",
+		 r_p2s[14], r_p2s[15], r_p2s[16], r_p2s[17], r_p2s[18], r_p2s[19]);
+     end
+`endif
 
+endmodule // l1d

@@ -2964,14 +2964,76 @@ def t_q8_mis(bi=0):
 
 
 def t_q8_mis_devfirst(bi=0):
-    """MA: a device read ahead of a misaligned access in one instruction: the
-    first attempt (a B0 re-run) reads the device, the misaligned store then
-    re-runs the instruction split, which reads it again (q800sim reads it
-    once): out of the slice, and the checker stops there"""
+    """MA: a device read ahead of a misaligned access in one instruction.
+    Before U2 the first attempt (a B0 re-run) read the device and the
+    misaligned store re-ran the instruction split, reading it again (q800sim
+    reads it once): out of the slice.  U2: the B0 re-run is the uncached
+    MOVE routine, whose store word alone re-runs split (a millicode-word MA
+    re-run): the device is read once"""
     c = [movea("l", imm(0x8000, "l"), 7), move("l", imm(0x500fc040, "l"), Dn(0)), movec_to("d0", "dtt1"),
          movea("l", imm(VIA1, "l"), 0), movea("l", imm(0x3001, "l"), 2), move("l", d16(0, 0), d16(1, 2))]
     return c
 
+
+def t_q8_mis_devfirst8k(bi=0):
+    """MA with 8K pages (TC.P): a 4K boundary inside an 8K page is not a page
+    crossing (one translation), so an access across it is an in-line l1d
+    access, not a re-run -- and a device read ahead of it in one instruction
+    is made once (Mac OS's SCSI driver: move.l from the ESP's pseudo-DMA
+    port to a buffer at 2 mod 4).  VA 0x40000000's 8K pages 0 / 1 map to PA
+    0xa0000 / 0xa4000 (not contiguous): a VIA1 longword stored across VA
+    0x40001000 (page 0's middle) and read back by VA and by PA (DTT0,
+    transparent) across 0xa1000; then a store across VA 0x40002000 (pages 0
+    / 1: two translations, the MA re-run) read back from both pages' PAs"""
+    ROOT, PT, PG = 0xc0000, 0xc0a00, 0xc0c00
+    c = [movea("l", imm(0x8000, "l"), 7), move("l", imm(0x500fc040, "l"), Dn(0)), movec_to("d0", "dtt1"),
+         move("l", imm(0x0000c020, "l"), Dn(0)), movec_to("d0", "dtt0"), move("l", imm(0x0000c000, "l"), Dn(0)),
+         movec_to("d0", "itt0")]
+    for a, v in ((ROOT + 4 * 0x20, PT | 2), (PT, PG | 2), (PG, 0xa0000 | 0x21), (PG + 4, 0xa4000 | 0x21)):
+        c += [move("l", imm(v, "l"), absl(a))]
+    c += [movea("l", imm(ROOT, "l"), 4), movec_to("a4", "urp"), movec_to("a4", "srp"), pflush("a"),
+          move("l", imm(0xc000, "l"), Dn(0)), movec_to("d0", "tc"),
+          move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr")]   # (DE: cached pages, as Mac OS)
+    # the device read, then the store across the 4K boundary in page 0
+    c += [movea("l", imm(VIA1, "l"), 0), movea("l", imm(0x40000ffe, "l"), 2), move("l", d16(0, 0), ind(2)),
+          move("l", ind(2), Dn(1)), move("l", absl(0xa0ffe), Dn(2)), move("w", absl(0xa1000), Dn(3))]
+    # a load across it, and a store across the 8K boundary (the re-run)
+    c += [move("l", imm(0x13572468, "l"), absl(0xa1ffc)), move("l", absl(0x40000ffd), Dn(4)),
+          movea("l", imm(0x40001ffe, "l"), 3), move("l", imm(0xcafef00d, "l"), ind(3)),
+          move("w", absl(0xa1ffe), Dn(5)), move("w", absl(0xa4000), Dn(6)), move("l", ind(3), Dn(7))]
+    c += [moveq(0, 0), movec_to("d0", "cacr"), movec_to("d0", "tc"), pflush("a"), movec_to("d0", "dtt0"),
+          movec_to("d0", "itt0"), movec_to("d0", "dtt1")]
+    return c
+
+
+def t_q8_unc_span(bi=0):
+    """U2 (FE68K.md "Uncached instructions in millicode"): a device read and
+    then a store across a true 8K page boundary in one MOVE -- Mac OS's SCSI
+    driver at va 0xd3ffe.  The B0 re-run is the uncached MOVE routine: the
+    read is one word, the store another, whose MA re-run splits it alone, so
+    the device is read once.  The 8K pages as t_q8_mis_devfirst8k's (VA
+    0x40000000 / 0x40002000 -> PA 0xa0000 / 0xa4000, not contiguous); the
+    halves are read back by PA (DTT0).  Then the forms: (An)+ destination
+    across the boundary, an (An)+ device source into Dn (VIA1's register 0,
+    a byte), and an abs.L device source"""
+    ROOT, PT, PG = 0xc0000, 0xc0a00, 0xc0c00
+    c = [movea("l", imm(0x8000, "l"), 7), move("l", imm(0x500fc040, "l"), Dn(0)), movec_to("d0", "dtt1"),
+         move("l", imm(0x0000c020, "l"), Dn(0)), movec_to("d0", "dtt0"), move("l", imm(0x0000c000, "l"), Dn(0)),
+         movec_to("d0", "itt0")]
+    for a, v in ((ROOT + 4 * 0x20, PT | 2), (PT, PG | 2), (PG, 0xa0000 | 0x21), (PG + 4, 0xa4000 | 0x21)):
+        c += [move("l", imm(v, "l"), absl(a))]
+    c += [movea("l", imm(ROOT, "l"), 4), movec_to("a4", "urp"), movec_to("a4", "srp"), pflush("a"),
+          move("l", imm(0xc000, "l"), Dn(0)), movec_to("d0", "tc"),
+          move("l", imm(0x80008000, "l"), Dn(0)), movec_to("d0", "cacr")]   # (DE: cached pages, as Mac OS)
+    # the device read, then the store across the 8K boundary (two translations)
+    c += [movea("l", imm(VIA1, "l"), 0), movea("l", imm(0x40001ffe, "l"), 3), move("l", d16(0, 0), ind(3)),
+          move("w", absl(0xa1ffe), Dn(5)), move("w", absl(0xa4000), Dn(6)), move("l", ind(3), Dn(7))]
+    # (An)+ destination across the boundary; an (An)+ device source; abs.L
+    c += [movea("l", imm(0x40001ffd, "l"), 3), move("l", d16(0, 0), post(3)), move("l", absl(0xa1ffd), Dn(1)),
+          movea("l", imm(VIA1, "l"), 1), move("b", post(1), Dn(2)), move("l", absl(VIA1), Dn(4))]
+    c += [moveq(0, 0), movec_to("d0", "cacr"), movec_to("d0", "tc"), pflush("a"), movec_to("d0", "dtt0"),
+          movec_to("d0", "itt0"), movec_to("d0", "dtt1")]
+    return c
 
 
 BE_LOG, BE_CNT = 0x3000, 0x2ff0
@@ -4234,7 +4296,12 @@ TESTS = {
     "q8_bootinfo": ("halt", t_q8_bootinfo, {"_q800": "bootinfo"}),
     "q8_via": ("halt", t_q8_via, {"_q800": "via", "q8_reads": (">=", 30), "q8_writes": (">=", 6)}),
     "q8_mis": ("halt", t_q8_mis, {"_q800": "mis", "mis_dev_split": (">=", 8), "mis_reruns": (">=", 8)}),
-    "q8_mis_devfirst": ("not in slice", t_q8_mis_devfirst, {"_q800": "misdev"}),
+    "q8_mis_devfirst": ("halt", t_q8_mis_devfirst, {"_q800": "misdev", "unc_routines": (">=", 1),
+                                                    "mis_reruns_mc": (">=", 1)}),
+    "q8_unc_span": ("halt", t_q8_unc_span, {"_q800": "uncspan", "unc_routines": (">=", 2),
+                                            "mis_reruns_mc": (">=", 2)}),
+    "q8_mis_devfirst8k": ("halt", t_q8_mis_devfirst8k, {"_q800": "misdev8k", "mis_xpass": (">=", 2),
+                                                         "mis_reruns": (">=", 1)}),
     "q8_buserr": ("halt", t_q8_buserr, {"_q800": "buserr", "q8_buserrs": (">=", 13), "acc_faults": (">=", 13)}),
     # (the checker must catch a device read the reference never replays)
     "q8_via_skip": ("desync", t_q8_via, {"_q800": "via", "_args": "--replay-skip 5"}),

@@ -552,9 +552,21 @@ typedef struct packed {
 } g_fault_wr_t;
 
 /* W4: the l1d's guest (68040) D-ATC entries (atc040.sv; q800sim's ATC has
- * 1024, which is fine: both flush on every PFLUSH and TC / URP / SRP write) */
+ * 1024, which is fine: both flush on every PFLUSH and TC / URP / SRP write).
+ * A flip-flop CAM, so 16 for the FPGA (2026-12-01, docs/FE68K.md "The D-ATC's
+ * size" and "The second-level ATC"): behind the second-level ATC below, with
+ * lookup-only requests, 16 gets 60-90% of 64's gain on the benchmark train
+ * windows (bench A 0.374 vs 0.405 IPC, bench H 0.489 vs 0.524). The 68040 has 64:
+ * make N_GATC_ENTRIES=64 (Makefile) or +define+N_GATC_ENTRIES=64 */
 `ifndef N_GATC_ENTRIES
  `define N_GATC_ENTRIES 16
+`endif
+/* mmu040.sv's second-level ATC (sparc mmu.sv's second-level TLB): log2 of its
+ * direct-mapped entries, behind the D-ATC and the front end's ITLB; a hit
+ * answers a walk in LOOKUP without reading the tables. 0 disables it (and
+ * l1d.sv's lookup-only requests); make LG_L2ATC_ENTRIES=N (Makefile) */
+`ifndef LG_L2ATC_ENTRIES
+ `define LG_L2ATC_ENTRIES 8
 `endif
 /* Per-structure block-RAM synthesis-attribute guards. Defined as the attribute =
  * force that array into block RAM (frees the LUT/FF fabric, which is the bottleneck
@@ -716,6 +728,21 @@ typedef enum logic [5:0] {
    MEM_M16R      = 6'd35,
    MEM_M16W      = 6'd36
 } mem_op_t;
+
+/* Where the 68040's CPUSHA (uisa cpush, all lines) stops.  Undefined (the
+ * default): at the L2, the coherence point -- DMA snoops it and the L1I fills
+ * through it (probing the L1D for a dirty copy), so every reader of memory in
+ * this system sees the pushed data there: the L1D's dirty lines go to the L2
+ * (MEM_SW) and neither the core's flush sequencer nor the L2 itself walks the
+ * L2 (core_l1d_l1i.sv, l2.sv flush_no_l2; the walk is O(L2 size): 64K lines
+ * in the sim build, ~67K cycles a CPUSHA).  Defined: through to DRAM, for a
+ * bus master that reads DRAM around the L2 (the whole-L2 flush follows).
+ * One difference: a dirty line of write-ignoring memory (a store to ROM on a
+ * copyback page, as Mac OS's ROM makes) stays in the L2, where the 68040's
+ * push would have gone to the bus and been dropped -- as an L1D eviction's
+ * already does.  CPUSHL / CPUSHP always go through to DRAM (MEM_WB /
+ * MEM_INVL per line; top.cc checks DRAM after them) */
+//`define CPUSH_TO_DRAM
 
 /* What a MIPS CACHE instruction does to this core's caches.  The encodings
  * (insn[20:16]) differ by CPU -- decode_mips.sv maps them with one table per CPU

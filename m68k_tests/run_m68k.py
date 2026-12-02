@@ -113,6 +113,10 @@ STOP_RE = r"^M68K Q800 RUN: .*, (\d+) stops \((\d+) idle warps\)"
 STOP_KEYS = ["q8_stops", "q8_warps"]
 FE_STOP_RE = r"stop: (\d+) decoded, (\d+) woken by an interrupt, (\d+) started stopped"
 FE_STOP_KEYS = ["stops_dec", "stop_wakes", "stop_resets"]
+# U1 / U2 (FE68K.md "Uncached instructions in millicode"): the front end's B0
+# re-runs, uncached-predictor writes and uncached routines entered
+FE_UNC_RE = r"uncached: (\d+) re-runs, (\d+) predictor writes, (\d+) routines"
+FE_UNC_KEYS = ["unc_reruns", "unc_trains", "unc_routines"]
 ITLB_RE = (r"^M68K ITLB: (\d+) block translations hit, (\d+) untranslated \(ITT / TC.E clear\), (\d+) misses, "
            r"(\d+) walks \((\d+) faulted\), (\d+) fills, (\d+) flushes, (\d+) fetch cycles held for a gsr write, "
            r"(\d+) fetch faults")
@@ -138,7 +142,8 @@ def bp_counts(text):
         out.update(zip(LONG_KEYS, map(int, m.groups())))
     for rx, keys in ((EXC_RE, EXC_KEYS), (L1I_RE, L1I_KEYS), (IRQ_RE, IRQ_KEYS), (MMU_RE, MMU_KEYS),
                      (ACC_RE, ACC_KEYS), (UNC_RE, UNC_KEYS), (Q8_RE, Q8_KEYS), (MIS_RE, MIS_KEYS),
-                     (ITLB_RE, ITLB_KEYS), (STOP_RE, STOP_KEYS), (FE_STOP_RE, FE_STOP_KEYS)):
+                     (ITLB_RE, ITLB_KEYS), (STOP_RE, STOP_KEYS), (FE_STOP_RE, FE_STOP_KEYS),
+                     (FE_UNC_RE, FE_UNC_KEYS)):
         m = re.search(rx, text, re.M)
         if m:
             out.update(zip(keys, (int(g or 0) for g in m.groups())))
@@ -552,7 +557,7 @@ def main():
             lp = os.path.join(OUT, nm, "log")
             if nm.startswith(pre) and ok and os.path.exists(lp):
                 for k, v in bp_counts(open(lp, errors="replace").read()).items():
-                    if k in EXC_KEYS or k in IRQ_KEYS or k in L1I_KEYS or k in ACC_KEYS or k in UNC_KEYS or k in MIS_KEYS:
+                    if k in EXC_KEYS or k in IRQ_KEYS or k in L1I_KEYS or k in ACC_KEYS or k in UNC_KEYS or k in MIS_KEYS or k in FE_UNC_KEYS:
                         s6r[k] += v
         if s6r:
             print("S6 (clean runs): %s" % " ".join("%s:%d" % kv for kv in sorted(s6r.items())))

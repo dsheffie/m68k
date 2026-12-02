@@ -93,6 +93,11 @@ struct stats_t {
    * cannot run (a stop: a misaligned locked access, or the point-of-no-
    * return rule) */
   uint64_t mis_reruns = 0, mis_reruns_mc = 0, mis_insns = 0, mis_mc_words = 0, mis_pieces = 0, mis_stops = 0;
+  /* U1 / U2 (FE68K.md "Uncached instructions in millicode"): B0 re-runs the
+   * core reported (exc_req 6), uncached-predictor entries written (a new pc
+   * or a replaced one), and uncached routines entered after a B0 re-run (an
+   * opword with a routine; the rest re-run their PLA flow serialized) */
+  uint64_t unc_reruns = 0, unc_trains = 0, unc_assists = 0;
   /* W6, the I side's MMU: block translations by an ITLB hit / a miss (a
    * walk asked for), by an ITT or with TC.E clear (untranslated), walks done
    * (of them faulting), ITLB fills, ITLB flushes (atc_flush), fetch cycles

@@ -977,6 +977,50 @@ struct model {
    * re-run restarts at it): a locked access there is the misaligned one */
   bool mis_pending = false, mis_mc = false, mis_mode = false, mis_first = false;
   uint32_t mis_pc = 0;
+  /* U1 (FE68K.md "Uncached instructions in millicode"): the uncached
+   * predictor, 64 entries direct-mapped by pc[6:1], tagged with pc[31:7]
+   * (unc_tag: the pc's high bits, valid when nonzero is not enough: a valid
+   * bit each).  B0's re-run of a 68k instruction (exc_req 6) writes its pc.
+   * U2: the re-run itself is the uncached assist: unc_assist until the
+   * core's restart at unc_pc arms it (as assist_armed), and the decode there
+   * runs an opword with an uncached routine (unc_entry) through it */
+  static const int UNC_N = 64;
+  bool unc_v[UNC_N] = {false};
+  uint32_t unc_tag[UNC_N] = {0};
+  bool unc_assist = false, unc_armed = false;
+  uint32_t unc_pc = 0;
+  static int unc_idx(uint32_t pc) { return static_cast<int>((pc >> 1) & (UNC_N - 1)); }
+  void unc_train(uint32_t pc) {
+    const int i = unc_idx(pc);
+    if(not unc_v[i] or unc_tag[i] != (pc >> 7)) {
+      unc_v[i] = true;
+      unc_tag[i] = pc >> 7;
+      ++g_stats.unc_trains;
+    }
+  }
+  bool unc_hit(uint32_t pc) const {
+    const int i = unc_idx(pc);
+    return unc_v[i] and unc_tag[i] == (pc >> 7);
+  }
+  /* the uncached routine for a 68k opword, or -1 (its PLA flow then re-runs
+   * serialized, as B0 alone did).  U2: MOVE.B / .W / .L memory to memory
+   * (not MOVEA, a data-alterable destination, a valid source).  Only an
+   * instruction with two accesses can repeat one (a device read, then a
+   * fault or split on the other); one with a single access keeps B0's
+   * serialized re-run, which is faster than the routine (rdg / wrg
+   * serialize rename) */
+  static int32_t unc_entry(uint32_t op) {
+    static const bool off = getenv("FE68K_NO_UNC") != nullptr;   /* (A/B: B0's serialized re-run alone) */
+    if(off) {
+      return -1;
+    }
+    const uint32_t sz = (op >> 12) & 3, dm = (op >> 6) & 7, dr = (op >> 9) & 7, sm = (op >> 3) & 7, sr = op & 7;
+    if((op & 0xc000) != 0 or sz == 0 or dm == 1 or (dm == 7 and dr > 1) or (sm == 7 and sr > 4) or
+       (sm == 1 and sz == 1) or dm == 0 or sm < 2 or (sm == 7 and sr == 4)) {
+      return -1;
+    }
+    return static_cast<int32_t>(MC_SYM_unc_move);
+  }
   uint32_t vtgt[256] = {0};
   bool vtgt_v[256] = {false};
   ers_t ers_spec, ers_ret;
@@ -1302,6 +1346,10 @@ struct model {
    * millicode instruction not yet retired -- the restarting uop's: every
    * older instruction has retired, every younger one is flushed */
   void redirect(uint32_t pc, bool mc) {
+    if(unc_assist) {
+      unc_armed = (not mc) and pc == unc_pc;
+      unc_assist = unc_armed;
+    }
     if(mis_pending) {
       mis_mode = (pc == mis_pc) and (mc == mis_mc);
       mis_first = mis_mode;
@@ -2078,6 +2126,28 @@ struct model {
       assist = false;
       ++g_stats.assists;
       return true;
+    }
+    if(unc_armed and dpc == unc_pc) {
+      /* U2: B0's re-run of this instruction: an opword with an uncached
+       * routine runs through it (every access once, in order); the rest
+       * decode as before, their PLA flow serialized by the core */
+      static const uint32_t unc_lo = getenv("FE68K_UNC_LO") ? strtoul(getenv("FE68K_UNC_LO"), nullptr, 0) : 0;
+      static const uint32_t unc_hi = getenv("FE68K_UNC_HI") ? strtoul(getenv("FE68K_UNC_HI"), nullptr, 0) : ~0u;
+      const int32_t entry = (dpc >= unc_lo and dpc <= unc_hi) ? unc_entry(opword) : -1;   /* (debug: a pc range) */
+      if(entry >= 0 and f.kind == K_PLA and mc_scope(entry).why.empty()) {
+	Flow fm = f;
+	fm.kind = K_MILLICODE;
+	fm.mc_entry = entry;
+	if(not enter_mc(opword, fm, static_cast<uint32_t>(f.ilen))) {
+	  return false;   /* (its entry needs bytes not here yet: the assist stays armed) */
+	}
+	++g_stats.unc_assists;
+      }
+      unc_armed = false;
+      unc_assist = false;
+      if(entry >= 0 and f.kind == K_PLA and mc_scope(entry).why.empty()) {
+	return true;
+      }
     }
     if(f.kind == K_MILLICODE) {
       if(rlen < 10 or q.size() + MC_ENTRY_UOPS > UOPQ_MAX) {
@@ -3044,7 +3114,19 @@ struct model {
     /* S6: the back end trapped the 68k instruction at exc_pc (in m68k mode
      * only the PLA's trap: a guest divide's zero divisor) and restarts at it:
      * decode runs it through its routine (the assist, decode_one) */
-    if(exc_req == 4 or exc_req == 5) {
+    if(exc_req == 6) {
+      /* U1: B0 re-runs the 68k instruction at exc_pc serialized: learn the
+       * pc; U2: the re-run is its uncached routine if it has one */
+      ++g_stats.unc_reruns;
+      unc_train(exc_pc);
+      unc_assist = true;
+      unc_armed = false;
+      unc_pc = exc_pc;
+      if(trace) {
+	fprintf(stderr, "[fe68k] uncached re-run at %08x\n", exc_pc);
+      }
+    }
+    else if(exc_req == 4 or exc_req == 5) {
       mis_pending = true;
       mis_pc = exc_pc;
       mis_mc = (exc_req == 5);
@@ -3465,6 +3547,9 @@ std::string bp_summary() {
     << g_stats.assists << " assists, " << g_stats.irqs << " interrupts entered, " << g_stats.irq_acks
     << " acknowledged, " << g_stats.ic_invals << " I-cache invalidates, " << g_stats.irq_waits
     << " cycles an interrupt waited for an instruction's end";
+  /* U1 / U2 */
+  o << "; uncached: " << g_stats.unc_reruns << " re-runs, " << g_stats.unc_trains << " predictor writes, "
+    << g_stats.unc_assists << " routines";
   o << "; stop: " << g_stats.stops << " decoded, " << g_stats.stop_wakes << " woken by an interrupt, "
     << g_stats.stop_resets << " started stopped";
   o << "; access faults: " << g_stats.acc_faults << " entered, " << g_stats.acc_faults_mc << " in millicode, "

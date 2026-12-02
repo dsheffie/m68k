@@ -142,6 +142,7 @@ module fe_cxx(clk,
 	      be_exc_acc,
 	      be_exc_upc,
 	      be_exc_mis,
+	      be_exc_unc,
 	      /* S6: interrupts, and the L1I's invalidate port */
 	      be_irq_level,
 	      irq_ack,
@@ -234,6 +235,9 @@ module fe_cxx(clk,
     * if be_exc_acc[1]): exc_req 4 (5 in millicode) to the model, which
     * splits the re-run's accesses into byte pieces */
    input logic 	      be_exc_mis;
+   /* U1: B0's serialized re-run of the 68k instruction at be_exc_pc: exc_req
+    * 6 to the model (its uncached predictor, and the uncached routine) */
+   input logic 	      be_exc_unc;
    input logic [2:0]  be_irq_level;
    output logic	      irq_ack;
    output logic [2:0] irq_ack_level;
@@ -440,6 +444,7 @@ module fe_cxx(clk,
     * comes later still (WRITE_EPC, then the drain) */
    logic       r_exc_req;
    logic       r_exc_mis;
+   logic       r_exc_unc;
    logic [1:0] r_inv_op;
    logic [31:0] r_inv_addr;
    /* F1 / F2: the model's fetch lookup, by the line's VA and S (itlb68k
@@ -776,6 +781,7 @@ module fe_cxx(clk,
      begin
 	r_exc_req <= !reset & m68k_mode & be_exc_req;
 	r_exc_mis <= !reset & m68k_mode & be_exc_mis;
+	r_exc_unc <= !reset & m68k_mode & be_exc_unc;
 	if(reset | !m68k_mode)
 	  begin
 	     r_inv_valid <= 1'b0;
@@ -1435,6 +1441,7 @@ module fe_cxx(clk,
 			be_dq_clear ? 1 : 0, be_dec_active ? 1 : 0, be_dec_hold ? 1 : 0,
 			restart_valid ? 1 : 0, 32'(restart_pc), (restart_mc ? 1 : 0) | (restart_irq ? 2 : 0),
 			r_exc_mis ? (be_exc_acc[1] ? 5 : 4) :
+			r_exc_unc ? 6 :
 			r_exc_req ? (be_exc_acc[0] ? (be_exc_acc[1] ? 3 : 2) : 1) : 0,
 			32'(be_exc_pc), 32'(be_exc_upc), 32'(be_irq_level), r_inv_valid ? 1 : 0, 32'(r_inv_op), r_inv_addr,
 			/* the response's tag, bit 4: its bus error (an uncached fill) */
