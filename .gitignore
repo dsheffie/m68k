@@ -35,3 +35,9 @@ gen_html
 m68k_tests/fe68k_unit
 m68k_tests/dhrystone/dhry_trace_before.html
 gen_ild68k
+# verilator build dirs for the pla/cf/fpu probes
+obj_cf/
+obj_fpu/
+obj_pla/
+# scratch program image
+prog.hex
