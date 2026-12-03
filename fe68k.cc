@@ -568,6 +568,23 @@ enum { PD_NONE = 0, PD_BCC, PD_BRA, PD_BSR, PD_JMP, PD_JSR, PD_RTS, PD_RTE, PD_D
 static const char *const PD_NAMES[PD_NUM] = {"none", "bcc", "bra", "bsr", "jmp", "jsr", "rts", "rte", "dbcc", "trap",
 					     "trapcc"};
 enum { PDR_PLA = 0, PDR_LONG, PDR_MC, PDR_OUT, PDR_NUM };
+/* H2 (FE68K.md "H"): what the model owns at the decode pc (fe68k_gd_cmd
+ * bits [45:39], fe_cxx.sv r_h2_own): an entry not yet handed from its uop
+ * queue, a
+ * long flow in its sequencer queue, millicode, no decode (not running, a
+ * stop, a fetch fault out), an assist or uncached re-run armed at the pc,
+ * an MA re-run, an interrupt taken at this boundary */
+enum { H2_OWN_QUEUE = 1, H2_OWN_SEQ = 2, H2_OWN_MC = 4, H2_OWN_STOP = 8, H2_OWN_ARM = 16, H2_OWN_MIS = 32,
+       H2_OWN_IRQ = 64 };
+static const int H2_OWN_N = 7;
+static const char *const H2_OWN_NAMES[H2_OWN_N] = {"queue", "sequencer", "millicode", "no decode", "armed", "MA",
+						   "interrupt"};
+/* what the tick's first 68k decode did: none (millicode, not running), took a
+ * PLA record, took something else, waited for bytes, waited for room in the
+ * uop queue, or held otherwise */
+enum { H2_WHY_NONE = 0, H2_WHY_PLA, H2_WHY_OTHER, H2_WHY_BYTES, H2_WHY_QROOM, H2_WHY_HELD, H2_WHY_LEAVE, H2_WHY_N };
+static const char *const H2_WHY_NAMES[H2_WHY_N] = {"none", "a PLA record", "another flow", "bytes", "uop queue room",
+						   "held", "left to the RTL"};
 /* D1: what moved the decode pc in a tick (fe68k_gd_cmd) */
 enum { DPE_NONE = 0, DPE_TAKE, DPE_RESTART, DPE_MC_RESTART, DPE_STEER, DPE_MC_ENTRY, DPE_UNCLEAN, DPE_NUM };
 static const char *const PDR_NAMES[PDR_NUM] = {"pla", "long", "millicode", "out"};
@@ -727,6 +744,145 @@ static uint8_t pd_class(uint16_t op, int route, int32_t mc_entry, int cls) {
 static const uint16_t STOP_OPWORD = 0x4e72;
 static inline uint16_t stop_as_move_sr(uint16_t op) { return (op == STOP_OPWORD) ? 0x46fc : op; }
 
+/* H1 (FE68K.md "H"): a PLA flow's field uops with G_XREG / G_XREG2
+ * substituted and their immediates resolved (Machine::imm against the
+ * extension words, after read_idx).  -1, or the uop whose immediate did not
+ * resolve (mach.why) */
+static int pla_uops(const uisa_model::Flow &f, uisa_model::Machine &mach, std::vector<uisa_model::uisa_fuop> &us,
+		    std::vector<uint32_t> &imms) {
+  using namespace uisa_model;
+  us.clear();
+  imms.clear();
+  for(int k = 0; k < f.len and f.kind == K_PLA; k++) {
+    uisa_fuop u = f.uops[k];
+    if(u.rd == G_XREG) u.rd = static_cast<uint8_t>(f.xreg);
+    if(u.rs1 == G_XREG) u.rs1 = static_cast<uint8_t>(f.xreg);
+    if(u.rs2 == G_XREG) u.rs2 = static_cast<uint8_t>(f.xreg);
+    if(u.rd == G_XREG2) u.rd = static_cast<uint8_t>(f.xreg2);
+    if(u.rs1 == G_XREG2) u.rs1 = static_cast<uint8_t>(f.xreg2);
+    if(u.rs2 == G_XREG2) u.rs2 = static_cast<uint8_t>(f.xreg2);
+    /* (a push of the return address -- JSR / BSR -- is past the full-format
+     * extension words too, as the model's GPUSHR: Machine::full_extra;
+     * found by Linux's syscall dispatch, JSR ([table, d0.l*4]) at 25ee) */
+    const uint32_t imm = (u.op == UISA_PSEUDO_IDX) ? 0 :
+			 mach.imm(u) + ((u.op == uisa::UISA_GPUSHR) ? static_cast<uint32_t>(mach.full_extra) : 0u);
+    if(mach.fail != R_MATCH) {
+      return k;
+    }
+    us.push_back(u);
+    imms.push_back(imm);
+  }
+  return -1;
+}
+
+/* RTL coverage (stats_t cov): what lowering did to a PLA flow's template --
+ * 0 nothing, 1 an opcode rename, 2 an immediate, 3 registers or the uop
+ * count, 4 an index word, 5 a full-format one */
+static int pla_cov(const std::vector<uisa_model::uisa_fuop> &us, const std::vector<uint32_t> &imms,
+		   const std::vector<idx_word> &iw, const lowered &L) {
+  bool has_idx = false, has_full = false;
+  for(const uisa_model::uisa_fuop &u : us) {
+    has_idx |= (u.op == uisa_model::UISA_PSEUDO_IDX);
+  }
+  for(const idx_word &I : iw) {
+    has_full |= I.full;
+  }
+  if(has_full) {
+    return 5;
+  }
+  if(has_idx) {
+    return 4;
+  }
+  if(L.u.size() != us.size()) {
+    return 3;
+  }
+  int c = 0;
+  for(size_t k = 0; k < us.size() and c != 3; k++) {
+    const low_uop &l = L.u[k];
+    if(l.rd != us[k].rd or l.rs1 != us[k].rs1 or l.rs2 != us[k].rs2) {
+      c = 3;
+    }
+    else if(l.imm != imms[k]) {
+      c = 2;
+    }
+    else if(l.op != us[k].op and c < 1) {
+      c = 1;
+    }
+  }
+  return c;
+}
+
+/* H1: the PLA-record shape, what the RTL can expand from the PLA ROM
+ * (dec68k.sv): the opword's own flow (no second-level decode), lowered with
+ * at most an opcode rename, one ICQ instruction, at most 10 bytes and 4 core
+ * uops (a decoder's most: the map's clen).  decode_one adds what is dynamic
+ * (an MA re-run, --pla-hand); the length ROM's pla bit (gen_ild68k) is this,
+ * the same for every extension word it probes */
+static bool pla_shape(uint16_t opword, int cov_cls, const lowered &L, uint32_t ilen) {
+  if(not(cov_cls >= 0 and cov_cls <= 1 and flows::XSEL_INDEX[opword] < 0 and
+	 flows::FLOW_KIND[opword] == uisa_model::K_PLA and L.ends.size() == 1 and ilen <= 10)) {
+    return false;
+  }
+  size_t cl = 0;
+  for(const auto &x : L.u) {
+    cl += (x.op >= uisa::UISA_ST_8_PRE_H and x.op <= uisa::UISA_ST_32_POST_GA) ? 2 : 1;
+  }
+  return cl <= ENTRY_CORE_MAX;
+}
+
+/* H1: pla_shape for the instruction at pc whose bytes mem gives (decode's
+ * selection, index words, immediates and lowering) */
+static bool pla_probe_at(uisa_model::Mem &mem, uint32_t pc) {
+  using namespace uisa_model;
+  uint32_t v = 0;
+  mem.ifetch(pc, 2, v);
+  const uint16_t opword = stop_as_move_sr(static_cast<uint16_t>(v));
+  const Flow f = eff_flow(select_flow(opword, 0x2700, pc, mem), select_flow(opword, 0x0000, pc, mem));
+  if(f.kind != K_PLA) {
+    return false;
+  }
+  Machine mach;
+  mach.mem = &mem;
+  mach.gpc_insn = pc;
+  mach.full_n = 0;
+  mach.full_extra = 0;
+  mach.fail = R_MATCH;
+  std::vector<idx_word> iw;
+  if(not read_idx(mach, f, iw)) {
+    return false;
+  }
+  const uint32_t ilen = static_cast<uint32_t>(f.ilen + mach.full_extra);
+  std::vector<uisa_fuop> us;
+  std::vector<uint32_t> imms;
+  if(pla_uops(f, mach, us, imms) >= 0) {
+    return false;
+  }
+  const lowered L = lower(us.data(), imms.data(), f.len, pc, iw.data());
+  if(not L.why.empty() or not L.chunk_why.empty() or L.ends.empty() or L.ends.back() + 1 != L.u.size()) {
+    return false;
+  }
+  return pla_shape(opword, pla_cov(us, imms, iw, L), L, ilen);
+}
+
+/* E1 (FE68K.md "E"): the routine of a millicode instruction at a line's
+ * start with its extension words all fill (eff_flow's), or -1 */
+static int32_t mc_entry_fill(uint16_t op, uint16_t fill) {
+  using namespace uisa_model;
+  uint8_t b[16];
+  b[0] = static_cast<uint8_t>(op >> 8);
+  b[1] = static_cast<uint8_t>(op);
+  for(int k = 1; k < 8; k++) {
+    b[2 * k] = static_cast<uint8_t>(fill >> 8);
+    b[2 * k + 1] = static_cast<uint8_t>(fill);
+  }
+  line_mem lm;
+  lm.line = 0x10000;
+  lm.b = b;
+  const uint16_t o = stop_as_move_sr(op);
+  const Flow f = eff_flow(select_flow(o, 0x2700, 0x10000, lm), select_flow(o, 0x0000, 0x10000, lm));
+  return (f.kind == K_MILLICODE) ? f.mc_entry : -1;
+}
+
 /* the predecode of the instruction that would start at parcel k of the line
  * at addr (bytes b): the same selection, length decoder and scope as decode
  * (select_flow, scope_at, decode_exc_vector), on the line's bytes alone */
@@ -760,6 +916,57 @@ static pd_t predecode_one(uint32_t addr, const uint8_t b[16], int k) {
     p.cls = pd_class(op, p.route, f.mc_entry, cls);
   }
   return p;
+}
+
+/* E1: the millicode entry ROM's word for opword op (gen_ild68k's
+ * mc68k_entry.hex; decode's leave uses the same): the routine, when the
+ * predecode routes op to millicode whatever its extension words (the length
+ * ROM's four fills), the routine is the same for each, and it is not RTE's
+ * (whose entry steers fetch to the exception return stack's prediction);
+ * else -1 */
+static int32_t mce_rom(uint16_t op) {
+  static std::vector<int32_t> cache(65536, -2);
+  if(cache[op] != -2) {
+    return cache[op];
+  }
+  static const uint16_t fills[4] = {0x0000, 0x0001, 0x1234, 0xfe7f};
+  int32_t e = -1;
+  bool ok = true;
+  for(int i = 0; i < 4 and ok; i++) {
+    uint8_t b[16];
+    b[0] = static_cast<uint8_t>(op >> 8);
+    b[1] = static_cast<uint8_t>(op);
+    for(int k = 1; k < 8; k++) {
+      b[2 * k] = static_cast<uint8_t>(fills[i] >> 8);
+      b[2 * k + 1] = static_cast<uint8_t>(fills[i]);
+    }
+    /* (the length ROM's entry must be known: the same predecode for every
+     * fill, gen_ild68k's rule) */
+    const pd_t p = predecode_one(0x10000, b, 0);
+    static pd_t p0;
+    p0 = (i == 0) ? p : p0;
+    const int32_t x = mc_entry_fill(op, fills[i]);
+    ok = not p.inc and p.route == PDR_MC and x >= 0 and (i == 0 or x == e) and p.len == p0.len and
+	 p.cls == p0.cls and p.route == p0.route;
+    e = x;
+  }
+  if(not ok or static_cast<uint32_t>(e) == MC_SYM_rte or static_cast<uint32_t>(e) == MC_SYM_rte_fmt1) {
+    e = -1;
+  }
+  cache[op] = e;
+  return e;
+}
+
+/* E3 (FE68K.md "E3"): a routine word the RTL decodes itself (the plain bit
+ * of mc68k_rom.hex, gen_ild68k): the core takes it as a field uop and it
+ * moves no control -- not a CTI, gexit, gfault, brk, jalr or halt -- so
+ * decode_mc makes one uop at mpc and goes on at mpc + 4 */
+static bool mc_plain(uint32_t w) {
+  using namespace uisa;
+  const dec_t d = decode(w);
+  const opinfo &o = OPS[d.op];
+  return d.op != UISA_ILLEGAL and o.cti == CTI_NONE and d.op != UISA_GEXIT and d.op != UISA_GFAULT and
+	 d.op != UISA_GFAULTR and d.op != UISA_BRK and d.op != UISA_JALR and d.op != UISA_HALT and rtl_accepts(d);
 }
 
 struct model;
@@ -1271,6 +1478,10 @@ struct model {
   uint32_t f4_step = 0;     /* the ticks since reset */
   bool f4_stepped = false;  /* this tick was one (not a reset's) */
   void f4_cmd(int op, uint32_t k, uint32_t end, bool taken, bool incl, int hop, uint32_t tgt, uint32_t val) {
+    if(follow) {
+      rs_vf_pending = false;
+      return;   /* (H3: fetch68k applied the RTL take's resteer and pop itself) */
+    }
     if(f4_ncmd >= F4_CMDS) {
       std::cerr << "fe68k: more than " << F4_CMDS << " fetch commands in a tick\n";
       abort();
@@ -1817,6 +2028,8 @@ struct model {
     uint32_t vptgt = 0, rs_tgt = 0;
     bool n_btb = false, n_pht = false, n_ind = false, n_rts = false;
     int n_frec = 0, n_slot = 0;
+    /* H1: decode reached the PLA test (ps_v) and its static part, pla_shape (ps) */
+    bool ps_v = false, ps = false;
   };
   bool rs_vf_pending = false;
   void gd_rs(size_t bi, bool tk, uint32_t tgt, bool incl, int hop) {
@@ -1829,6 +2042,50 @@ struct model {
     gd_now.rs_hop = hop;
   }
   gd_rec gd_now, gd_sent[1];
+  /* H2 (FE68K.md "H"): what decode owns at the start of this tick's 68k
+   * decode (H2_OWN_* bits), the pc it decodes at, and what its first
+   * decode did (H2_WHY_*), sent with the tick's command (fe68k_gd_cmd)
+   * and compared with the RTL's take a cycle later (fe68k_h2) */
+  uint32_t own_now = 0, own_sent = 0, h2_dpc_now = 0, h2_dpc_sent = 0;
+  int why_now = 0, why_sent = 0, h2_rlen_now = 0, h2_rlen_sent = 0;
+  bool qroom_now = false;
+  /* H3: decode left the PLA record at dpc to the RTL (leave_now), and the
+   * run of ticks it has left the same pc; follow: decode_one is following
+   * the RTL's take (fe68k_h3) -- no fetch commands, no decode-pc event, no
+   * note, no wait for bytes or uop-queue room -- against the blocks and
+   * history of the tick that left it (blocks_prev / spec_prev: fetch68k
+   * popped them for the take since) */
+  bool leave_now = false, follow = false, leave_mc = false;
+  /* E2 (FE68K.md "E2"): the RTL millicode ROM's read for this tick (fe_cxx.sv,
+   * fe68k_mc_words): the two words from e2_a, at the routine pc the last
+   * tick left (FO_MPC_NEXT) */
+  bool e2_v = false;
+  uint32_t e2_a = 0, e2_w[2] = {0, 0};
+  /* E3: what the model owns of a routine (E3_OWN_*): at the tick's start
+   * (its leave) and after its hand-over (the RTL's take, FO_OWN_MC); a
+   * plain word left to the RTL (leave_e3) and the run at one mpc */
+  uint32_t own_mc_now = 0, own_mc_end = 0;
+  bool leave_e3 = false, e3_took = false;
+  int dec_i = 0;   /* (the tick's decode slot: E3 leaves only the first) */
+  uint32_t e3_leave_pc = 0;
+  uint64_t e3_leave_run = 0;
+  uint32_t h3_own_mc() const {
+    static const bool off = getenv("FE68K_NO_E3") != nullptr;   /* (debug: the model keeps every routine word) */
+    uint32_t o = off ? 32 : 0;
+    o |= (handed < q.size() or hand_open) ? 1 : 0;
+    o |= not seqq.empty() ? 2 : 0;
+    o |= (not running or stopped or ifault_out) ? 4 : 0;
+    o |= mis_mode ? 8 : 0;
+    o |= mc_arm ? 16 : 0;
+    o |= not in_mc ? 32 : 0;
+    return o;
+  }
+  int h2_last_terms = 0;      /* (the RTL's last take terms and pc: fe68k_h2) */
+  uint32_t h2_last_pc = 0;
+  uint32_t leave_pc = 0;
+  uint64_t leave_run = 0;
+  std::deque<fblock> blocks_prev;
+  hist_t spec_prev;
   bool gd_pc_v = false;
   uint32_t gd_pc = 0;
   /* D1 (FE68K.md "the decode pc"): what moved dpc this tick, for the RTL's
@@ -1865,6 +2122,22 @@ struct model {
       ++g_stats.stops;
     }
     return entered;
+  }
+
+  /* H2: what the model owns at the decode pc (H2_OWN_*): the RTL takes a
+   * PLA record only when none of it holds */
+  uint32_t h2_own() const {
+    uint32_t o = 0;
+    /* (H3: anything not yet handed -- a PLA record the model took for
+     * another reason included -- orders a take behind it) */
+    o |= (handed < q.size() or hand_open) ? H2_OWN_QUEUE : 0;
+    o |= not seqq.empty() ? H2_OWN_SEQ : 0;
+    o |= in_mc ? H2_OWN_MC : 0;
+    o |= (not running or stopped or ifault_out) ? H2_OWN_STOP : 0;
+    o |= ((assist and assist_armed and dpc == assist_pc) or (unc_armed and dpc == unc_pc)) ? H2_OWN_ARM : 0;
+    o |= mis_mode ? H2_OWN_MIS : 0;
+    o |= (irq_level > 0 and not irq_hold) ? H2_OWN_IRQ : 0;
+    return o;
   }
 
   /* decode one instruction at dpc; false if it cannot yet */
@@ -1974,7 +2247,7 @@ struct model {
       deliver_ifault(dpc);
       return true;
     }
-    if(run.size() < 2 or (run.size() < 4 and not(run_taken_end or run_fault_end))) {
+    if(run.size() < 2 or (run.size() < 4 and not(run_taken_end or run_fault_end) and not follow)) {
       bytes_wait = true;
       return false;
     }
@@ -2069,7 +2342,7 @@ struct model {
       deliver_ifault(dpc + rlen);
       return true;
     }
-    if(ilen > rlen or (beyond and not(run_taken_end or run_fault_end))) {
+    if(ilen > rlen or (beyond and not follow and not(run_taken_end or run_fault_end))) {
       if(not run_taken_end) {
 	bytes_wait = true;
 	return false;   /* the rest is on its way */
@@ -2150,7 +2423,16 @@ struct model {
       }
     }
     if(f.kind == K_MILLICODE) {
-      if(rlen < 10 or q.size() + MC_ENTRY_UOPS > UOPQ_MAX) {
+      /* E1: a millicode instruction the RTL enters itself (fe_cxx.sv
+       * w_mtake, next cycle, with the same own bits): the entry ROM has its
+       * routine, the window has x2 / x3's bytes and no fault end.  Leave it
+       * (nothing has changed yet) and follow the take (fe68k_h3) */
+      if(not follow and own_now == 0 and mce_rom(opword0) == f.mc_entry and rlen >= 10 and not run_fault_end) {
+	leave_now = true;
+	leave_mc = true;
+	return false;
+      }
+      if(rlen < 10 or (q.size() + MC_ENTRY_UOPS > UOPQ_MAX and not follow)) {
 	return mark_stop(enter_mc(opword, f, ilen), opword0);   /* (it waits, or drops a fetch prediction: no decode yet) */
       }
       gd_note(ilen, PDR_MC, pd_class(opword, PDR_MC, f.mc_entry, BC_NONE));
@@ -2160,26 +2442,13 @@ struct model {
     const uint32_t npc = dpc + ilen;
     std::vector<uisa_fuop> us;
     std::vector<uint32_t> imms;
-    for(int k = 0; k < f.len and f.kind == K_PLA; k++) {
-      uisa_fuop u = f.uops[k];
-      if(u.rd == G_XREG) u.rd = static_cast<uint8_t>(f.xreg);
-      if(u.rs1 == G_XREG) u.rs1 = static_cast<uint8_t>(f.xreg);
-      if(u.rs2 == G_XREG) u.rs2 = static_cast<uint8_t>(f.xreg);
-      if(u.rd == G_XREG2) u.rd = static_cast<uint8_t>(f.xreg2);
-      if(u.rs1 == G_XREG2) u.rs1 = static_cast<uint8_t>(f.xreg2);
-      if(u.rs2 == G_XREG2) u.rs2 = static_cast<uint8_t>(f.xreg2);
-      /* (a push of the return address -- JSR / BSR -- is past the full-format
-       * extension words too, as the model's GPUSHR: Machine::full_extra;
-       * found by Linux's syscall dispatch, JSR ([table, d0.l*4]) at 25ee) */
-      const uint32_t imm = (u.op == UISA_PSEUDO_IDX) ? 0 :
-			   mach.imm(u) + ((u.op == uisa::UISA_GPUSHR) ? static_cast<uint32_t>(mach.full_extra) : 0u);
-      if(mach.fail != R_MATCH) {
-	std::cerr << "fe68k: immediate of uop " << k << " at pc " << std::hex << dpc << std::dec
+    {
+      const int bad = pla_uops(f, mach, us, imms);
+      if(bad >= 0) {
+	std::cerr << "fe68k: immediate of uop " << bad << " at pc " << std::hex << dpc << std::dec
 		  << " not resolvable: " << mach.why << "\n";
 	abort();
       }
-      us.push_back(u);
-      imms.push_back(imm);
     }
     lowered L = (f.kind == K_SEQUENCER) ? lower_movem(sw, iw.data())
 					: lower(us.data(), imms.data(), f.len, dpc, iw.data());
@@ -2188,53 +2457,18 @@ struct model {
       abort();
     }
     /* RTL coverage (stats_t cov): what lowering did to the PLA template */
-    int cov_cls = -1;
-    if(f.kind == K_PLA) {
-      bool has_idx = false, has_full = false;
-      for(const uisa_fuop &u : us) {
-	has_idx |= (u.op == UISA_PSEUDO_IDX);
-      }
-      for(const idx_word &I : iw) {
-	has_full |= I.full;
-      }
-      if(has_full) {
-	cov_cls = 5;
-      }
-      else if(has_idx) {
-	cov_cls = 4;
-      }
-      else if(L.u.size() != us.size()) {
-	cov_cls = 3;
-      }
-      else {
-	cov_cls = 0;
-	for(size_t k = 0; k < us.size() and cov_cls != 3; k++) {
-	  const low_uop &l = L.u[k];
-	  if(l.rd != us[k].rd or l.rs1 != us[k].rs1 or l.rs2 != us[k].rs2) {
-	    cov_cls = 3;
-	  }
-	  else if(l.imm != imms[k]) {
-	    cov_cls = 2;
-	  }
-	  else if(l.op != us[k].op and cov_cls < 1) {
-	    cov_cls = 1;
-	  }
-	}
-      }
-    }
+    const int cov_cls = (f.kind == K_PLA) ? pla_cov(us, imms, iw, L) : -1;
     const bool cov_mis = mis_mode;
-    /* PLA slice: the RTL can expand it from the PLA ROM -- the opword's own
-     * flow (no second-level decode), lowered with at most an opcode rename,
-     * one ICQ instruction, no misaligned split, no fold (checked below) */
-    bool pla_rec = g_pla_hand and cov_cls >= 0 and cov_cls <= 1 and flows::XSEL_INDEX[opword] < 0 and
-		   flows::FLOW_KIND[opword] == K_PLA and L.ends.size() == 1 and not mis_mode and ilen <= 10;
-    if(pla_rec) {
-      /* a decoder takes at most 4 core uops (the map's clen) */
-      size_t cl = 0;
-      for(const auto &x : L.u) {
-	cl += (x.op >= uisa::UISA_ST_8_PRE_H and x.op <= uisa::UISA_ST_32_POST_GA) ? 2 : 1;
-      }
-      pla_rec = cl <= ENTRY_CORE_MAX;
+    /* PLA slice: the RTL can expand it from the PLA ROM (pla_shape), unless
+     * this is an MA re-run (no misaligned split, no fold: checked below) */
+    const bool pla_s = pla_shape(opword, cov_cls, L, ilen);
+    bool pla_rec = g_pla_hand and pla_s and not mis_mode;
+    /* H3: a PLA record with nothing of the model's at the pc is the RTL's
+     * (fe_cxx.sv w_take, next cycle, with the same own bits): leave it
+     * (nothing has changed yet), and follow the RTL's take (fe68k_h3) */
+    if(pla_rec and not follow and own_now == 0) {
+      leave_now = true;
+      return false;
     }
     /* the predecode's route is the unsplit flow's */
     const bool longf0 = L.ends.size() > 1;
@@ -2276,11 +2510,14 @@ struct model {
      * queue whole, which feeds the uop queue as it drains; anything else
      * waits for room in the uop queue */
     const bool longf = L.ends.size() > 1;
-    if(not longf and q.size() + L.u.size() > UOPQ_MAX) {
+    if(not longf and q.size() + L.u.size() > UOPQ_MAX and not follow) {
+      qroom_now = true;
       return false;
     }
     gd_note(ilen, (longf0 or f.kind == K_SEQUENCER) ? PDR_LONG : PDR_PLA, pd_class(opword, PDR_PLA, -1, L.cls));
     gd_now.npc = npc;
+    gd_now.ps_v = true;
+    gd_now.ps = pla_s;
     if(pla_rec) {
       gd_now.pla = true;
       gd_now.op = opword;
@@ -2398,7 +2635,7 @@ struct model {
     gd_now.n_rts = is_rts;
     gd_now.n_frec = blocks[bi].frec;
     gd_now.n_slot = static_cast<int>((npc - 2 - blocks[bi].line) / 2);
-    if(L.cls != BC_NONE) {
+    if(L.cls != BC_NONE and not follow) {
       note_v = true;
       note_rts = is_rts;
       note_frec = blocks[bi].frec;
@@ -2483,10 +2720,115 @@ struct model {
       pop_done(npc);
     }
     dpc = pred ? ptgt : npc;
-    dpc_mark(DPE_TAKE);
-    dpc_take_n++;
-    dpc_take_chk = gd_now.v and gd_now.chk;
+    if(not follow) {
+      dpc_mark(DPE_TAKE);
+      dpc_take_n++;
+      dpc_take_chk = gd_now.v and gd_now.chk;
+    }
     return true;
+  }
+
+  /* H3 (FE68K.md "H"): the RTL took the PLA record at pc this cycle, the one
+   * the last tick left it (fe68k_h3, before this tick).  Decode it as that
+   * tick would have (its blocks and history), with no fetch commands, no
+   * decode-pc event and no note (fetch68k, the decode pc and trn68k took
+   * the RTL's), its uops into q as handed (dec68k has the record), tagged
+   * from the tag the RTL gave it; then its next pc, bpu index and tag must
+   * be the RTL's */
+  void h3_follow(uint32_t pc, uint32_t next, int bpu_rtl, bool br, uint64_t tag, int kind) {
+    auto h3_fail = [&](const char *why) {
+      std::cerr << "fe68k: H3: the RTL's take at " << std::hex << pc << std::dec << ": " << why << "\n";
+      abort();
+    };
+    if(kind >= 3) {
+      /* E3: the RTL's plain routine words at pc (1 or 2: kind 3 / 4) */
+      if(not in_mc or pc != mpc or not running or not seqq.empty() or mc_arm) {
+	h3_fail("the model's decode is not at that routine pc");
+      }
+      if(handed != q.size() or hand_open) {
+	h3_fail("entries the model has not handed are ahead of its words");
+      }
+      const size_t q0 = q.size();
+      follow = true;
+      for(int k = 0; k < kind - 2; k++) {
+	const size_t qk = q.size();
+	uint32_t w = 0;
+	const bool plain = mc_read(mpc, w) and mc_plain(w);
+	if(not plain or not decode_mc() or q.size() != qk + 1) {
+	  follow = false;
+	  h3_fail("the model's decode did not take a plain routine word there");
+	}
+      }
+      follow = false;
+      for(size_t k = q0; k < q.size(); k++) {
+	q[k].frec = (q[k].frec < 0) ? mc_frec : q[k].frec;
+	tag_uop(q[k]);
+      }
+      handed = q.size();
+      if(mpc != next) {
+	h3_fail("its next routine pc is not the model's");
+      }
+      if(q[q0].tag != tag) {
+	h3_fail("its tag is not the model's");
+      }
+      g_stats.e3_words += static_cast<uint64_t>(kind - 2);
+      e3_took = true;
+      return;
+    }
+    if(pc != dpc or not running or in_mc or not seqq.empty()) {
+      h3_fail("the model's decode is not at that pc in the 68k stream");
+    }
+    if(handed != q.size() or hand_open) {
+      h3_fail("entries the model has not handed are ahead of it");
+    }
+    const size_t q0 = q.size();
+    const int bpu0 = bpu_next;
+    std::deque<fblock> keep = blocks;
+    const hist_t keep_spec = spec;
+    blocks = blocks_prev;
+    spec = spec_prev;
+    dec_frec = blocks.empty() ? -1 : blocks.front().frec;
+    follow = true;
+    const bool took = decode_one();
+    follow = false;
+    blocks = keep;
+    spec = keep_spec;
+    if(kind == 1 and (not took or not gd_now.v or not gd_now.pla or q.size() == q0)) {
+      h3_fail("the model's decode did not take it as a PLA record");
+    }
+    /* E1: a millicode entry: its 5 entry uops, and decode in the routine */
+    if(kind == 2 and (not took or not gd_now.v or gd_now.route != PDR_MC or not in_mc or
+		      q.size() != q0 + MC_ENTRY_UOPS)) {
+      h3_fail("the model's decode did not enter its routine");
+    }
+    for(size_t k = q0; k < q.size(); k++) {
+      q[k].frec = (q[k].frec < 0) ? dec_frec : q[k].frec;
+      tag_uop(q[k]);
+    }
+    handed = q.size();
+    irq_hold = false;
+    /* (E1: the routine's uops carry the entered instruction's record, as
+     * the tick's decode loop sets it) */
+    if(kind == 2) {
+      mc_frec = dec_frec;
+    }
+    if(dpc != next) {
+      h3_fail("its next pc is not the model's");
+    }
+    if(br != (bpu_next != bpu0) or (br and bpu_rtl != bpu0)) {
+      h3_fail("its bpu index is not the model's");
+    }
+    if(q[q0].tag != tag) {
+      h3_fail("its tag is not the model's");
+    }
+    /* the general decoder's and the verify stage's checks this cycle
+     * (fe68k_gd_rsp) are against this decode; the decode pc's (fe68k_dp)
+     * against its next pc */
+    gd_sent[0] = gd_now;
+    gd_now = gd_rec();
+    gd_pc = dpc;
+    ++g_stats.h3_takes;
+    g_stats.e1_entries += (kind == 2) ? 1 : 0;
   }
 
   /* ---- millicode (S4) ----
@@ -2521,7 +2863,7 @@ struct model {
       resteer(bi, e, false, 0, false, 0);
       return false;
     }
-    if(q.size() + MC_ENTRY_UOPS > UOPQ_MAX) {
+    if(q.size() + MC_ENTRY_UOPS > UOPQ_MAX and not follow) {
       return false;
     }
     const uint32_t npc = dpc + ilen;
@@ -2557,7 +2899,9 @@ struct model {
     /* the blocks decode is done with, as after any non-branch */
     pop_done(npc);
     dpc = npc;
-    dpc_mark(DPE_MC_ENTRY);
+    if(not follow) {
+      dpc_mark(DPE_MC_ENTRY);
+    }
     if(recs.back().rte) {
       /* S6: RTE returns to the pc the newest exception stacked (the ERS) */
       steer_exit(recs.back(), ers_spec.pop());
@@ -2650,13 +2994,53 @@ struct model {
     if(mc_arm) {
       return false;   /* the switch latency (mc_tick) */
     }
-    if(q.size() + 1 > UOPQ_MAX) {
+    if(q.size() + 1 > UOPQ_MAX and not follow) {
       return false;
     }
     uint32_t w;
     if(not mc_read(mpc, w)) {
       deliver_mc_stop("millicode pc outside the ROM");
       return true;
+    }
+    /* E2: the word is the RTL ROM's read when it read this pc (checked
+     * against the image); else the model's own read */
+    if(e2_v and (mpc == e2_a or mpc == e2_a + 4)) {
+      const uint32_t rw = e2_w[(mpc - e2_a) / 4];
+      if(rw != w) {
+	std::cerr << "fe68k: E2: the RTL millicode ROM's word at " << std::hex << mpc << " is " << rw << ", the image's "
+		  << w << std::dec << "\n";
+	abort();
+      }
+      w = rw;
+      ++g_stats.e2_rtl;
+    }
+    else {
+      ++g_stats.e2_model;
+    }
+    /* E3: a plain word is the RTL's (fe_cxx.sv w_e3_n, next cycle, at the
+     * pc this tick leaves): leave it.  (Always safe: the RTL takes only at
+     * the mpc the tick leaves, past anything decoded here) */
+    /* (only with room in the raw queue: with none, decode runs ahead into
+     * q, as before -- past the routine's branches and their switch
+     * latency -- which a word left to the RTL would hold up) */
+    /* (and only when the next word is plain too: the RTL then takes both;
+     * a plain word before a control word stays the model's, which decodes
+     * the pair in one tick, as the RTL's one word and the model's control
+     * word a cycle later would not) */
+    uint32_t w_next = 0;
+    if(not follow and own_mc_now == 0 and seq_free > 0 and mc_plain(w) and mc_read(mpc + 4, w_next) and
+       mc_plain(w_next)) {
+      leave_now = true;
+      leave_e3 = true;
+      ++g_stats.e3_leaves;
+      e3_leave_run = (mpc == e3_leave_pc) ? e3_leave_run + ((h2_last_terms >> 17) & 1) : ((h2_last_terms >> 17) & 1);
+      e3_leave_pc = mpc;
+      if(e3_leave_run > 64) {
+	std::cerr << "fe68k: E3: decode left the plain routine word at " << std::hex << mpc << std::dec
+		  << " to the RTL for 64 ticks it could take it, which it has not\n";
+	abort();
+      }
+      return false;
     }
     const dec_t d = decode(w);
     const opinfo &o = OPS[d.op];
@@ -3241,6 +3625,9 @@ struct model {
     }
     /* decode (behind the long-flow sequencer) */
     ++f4c_tick;
+    own_now = H2_OWN_STOP;
+    h2_dpc_now = dpc;
+    why_now = H2_WHY_NONE;
     if(running) {
       drain_seq();
       if(irq_level > 0 and (in_mc or not seqq.empty())) {
@@ -3248,6 +3635,13 @@ struct model {
       }
       mc_tick();
       bytes_wait = false;
+      qroom_now = false;
+      leave_now = false;
+      leave_mc = false;
+      leave_e3 = false;
+      own_now = h2_own();
+      own_mc_now = h3_own_mc();
+      h2_dpc_now = dpc;
       for(int i = 0; i < DECODE_WIDTH; i++) {
 	const bool was_mc = in_mc;
 	/* R1: the uops this decode makes carry the fetch record of the
@@ -3255,7 +3649,34 @@ struct model {
 	 * instruction whose routine this is */
 	const size_t q0 = q.size(), s0 = seqq.size();
 	dec_frec = was_mc ? mc_frec : (blocks.empty() ? -1 : blocks.front().frec);
+	dec_i = i;
 	const bool took = decode_one();
+	if(i == 0 and not was_mc) {
+	  why_now = took ? (gd_now.v and gd_now.pla ? H2_WHY_PLA : H2_WHY_OTHER) :
+		    leave_now ? H2_WHY_LEAVE : bytes_wait ? H2_WHY_BYTES : qroom_now ? H2_WHY_QROOM : H2_WHY_HELD;
+	  /* H3: the RTL must take what decode leaves it.  A full raw queue
+	   * may hold it off for as long as the core stalls (a CPUSHA's
+	   * flush: thousands of cycles); a run at one pc with room in the
+	   * raw queue and no restart (fe68k_h2's terms, this edge's: bits 5
+	   * and 6) means it never will */
+	  if(leave_now) {
+	    ++g_stats.h3_leaves;
+	    /* (a millicode entry needs two entries: bit 16) */
+	    const bool could = (h2_last_terms & (leave_mc ? 65536 : 32)) and not(h2_last_terms & 64) and h2_last_pc == dpc;
+	    leave_run = (dpc == leave_pc) ? leave_run + (could ? 1 : 0) : (could ? 1 : 0);
+	    leave_pc = dpc;
+	    g_stats.h3_leave_run = std::max(g_stats.h3_leave_run, leave_run);
+	    if(leave_run > 64) {
+	      std::cerr << "fe68k: H3: decode left the PLA record at " << std::hex << dpc << std::dec
+			<< " to the RTL for 64 ticks with room, which has not taken it (its last terms " << std::hex
+			<< h2_last_terms << " at " << h2_last_pc << ", own " << own_now << ", opword "
+			<< ((run.size() >= 2) ? run16(0) : 0) << ", run " << std::dec << run.size() << ", fault end "
+			<< run_fault_end << ")\n";
+	      abort();
+	    }
+	  }
+	  h2_rlen_now = blocks.empty() ? 0 : static_cast<int>(run.size());
+	}
 	/* (R2: a PLA or long flow's is its last byte's block's, dec_frec: its
 	 * branch's prediction is there) */
 	const int fr = dec_frec;
@@ -3293,6 +3714,7 @@ struct model {
       }
     }
     hand_over();
+    own_mc_end = h3_own_mc();
   }
 
   uint64_t f4c_tick = 0;
@@ -3504,6 +3926,44 @@ std::string mcent_lines() {
   return o.str();
 }
 
+/* H2's counts (bp_summary) */
+static std::string h2_text() {
+  static const char *const MO[7] = {"no or another pc", "dropped by a restart", "unknown", "pla bit", "the model's", "no room",
+				    "other"};
+  std::ostringstream o;
+  o << ", RTL only:";
+  for(int w = 0; w < 8; w++) {
+    if(g_stats.h2_rtl_only[w]) {
+      o << " " << ((w < H2_WHY_N) ? H2_WHY_NAMES[w] : "another pc") << " " << g_stats.h2_rtl_only[w];
+    }
+  }
+  o << ", model only:";
+  for(int k = 0; k < 7; k++) {
+    if(g_stats.h2_model_only[k]) {
+      o << " " << MO[k] << " " << g_stats.h2_model_only[k];
+    }
+  }
+  o << " (RTL-only bytes with the model's run under 4: " << g_stats.h2_bytes_short << "; the model's queue with room: "
+    << g_stats.h2_queue_room << ")";
+  o << " (E2: millicode words " << g_stats.e2_rtl << " from the RTL ROM, " << g_stats.e2_model << " the model's)";
+  o << " (E3: " << g_stats.e3_words << " plain routine words the RTL's, " << g_stats.e3_leaves << " leaves; left and "
+    << "not taken: restart " << g_stats.e3_miss[0] << ", own " << g_stats.e3_miss[1] << ", not plain "
+    << g_stats.e3_miss[2] << ", no read " << g_stats.e3_miss[3] << ", two handed " << g_stats.e3_miss[4] << ", no room "
+    << g_stats.e3_miss[5] << ", other " << g_stats.e3_miss[6] << ")";
+  o << " (H3: " << g_stats.h3_takes << " RTL takes (" << g_stats.e1_entries << " millicode entries), " << g_stats.h3_leaves << " leaves, the longest run "
+    << g_stats.h3_leave_run << ")";
+  o << " (restart: clear " << g_stats.h2_rs[0] << ", first cycle " << g_stats.h2_rs[1] << ", second " << g_stats.h2_rs[2]
+    << ")";
+  o << " (the model's:";
+  for(int b = 0; b < H2_OWN_N; b++) {
+    if(g_stats.h2_own[b]) {
+      o << " " << H2_OWN_NAMES[b] << " " << g_stats.h2_own[b];
+    }
+  }
+  o << ")";
+  return o.str();
+}
+
 std::string bp_summary() {
   std::ostringstream o;
   uint64_t n = 0, m = 0;
@@ -3574,6 +4034,9 @@ std::string bp_summary() {
     << "; general decoder: " << g_stats.gd_checked << " checked, " << g_stats.gd_unknown << " unknown, "
     << g_stats.gd_wrong << " wrong, " << g_stats.gd_full << " with a full-format index word, " << g_stats.gd_skip
     << " not at the pc given (a restart or a millicode exit that tick, or an odd pc), " << g_stats.gd_win_wrong << " windows wrong"
+    << "; pla bit (H1): " << g_stats.h1_checked << " checked, " << g_stats.h1_pla << " PLA records, " << g_stats.h1_miss
+    << " missed, " << g_stats.h1_wrong << " wrong, " << g_stats.h1_off << " set off the PLA path"
+    << "; H2 take: " << g_stats.h2_both << " both" << h2_text()
     << "; record former: " << g_stats.gd_recs << " PLA records, " << g_stats.gd_preds << " prediction lookups, "
     << g_stats.gd_dtgts << " direct targets, " << g_stats.gd_rec_wrong << " wrong"
     << "; verify stage: " << g_stats.vf_checked << " checked, " << g_stats.vf_wrong << " wrong, " << g_stats.r3_rs_used
@@ -3605,7 +4068,8 @@ enum { FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5, F
        FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42, FO_REQ_NC = 43,
        FO_LK_VALID = 44, FO_LK_VA = 45, FO_LK_SUP = 46, FO_IF_VALID = 47, FO_IF_VA = 48, FO_IF_PA = 49,
        FO_LK_START = 50, FO_LK_GHR_LO = 51, FO_LK_GHR_HI = 52, FO_UP_CTL = 53, FO_UP_END = 54, FO_UP_GHR_LO = 55,
-       FO_UP_GHR_HI = 56, FO_UP_TGT = 57 };
+       FO_UP_GHR_HI = 56, FO_UP_TGT = 57, FO_NEXT_TAG = 58, FO_NEXT_TAG_HI = 59, FO_BPU_NEXT = 60, FO_MPC_NEXT = 61,
+       FO_OWN_MC = 62, FO_MC_FREC = 63 };
 
 /* F1: the answer to last tick's L1I lookup (fe_cxx.sv's l1i68k, before
  * fe68k_tick): hit, and the line's 4 words (big-endian, as a fill's) */
@@ -3636,6 +4100,22 @@ extern "C" int fe68k_pd_probe(int op, int fill) {
   }
   const fe68k::pd_t p = fe68k::predecode_one(0x10000, b, 0);
   return (static_cast<int>(p.len & 31) << 7) | (p.inc ? 64 : 0) | ((p.cls & 15) << 2) | (p.route & 3);
+}
+
+/* H1: gen_ild68k's pla bit: pla_shape for opword op at a line's start, its
+ * extension words all fill */
+extern "C" int fe68k_pla_probe(int op, int fill) {
+  uint8_t b[16];
+  b[0] = static_cast<uint8_t>(op >> 8);
+  b[1] = static_cast<uint8_t>(op);
+  for(int k = 1; k < 8; k++) {
+    b[2 * k] = static_cast<uint8_t>(fill >> 8);
+    b[2 * k + 1] = static_cast<uint8_t>(fill);
+  }
+  fe68k::line_mem lm;
+  lm.line = 0x10000;
+  lm.b = b;
+  return fe68k::pla_probe_at(lm, 0x10000) and not lm.beyond;
 }
 
 /* F3c: bp68k.sv's answer to last tick's lookup (fe_cxx.sv, before
@@ -3743,6 +4223,9 @@ static uint64_t f4_bits(const uint32_t *v, int lsb, int w) {
 extern "C" void fe68k_f4_view(int qn, const uint32_t *q, const uint32_t *spec, int lk, int lk_start, int lk_ghr_lo,
 			      int lk_ghr_hi, int st, int st_line, int st_sup, int fpc) {
   fe68k::model &m = fe68k::g_model;
+  /* H3: the blocks and history the last tick decoded against (fe68k_h3) */
+  m.blocks_prev = m.blocks;
+  m.spec_prev = m.spec;
   m.blocks.clear();
   for(int i = 0; i < qn; i++) {
     const int b0 = 543 * i;
@@ -3959,6 +4442,15 @@ extern "C" int fe68k_out(int idx) {
   case FO_IWALK_REQ: return g_model.iw_req;
   case FO_IWALK_VA: return static_cast<int>(g_model.iw_va);
   case FO_IWALK_SUP: return g_model.iw_sup;
+  /* H3: the tag and bpu index the RTL's next take gets */
+  case FO_NEXT_TAG: return static_cast<int>(static_cast<uint32_t>(fe68k::g_next_tag));
+  case FO_NEXT_TAG_HI: return static_cast<int>(static_cast<uint32_t>(fe68k::g_next_tag >> 32));
+  case FO_BPU_NEXT: return g_model.bpu_next;
+  /* E2: the routine pc the next tick decodes at (-1: not in a routine) */
+  case FO_MPC_NEXT: return g_model.in_mc ? static_cast<int>(g_model.mpc) : -1;
+  /* E3: the routine's own bits after the tick, and its uops' record */
+  case FO_OWN_MC: return static_cast<int>(g_model.own_mc_end);
+  case FO_MC_FREC: return (g_model.mc_frec >= 0) ? (32 | (g_model.mc_frec & 31)) : 0;
   default: return 0;
   }
 }
@@ -3981,8 +4473,13 @@ extern "C" void fe68k_gd_cmd(uint32_t *v) {
   m.dpc_take_n = 0;
   m.dpc_take_chk = false;
   v[0] = m.dpc;
-  v[1] = (m.gd_pc_v ? 1u : 0u) | (ev << 1) | (static_cast<uint32_t>(why) << 3);
+  v[1] = (m.gd_pc_v ? 1u : 0u) | (ev << 1) | (static_cast<uint32_t>(why) << 3) | ((m.own_now & 127u) << 7);
   m.gd_sent[0] = m.gd_now;
+  m.own_sent = m.own_now;
+  m.why_sent = m.why_now;
+  m.h2_dpc_sent = m.h2_dpc_now;
+  m.h2_rlen_sent = m.h2_rlen_now;
+  m.why_now = fe68k::H2_WHY_NONE;
   m.gd_now = fe68k::model::gd_rec();
 }
 
@@ -4136,6 +4633,41 @@ extern "C" void fe68k_gd_rsp(int v, int known, int full, int len, int route, int
     ++fe68k::g_stats.gd_unknown;
     return;
   }
+  /* H1: the ROM's pla bit against decode's pla_shape, where decode reached
+   * it (a PLA or long flow); elsewhere (millicode, out of the slice, an
+   * exception) it must be clear but for an MA re-run's split stop */
+  {
+    const bool rpla = gd_bits(rec, 182, 1) != 0;
+    fe68k::stats_t &S = fe68k::g_stats;
+    if(r.ps_v and static_cast<uint32_t>(len) == r.len) {
+      ++S.h1_checked;
+      S.h1_pla += r.ps ? 1 : 0;
+      if(r.ps and not rpla) {
+	++S.h1_miss;
+	static int shown = 0;
+	if(shown++ < 20) {
+	  fprintf(stderr, "fe68k: H1 MISS %08x: opword %02x%02x is a PLA record, the ROM's pla bit is clear\n", r.pc,
+		  r.b[0], r.b[1]);
+	}
+      }
+      if(rpla and not r.ps) {
+	++S.h1_wrong;
+	if(not lax or S.h1_wrong <= 40) {
+	  fprintf(stderr, "fe68k: H1 MISMATCH %08x:", r.pc);
+	  for(int i = 0; i < r.n; i += 2) {
+	    fprintf(stderr, " %02x%02x", r.b[i], (i + 1 < r.n) ? r.b[i + 1] : 0);
+	  }
+	  fprintf(stderr, ": the ROM's pla bit is set, decode's flow is not a PLA record\n");
+	}
+	if(not lax) {
+	  abort();
+	}
+      }
+    }
+    else if(not r.ps_v and rpla) {
+      ++S.h1_off;
+    }
+  }
   const bool len_ok = (static_cast<uint32_t>(len) == r.len) or (route == fe68k::PDR_OUT and r.route == fe68k::PDR_OUT);
   const bool pla_long = full and (route == fe68k::PDR_PLA or route == fe68k::PDR_LONG) and
 			(r.route == fe68k::PDR_PLA or r.route == fe68k::PDR_LONG);
@@ -4156,6 +4688,131 @@ extern "C" void fe68k_gd_rsp(int v, int known, int full, int len, int route, int
   if(not lax) {
     abort();
   }
+}
+
+/* H2 (FE68K.md "H"): the RTL's take this cycle (fe_cxx.sv w_h2_take, after
+ * fe68k_gd_rsp, before the tick) against the model's last tick, which
+ * decoded the same instruction a cycle earlier.  terms: bit 0 the take, 1
+ * the general decoder answered, 2 known, 3 the pla bit, 4 a decode pc, 5
+ * room in the raw instruction queue, 6 a restart this cycle, 7 the model's
+ * own bits nonzero, 8 a queue clear, 9 a restart's first cycle, 10 its
+ * second; E1's: 11 the millicode route, 12 the entry ROM's routine, 13 10
+ * bytes in the window, 14 a fault end, 15 its take, 16 two free entries.  pc: the decoder's pc (r_gd_pc2).  The RTL's own reasons
+ * for a PLA record the model took and it did not, and the model's for one
+ * the RTL took and it did not, are counted (fe68k.hh h2_*) */
+extern "C" void fe68k_h2(int terms, int pc) {
+  fe68k::model &m = fe68k::g_model;
+  /* E3: a plain word the last tick left, not taken this cycle: the RTL's
+   * first reason (fe_cxx.sv terms 18-23) */
+  if(m.leave_e3 and not m.e3_took) {
+    static const int order[6] = {23, 18, 22, 21, 20, 19};
+    int k = 6;
+    for(int i = 0; i < 6 and k == 6; i++) {
+      const int b = order[i];
+      const bool hit = (b == 21 or b == 22) ? not((terms >> b) & 1) : ((terms >> b) & 1);
+      k = hit ? i : 6;
+    }
+    ++fe68k::g_stats.e3_miss[k];
+  }
+  m.e3_took = false;
+  m.h2_last_terms = terms;
+  m.h2_last_pc = static_cast<uint32_t>(pc);
+  fe68k::stats_t &S = fe68k::g_stats;
+  const bool rt = (terms & 1) != 0, mt = (m.why_sent == fe68k::H2_WHY_PLA);
+  const bool same_pc = (static_cast<uint32_t>(pc) == m.h2_dpc_sent);
+  if(not rt and not mt) {
+    return;
+  }
+  if(rt and mt and same_pc) {
+    ++S.h2_both;
+    return;
+  }
+  if(rt) {
+    /* the RTL took, the model did not (or took at another pc) */
+    const int w = same_pc ? m.why_sent : fe68k::H2_WHY_N;
+    ++S.h2_rtl_only[w];
+    S.h2_bytes_short += (w == fe68k::H2_WHY_BYTES and m.h2_rlen_sent < 4) ? 1 : 0;
+    static int shown = 0;
+    if(w != fe68k::H2_WHY_QROOM and w != fe68k::H2_WHY_LEAVE and w != fe68k::H2_WHY_BYTES and shown++ < 20) {
+      fprintf(stderr, "fe68k: H2 RTL-ONLY %08x (model at %08x): the model's decode %s (its run %d bytes), own %02x\n", pc,
+	      m.h2_dpc_sent, (w < fe68k::H2_WHY_N) ? fe68k::H2_WHY_NAMES[w] : "was at another pc", m.h2_rlen_sent,
+	      m.own_sent);
+    }
+    return;
+  }
+  /* the model took a PLA record, the RTL did not: its first reason */
+  int k;
+  if(not(terms & 16) or not same_pc) {
+    k = 0;   /* no decode pc, or another */
+  }
+  else if(terms & 64) {
+    k = 1;   /* a restart: the model's take is a wrong path's, which dec68k drops */
+    S.h2_rs[0] += (terms & 256) ? 1 : 0;
+    S.h2_rs[1] += (terms & 512) ? 1 : 0;
+    S.h2_rs[2] += (terms & 1024) ? 1 : 0;
+  }
+  else if(not(terms & 2) or not(terms & 4)) {
+    k = 2;   /* the decoder did not know it */
+  }
+  else if(not(terms & 8)) {
+    k = 3;   /* the pla bit */
+  }
+  else if(terms & 128) {
+    k = 4;   /* the model owns the pc */
+    for(int b = 0; b < fe68k::H2_OWN_N; b++) {
+      if(m.own_sent & (1u << b)) {
+	++S.h2_own[b];
+	S.h2_queue_room += (b == 0 and (terms & 32)) ? 1 : 0;
+	break;
+      }
+    }
+  }
+  else if(not(terms & 32)) {
+    k = 5;   /* no room in the raw queue */
+  }
+  else {
+    k = 6;
+  }
+  ++S.h2_model_only[k];
+  static int shown = 0;
+  if((k == 2 or k == 3 or k == 6) and shown++ < 20) {
+    fprintf(stderr, "fe68k: H2 MODEL-ONLY %08x: terms %02x\n", pc, terms);
+  }
+}
+
+/* H3: the RTL took the PLA record at pc (fe_cxx.sv w_take, before
+ * fe68k_dp / fe68k_gd_rsp / fe68k_tick): the model follows it */
+extern "C" void fe68k_h3(int pc, int next, int bpu, int br, int tag_lo, int tag_hi, int kind) {
+  fe68k::g_model.h3_follow(static_cast<uint32_t>(pc), static_cast<uint32_t>(next), bpu, br != 0,
+			   (static_cast<uint64_t>(static_cast<uint32_t>(tag_hi)) << 32) | static_cast<uint32_t>(tag_lo),
+			   kind);
+}
+
+/* E2: the RTL millicode ROM's read (fe_cxx.sv, before fe68k_tick): v, the
+ * address read (the last tick's FO_MPC_NEXT), its word and the next */
+extern "C" void fe68k_mc_words(int v, int a, int w0, int w1) {
+  fe68k::model &m = fe68k::g_model;
+  m.e2_v = v != 0;
+  m.e2_a = static_cast<uint32_t>(a);
+  m.e2_w[0] = static_cast<uint32_t>(w0);
+  m.e2_w[1] = static_cast<uint32_t>(w1);
+}
+
+/* E3: gen_ild68k's plain bit for ROM word i */
+extern "C" int fe68k_mc_plain(int i) {
+  uint32_t w = 0;
+  return fe68k::mc_read(MC_BASE + 4 * static_cast<uint32_t>(i), w) and fe68k::mc_plain(w);
+}
+
+/* E2: gen_ild68k's millicode ROM image (fe68k_mc.hh MC_IMAGE) */
+extern "C" int fe68k_mc_image(int i) {
+  uint32_t w = 0;
+  return fe68k::mc_read(MC_BASE + 4 * static_cast<uint32_t>(i), w) ? static_cast<int>(w) : 0;
+}
+
+/* E1: gen_ild68k's millicode entry ROM word (mce_rom) */
+extern "C" int fe68k_mce_rom(int op) {
+  return fe68k::mce_rom(static_cast<uint16_t>(op));
 }
 
 /* R1: fetch68k.sv's fetch-record table (before fe68k_tick): {head, tail}

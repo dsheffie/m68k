@@ -344,18 +344,70 @@ int main(int argc, char **argv) {
       fy << to_hex(c.substr(0, cw - sim_only)) << "\n";
     }
   }
+  // E1 (FE68K.md "E"): the millicode routine the RTL enters itself, in a
+  // millicode opword's (kind 3) unused fields: clen[3] (bit 22) set, the
+  // routine's word index in {len[0], base} (bits 16, 11:0).  From
+  // gen_ild68k's mc68k_entry.hex ([15] valid, [14:0] the routine's byte
+  // address; the model's selection, fe68k.cc mce_rom)
+  std::vector<uint32_t> mce;
+  {
+    std::ifstream f("mc68k_entry.hex");
+    if (!f) {
+      fprintf(stderr, "gen_cf: cannot read mc68k_entry.hex (make mc68k_entry.hex: gen_ild68k)\n");
+      return 1;
+    }
+    std::string l;
+    while (std::getline(f, l)) {
+      if (!l.empty() && l[0] != '/') mce.push_back(static_cast<uint32_t>(std::stoul(l, nullptr, 16)));
+    }
+    if (mce.size() != 65536) {
+      fprintf(stderr, "gen_cf: mc68k_entry.hex has %zu entries\n", mce.size());
+      return 1;
+    }
+  }
+  // the length ROM's word (gen_ild68k's ild68k_map.hex) in the map's top
+  // 14 bits (pla_map_t.ild): one opword-indexed ROM for the general decoder
+  std::vector<uint32_t> ild;
+  {
+    std::ifstream f("ild68k_map.hex");
+    if (!f) {
+      fprintf(stderr, "gen_cf: cannot read ild68k_map.hex (make ild68k_map.hex: gen_ild68k)\n");
+      return 1;
+    }
+    std::string l;
+    while (std::getline(f, l)) {
+      if (!l.empty() && l[0] != '/') ild.push_back(static_cast<uint32_t>(std::stoul(l, nullptr, 16)));
+    }
+    if (ild.size() != 65536) {
+      fprintf(stderr, "gen_cf: ild68k_map.hex has %zu entries\n", ild.size());
+      return 1;
+    }
+  }
+  int nmce = 0;
   {
     std::ofstream fm("pla68k_map.hex");
     char buf[16];
     for (int op = 0; op < 65536; op++) {
       uint64_t m = fmap[op];
       if ((m >> 23) == 1) m = (m & ~0xfffull) | static_cast<uint64_t>(cbase[static_cast<int>(m & 0xfff)]);
-      snprintf(buf, sizeof buf, "%07llx", static_cast<unsigned long long>(m));
+      if (mce[op] & 0x8000) {
+        const uint64_t w = (mce[op] & 0x7fff) >> 2;
+        if ((m >> 23) != 3 || (m & 0x7f0fffull) != 0 || w >= (1u << 13)) {
+          fprintf(stderr, "gen_cf: opword %04x's millicode routine does not fit its map entry %07llx\n", op,
+                  static_cast<unsigned long long>(m));
+          return 1;
+        }
+        m |= (1ull << 22) | ((w >> 12) << 16) | (w & 0xfff);
+        ++nmce;
+      }
+      m |= static_cast<uint64_t>(ild[op] & 0x3fff) << 26;
+      snprintf(buf, sizeof buf, "%010llx", static_cast<unsigned long long>(m));
       fm << buf << "\n";
     }
   }
   int core_total = 0;
   for (auto &kv : seq) core_total += static_cast<int>(kv.second.size());
+  printf("gen_cf: %d millicode opwords' routines in the map\n", nmce);
   printf("gen_cf: %zu templates, %d core uops (%d writeback halves, %d serialize on a false hit), "
          "%zu distinct, %zu core rows of %d bits (%d in synthesis)\n",
          seq.size(), core_total, nwb, npser, uniq.size(), rom.size(), cw, cw - sim_only);

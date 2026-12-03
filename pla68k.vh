@@ -20,6 +20,7 @@ localparam PLA_ROW_W = 61;
 localparam PLA_ROW_A = 12;
 
 typedef struct packed {
+   logic [13:0] ild;   // the length ROM's word (gen_ild68k: [13] pla, [12] ix, [11:7] len, [6] inc, [5:2] cls, [1:0] route): pla_tests/gen_cf.cc fills it
    logic [2:0] kind;   // 0 illegal, 1 pla, 2 sequencer, 3 millicode, 4 unmapped
    logic [3:0] clen;   // core uops (a writeback store is two: uisa_uop wb_op)
    logic [2:0] len;    // PLA uops (0 unless pla)

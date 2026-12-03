@@ -29,7 +29,7 @@ UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DF
 FE68K_OBJ = fe68k.o uisa_machine.o
 OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
 
-SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv dec68k.sv fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv fe68k_blk.vh gdec68k.sv align68k.sv rec68k.sv trn68k.sv ild68k_rom.sv ild68k_map.hex machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv dec68k.sv fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows_v.hex pla68k_crows_x.vh pla68k_crix.sv pla68k_crix.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv fe68k_blk.vh gdec68k.sv align68k.sv rec68k.sv trn68k.sv mc68k_rom.hex cmap68k.sv pla68k_cmap_l1.hex pla68k_cmap_l2.hex machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -106,8 +106,8 @@ VFLAGS_EXTRA += +define+FE_SHADOW
 endif
 
 # the PLA slice's ROM images ($readmemh): absolute, as runs start elsewhere
-VFLAGS_EXTRA += +define+PLA_MAP_HEX=\"$(abspath pla68k_map.hex)\" +define+PLA_CROWS_HEX=\"$(abspath pla68k_crows.hex)\"
-VFLAGS_EXTRA += +define+ILD_MAP_HEX=\"$(abspath ild68k_map.hex)\"
+VFLAGS_EXTRA += +define+PLA_MAP_HEX=\"$(abspath pla68k_map.hex)\" +define+PLA_CROWS_HEX=\"$(abspath pla68k_crows_v.hex)\" +define+PLA_CRIX_HEX=\"$(abspath pla68k_crix.hex)\"
+VFLAGS_EXTRA += +define+CMAP_L1_HEX=\"$(abspath pla68k_cmap_l1.hex)\" +define+CMAP_L2_HEX=\"$(abspath pla68k_cmap_l2.hex)\" +define+MC_ROM_HEX=\"$(abspath mc68k_rom.hex)\"
 
 DEP = $(OBJ:.o=.d)
 
@@ -173,8 +173,8 @@ m68k_tests/fe68k_unit: m68k_tests/fe68k_unit.cc fe68k.o uisa_machine.o fe68k_mc.
 # F5a: the length decoder's ROM, from the model's predecode
 gen_ild68k: gen_ild68k.cc fe68k.o uisa_machine.o fe68k_mc.hh fe68k_mcsym.inc
 	$(CXX) $(UISA_MODEL_FLAGS) -I. gen_ild68k.cc fe68k.o uisa_machine.o -o $@
-ild68k_map.hex: gen_ild68k
-	./gen_ild68k ild68k_map.hex
+ild68k_map.hex mc68k_entry.hex mc68k_rom.hex: gen_ild68k
+	./gen_ild68k ild68k_map.hex mc68k_entry.hex mc68k_rom.hex
 
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE $(VFLAGS_EXTRA)
@@ -200,11 +200,15 @@ uisa-gen :
 .PHONY : pla-gen pla-unit
 # pla-gen: the field rows (gen_pla68k.py), then the core rows and the map the
 # RTL reads (pla_tests/gen_cf.cc: every row through uisa_uop.sv)
-pla-gen :
+# (gen_cf folds gen_ild68k's millicode entries, mc68k_entry.hex, and length
+# ROM, ild68k_map.hex, into the map: the general decoder's one opword ROM)
+pla-gen : mc68k_entry.hex ild68k_map.hex
 	python3 gen_pla68k.py $(UISA_DIR)/build .
 	rm -rf obj_cf
 	$(MAKE) obj_cf/gen_cf
 	obj_cf/gen_cf
+	python3 gen_cmap68k.py .
+	python3 gen_crows68k.py .
 obj_cf/gen_cf : pla_tests/cf_probe.sv pla_tests/gen_cf.cc pla68k.vh pla68k_cf.vh pla68k_imm.vh fe_seq.vh uisa_uop.sv uisa_pkg.sv uisa_gop.sv machine.vh uop.vh rob.vh
 	$(VERILATOR) -cc -Wno-fatal -Wno-lint -I. uisa_pkg.sv uisa_gop.sv pla_tests/cf_probe.sv uisa_uop.sv \
 		--top-module cf_probe --Mdir obj_cf --exe pla_tests/gen_cf.cc -CFLAGS "-O1 -std=c++17" -o gen_cf

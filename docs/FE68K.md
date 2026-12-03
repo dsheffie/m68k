@@ -7027,3 +7027,693 @@ TST.L keep T and drop the mov. NeXTSTEP boot mix: 1.62 -> 1.53 uops per
 | bench H | 0.4890 | 0.5173 (+5.8%) | 9.4% -> 4.0% |
 
 0 checker mismatches; regression 178/179, the random programs 168/168.
+
+## H: the hand-over in RTL (plan, 2026-12-02)
+
+`dec68k` already expands a PLA record from the PLA ROM, and `rec68k` already
+forms the same record (opword, extension words, pc, npc, the prediction)
+and checks it against the model's (G2c, R3).  What is still the model's is
+*whether* the instruction at the decode pc is a PLA record and *when* decode
+takes it: `decode_one` decides, puts it in its uop queue (`q`, 8 entries),
+and `hand_over` passes it to the raw instruction queue as `r_hand_rec`
+(`fe68k_hand` 17-20).  About 93% of 68k instructions are PLA records
+(Linux: 16.4M of 17.7M decode decisions), so moving these two decisions
+leaves the model with only the slow path: long flows, MOVEM, millicode, the
+MA / uncached / zero-divide re-runs, exceptions, interrupts and restarts.
+
+Each step is checked against the model first and then made authoritative,
+as F4, G2 and R3 were.
+
+| Step | What | Checked by |
+|---|---|---|
+| H1 | The PLA-record bit: the length ROM (`ild68k_rom`) gains a bit that is set when the opword's flow is a PLA record whatever its extension words are. That means no second-level select (`XSEL_INDEX`), kind K_PLA, one ICQ instruction, at most 4 core uops, and lowering is at most an opcode rename. It is ANDed with `!ix` and len <= 10 from the general decoder | the model's `pla_rec` on every take it makes (`gd_now.pla`), mismatches counted by opword |
+| H2 | The RTL's take: the verify stage answered for the decode pc (`w_vf_ok`); the H1 bit; the window holds the whole instruction (`w_al_n >= len`) with no taken or fault end inside it; the raw queue has a free entry; decode is not held; and nothing is armed that the model owns (see below) | a per-cycle compare against the model's (took && pla_rec); disagreements counted by reason |
+| H3 | Authoritative. On an RTL take, `rec68k`'s record (`frec` = the note's record, `tag` from the model, sim only) goes into `r_hand_rec`, and the decode pc moves from the RTL's take rather than `r_dp_ev`. The model still decodes the same instruction for its own state (blocks, dpc, the checker's uops) but does not queue it, and checks it was handed | the regression, the 8 benchmark windows and the Linux / Mac windows: IPC within noise, 0 checker mismatches |
+
+"Armed, the model owns" in H2 means any of these:
+- the model's uop queue or sequencer queue is not empty;
+- decode is in millicode;
+- a stop is pending;
+- an access-fault, zero-divide, MA or uncached re-run is armed at a restart pc;
+- an interrupt is pending at the boundary.
+
+Of these, only the queue state is the model's.  The re-run arms come from the
+core's `be_exc_req` / `be_exc_mis` / `be_exc_unc` and `irq_level`, which
+`fe_cxx` already registers, so H2 keeps its own copies.
+
+The one design decision is ordering.  An RTL-taken record must reach the
+raw queue behind any model flow still in `q`.  The plan is the simple
+rule: the RTL takes only when `q` and the sequencer queue are empty.  At one
+68k instruction a cycle and two hand-overs a cycle, `q` should be empty at
+nearly every PLA take.  H2 measures it: PLA takes the model made with `q`
+non-empty, and cycles with an interrupt pending.  If the rule turns out to
+cost IPC, the fallback is a placeholder in `q` that `hand_over` hands as
+"the RTL's next record", from a small record FIFO in `fe_cxx`.  That keeps
+order with no gate.
+
+Later steps, not part of H:
+- the 339 extension-dependent opwords (the general decoder's `known` = 0)
+  stay the model's;
+- the model's queue moves into RTL;
+- the long-flow and millicode ROMs come after.
+
+Timing: H3 puts the take decision on the decode pc loop (length ROM ->
+verify -> `n_dpc` -> aligner -> decoder).  That loop is already deferred
+(D1), and H adds an AND of the gates to it.
+
+### Status: H1, the length ROM's pla bit (2026-12-02)
+
+- `fe68k.cc`: decode's PLA-record test is factored out of `decode_one`:
+  - `pla_uops` resolves the uops and their immediates;
+  - `pla_cov` classifies what lowering did;
+  - `pla_shape` is the static test (no second-level select, K_PLA, at most
+    an opcode rename, one ICQ instruction, <= 10 bytes, <= 4 core uops).
+
+  `decode_one`'s `pla_rec` is `pla_shape`, `--pla-hand` and not an MA
+  re-run. `pla_probe_at` runs the same selection, index words, immediates
+  and lowering on a line's bytes, and `fe68k_pla_probe` exports it.
+- `gen_ild68k`: bit 13 of the length ROM, `pla`, is set when the route is
+  PLA, there is no indexed EA, and `pla_shape` holds for all four extension
+  fills. 35,980 opwords have it. Bits 12:0 are unchanged (checked entry by
+  entry).
+- `ild68k_rom` is 14 bits wide. `gdec68k`'s `out_pla` is `q[13]`, cleared
+  for a reserved or full-format index word.
+- The check (`fe68k_gd_rsp`, rec bit 182): wherever decode reaches the PLA
+  test and the decoder's length agrees, the bit must equal `pla_shape`.
+  - A set bit decode disagrees with is a MISMATCH (fatal unless
+    FE68K_GD_LAX).
+  - A clear bit on a PLA record is a miss (counted; the first 20 are
+    printed).
+  - A set bit off the PLA path (millicode, out of the slice, an exception)
+    is counted.
+- Regression 178/179 (the long-standing `fe68k_unit`); the random programs
+  168/168.
+
+| Window | checked | PLA records | missed | wrong | set off the path |
+|---|---|---|---|---|---|
+| bench A | 8,978,225 | 7,083,494 | 0 | 0 | 0 |
+| bench B | 7,610,008 | 7,188,998 | 0 | 0 | 0 |
+| bench C | 9,381,951 | 8,828,850 | 0 | 0 | 0 |
+| bench D | 11,324,328 | 11,027,369 | 0 | 0 | 0 |
+| bench E | 11,166,807 | 10,908,191 | 0 | 0 | 0 |
+| bench F | 9,542,269 | 8,519,680 | 0 | 0 | 0 |
+| bench G | 8,947,562 | 8,311,570 | 0 | 0 | 0 |
+| bench H | 7,975,050 | 7,456,864 | 0 | 0 | 0 |
+| Mac 2.75B | 7,598,603 | 7,101,017 | 0 | 0 | 0 |
+| Mac 3.0B | 11,838,530 | 10,777,547 | 0 | 0 | 0 |
+
+- The benchmark windows retire the same instruction counts as the ld.32.f binary:
+  the bit is only checked.
+- The Linux 818.65M window does not restore: `restore()` fails silently
+  after the checkpoint read, on this binary and on Dec 1's alike, likely
+  since 47a7e42 attached the disks before the restore.
+- Mac windows: 2.75B 0.116572, 3.0B 0.273264, against Dec 1's binary (before
+  DBF and ld.32.f) at 0.115172 / 0.267624. The 2.75B window has run at about
+  0.115 since the SCSI fix of Nov 30 (it was 0.198 before), so the drop is
+  not from H1.
+
+### Status: H2, the RTL's take, compared with the model's (2026-12-02)
+
+- **What the model sends.** Each tick, before its 68k decode, the model
+  works out what it owns at the decode pc (`h2_own`, `H2_OWN_*`). It sends
+  that with the tick's command (`fe68k_gd_cmd` bits [45:39]); `fe_cxx.sv`
+  holds it in `r_h2_own`. The bits are:
+  - a flow other than a PLA record not yet handed from its uop queue (in
+    H3 PLA records do not enter that queue, so only another flow orders a
+    take behind it);
+  - a long flow in the sequencer queue;
+  - millicode;
+  - no decode (not running, a stop, or a fetch fault out);
+  - an assist or uncached re-run armed at the pc;
+  - an MA re-run;
+  - an interrupt taken at this boundary.
+- **The RTL's take** (`fe_cxx.sv` `w_h2_take`). All of these must hold:
+  - the general decoder answered and knows the instruction;
+  - the pla bit is set;
+  - `r_h2_own` is 0;
+  - the raw instruction queue has a free entry;
+  - there is no restart or queue clear this cycle.
+
+  It answers a cycle after the model's tick decoded the same pc (the
+  model's tick is at the edge; the window and the ROM are registered there).
+- **The comparison.** `fe68k_h2` compares the RTL's take with the model's
+  last tick and counts each disagreement:
+  - when only the RTL takes, by what the model's decode did;
+  - when only the model takes, by the RTL's first reason.
+
+Windows (15M cycles; per-cycle counts, so a stalled cycle counts each time):
+
+| Window | both | RTL only: bytes | RTL only: uop queue room | model only: dropped by a restart | model only: queue | model only: no room |
+|---|---|---|---|---|---|---|
+| bench A | 5,505,495 | 254,059 | 984,364 | 108,983 | 626,127 | 842,605 |
+| bench B | 5,304,288 | 57,805 | 1,949,512 | 2,153 | 256,688 | 1,625,513 |
+| bench C | 7,652,278 | 350,980 | 950,956 | 60,181 | 240,930 | 875,132 |
+| bench D | 9,420,689 | 15,510 | 1,604,593 | 200,365 | 31,290 | 1,374,638 |
+| bench E | 9,301,471 | 44,556 | 1,365,349 | 68,145 | 118,059 | 1,419,877 |
+| bench F | 6,491,771 | 51,054 | 722,925 | 69,735 | 674,720 | 1,283,020 |
+| bench G | 6,786,787 | 171,602 | 1,432,614 | 16,785 | 252,604 | 1,255,056 |
+| bench H | 5,910,134 | 284,025 | 1,229,340 | 8,470 | 344,017 | 1,193,900 |
+
+What the classes are:
+
+- **RTL only, bytes:** every one is the model's run under 4 bytes. The
+  model waits for a second word before it selects a flow, even for a 2-byte
+  instruction; the general decoder does not. The RTL is right.
+- **RTL only, uop queue room:** the model's 8-entry uop queue is full of
+  handed, unwritten uops. H3's limit is the raw queue's room instead.
+- **Model only, dropped by a restart:** the model took the instruction in
+  the tick before the restart reached the front end. That is a wrong path's
+  take, which `dec68k` drops with the entries handed the cycle before.
+  - All of them are in the restart's first cycle (bench D 3M cycles:
+    39,989 first cycle, 31 queue clears, 0 second cycle).
+  - No model take was missed for another pc.
+
+  So the RTL is not behind after a restart: it takes the restart pc's
+  first instruction in the same cycle as the model.
+- **Model only, queue:** a millicode entry or a long flow's pieces not yet
+  handed, ahead of the PLA record. This is the ordering gate's cost. It is
+  about 0.3% (bench D) to 10% (bench F, bench A) of the model's PLA takes. Most of
+  them saw room in the raw queue two cycles after the hand-over held them:
+  the raw queue was full when the model handed.
+- **Model only, no room:** the model's uop queue buffers PLA records ahead
+  of a full raw queue (8 uops). H3 has no such buffer for them.
+
+Whether "queue" and "no room" cost IPC only H3 can measure. If they do,
+the fixes are:
+- a deeper raw instruction queue (the buffer);
+- the placeholder FIFO from the plan (the order).
+
+Regression 178/179 (the long-standing `fe68k_unit`), the random programs
+168/168. The benchmark and Mac windows retire the same instructions as without
+the check.
+
+| Mac window (40M cycles) | both | RTL only: bytes | RTL only: uop queue room | model only: dropped by a restart | model only: queue | model only: no room |
+|---|---|---|---|---|---|---|
+| 2.75B | 5,170,857 | 118,906 | 1,116,646 | 30,116 | 332,119 | 1,548,489 |
+| 3.0B | 7,379,452 | 3,529 | 2,281,970 | 2,185 | 1,011,236 | 2,379,882 |
+
+On the Mac windows a few of the restart class are queue clears (2.75B: 5,077
+of 30,116), and "armed" (an assist or uncached re-run at the pc) is 19,236 /
+4,777.  Mac 3.0B's queue class is larger (12% of the model's PLA takes): its
+millicode entries are frequent (393K in the window).
+
+### Status: H3, the hand-over in RTL (2026-12-02)
+
+The RTL now takes PLA records itself. `fe_cxx.sv`'s `w_take` (H2's take,
+authoritative) requires:
+- the general decoder knows the instruction and the length ROM's pla bit
+  is set;
+- nothing at the pc is the model's (`r_h2_own`; its queue bit is again
+  any entry not yet handed);
+- the raw instruction queue has a free entry before this cycle's hand
+  (`dec68k`'s new `occ_free`: `free_entries` already counts this cycle's
+  hand, which the take drives), and the model hands nothing this cycle;
+- there is no restart, queue clear, invalidate or steer this cycle
+  (`fetch68k`'s new `cmd_flush`).
+
+In the cycle it takes:
+- **The record** (`w_dt_rec`) goes into `dec68k`'s hand port in place of
+  the model's. It is built from:
+  - `rec68k`'s body;
+  - the verify stage's prediction (`ptgt` = npc when not taken);
+  - `frec` = the record of the block holding its end;
+  - the PLA map's base and len;
+  - the model's next bpu index (for a branch) and next tag. The model
+    sends these each tick (`FO_BPU_NEXT`, `FO_NEXT_TAG*`), read after its
+    hand-over tagged that tick's uops.
+- **`fetch68k`'s stage A**, after the model's commands, applies the
+  verify stage's resteer of block `bi` at the instruction's end. Then it
+  pops: the blocks through `bi` when the instruction is predicted taken,
+  else the head blocks that end by it (op 5, the model's `pop_done`).
+  These are the commands the model's decode made for it a tick later.
+- **The decode pc** moves to its next pc (`t_dp_how` 5).
+- **The record's note** goes to `trn68k` from the verify stage.
+
+The model:
+- **Leaves the instruction.** At a PLA record with nothing of its own
+  at the pc, `decode_one` leaves it (`H2_WHY_LEAVE`) with nothing
+  changed.
+- **Follows the take.** When the RTL takes it, `fe68k_h3` (before
+  `fe68k_dp`, `fe68k_gd_rsp` and the tick) decodes it against the blocks
+  and history the leaving tick had (`blocks_prev`: `fetch68k` has
+  popped them since). It sends no fetch commands, no decode-pc event and
+  no note, and does not wait for the 4-byte minimum or for uop-queue room.
+- **Records its uops as handed.** They go into q as handed and are
+  tagged, so the acks, rewinds and FE_SHADOW's per-uop compare (every
+  uop `dec68k` writes from an RTL record against the model's decode)
+  work as before.
+- **Checks the RTL's take:** the RTL's next pc, bpu index and tag must be
+  the model's. Its decode is what `fe68k_gd_rsp`'s G2c / R3 checks and
+  `fe68k_dp` compare against that cycle.
+- **Watches for a lost take.** A watchdog aborts when a left record is
+  not taken for 64 cycles in which the raw queue had room and no restart
+  came. A full queue may hold it for as long as the core stalls: a
+  CPUSHA's D-cache flush takes about 6,800 cycles in `rand_0`.
+
+| Window | instructions (H2) | instructions (H3) | change | RTL takes |
+|---|---|---|---|---|
+| bench A | 6,067,036 | 6,075,919 | +0.15% | 6,346,967 |
+| bench B | 7,848,355 | 7,849,026 | +0.01% | 7,030,953 |
+| bench C | 8,043,154 | 8,056,992 | +0.17% | 8,429,147 |
+| bench D | 8,611,258 | 8,612,182 | +0.01% | 10,745,259 |
+| bench E | 9,855,024 | 9,858,122 | +0.03% | 10,744,862 |
+| bench F | 8,430,709 | 8,427,685 | -0.04% | 7,475,698 |
+| bench G | 8,595,162 | 8,610,996 | +0.18% | 8,229,580 |
+| bench H | 7,759,338 | 7,787,172 | +0.36% | 7,292,291 |
+| Mac 2.75B | 4,662,875 | 4,663,341 | +0.01% | 6,331,434 |
+| Mac 3.0B | 10,930,544 | 10,921,436 | -0.08% | 9,330,660 |
+
+
+(the benchmarks 15M cycles, Mac 40M; RTL takes count wrong-path ones too.)
+
+- **H2's two worries cost nothing measurable:** the ordering gate, and
+  the model's uop queue no longer buffering PLA records ahead of a full
+  raw queue.
+- **The small gains** are the model's 4-byte minimum, which the RTL does
+  not have.
+- **What the model still decodes:** long flows, millicode entries and
+  routines, the MA, uncached and assist re-runs, exceptions and
+  interrupts, the 339 extension-dependent opwords, and a PLA record behind
+  any of them in its queue.
+- **Checks:** every window ran with 0 mismatches and FE_SHADOW on.
+- Regression 178/179 (the long-standing `fe68k_unit`), the random programs
+  168/168. The first run had about 50 aborts from a 4,096-tick watchdog
+  that counted the stall behind a CPUSHA; with the watchdog counting only
+  cycles with room, the longest wait is 1.
+
+## E: millicode entry in RTL (plan, 2026-12-02)
+
+After H3, the model still decodes millicode instructions (Mac: 216K-393K
+entries a window). Each is a 5-uop entry sequence, then the routine's words
+from the ROM.
+
+The design's end state (FE68K_RTL.md) is the slow-path sequencer that
+owns the long-flow and millicode ROMs. Its first piece is the entry, done
+as H3 did PLA records:
+
+- **E1, the entry.**
+  - `gen_ild68k` writes a second per-opword ROM, the routine's address
+    (`mc68k_entry.hex`). It comes from the model's own selection (`eff_flow`:
+    the CAS and SR-dependent choices included), and is valid only where the
+    selection does not depend on the extension words and the routine is not
+    RTE's (RTE's entry steers fetch to the exception return stack's
+    prediction, which is the model's).
+  - `fe_cxx` takes a millicode-route instruction when:
+    - the decoder knows it, the entry is valid and nothing is the model's;
+    - the window has the 10 bytes x2 / x3 need and no fault end;
+    - two raw-queue entries are free and the model hands nothing;
+    - there is no restart, clear or flush.
+  - The RTL builds the entry itself:
+    - x1 = opword, x2 / x3 = the 8 bytes after it, x4 = pc + length,
+      gpc = pc;
+    - as two pieces of 4 and 1 `addi`s through the existing lane-to-slot
+      path, with consecutive tags and the head block's record;
+    - it pops the blocks that end by its next pc, with no resteer;
+    - the decode pc moves on.
+  - The model leaves exactly those instructions and follows the take with
+    `enter_mc` (its routine, recs, latency model). Its entry uops go into
+    q as handed, so FE_SHADOW checks every one.
+- **Later steps:**
+  - the routine's word fetch from an RTL millicode ROM;
+  - its sequencing and prediction (the uPC, fall-through, the model's
+    predicted branches);
+  - the long-flow ROM and MOVEM.
+
+### Status: E1, millicode entry in RTL (2026-12-02)
+
+- **The entry ROM.**
+  - `gen_ild68k` writes `mc68k_entry.hex` (`fe68k.cc` `mce_rom`): [15]
+    the RTL enters the opword's routine, [14:0] the routine.
+  - An opword is valid when it meets every one of these: the predecode is
+    the same for all four fills and routes it to millicode; the routine
+    (`eff_flow`'s) is the same for each; and the routine is not RTE's.
+  - 1,258 opwords are valid; the length ROM is unchanged.
+  - `ild68k_rom.sv`'s `mce68k_rom` is read beside the length ROM
+    (`gdec68k` `out_mce_v` / `out_mce`).
+- **The take.** `fe_cxx.sv`'s `w_mtake` requires:
+  - the millicode route and a valid entry;
+  - nothing at the pc is the model's;
+  - 10 window bytes and no fault end (registered: `r_al_fault_end`);
+  - two free raw-queue entries and no hand from the model;
+  - no restart, clear or flush.
+
+  The entry is five `addi` lanes (`w_ml`) in two pieces (4 + 1). All
+  hand-over lanes now go through `w_hl*` into the lane-to-slot path, the
+  model's or the entry's. `fetch68k` pops the blocks ending by the next pc
+  (`dt_rs` = 0: no resteer); the decode pc moves (`t_dp_how` 6).
+- **The model.**
+  - It leaves exactly those instructions (`mce_rom(opword) == f.mc_entry`,
+    `rlen >= 10`, no fault end, own 0).
+  - `fe68k_h3` (kind 2) follows with `enter_mc`: the routine, recs, the
+    latency model and `mc_frec`. The routine's uops carry the entered
+    instruction's record; the first build missed that and the FREC check
+    caught it.
+- **The watchdog** counts a cycle only when the take had its room: two
+  entries for a millicode entry (terms bit 16).
+
+| Window | millicode entries | the RTL's | instructions (H3 -> E1) |
+|---|---|---|---|
+| bench A | 2,132 | 1,518 | 6,075,919 -> 6,075,920 |
+| bench B | 13,805 | 9,642 | 7,849,026 -> 7,849,029 |
+| bench F | 12,545 | 2,963 | 8,427,685 -> 8,427,679 |
+| Mac 2.75B | 217,032 | 101,144 | 4,663,341 -> 4,663,343 |
+| Mac 3.0B | 361,306 | 327,033 | 10,921,436 -> 10,921,436 |
+
+- Regression 178/179 (the long-standing `fe68k_unit`), the random programs
+  168/168, every window 0 mismatches with FE_SHADOW on.
+- The routines the model still enters are:
+  - RTE's;
+  - those with an indexed EA (the length ROM leaves them unknown);
+  - extension-dependent selections;
+  - entries behind a queued model entry.
+- The routine's words are still the model's, decoded from its ROM. The
+  next step is their fetch from an RTL millicode ROM.
+
+### E2: the routine's words from an RTL millicode ROM (plan, 2026-12-02)
+
+- `gen_ild68k` writes the millicode image (`fe68k_mc.hh` `MC_IMAGE`, 8,112
+  words) as `mc68k_rom.hex`: 8,192 words, read by `fe_cxx.sv`.
+- After each tick the model sends the routine pc its next tick decodes at
+  (`FO_MPC_NEXT`; none outside a routine).
+- `fe_cxx` reads the word there and the one after it at that edge: decode
+  takes up to two millicode words a tick (`DECODE_WIDTH`). It hands them to
+  the model before the next tick (`fe68k_mc_words`).
+- `decode_mc` takes its word from the RTL's read when the address is one of
+  the two, after checking it against its own image (a difference is fatal).
+  Otherwise it falls back to its own read and counts it: a restart into a
+  routine, a steer, or a taken branch inside the tick moves mpc after the
+  read was made.
+- The SSW patch's template words stay the model's reads.
+- This puts the ROM and its read in RTL. The uPC, the pieces and the
+  routine's prediction come after (E3).
+
+### Status: E2, the millicode ROM in RTL (2026-12-02)
+
+- `gen_ild68k` writes `mc68k_rom.hex` from `MC_IMAGE` (8,192 words; E3 adds
+  bit 32).
+- `fe_cxx` reads it at each edge, at the routine pc the model's tick left
+  (`FO_MPC_NEXT`), two words, registered, for the next tick
+  (`fe68k_mc_words`).
+- `decode_mc` takes the RTL's word after checking it against the image.
+- Every routine word in every run came from the RTL's read: no fallback.
+  The model's switch latency (`mc_arm`) after a routine start, a taken
+  branch or a restart into a routine means the next tick always decodes at
+  the pc the last tick left. For example, Mac 2.75B: 18,888,239 words; Mac
+  3.0B 15,802,564; bench F 1,367,723.
+- IPC identical to E1; regression 178/179, the random programs 168/168, 0
+  mismatches.
+
+### E3: the routine's straight-line words in RTL (plan, 2026-12-02)
+
+`decode_mc` handles three kinds of routine word:
+- **Plain words:** one field uop at mpc, the routine going on at mpc + 4, and
+  the known-register bookkeeping.
+- **Control words:** conditionals (the millicode TAGE), `bx` (a
+  known-register dispatch or the millicode BTB), `call` / `ret` (its return
+  stack), `jal` (a bpu entry), `gexit` (the exit's prediction, the ERS, the
+  SSW patch), `gfault`, `brk`, and the MA split.
+- **The switch latency** (`mc_arm`) after a start or a taken branch.
+
+E3 moves the plain words:
+
+- **The plain bit.** `gen_ild68k` adds bit 32 to each `mc68k_rom.hex`
+  word, set when the model's predicate (`mc_plain`) holds. The predicate
+  is: decodes, the core takes it (`rtl_accepts`), and it is none of the
+  control words above (no CTI, no `gexit`, `gfault`, `brk`, `jalr`). The
+  RTL and the model then agree on which words are the RTL's.
+- **What the model sends.** After each tick (after its hand-over), the
+  routine's own bits (`own_mc`): a queue entry not yet handed, a sequencer
+  entry, no decode, an MA re-run, the switch latency, not in a routine.
+  E2's read already gives the words at the routine pc the tick left.
+- **The RTL's take** (`fe_cxx` `w_e3_n`):
+  - when: `own_mc` is 0, the read is valid, word 0 is plain and there is
+    a free raw-queue entry with no hand from the model;
+  - word 1 too when it is plain and a second entry is free;
+  - each word is one lane: `uisa_decode`'s fields, pc = its routine pc,
+    npc = pc + 4, eoi, mc; the record the model sends (`mc_frec`) and
+    consecutive tags; one raw-queue entry per word, through the lane-to-slot
+    path (`rdg` / `wrg` and cracked accesses as before).
+- **The model:**
+  - It leaves a plain word when its own bits were 0 at the tick's start (a
+    leave is always safe: the RTL takes only at the pc the tick left, past
+    anything the model decoded).
+  - It follows the RTL's words with `decode_mc` (`fe68k_h3` kind 3: the
+    known registers, q as handed, tags).
+- **A watchdog** for a plain word left with room and nothing of the
+  model's.
+- **What stays the model's:** the control words and their prediction, until
+  the millicode predictors move.
+
+### Status: E3, the routine's plain words in RTL (2026-12-02)
+
+- **The plain bit.** `mc68k_rom.hex` bit 32 is `fe68k.cc` `mc_plain`: 5,415
+  of the 8,112 words.
+- **The take.** `fe_cxx.sv`'s `w_e3_n` takes up to two plain words at the
+  read's pc. Each is a lane (`w_el`: `uisa_decode`'s fields, mc, eoi, the
+  model's `mc_frec`, consecutive tags), one raw-queue entry each.
+  - It requires: nothing of the routine the model's (`r_e3_own`, after the
+    model's hand-over), room, and no restart or clear.
+  - The words share `dec68k`'s two hand ports with the model's entry that
+    cycle, behind it (the model's is older).
+- **The model** follows with `decode_mc` (`fe68k_h3` kinds 3 / 4). FE_SHADOW
+  checks every word's uop.
+- **When the model leaves a plain word** (all must hold):
+  - nothing of the routine was its own at the tick's start;
+  - the raw queue has room;
+  - the next word is plain too.
+- **What the first version cost, and why:**
+
+  The first version left every plain word. That cost IPC: Mac 2.75B
+  -2.2%, bench F -1.0%, Mac 3.0B -0.6%, `rand_0` +0.5% cycles. With the takes
+  off (`FE68K_NO_E3`, debug) `rand_0` matched E2 exactly, so the takes
+  were the cause. Two causes:
+  - **A full raw queue.** When it was full, the model used to run ahead
+    into its own queue, past the routine's branches and their switch
+    latency. A word left to the RTL held that up (the left-and-not-taken
+    counters: 14,621 "no room" in `rand_0`).
+  - **A plain word before a control word.** The model decodes the pair in
+    one tick. Left to the RTL, the plain word went alone and the control
+    word waited for the model's next tick.
+
+  Sharing the hand port alone did not help; the two leave rules fixed it
+  (`rand_0`: 284,354 -> 282,841 cycles, E2 282,880).
+
+| Window | routine words | the RTL's | instructions (E2 -> E3) |
+|---|---|---|---|
+| bench B | 331,536 | 42,412 | 7,849,029 -> 7,850,104 |
+| bench F | 1,367,723 | 130,387 | 8,427,679 -> 8,427,637 |
+| Mac 2.75B | 18,888,239 | 1,859,890 | 4,663,343 -> 4,663,341 |
+| Mac 3.0B | 15,802,564 | 2,548,346 | 10,921,436 -> 10,921,645 |
+
+- Regression 178/179 (the long-standing `fe68k_unit`), the random programs
+  168/168, every window 0 mismatches with FE_SHADOW on.
+- The rest of the routine words are the model's: the control words, and the
+  plain words the leave rules keep with them. They move with the control
+  words, whose prediction (the millicode TAGE, return stack, BTB and the
+  known-register dispatch) is the next piece.
+
+## Decode ROM area (2026-12-02)
+
+The front end's decode tables, in bits:
+
+| Table | entries x width | bits | about RAMB36 |
+|---|---|---|---|
+| PLA map (`pla68k_map`) | 64K x 26 | 1.70M | 47 |
+| PLA core rows (`pla68k_crows`, synthesis) | 4K x 409 | 1.68M | 46 |
+| length ROM (`ild68k_map`) | 64K x 14 | 0.92M | 26 |
+| millicode entry ROM (`mc68k_entry`, E1) | 64K x 16 | 1.05M | 29 |
+| millicode ROM (`mc68k_rom`, E2) | 8K x 33 | 0.27M | 8 |
+| PLA field rows (`pla68k_rows`) | 4K x 61 | 0.25M | 7 |
+
+About 160 RAMB36 of the ZU3EG's 216 (no UltraRAM), before the caches,
+predictors and register files.
+
+The three opword-indexed tables (56 bits x 64K, about 100 RAMB36) are the
+redundant part:
+- E1's entry ROM has 1,258 valid entries.
+- The length ROM and the map are read together with the same opword.
+- Most of their content does not depend on the register fields.
+
+The order:
+1. Fold the entry ROM into the map.
+2. Merge the length ROM into it.
+3. Compress the one table (two levels by the opword with its register
+   fields masked, or logic).
+4. Then decide whether the core rows stay (block RAM) or decode runs
+   `uisa_uop` on the field rows (logic).
+
+### Status: the millicode entry in the PLA map (2026-12-02)
+
+- **Where the routine goes.** A millicode opword (map kind 3) has no
+  template, so its clen, len and base are free. `pla_tests/gen_cf.cc` now
+  writes the routine the RTL enters there: clen[3] set, the routine's word
+  index (13 bits) in {len[0], base}. It comes from gen_ild68k's
+  `mc68k_entry.hex`, now a generator intermediate, not an RTL ROM; `make
+  pla-gen` depends on it.
+- **The map.** It changes in exactly those 1,258 entries; every other PLA
+  output (vh, rows, field map, core rows) is byte-identical.
+- **The RTL side.**
+  - `mce68k_rom` is gone. `gdec68k` reads the map (`pla68k_map`) with the
+    length ROM, at the same edge, and gives the entry (`out_mce_v` /
+    `out_mce`) and the whole word (`out_map`).
+  - H3's record takes its base / len from that read, not from
+    `fe_cxx`'s simulation copy (which stays, for the model's hand-over
+    check).
+- **The saving:** 64K x 16 bits, about 29 RAMB36.
+- **Checks.**
+  - Every benchmark and Mac window retires the same instruction count as E3,
+    with the same millicode entries by the RTL (Mac 3.0B 327,036; 2.75B
+    101,145), 0 mismatches.
+  - Regression 178/179 (the long-standing `fe68k_unit`), the random
+    programs 168/168.
+
+### Status: the length ROM in the PLA map (2026-12-02)
+
+- **The map's new field.** `pla_map_t` gains `ild` (14 bits, its top):
+  the length ROM's word (pla, ix, len, inc, cls, route). `gen_pla68k.py`
+  declares it.
+- **Who fills it.** `pla_tests/gen_cf.cc` fills it from gen_ild68k's
+  `ild68k_map.hex` (now a generator intermediate, as `mc68k_entry.hex` is;
+  `make pla-gen` depends on both). The map is 40 bits wide.
+  - Every entry is the old map's with the length word above it.
+  - Every other PLA output is byte-identical.
+  - The PLA unit test (all 65,536 opwords, the field map) passes.
+- **The RTL side.** `gdec68k` reads only `pla68k_map`: the length, route,
+  class, ix and pla bits from `ild`, the template and the millicode entry
+  from the rest. `ild68k_rom` is out of the build.
+- **The saving.** The general decoder's opword ROMs were three (64K x 26,
+  64K x 14, 64K x 16 = 56 bits). They are now one, 64K x 40.
+  - The fold saved the 16 bits (1.05M, about 29 RAMB36).
+  - The merge saves no bits (26 + 14). It makes one table, one address
+    decode and one read: the table the compression step works on.
+- **Checks.**
+  - Every benchmark and Mac window retires the same instruction count as before
+    the merge.
+  - The general decoder has 0 wrong in each (e.g. bench B 7,951,386
+    checked, Mac 3.0B 12,257,127).
+  - Regression 178/179 (the long-standing `fe68k_unit`), the random
+    programs 168/168, the PLA unit test passes.
+
+### Status: the opword table in two levels (2026-12-02)
+
+The merged table (64K x 40) holds only 1,528 distinct words: 56 distinct
+length words and 1,519 distinct values of the rest. Measured ways to cut it:
+
+| Form | bits |
+|---|---|
+| the full table | 2.62M |
+| a 64-entry block per op[15:6], identical blocks shared | 0.57M |
+| an 8-entry block per op[15:3] | 0.39M |
+| a register-field mask (mode != 7: no reg bits; MOVE's destination likewise) | 5,795 length conflicts: bits 2:0 / 11:9 are not always registers (MOVEQ data, Bcc displacements, TRAP vectors, shift counts) |
+
+- The table is read on the decode pc's loop (the length, route and class),
+  so it must stay one read a cycle.
+- `cmap68k.sv` keeps it that way:
+  - L1 (op[15:6] -> 1,024 x 41 bits) is an asynchronous LUT ROM read with
+    the opword: the entry for all 64 opwords (254 blocks are uniform), or a
+    pointer to the block in L2.
+  - L2 ({pointer, op[5:0]} -> 40 bits, 205 distinct blocks) is a block RAM
+    read at the edge the full table was read, so the answer comes in the
+    same cycle.
+- Sizes:
+  - L1 41,984 bits (about 650 LUT6 as distributed ROM);
+  - L2 524,800 bits used, 655,360 allocated (a 16K-deep RAM: about 18-20
+    RAMB36);
+  - against 64-80 RAMB36 for the full table.
+- `gen_cmap68k.py` writes both levels from `pla68k_map.hex` (after gen_cf,
+  in `make pla-gen`). It checks every opword's reconstruction before it
+  writes.
+- `gdec68k` reads `cmap68k`. In simulation, `fe_cxx` compares every answer
+  with the full map (FE CMAP, `$stop`).
+- Not tried yet:
+  - an 8-entry block form with an asynchronous L1 of 8,192 entries (larger
+    L1, smaller L2);
+  - splitting the 14 length bits (56 values: a small code) from the rest,
+    read a cycle later where the hand-over can take the latency.
+- **Checks.**
+  - Every benchmark and Mac window retires the same instruction count as the
+    full table, with no FE CMAP difference and the general decoder 0 wrong.
+  - Regression 178/179 (the long-standing `fe68k_unit`), the random
+    programs 168/168.
+
+### Status: the core-row ROM's constant columns (2026-12-02)
+
+- **The copies.** The area table above counted the core-row ROM once.
+  `dec68k` keeps three copies (rows0-2: six read ports, decoder 0's four
+  rows and decoder 1's two), so it was 3 x 4K x 409 = 5.0M bits, about 137
+  RAMB36: the largest decode table by far.
+- **What varies.**
+  - Of a row's 409 bits (synthesis; 537 in Verilator's layout), 246 are
+    the same in every row the templates use (3,671).
+  - The other 166 hold only 724 distinct rows, with 125 distinct columns.
+- **The ROM.**
+  - `gen_crows68k.py` (in `make pla-gen` after `gen_cmap68k.py`) writes
+    the varying columns only: `pla68k_crows_v.hex` (Verilator) and
+    `pla68k_crows_syn_v.hex` (synthesis).
+  - It also writes `pla68k_crows_x.vh`: the constant row, the varying
+    columns' positions and `crow_expand`, which puts each stored bit back
+    in its place: wiring, no logic levels.
+  - It checks every used row's reconstruction; `pla-gen` reproduces every
+    file byte for byte.
+- **`pla68k_crows`** stores 166 bits a row and expands at its output; its
+  ports and timing are unchanged.
+- **Size:** 4K x 166 = 0.68M bits a copy, 2.0M for the three (about 57
+  RAMB36), from 5.0M (137).
+- **Next for these rows:** a dictionary of the 724 distinct rows (1K x 166
+  a copy, about 5 RAMB36). The PLA map would carry each template's row
+  indexes in place of `base`, so the dictionary is read at the same point
+  the ROM is now.
+- **Checks.**
+  - Every benchmark and Mac window retires the same instruction count as
+    before, with no core-row (`FE CORE ROW`, every PLA lane against
+    `uisa_uop`), FE_SHADOW or `dec68k` failure.
+  - Regression 178/179 (the long-standing `fe68k_unit`), the random
+    programs 168/168.
+
+### Status: the core rows as a dictionary (2026-12-02)
+
+- **Where the indexes come from.** Of the 3,671 used core rows, 724 are
+  distinct. Making the ROM a dictionary needs each template's row indexes
+  where `dec68k` reads its rows: from the queue entry, the cycle after it
+  enters. Two places could supply them:
+  - the PLA map, in place of `base` (4 x 10 bits). Rejected: every map bit
+    costs 16K bits in the compressed table's L2 (40 bits, about 18
+    RAMB36);
+  - an index ROM read when the record enters the queue. Taken.
+- **The generator.** `gen_crows68k.py` writes:
+  - the dictionary (`pla68k_crows_v.hex` / `_syn_v.hex`: 1,024 x 166
+    bits, 724 used; both images index it the same way);
+  - the index ROM `pla68k_crix.hex`: at row address a, the indexes of rows
+    a .. a+3, 4K x 40.
+
+  It checks every used row's reconstruction through both.
+- **`dec68k`.**
+  - It reads `pla68k_crix` at the edge a record enters, by its base: two
+    registered reads, the hand-over's two records.
+  - It writes the read beside the entry at the next edge (`r_ridx`).
+  - `ridx_of` takes the read itself for an entry read the cycle after it
+    entered.
+  - The six row reads (three dictionary copies) take their addresses
+    from `ridx_of`, the head's and the held decode register's alike.
+  - `pla68k_crows` is the dictionary: 10-bit addresses, 166 bits,
+    expanded at its output.
+- **Size.** Three dictionary copies of 1K x 166 (0.51M, about 15 RAMB36)
+  and one index ROM of 4K x 40 (0.16M, about 5 RAMB36): about 20 RAMB36,
+  from 57 (and 137 before the constant columns went).
+- **Checks.**
+  - Every benchmark and Mac window retires the same instruction count as
+    before, with no core-row, FE CMAP, FE_SHADOW or `dec68k` failure.
+  - Regression 178/179 (the long-standing `fe68k_unit`), the random
+    programs 168/168. `pla-gen` reproduces every file byte for byte.
+- **The decode tables now** (from about 300 RAMB36 at the start: the map,
+  the length and entry ROMs, three core-row copies):
+
+  | Table | about RAMB36 |
+  |---|---|
+  | the opword table (`cmap68k`, L2) | 18-20 |
+  | the core-row dictionary (3 copies) | 15 |
+  | the core-row index ROM | 5 |
+  | the millicode ROM | 8 |
+  | the PLA field rows (`pla68k_rows`, simulation-side) | 7 |
+
+  plus about 650 LUT6 for the opword table's L1.

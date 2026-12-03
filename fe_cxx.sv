@@ -342,6 +342,13 @@ module fe_cxx(clk,
    /* G2b: the decode pc for the next tick (after fe68k_tick), and
     * align68k's window and gdec68k's answer for last tick's (before it) */
    import "DPI-C" function void fe68k_gd_cmd(output bit [63:0] v);
+   import "DPI-C" function void fe68k_h2(input int terms, input int pc);
+   /* E2: the millicode ROM's read for the model's tick (v, address, two words) */
+   import "DPI-C" function void fe68k_mc_words(input int v, input int a, input int w0, input int w1);
+   /* H3: the RTL took the PLA record at pc (next: its next pc; bpu / tag:
+    * the record's, br: it is a branch): the model follows it */
+   import "DPI-C" function void fe68k_h3(input int pc, input int next, input int bpu, input int br, input int tag_lo,
+					 input int tag_hi, input int kind);
    import "DPI-C" function void fe68k_gd_rsp(input int v, input int known, input int full, input int len,
 					     input int route, input int cls, input int n, input bit [175:0] win,
 					     input bit [191:0] rec, input bit [127:0] ver);
@@ -380,7 +387,8 @@ module fe_cxx(clk,
      FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39, FO_IWALK_REQ = 40, FO_IWALK_VA = 41, FO_IWALK_SUP = 42,
      FO_REQ_NC = 43, FO_LK_VALID = 44, FO_LK_VA = 45, FO_LK_SUP = 46, FO_IF_VALID = 47, FO_IF_VA = 48,
      FO_IF_PA = 49, FO_LK_START = 50, FO_LK_GHR_LO = 51, FO_LK_GHR_HI = 52, FO_UP_CTL = 53, FO_UP_END = 54,
-     FO_UP_GHR_LO = 55, FO_UP_GHR_HI = 56, FO_UP_TGT = 57;
+     FO_UP_GHR_LO = 55, FO_UP_GHR_HI = 56, FO_UP_TGT = 57, FO_NEXT_TAG = 58, FO_NEXT_TAG_HI = 59, FO_BPU_NEXT = 60,
+     FO_MPC_NEXT = 61, FO_OWN_MC = 62, FO_MC_FREC = 63;
 
    /* the two field lanes: the uop sequencer's (uop_seq.sv, R1), fe_seq.vh's
     * fields.  bwb / binc: S7, the lane's base update (uop.vh bdst), a plain
@@ -522,7 +530,71 @@ module fe_cxx(clk,
    logic [2:0] 	 w_nt_slot, w_nt_cls;
    logic 	 w_nt_ppred, w_nt_btb, w_nt_pht, w_nt_ind, w_nt_rts;
    logic [31:0]  w_nt_ptgt;
-   logic 	 w_gd_v, w_gd_known, w_gd_full;
+   logic 	 w_gd_v, w_gd_known, w_gd_full, w_gd_pla;
+   /* H2 (FE68K.md "H"): the RTL's take of a PLA record at the decode pc
+    * (r_gd_pc2), this cycle: the general decoder answered and knows it, the
+    * length ROM's pla bit, nothing of it the model's (r_h2_own: fe68k.cc
+    * H2_OWN_*, from its last tick, before its decode), room in the raw
+    * instruction queue, no restart or queue clear.  H2 only compares it
+    * with the model's (fe68k_h2) */
+   logic [6:0] 	 r_h2_own;
+   logic 	 w_h2_rs, w_h2_take;
+   logic [23:0] w_h2_terms;
+   /* H3: the take is authoritative (w_take = w_h2_take): its record
+    * (w_dt_rec: rec68k's body, the verify stage's prediction, the model's
+    * next bpu index and tag -- r_bpu_next / r_next_tag, its last tick's --
+    * and the PLA map's base / len) goes to dec68k's hand port in place of
+    * the model's (which hands nothing that cycle), fetch68k pops / resteers
+    * for it in stage A (dt_*), and the decode pc moves to its next pc.  The
+    * model follows it at this edge (fe68k_h3) */
+   logic 	 w_take, w_f4_flush;
+   logic [2:0] 	 w_occ_free;
+   pla_rec_t 	 w_dt_rec;
+   pla_map_t 	 w_dt_map;
+   logic [`LG_BPU_TBL_SZ-1:0] r_bpu_next;
+   logic [63:0]  r_next_tag;
+   /* E1 (FE68K.md "E"): the RTL enters a millicode routine itself
+    * (w_mtake): the entry ROM's routine (gdec68k out_mce_*), x1-x4 and gpc
+    * as two pieces of 4 and 1 addi lanes (w_ml), through the same
+    * lane-to-slot path as the model's pieces (w_hl*: the lanes handed this
+    * cycle, the RTL's entry or the model's) */
+   logic 	 w_mtake, w_gd_mce_v, r_al_fault_end;
+   pla_map_t 	 w_gd_map;   /* the opword's PLA map entry, read with the length ROM (gdec68k) */
+   logic [14:0]  w_gd_mce;
+   fe_lane_t 	 w_ml[5];
+   fe_lane_t 	 w_hl[2][4];
+   logic [2:0] 	 w_hl_len[2];
+   logic [2:0] 	 w_hl_clen[2];
+   logic 	 w_hl_pla[2];
+   logic [1:0] 	 w_hl_n;
+   /* E2 (FE68K.md "E2"): the millicode ROM (mc68k_rom.hex, gen_ild68k: the
+    * routines' 8,192 words) and its read: at each edge, the word at the
+    * routine pc the model's next tick decodes at (FO_MPC_NEXT) and the next,
+    * registered, for that tick (fe68k_mc_words).  The model's sequencer
+    * stands in for the uPC until E3 */
+`ifndef MC_ROM_HEX
+`define MC_ROM_HEX "mc68k_rom.hex"
+`endif
+   logic [32:0]  mc_rom [0:8191];   /* (bit 32: E3's plain bit) */
+   initial $readmemh(`MC_ROM_HEX, mc_rom);
+   logic 	 r_mcw_v;
+   logic [31:0]  r_mcw_a;
+   logic [32:0]  r_mcw0, r_mcw1;
+   /* E3 (FE68K.md "E3"): the RTL takes the plain routine words at the pc the
+    * model's tick left (the read's): w_e3_n of them (0-2), each one lane
+    * (w_el) and one raw-queue entry, when nothing of the routine is the
+    * model's (r_e3_own: fe68k.cc h3_own_mc, after its hand-over) */
+   logic [5:0] 	 r_e3_own;
+   logic [5:0] 	 r_mc_frec;
+   logic [1:0] 	 w_e3_n;
+   fe_lane_t 	 w_el[2];
+   uisa_dec_t 	 w_ed[2];
+   logic [1:0] 	 w_dhand_n;
+   logic [2:0] 	 w_dhand_len[2];
+   logic [2:0] 	 w_dhand_clen[2];
+   logic 	 w_dhand_pla[2];
+   logic 	 w_dhand_sys[2];
+   pla_rec_t 	 w_dhand_rec[2];
    logic [4:0] 	 w_gd_len;
    logic [1:0] 	 w_gd_route;
    logic [3:0] 	 w_gd_cls;
@@ -669,7 +741,7 @@ module fe_cxx(clk,
    logic [2:0] 	 w_tu_cls;
    logic [31:0]  w_tu_end, w_tu_target;
    trn68k trn(.clk(clk), .reset(reset | !m68k_mode), .al_v(w_al_v), .al_frec(w_al_frec), .al_line(w_al_line),
-	      .al_ghr(w_al_ghr), .note_v(r_note[47]), .note_frec(w_nt_frec), .note_slot(w_nt_slot),
+	      .al_ghr(w_al_ghr), .note_v(r_note[47] | (w_take && (w_vf_cls != 3'd0))), .note_frec(w_nt_frec), .note_slot(w_nt_slot),
 	      .note_cls(w_nt_cls), .note_ppred(w_nt_ppred), .note_btb(w_nt_btb), .note_pht(w_nt_pht),
 	      .note_ind(w_nt_ind), .note_rts(w_nt_rts), .note_ptgt(w_nt_ptgt),
 	      .rep_v(m68k_mode & branch_pc_valid), .rep_npc(32'(branch_npc)), .rep_target(32'(branch_target)),
@@ -686,6 +758,7 @@ module fe_cxx(clk,
 	r_al_n <= w_al_n;
 	r_al_n0 <= w_al_n0;
 	r_al_n1 <= w_al_n1;
+	r_al_fault_end <= w_al_fault_end;
 	r_al_blk <= w_f4_q[3*543-1:0];
 	r_al_spec <= w_f4_spec;
 	r_gd_pc2 <= n_dpc;
@@ -693,7 +766,9 @@ module fe_cxx(clk,
    always_comb
      begin
 	w_vf_ok = w_gd_v && w_gd_known;
-	w_nt_rtl = r_note[49] && w_vf_ok && (w_vf_cls != 3'd0) && (w_vf_frec == r_note[36:32]) && (w_vf_slot == r_note[39:37]);
+	/* (H3: an RTL take's note is the verify stage's: w_take, a branch) */
+	w_nt_rtl = (w_take && (w_vf_cls != 3'd0)) ||
+		   (r_note[49] && w_vf_ok && (w_vf_cls != 3'd0) && (w_vf_frec == r_note[36:32]) && (w_vf_slot == r_note[39:37]));
 	w_nt_frec = w_nt_rtl ? w_vf_frec : r_note[36:32];
 	w_nt_slot = w_nt_rtl ? w_vf_slot : r_note[39:37];
 	w_nt_cls = w_nt_rtl ? w_vf_cls : r_note[42:40];
@@ -703,6 +778,36 @@ module fe_cxx(clk,
 	w_nt_ind = w_nt_rtl ? w_vf_ind : r_note[46];
 	w_nt_rts = w_nt_rtl ? w_vf_rts : r_note[48];
 	w_nt_ptgt = w_nt_rtl ? w_vf_ptgt : r_note[31:0];
+     end
+   always_comb
+     begin
+	w_h2_rs = n_rs_new || r_rs_new || be_dq_clear || w_f4_flush;
+	/* (room: the raw queue's free entries before this cycle's hand, and
+	 * the model handing nothing this cycle) */
+	w_h2_take = m68k_mode && w_gd_v && w_gd_known && w_gd_pla && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) &&
+		    (r_hand_n == 2'd0) && !w_h2_rs;
+	w_take = w_h2_take;
+	/* E1: a millicode instruction whose routine the entry ROM has, with
+	 * x2 / x3's 10 bytes and no fault end in the window, two raw-queue
+	 * entries free */
+	w_mtake = m68k_mode && w_gd_v && w_gd_known && (w_gd_route == 2'd2) && w_gd_mce_v && (r_h2_own == 7'd0) &&
+		  (r_al_n >= 5'd10) && !r_al_fault_end && (w_occ_free >= 3'd2) && (r_hand_n == 2'd0) && !w_h2_rs;
+	/* E3: the plain routine words at the read's pc */
+	/* (they share dec68k's two hand ports with the model's entries this
+	 * cycle, behind them: the model's are older -- the RTL takes at the pc
+	 * the model's tick left) */
+	w_e3_n = 2'd0;
+	if(m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (r_hand_n != 2'd2) && !(n_rs_new || r_rs_new || be_dq_clear) &&
+	   r_mcw0[32] && (w_occ_free > 3'(r_hand_n)))
+	  begin
+	     w_e3_n = (r_mcw1[32] && (r_hand_n == 2'd0) && (w_occ_free >= 3'd2)) ? 2'd2 : 2'd1;
+	  end
+	w_h2_terms = {n_rs_new || r_rs_new || be_dq_clear, r_mcw0[32], r_mcw_v, r_hand_n == 2'd2, w_occ_free <= 3'(r_hand_n),
+		      r_e3_own != 6'd0,
+		      m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (r_hand_n != 2'd2) && (w_occ_free > 3'(r_hand_n)) &&
+		      !(n_rs_new || r_rs_new || be_dq_clear),
+		      (w_occ_free >= 3'd2) && (r_hand_n == 2'd0), w_mtake, r_al_fault_end, r_al_n >= 5'd10, w_gd_mce_v, w_gd_route == 2'd2, r_rs_new, n_rs_new, be_dq_clear, r_h2_own != 7'd0, w_h2_rs, (w_occ_free != 3'd0) && (r_hand_n == 2'd0),
+		      w_gd_v, w_gd_pla, w_gd_known, w_gd_v, w_h2_take};
      end
    /* D1: the decode pc */
    always_comb
@@ -728,6 +833,18 @@ module fe_cxx(clk,
 	     n_dpc = r_dp_mpc;
 	     t_dp_how = 3'd3;
 	  end
+	else if(w_take)
+	  begin
+	     /* H3: the RTL took the PLA record at r_gd_pc2 */
+	     n_dpc = w_vf_pred ? w_vf_ptgt : w_rc_npc;
+	     t_dp_how = 3'd5;
+	  end
+	else if(w_mtake)
+	  begin
+	     /* E1: the RTL entered the routine of the instruction at r_gd_pc2 */
+	     n_dpc = w_rc_npc;
+	     t_dp_how = 3'd6;
+	  end
      end
    always_ff@(posedge clk)
      begin
@@ -746,7 +863,8 @@ module fe_cxx(clk,
 	     .note_frec(w_vf_frec), .note_slot(w_vf_slot), .note_btb(w_vf_btb), .note_pht(w_vf_pht), .note_ind(w_vf_ind),
 	     .note_rts(w_vf_rts));
    gdec68k gd(.clk(clk), .reset(reset | !m68k_mode), .in_v(r_gd_pc_v), .in_b(w_al_win), .in_n(w_al_n),
-	      .out_v(w_gd_v), .out_known(w_gd_known), .out_full(w_gd_full), .out_len(w_gd_len), .out_route(w_gd_route), .out_cls(w_gd_cls));
+	      .out_v(w_gd_v), .out_known(w_gd_known), .out_full(w_gd_full), .out_len(w_gd_len), .out_route(w_gd_route), .out_cls(w_gd_cls), .out_pla(w_gd_pla),
+	      .out_map(w_gd_map), .out_mce_v(w_gd_mce_v), .out_mce(w_gd_mce));
    fetch68k f4(.clk(clk), .reset(reset), .cmd_v(m68k_mode & r_f4_v), .cmd(r_f4_cmd),
 	       .core_rs_v(m68k_mode & restart_valid), .core_rs_pc(32'(restart_pc)), .core_rs_mc(restart_mc),
 	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words),
@@ -762,6 +880,8 @@ module fe_cxx(clk,
 	       .ret_frec(m68k_mode ? retire_frec : 6'd0), .fr_ht(w_fr_ht), .fr_stall(w_fr_stall), .fr_bad(w_fr_bad),
 	       .vf_ok(w_vf_ok), .vf_end(w_rc_npc), .vf_rs_v(w_vf_rs_v), .vf_rs_tk(w_vf_rs_tk), .vf_rs_tgt(w_vf_rs_tgt),
 	       .vf_rs_incl(w_vf_rs_incl), .vf_rs_hop(w_vf_rs_hop), .vf_used(w_vf_used), .vf_fb(w_vf_fb),
+	       .dt_v(w_take | w_mtake), .dt_end(w_rc_npc), .dt_pred(w_take & w_vf_pred), .dt_bi(w_vf_bi), .dt_rs(w_take),
+	       .cmd_flush(w_f4_flush),
 	       .al_v(w_al_v), .al_frec(w_al_frec), .al_line(w_al_line), .al_ghr(w_al_ghr), .ret_ghr(w_ret_ghr),
 	       .ret_top(w_ret_top), .ret_top_v(w_ret_top_v),
 	       .st(w_f4_st), .st_line(w_f4_st_line), .st_sup(w_f4_st_sup));
@@ -833,8 +953,9 @@ module fe_cxx(clk,
    /* the raw instruction queue and its decode register (dec68k.sv) */
    dec68k dec(.clk(clk), .reset(reset | !m68k_mode), .dq_clear(be_dq_clear), .restart_valid(restart_valid),
 	      .dec_ok(w_dec_ok), .xflush(w_xflush0), .dq_free(be_dq_free), .pla_only(pla_only),
-	      .hand_n(r_hand_n), .hand_len(r_hand_len), .hand_clen(w_hclen), .hand_uop(w_hslot),
-	      .hand_pla(r_hand_pla), .hand_sys(r_hand_sys), .hand_rec(r_hand_rec), .free_entries(w_seq_free),
+	      .hand_n(w_dhand_n), .hand_len(w_dhand_len), .hand_clen(w_dhand_clen), .hand_uop(w_hslot),
+	      .hand_pla(w_dhand_pla), .hand_sys(w_dhand_sys), .hand_rec(w_dhand_rec), .free_entries(w_seq_free),
+	      .occ_free(w_occ_free),
 	      .d_wr(w_dwr), .d_slot(w_s), .d_lv(w_lv), .d_nfield(w_dnfield));
 
    /* lane k's depth: the lanes before it (uisa_uop's rule: a call pushes
@@ -1055,18 +1176,18 @@ module fe_cxx(clk,
 	begin : hu
 	   localparam int F = g / 4, K = g % 4;
 	   uop_t u, wb, cc;
-	   assign t_hu[F][K] = with_frec(u, r_hand[F][K].frec);
-	   assign t_hwb[F][K] = with_frec(wb, r_hand[F][K].frec);
-	   assign t_hc[F][K] = with_frec(cc, r_hand[F][K].frec);
+	   assign t_hu[F][K] = with_frec(u, w_hl[F][K].frec);
+	   assign t_hwb[F][K] = with_frec(wb, w_hl[F][K].frec);
+	   assign t_hc[F][K] = with_frec(cc, w_hl[F][K].frec);
 	   uisa_uop #(.GUEST_JR(1)) c (.xflush(1'b0), .xflush_op(be_xflush_op),
-				       .iacc_exc(r_hand[F][K].ifault), .iacc_mmu(ifault_mmu(r_hand[F][K].isup)),
+				       .iacc_exc(w_hl[F][K].ifault), .iacc_mmu(ifault_mmu(w_hl[F][K].isup)),
 				       .gidx_valid(1'b0), .gidx(5'd0),
-				       .dec(fe_fields_dec(r_hand[F][K].op, r_hand[F][K].rd, r_hand[F][K].rs1, r_hand[F][K].rs2, r_hand[F][K].imm)),
-				       .raw_insn(r_hand[F][K].tag[31:0]),
-				       .pc(r_hand[F][K].pc), .npc(r_hand[F][K].npc), .pred(r_hand[F][K].pred),
-				       .pred_target(r_hand[F][K].ptgt), .bpu_idx(r_hand[F][K].bpu), .fold(!no_fold),
-				       .bwb(r_hand[F][K].bwb), .binc(r_hand[F][K].binc),
-				       .csp(3'd1), .crack(r_hand[F][K].mc ? mc_crack : 6'd0),
+				       .dec(fe_fields_dec(w_hl[F][K].op, w_hl[F][K].rd, w_hl[F][K].rs1, w_hl[F][K].rs2, w_hl[F][K].imm)),
+				       .raw_insn(w_hl[F][K].tag[31:0]),
+				       .pc(w_hl[F][K].pc), .npc(w_hl[F][K].npc), .pred(w_hl[F][K].pred),
+				       .pred_target(w_hl[F][K].ptgt), .bpu_idx(w_hl[F][K].bpu), .fold(!no_fold),
+				       .bwb(w_hl[F][K].bwb), .binc(w_hl[F][K].binc),
+				       .csp(3'd1), .crack(w_hl[F][K].mc ? mc_crack : 6'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 				       .fetch_cycle(64'd0),
 `endif
@@ -1090,8 +1211,8 @@ module fe_cxx(clk,
 	       w_hslot[f][k] = '0;
 	     for(int k = 0; k < 4; k++)
 	       begin
-		  l = r_hand[f][k];
-		  if((3'(k) < r_hand_len[f]) && !r_hand_pla[f] && (n < 4))
+		  l = w_hl[f][k];
+		  if((3'(k) < w_hl_len[f]) && !w_hl_pla[f] && (n < 4))
 		    begin
 		       d = fe_fields_dec(l.op, l.rd, l.rs1, l.rs2, l.imm);
 		       two = !t_hu[f][k].eoi;
@@ -1130,23 +1251,23 @@ module fe_cxx(clk,
 			 n = 5;
 		    end
 	       end
-	     w_hclen[f] = r_hand_pla[f] ? r_hand_clen[f] : 3'(n);
+	     w_hclen[f] = w_hl_pla[f] ? w_hl_clen[f] : 3'(n);
 	  end
      end
    always_ff@(negedge clk)
      begin
 	for(int f = 0; f < 2; f++)
 	  begin
-	     if(m68k_mode && !reset && (2'(f) < r_hand_n) && !r_hand_pla[f] &&
-		((w_hclen[f] == 3'd0) || (w_hclen[f] > 3'd4) || (w_hclen[f] > r_hand_clen[f])))
+	     if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] &&
+		((w_hclen[f] == 3'd0) || (w_hclen[f] > 3'd4) || (w_hclen[f] > w_hl_clen[f])))
 	       begin
 		  $display("FE SLOTS: piece %0d of %0d field uops is %0d core uops, the model's count %0d", f,
-			   r_hand_len[f], w_hclen[f], r_hand_clen[f]);
+			   w_hl_len[f], w_hclen[f], w_hl_clen[f]);
 		  $stop;
 	       end
 	     for(int k = 0; k < 4; k++)
 	       begin
-		  if(m68k_mode && !reset && (2'(f) < r_hand_n) && !r_hand_pla[f] && (3'(k) < r_hand_len[f]) &&
+		  if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] && (3'(k) < w_hl_len[f]) &&
 		     !t_hu[f][k].eoi && !t_hwb[f][k].eoi)
 		    begin
 		       $display("FE SLOTS: a three-uop crack (uop_c) in a handed piece");
@@ -1348,6 +1469,132 @@ module fe_cxx(clk,
       end
    endfunction
 
+   /* E1: the entry's lanes (fe68k.cc enter_mc): addi x1 = opword, x2 / x3 =
+    * the 8 bytes after it, x4 = pc + length, gpc = pc; the last ends the ICQ
+    * instruction; tags consecutive from the model's next; the head block's
+    * record.  w_hl*: the lanes handed this cycle -- the entry's two pieces
+    * when the RTL enters (the model hands nothing then), else the model's */
+   always_comb
+     begin
+	for(int k = 0; k < 5; k++)
+	  begin
+	     w_ml[k] = '0;
+	     w_ml[k].valid = 1'b1;
+	     w_ml[k].op = UISA_ADDI;
+	     w_ml[k].rd = (k == 4) ? 6'd48 : 6'(k + 1);
+	     w_ml[k].pc = r_gd_pc2;
+	     w_ml[k].npc = w_rc_npc;
+	     w_ml[k].ptgt = w_rc_npc;
+	     w_ml[k].eoi = (k == 4);
+	     w_ml[k].frec = {1'b1, r_al_blk[538 +: 5]};
+	     w_ml[k].tag = r_next_tag + 64'(k);
+	  end
+	w_ml[0].imm = {16'd0, w_rc_op};
+	w_ml[1].imm = r_al_win[159:128];
+	w_ml[2].imm = r_al_win[127:96];
+	w_ml[3].imm = w_rc_npc;
+	w_ml[4].imm = r_gd_pc2;
+	for(int k = 0; k < 2; k++)
+	  begin
+	     w_ed[k] = uisa_decode((k == 0) ? r_mcw0[31:0] : r_mcw1[31:0]);
+	     w_el[k] = '0;
+	     w_el[k].valid = 1'b1;
+	     w_el[k].op = w_ed[k].op;
+	     w_el[k].rd = w_ed[k].rd;
+	     w_el[k].rs1 = w_ed[k].rs1;
+	     w_el[k].rs2 = w_ed[k].rs2;
+	     w_el[k].imm = w_ed[k].imm;
+	     w_el[k].pc = r_mcw_a + 32'(4 * k);
+	     w_el[k].npc = r_mcw_a + 32'(4 * k + 4);
+	     w_el[k].ptgt = r_mcw_a + 32'(4 * k + 4);
+	     w_el[k].eoi = 1'b1;
+	     w_el[k].mc = 1'b1;
+	     w_el[k].frec = r_mc_frec;
+	     w_el[k].tag = r_next_tag + 64'(k);
+	  end
+	w_hl_n = w_mtake ? 2'd2 : r_hand_n + w_e3_n;
+	for(int f = 0; f < 2; f++)
+	  begin
+	     w_hl_len[f] = r_hand_len[f];
+	     w_hl_clen[f] = r_hand_clen[f];
+	     w_hl_pla[f] = r_hand_pla[f];
+	     for(int k = 0; k < 4; k++)
+	       begin
+		  w_hl[f][k] = r_hand[f][k];
+	       end
+	  end
+	if(w_mtake)
+	  begin
+	     w_hl_len[0] = 3'd4;
+	     w_hl_clen[0] = 3'd4;
+	     w_hl_len[1] = 3'd1;
+	     w_hl_clen[1] = 3'd1;
+	     w_hl_pla[0] = 1'b0;
+	     w_hl_pla[1] = 1'b0;
+	     for(int k = 0; k < 4; k++)
+	       begin
+		  w_hl[0][k] = w_ml[k];
+		  w_hl[1][k] = '0;
+	       end
+	     w_hl[1][0] = w_ml[4];
+	  end
+	if(w_e3_n != 2'd0)
+	  begin
+	     /* the RTL's words in the entries after the model's */
+	     for(int f = 0; f < 2; f++)
+	       begin
+		  if(2'(f) >= r_hand_n)
+		    begin
+		       w_hl_len[f] = 3'd1;
+		       w_hl_clen[f] = 3'd2;   /* (a writeback store or a cracked access: the slots count) */
+		       w_hl_pla[f] = 1'b0;
+		       for(int k = 0; k < 4; k++)
+			 begin
+			    w_hl[f][k] = '0;
+			 end
+		       w_hl[f][0] = w_el[f - int'(r_hand_n)];
+		    end
+	       end
+	  end
+     end
+
+   /* H3: the RTL take's record, and dec68k's hand port: the take's record
+    * in entry 0 when it takes (the model handed nothing: r_hand_n is 0),
+    * else the model's */
+   always_comb
+     begin
+	/* (gdec68k's read: the decoder's opword is rec68k's, STOP as MOVE #imm,SR) */
+	w_dt_map = w_gd_map;
+	w_dt_rec.op = w_rc_op;
+	w_dt_rec.w = w_rc_w;
+	w_dt_rec.pc = r_gd_pc2;
+	w_dt_rec.npc = w_rc_npc;
+	w_dt_rec.pred = w_vf_pred;
+	w_dt_rec.ptgt = w_vf_pred ? w_vf_ptgt : w_rc_npc;
+	w_dt_rec.bpu = (w_vf_cls != 3'd0) ? r_bpu_next : '0;
+	w_dt_rec.frec = {1'b1, w_vf_frec};
+	w_dt_rec.tag = r_next_tag;
+	w_dt_rec.base = w_dt_map.base;
+	w_dt_rec.len = w_dt_map.len;
+	w_dhand_n = w_take ? 2'd1 : w_hl_n;
+	for(int f = 0; f < 2; f++)
+	  begin
+	     w_dhand_len[f] = w_hl_len[f];
+	     w_dhand_clen[f] = w_hclen[f];
+	     w_dhand_pla[f] = w_hl_pla[f];
+	     w_dhand_sys[f] = r_hand_sys[f];
+	     w_dhand_rec[f] = r_hand_rec[f];
+	  end
+	if(w_take)
+	  begin
+	     w_dhand_len[0] = w_dt_map.len;
+	     w_dhand_clen[0] = w_dt_map.clen[2:0];
+	     w_dhand_pla[0] = 1'b1;
+	     w_dhand_sys[0] = 1'b0;
+	     w_dhand_rec[0] = w_dt_rec;
+	  end
+     end
+
    function automatic fe_lane_t hand_uop(input int f, input int k);
       hand_uop = fo_lane(fe68k_hand(f, k, 0), fe68k_hand(f, k, 1), fe68k_hand(f, k, 2), fe68k_hand(f, k, 3),
 			 fe68k_hand(f, k, 4), fe68k_hand(f, k, 5), fe68k_hand(f, k, 6), fe68k_hand(f, k, 7),
@@ -1430,13 +1677,42 @@ module fe_cxx(clk,
 `endif
 	     fe68k_r3(w_vf_used ? 1 : 0, w_vf_fb ? 1 : 0, (r_note[47] && w_nt_rtl) ? 1 : 0, (r_note[47] && !w_nt_rtl) ? 1 : 0);
 	     fe68k_fr(int'(w_fr_ht), w_fr_stall ? 1 : 0, w_fr_bad ? 1 : 0, m68k_mode ? int'(retire_frec) : 0);
+	     if(!reset && (w_e3_n != 2'd0))
+	       begin
+		  if(w_take || w_mtake || (r_dp_ev != 2'd0))
+		    begin
+		       $display("FE E3: plain routine words at %x in a cycle with a 68k take or decode-pc move", r_mcw_a);
+		       $stop;
+		    end
+		  fe68k_h3(int'(r_mcw_a), int'(r_mcw_a + 32'(4 * int'(w_e3_n))), 0, 0, int'(r_next_tag[31:0]),
+			   int'(r_next_tag[63:32]), 2 + int'(w_e3_n));
+	       end
+	     if(!reset && (w_take || w_mtake))
+	       begin
+		  if((r_dp_ev != 2'd0) || r_note[47])
+		    begin
+		       $display("FE H3: the RTL took %x in a cycle the model moved the decode pc (%0d) or sent a note (%b)",
+				r_gd_pc2, r_dp_ev, r_note[47]);
+		       $stop;
+		    end
+		  fe68k_h3(int'(r_gd_pc2), int'(n_dpc), w_take ? int'(w_dt_rec.bpu) : 0, (w_take && (w_vf_cls != 3'd0)) ? 1 : 0,
+			   int'(r_next_tag[31:0]), int'(r_next_tag[63:32]), w_take ? 1 : 2);
+	       end
 	     fe68k_dp(int'(n_dpc), int'(t_dp_how));
 	     fe68k_gd_rsp(w_gd_v ? 1 : 0, w_gd_known ? 1 : 0, w_gd_full ? 1 : 0, int'(w_gd_len), int'(w_gd_route), int'(w_gd_cls),
 			  int'(r_al_n), r_al_win,
-			  {10'd0, w_rc_op, w_rc_w, w_rc_npc, w_rc_rec_v, w_rc_rec_cls, w_rc_rec_tk, w_rc_rec_tgt,
+			  {9'd0, w_gd_pla, w_rc_op, w_rc_w, w_rc_npc, w_rc_rec_v, w_rc_rec_cls, w_rc_rec_tk, w_rc_rec_tgt,
 			   w_rc_dtgt_v, w_rc_dtgt},
 			  {39'd0, w_vf_cls, w_vf_direct, w_vf_pred, w_vf_ptgt, w_vf_bi, w_vf_rs_v, w_vf_rs_tk, w_vf_rs_tgt,
 			   w_vf_rs_incl, w_vf_rs_hop, w_vf_bogus, w_vf_frec, w_vf_slot, w_vf_btb, w_vf_pht, w_vf_ind, w_vf_rts});
+	     fe68k_h2(int'(w_h2_terms), int'(r_gd_pc2));
+	     /* the two-level opword table (cmap68k) against the full one */
+	     if(!reset && w_gd_v && (w_gd_map != pla_map_rom[w_rc_op]))
+	       begin
+		  $display("FE CMAP: opword %04x reads %x, the full map %x", w_rc_op, w_gd_map, pla_map_rom[w_rc_op]);
+		  $stop;
+	       end
+	     fe68k_mc_words(r_mcw_v ? 1 : 0, int'(r_mcw_a), int'(r_mcw0[31:0]), int'(r_mcw1[31:0]));
 	     fe68k_tick(reset ? 1 : 0, (w_dwr & !be_dq_clear) ? int'(w_dnfield) : 0, 0,
 			be_dq_clear ? 1 : 0, be_dec_active ? 1 : 0, be_dec_hold ? 1 : 0,
 			restart_valid ? 1 : 0, 32'(restart_pc), (restart_mc ? 1 : 0) | (restart_irq ? 2 : 0),
@@ -1466,6 +1742,20 @@ module fe_cxx(clk,
 		       r_hand[f][k] <= (k < fe68k_hand(f, 0, 16) && fe68k_hand(f, 0, 17) == 0) ? hand_uop(f, k) : '0;
 		    end
 	       end
+	     /* H3: the next bpu index and tag, after this tick's hand-over tagged its uops */
+	     r_bpu_next <= `LG_BPU_TBL_SZ'(fe68k_out(FO_BPU_NEXT));
+	     r_next_tag <= {32'(fe68k_out(FO_NEXT_TAG_HI)), 32'(fe68k_out(FO_NEXT_TAG))};
+	     /* E2: the next tick's routine words */
+	     begin
+		int ma;
+		ma = fe68k_out(FO_MPC_NEXT);
+		r_mcw_v <= !reset && (ma != -1);
+		r_mcw_a <= 32'(ma);
+		r_mcw0 <= mc_rom[13'(ma >>> 2)];
+		r_mcw1 <= mc_rom[13'((ma >>> 2) + 1)];
+	     end
+	     r_e3_own <= 6'(fe68k_out(FO_OWN_MC));
+	     r_mc_frec <= 6'(fe68k_out(FO_MC_FREC));
 	     r_iwalk_req <= fe68k_out(FO_IWALK_REQ) != 0;
 	     r_iwalk_va <= fe68k_out(FO_IWALK_VA);
 	     r_iwalk_sup <= fe68k_out(FO_IWALK_SUP) != 0;
@@ -1501,6 +1791,7 @@ module fe_cxx(clk,
 		r_gd_pc <= gdc[31:0];
 		r_dp_ev <= reset ? 2'd0 : gdc[34:33];
 		r_dp_mpc <= gdc[31:0];
+		r_h2_own <= reset ? 7'h08 : gdc[45:39];
 	     end
 	  end
 	else
@@ -1523,6 +1814,9 @@ module fe_cxx(clk,
 	     r_f4_v <= 1'b0;
 	     r_gd_pc_v <= 1'b0;
 	     r_dp_ev <= 2'd0;
+	     r_h2_own <= 7'h08;
+	     r_mcw_v <= 1'b0;
+	     r_e3_own <= 6'h20;
 	     r_note <= 64'd0;
 	  end
 	/* FETCH-L2: the L2's L1I drops reach the model's L1I */

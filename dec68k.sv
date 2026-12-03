@@ -4,6 +4,7 @@
 `include "fe_seq.vh"
 `include "pla68k_imm.vh"
 `include "pla68k_cf.vh"
+`include "pla68k_crows_x.vh"
 
 /* dec68k: the 68k front end's raw instruction queue and 4-uop decode
  * (docs/FE68K_RTL.md "4-uop decode").
@@ -43,7 +44,7 @@
  *            entry, the decode register and the entries handed the cycle
  *            before (the model cleared its queue) */
 module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_only,
-	      hand_n, hand_len, hand_clen, hand_uop, hand_pla, hand_sys, hand_rec, free_entries,
+	      hand_n, hand_len, hand_clen, hand_uop, hand_pla, hand_sys, hand_rec, free_entries, occ_free,
 	      d_wr, d_slot, d_lv, d_nfield);
    localparam LG_NQ = 2;
    localparam NQ = 1 << LG_NQ;
@@ -70,6 +71,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    input logic hand_sys[2];          /* a front-end system piece: the reset sequence or a decode stop (PLA-only mode lets it through) */
    input pla_rec_t hand_rec[2];
    output logic [LG_NQ:0] free_entries;
+   /* H3: the free entries before this cycle's hand (fe_cxx.sv's take gates on it: free_entries depends on the take) */
+   output logic [LG_NQ:0] occ_free;
    /* the decode register's group: written into the core's queue this cycle */
    output logic d_wr;
    output fe_cslot_t d_slot[4];  /* lane k's core slot (u's flow bits are the packer's) */
@@ -94,11 +97,29 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    logic t_restart, t_rew, t_room_ok, t_take0, t_take1;
    logic [LG_NQ:0] t_h1, t_di1;
    logic [3:0] t_room, t_dcnt;
-   logic [PLA_ROW_A-1:0] t_ra[6];
+   logic [CROW_DA-1:0] t_ra[6];
+   /* the core rows' dictionary indexes (pla68k_crix): read at the edge a
+    * record enters the queue, by its base (w_ix, a registered read), and
+    * written beside the entry at the next edge (r_ridx); an entry read the
+    * cycle after it entered takes the read's (ridx_of) */
+   logic [4*CROW_DA-1:0] w_ix[2];
+   logic [4*CROW_DA-1:0] r_ridx[NQ];
+   logic 		 r_ixv[2];
+   logic [LG_NQ-1:0] 	 r_ixs[2];
+   function automatic logic [4*CROW_DA-1:0] ridx_of(input logic [LG_NQ-1:0] e);
+      ridx_of = r_ridx[e];
+      for(int i = 0; i < 2; i++)
+	begin
+	   if(r_ixv[i] && (r_ixs[i] == e))
+	     ridx_of = w_ix[i];
+	end
+   endfunction
    pla_crow_t w_row[6];
 
    assign free_entries = (LG_NQ+1)'(NQ) - (r_tail - r_ihead) - (LG_NQ+1)'(hand_n);
+   assign occ_free = (LG_NQ+1)'(NQ) - (r_tail - r_ihead);
 
+   pla68k_crix crix(.clk(clk), .a0(hand_rec[0].base), .a1(hand_rec[1].base), .q0(w_ix[0]), .q1(w_ix[1]));
    /* decoder 0's rows (two copies), decoder 1's (one) */
    pla68k_crows rows0(.clk(clk), .en(1'b1), .a0(t_ra[0]), .a1(t_ra[1]), .q0(w_row[0]), .q1(w_row[1]));
    pla68k_crows rows1(.clk(clk), .en(1'b1), .a0(t_ra[2]), .a1(t_ra[3]), .q0(w_row[2]), .q1(w_row[3]));
@@ -284,22 +305,23 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	  begin
 	     n_head = n_ihead;
 	  end
-	/* the ROM reads for the head two entries, from flops */
+	/* the ROM reads for the head two entries, from flops: their rows'
+	 * dictionary indexes */
 	for(int k = 0; k < 4; k++)
 	  begin
-	     t_ra[k] = r_rec[h0].base + PLA_ROW_A'(k);
+	     t_ra[k] = ridx_of(h0)[CROW_DA * k +: CROW_DA];
 	  end
-	t_ra[4] = r_rec[h1].base;
-	t_ra[5] = r_rec[h1].base + PLA_ROW_A'(1);
+	t_ra[4] = ridx_of(h1)[0 +: CROW_DA];
+	t_ra[5] = ridx_of(h1)[CROW_DA +: CROW_DA];
 	if((r_dv0 | r_dv1) && !d_wr && !t_rew)
 	  begin
 	     /* held: read the decode register's rows again */
 	     for(int k = 0; k < 4; k++)
 	       begin
-		  t_ra[k] = r_rec[w0].base + PLA_ROW_A'(k);
+		  t_ra[k] = ridx_of(w0)[CROW_DA * k +: CROW_DA];
 	       end
-	     t_ra[4] = r_rec[w1].base;
-	     t_ra[5] = r_rec[w1].base + PLA_ROW_A'(1);
+	     t_ra[4] = ridx_of(w1)[0 +: CROW_DA];
+	     t_ra[5] = ridx_of(w1)[CROW_DA +: CROW_DA];
 	  end
 	n_tail = r_tail;
 	if(t_restart)
@@ -364,6 +386,30 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	     for(int k = 0; k < 4; k++)
 	       begin
 		  r_uop[i][k] <= n_uop[i][k];
+	       end
+	  end
+     end
+
+   /* the dictionary indexes: the records entering at this edge (slots r_tail
+    * + i, none on a restart) are read now; the read goes beside its entry at
+    * the next edge */
+   logic [LG_NQ:0] t_wslot[2];
+   always_comb
+     begin
+	for(int i = 0; i < 2; i++)
+	  begin
+	     t_wslot[i] = r_tail + (LG_NQ+1)'(i);
+	  end
+     end
+   always_ff@(posedge clk)
+     begin
+	for(int i = 0; i < 2; i++)
+	  begin
+	     r_ixv[i] <= !reset && !t_restart && (2'(i) < hand_n) && hand_pla[i];
+	     r_ixs[i] <= t_wslot[i][LG_NQ-1:0];
+	     if(r_ixv[i])
+	       begin
+		  r_ridx[r_ixs[i]] <= w_ix[i];
 	       end
 	  end
      end

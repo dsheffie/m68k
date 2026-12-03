@@ -3,7 +3,8 @@
  * window of up to 22 bytes (the longest 68k instruction), whatever lines the
  * bytes came from: no predecode, nothing stored with the L1I.
  *
- * The length ROM (ild68k_rom, gen_ild68k from the model's predecode) gives
+ * The length ROM (gen_ild68k from the model's predecode; since the merge, the
+ * PLA map's ild field: one opword-indexed table, two levels, cmap68k) gives
  * each opword's length with brief-format extension words, its route
  * (fe68k.cc PDR_*: 0 PLA, 1 long flow, 2 millicode, 3 out of the slice or an
  * exception) and class (PD_*), or "not known from the opword" (inc: the
@@ -22,9 +23,14 @@
  * Timing: the window is registered and the ROM read at the same edge; the
  * answer (out_*) is combinational from those flops the next cycle.
  *
+ *   out_pla    H1: the ROM's pla bit -- the instruction is a PLA record
+ *              (fe68k.cc pla_shape, for every extension word gen_ild68k
+ *              probes; an indexed EA's never is), when out_known
  *   out_known  the length, route and class are this decoder's: clear for an
  *              opword the ROM does not know, a reserved full-format word, or
  *              a window too short for the extension words or the length */
+`include "pla68k.vh"
+
 module gdec68k(input logic clk,
 	       input logic 	   reset,
 	       input logic 	   in_v,
@@ -35,12 +41,21 @@ module gdec68k(input logic clk,
 	       output logic 	   out_full,
 	       output logic [4:0]  out_len,
 	       output logic [1:0]  out_route,
-	       output logic [3:0]  out_cls);
+	       output logic [3:0]  out_cls,
+	       output logic 	   out_pla,
+	       /* the opword's PLA map entry (pla68k_map.hex), read with the
+		* length ROM: a PLA record's template (H3), and (E1) a millicode
+		* opword whose routine the RTL enters itself (out_mce_v: kind
+		* 3, clen[3]) and the routine's byte address (out_mce: the word
+		* index in {len[0], base}) */
+	       output pla_map_t 	   out_map,
+	       output logic 	   out_mce_v,
+	       output logic [14:0] out_mce);
 
    logic 		   r_v;
    logic [175:0] 	   r_b;
    logic [4:0] 		   r_n;
-   logic [12:0] 	   w_q;
+   logic [13:0] 	   w_q;
    logic [15:0] 	   t_rop;
 
    always_comb
@@ -48,7 +63,14 @@ module gdec68k(input logic clk,
 	t_rop = in_b[175:160];
 	t_rop = (t_rop == 16'h4e72) ? 16'h46fc : t_rop;   /* STOP runs as MOVE #imm,SR (fe68k.cc stop_as_move_sr) */
      end
-   ild68k_rom rom(.clk(clk), .en(in_v), .op(t_rop), .q(w_q));
+   /* the opword's PLA map entry: its ild field is the length ROM's word
+    * (gen_cf merges ild68k_map.hex in: one opword ROM) */
+   pla_map_t 		   w_map;
+   cmap68k mrom(.clk(clk), .en(in_v), .op(t_rop), .q(w_map));
+   assign w_q = w_map.ild;
+   assign out_map = w_map;
+   assign out_mce_v = (w_map.kind == 3'd3) && w_map.clen[3];
+   assign out_mce = {w_map.len[0], w_map.base, 2'b00};
 
    always_ff@(posedge clk)
      begin
@@ -106,6 +128,7 @@ module gdec68k(input logic clk,
 	out_len = t_len[4:0];
 	out_cls = t_rsvd ? 4'd0 : w_q[5:2];
 	out_route = t_rsvd ? 2'd3 : w_q[1:0];
+	out_pla = w_q[13] && !t_rsvd && !out_full;
      end
    assign out_v = r_v;
 

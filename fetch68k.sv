@@ -51,6 +51,20 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		input logic 	     vf_rs_incl,
 		input logic [1:0]    vf_rs_hop,
 		input logic [1023:0] cmd,
+		/* H3 (FE68K.md "H"): the RTL's take of a PLA record this cycle
+		 * (fe_cxx.sv w_take), applied in stage A after the model's
+		 * commands, as the model's decode applied its own: the verify
+		 * stage's resteer of block dt_bi at the instruction's end dt_end
+		 * (dt_rs_*), then the pop -- the blocks through dt_bi when it is
+		 * predicted taken, else the head blocks that end by dt_end */
+		input logic 	     dt_v,
+		input logic [31:0]   dt_end,
+		input logic 	     dt_pred,
+		input logic [1:0]    dt_bi,
+		input logic 	     dt_rs,   /* (E1: a millicode entry has no resteer) */
+		/* H3: this cycle's commands drop or redirect the queue (an
+		 * invalidate, the restart, a steer): no take may apply here */
+		output logic 	     cmd_flush,
 		/* the core's restart, in its cycle (held until acked: the first
 		 * cycle is the new one) */
 		input logic 	     core_rs_v,
@@ -351,10 +365,39 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		  n_out = 3'd0;
 		  n_fpc = w_rs_pc;
 	       end
-	     /* decode's commands, in order */
-	     for(int c = 0; c < 6; c++)
+	     /* decode's commands, in order; then (H3) the RTL take's resteer
+	      * and pop (op 5: the head blocks that end by e, the model's
+	      * pop_done) */
+	     for(int c = 0; c < 8; c++)
 	       begin
-		  t_c = cmd[256 + 128 * c +: 128];
+		  if(c < 6)
+		    begin
+		       t_c = cmd[256 + 128 * c +: 128];
+		    end
+		  else if(c == 6)
+		    begin
+		       t_c = '0;
+		       if(dt_v && dt_rs && vf_rs_v)
+			 begin
+			    t_c[3:0] = 4'd2;
+			    t_c[6:4] = {1'b0, dt_bi};
+			    t_c[8] = vf_rs_tk;
+			    t_c[9] = vf_rs_incl;
+			    t_c[11:10] = vf_rs_hop;
+			    t_c[63:32] = dt_end;
+			    t_c[95:64] = vf_rs_tgt;
+			 end
+		    end
+		  else
+		    begin
+		       t_c = '0;
+		       if(dt_v)
+			 begin
+			    t_c[3:0] = dt_pred ? 4'd1 : 4'd5;
+			    t_c[6:4] = {1'b0, dt_bi} + 3'd1;
+			    t_c[63:32] = dt_end;
+			 end
+		    end
 		  t_op = t_c[3:0];
 		  t_k = t_c[6:4];
 		  t_e = t_c[63:32];
@@ -445,6 +488,27 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		  else if(t_op == 4'd4)
 		    begin
 		       n_spec = h_push(n_spec, t_v);
+		    end
+		  else if(t_op == 4'd5)
+		    begin
+		       /* H3: pop the head blocks filled, not ending taken, and
+			* ending by e (fe68k.cc pop_done) */
+		       t_k = 3'd0;
+		       for(int j = 0; j < NQ; j++)
+			 begin
+			    if((3'(j) == t_k) && (t_k < n_qn) && n_q[j].filled && !n_q[j].taken && (n_q[j].fin <= t_e))
+			      begin
+				 t_k = t_k + 3'd1;
+			      end
+			 end
+		       for(int j = 0; j < NQ; j++)
+			 begin
+			    if(3'(j) + t_k < 3'(NQ))
+			      begin
+				 n_q[j] = n_q[j + int'(t_k)];
+			      end
+			 end
+		       n_qn = n_qn - t_k;
 		    end
 	       end
 	  end
@@ -682,6 +746,14 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    assign st_line = r_st_line;
    assign st_sup = r_st_sup;
    assign view_qn = t_a_qn;
+   always_comb
+     begin
+	cmd_flush = cmd_v && (w_inv || w_rs);
+	for(int c = 0; c < 6; c++)
+	  begin
+	     cmd_flush = cmd_flush || (cmd_v && (cmd[256 + 128 * c +: 4] == 4'd3));
+	  end
+     end
    assign fr_ht = {r_fr_head, r_fr_tail};
    assign fr_stall = t_fr_stall;
    assign fr_bad = t_fr_bad;

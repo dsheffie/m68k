@@ -29,6 +29,17 @@ struct stats_t {
   uint64_t restarts = 0;
   uint64_t fetches = 0;      /* fetch-port lines requested */
   uint64_t jret_preds = 0;   /* RTSes predicted as jumps (fe68k.cc jret_t) */
+  /* H2: the RTL's take against the model's: both; the RTL's only, by the
+   * model's decode (fe68k.cc H2_WHY_*, then another pc); the model's only,
+   * by the RTL's first reason (no pc, a restart, unknown, the pla bit, the
+   * model owns it -- h2_own by H2_OWN_* --, no room, other) */
+  uint64_t h2_rs[3] = {0};   /* (a restart's: a queue clear, its first cycle, its second) */
+  uint64_t h2_bytes_short = 0, h2_queue_room = 0;   /* (of those: the model's run under 4 bytes; the model's queue with room in the raw queue) */
+  uint64_t h3_takes = 0, h3_leaves = 0, h3_leave_run = 0, e1_entries = 0;
+  uint64_t e2_rtl = 0, e2_model = 0;
+  uint64_t e3_words = 0, e3_leaves = 0, e3_miss[7] = {0};   /* E3: plain routine words the RTL took; the model's leaves */   /* E2: routine words from the RTL ROM's read, from the model's */   /* H3: the RTL's takes; the model's leaves (and the longest run at one pc) */
+  uint64_t h2_both = 0, h2_rtl_only[8] = {0}, h2_model_only[7] = {0}, h2_own[7] = {0};
+  uint64_t h1_checked = 0, h1_pla = 0, h1_miss = 0, h1_wrong = 0, h1_off = 0;   /* H1: the length ROM's pla bit */
   uint64_t gd_checked = 0, gd_unknown = 0, gd_wrong = 0, gd_multi = 0, gd_full = 0, gd_skip = 0, gd_win_wrong = 0;
   uint64_t dp_checked = 0, dp_wrong = 0, dp_how[8] = {0}, dp_ev[8] = {0};   /* D1: the decode pc */
   uint64_t vf_checked = 0, vf_wrong = 0, r3_rs_used = 0, r3_rs_fb = 0, r3_note_used = 0, r3_note_fb = 0;   /* R3: rec68k.sv's verify stage */
