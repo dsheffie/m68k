@@ -68,4 +68,59 @@ typedef struct packed {
    logic [2:0] len;
 } pla_rec_t;
 
+/* N8j: an op's attribute through a variable (Vivado takes no member of a
+ * function's result; sv2v writes uisa_attrs(op).f as a bit-select of the
+ * call) */
+function automatic logic [3:0] op_cti(input uisa_pkg::uisa_op_t op);
+   uisa_pkg::uisa_dec_t a;
+   a = uisa_pkg::uisa_attrs(op);
+   op_cti = a.cti;
+endfunction
+function automatic logic op_is_store(input uisa_pkg::uisa_op_t op);
+   uisa_pkg::uisa_dec_t a;
+   a = uisa_pkg::uisa_attrs(op);
+   op_is_store = a.is_store;
+endfunction
+function automatic logic op_is_load(input uisa_pkg::uisa_op_t op);
+   uisa_pkg::uisa_dec_t a;
+   a = uisa_pkg::uisa_attrs(op);
+   op_is_load = a.is_load;
+endfunction
+function automatic logic op_writes_rd(input uisa_pkg::uisa_op_t op);
+   uisa_pkg::uisa_dec_t a;
+   a = uisa_pkg::uisa_attrs(op);
+   op_writes_rd = a.writes_rd;
+endfunction
+function automatic logic op_writes_nzvc(input uisa_pkg::uisa_op_t op);
+   uisa_pkg::uisa_dec_t a;
+   a = uisa_pkg::uisa_attrs(op);
+   op_writes_nzvc = a.writes_nzvc;
+endfunction
+function automatic logic op_writes_x(input uisa_pkg::uisa_op_t op);
+   uisa_pkg::uisa_dec_t a;
+   a = uisa_pkg::uisa_attrs(op);
+   op_writes_x = a.writes_x;
+endfunction
+function automatic logic op_reads_rs1(input uisa_pkg::uisa_op_t op);
+   uisa_pkg::uisa_dec_t a;
+   a = uisa_pkg::uisa_attrs(op);
+   op_reads_rs1 = a.reads_rs1;
+endfunction
+function automatic logic op_reads_rs2(input uisa_pkg::uisa_op_t op);
+   uisa_pkg::uisa_dec_t a;
+   a = uisa_pkg::uisa_attrs(op);
+   op_reads_rs2 = a.reads_rs2;
+endfunction
+
+/* N8i: a uop of the long-flow engine's buffer (lfe68k.sv: fe68k_scope.hh
+ * low_uop, with MA's piece field) */
+typedef struct packed {
+   uisa_pkg::uisa_op_t op;
+   logic [5:0] rd;
+   logic [5:0] rs1;
+   logic [5:0] rs2;
+   logic [31:0] imm;
+   logic [3:0] mis;
+} lfe_u_t;
+
 `endif

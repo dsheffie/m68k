@@ -40,7 +40,8 @@
  * lines x 8 2-bit counters; T1 / T2 2^10 entries on 16 / 48 bits of history,
  * 9-bit tags, 3-bit signed counters (taken when >= 0), 2-bit useful
  * counters halved every 2^18 updates. */
-module bp68k(input logic clk,
+module bp68k #(parameter logic [27:0] KX = 28'd0)
+  (input logic clk,
 	     input logic 	  reset,
 	     /* the lookup going out at this edge: the RAMs' port 0 reads */
 	     input logic 	  rd_valid,
@@ -173,16 +174,22 @@ module bp68k(input logic clk,
    wire [LG_BSETS-1:0] 	  w_lk_set = w_lk_kk[LG_BSETS-1:0];
    wire [31:0] 		  w_u0_last = up_end - 32'd1;
    wire [27:0] 		  w_u0_kk = w_u0_last[31:4];
+   /* the TAGE's and the indirect predictor's key: the line's, XORed with KX (an
+    * instance of its own keyed apart, as the model's dirp_t key: millicode's
+    * 0x2aaa); the BTB's set and tag are the line's own */
+   wire [27:0] 		  w_rd_tk = w_rd_kk ^ KX;
+   wire [27:0] 		  w_lk_tk = w_lk_kk ^ KX;
+   wire [27:0] 		  w_u0_tk = w_u0_kk ^ KX;
    logic [LG_T-1:0] 	  t_rd_i1, t_rd_i2, t_u0_i1, t_u0_i2;
    logic [LG_I-1:0] 	  t_rd_ii, t_u0_ii;
    always_comb
      begin
-	t_rd_ii = iidx(w_rd_kk, rd_ghr);
-	t_u0_ii = iidx(w_u0_kk, up_ghr);
-	t_rd_i1 = tidx(w_rd_kk, rd_ghr, 16);
-	t_rd_i2 = tidx(w_rd_kk, rd_ghr, 48);
-	t_u0_i1 = tidx(w_u0_kk, up_ghr, 16);
-	t_u0_i2 = tidx(w_u0_kk, up_ghr, 48);
+	t_rd_ii = iidx(w_rd_tk, rd_ghr);
+	t_u0_ii = iidx(w_u0_tk, up_ghr);
+	t_rd_i1 = tidx(w_rd_tk, rd_ghr, 16);
+	t_rd_i2 = tidx(w_rd_tk, rd_ghr, 48);
+	t_u0_i1 = tidx(w_u0_tk, up_ghr, 16);
+	t_u0_i2 = tidx(w_u0_tk, up_ghr, 48);
      end
 
    /* stage U1: the training branch of last cycle */
@@ -190,6 +197,7 @@ module bp68k(input logic clk,
    logic [2:0] 		  r_u1_cls;
    logic [31:0] 	  r_u1_target;
    logic [27:0] 	  r_u1_kk;
+   wire [27:0] 		  r_u1_tk = r_u1_kk ^ KX;
    logic [2:0] 		  r_u1_sl;
    logic [LG_T-1:0] 	  r_u1_i1, r_u1_i2;
    logic [TAG_W-1:0] 	  r_u1_g1, r_u1_g2;
@@ -219,8 +227,8 @@ module bp68k(input logic clk,
      (.clk(clk), .rd_addr0(w_rd_kk[LG_BSETS-1:0]), .rd_addr1(w_u0_kk[LG_BSETS-1:0]),
       .wr_addr(w_u1_set), .wr_data(t_bwr_row), .wr_en(t_bwr), .rd_data0(w_b0), .rd_data1(w_b1));
    ram2r1w #(.WIDTH(16), .LG_DEPTH(LG_BASE_L)) base_ram
-     (.clk(clk), .rd_addr0(w_rd_kk[LG_BASE_L-1:0]), .rd_addr1(w_u0_kk[LG_BASE_L-1:0]),
-      .wr_addr(r_u1_kk[LG_BASE_L-1:0]), .wr_data(t_base_wr), .wr_en(t_basewr), .rd_data0(w_base0), .rd_data1(w_base1));
+     (.clk(clk), .rd_addr0(w_rd_tk[LG_BASE_L-1:0]), .rd_addr1(w_u0_tk[LG_BASE_L-1:0]),
+      .wr_addr(r_u1_tk[LG_BASE_L-1:0]), .wr_data(t_base_wr), .wr_en(t_basewr), .rd_data0(w_base0), .rd_data1(w_base1));
    ram2r1w #(.WIDTH(TR_W), .LG_DEPTH(LG_T)) t1_ram
      (.clk(clk), .rd_addr0(t_rd_i1), .rd_addr1(t_u0_i1),
       .wr_addr(r_u1_i1), .wr_data(t_t1wr_row), .wr_en(t_t1wr), .rd_data0(w_t10), .rd_data1(w_t11));
@@ -238,11 +246,11 @@ module bp68k(input logic clk,
    always_ff@(posedge clk)
      begin
 	r_lb_b <= t_bwr && (w_u1_set == w_rd_kk[LG_BSETS-1:0]);
-	r_lb_base <= t_basewr && (r_u1_kk[LG_BASE_L-1:0] == w_rd_kk[LG_BASE_L-1:0]);
+	r_lb_base <= t_basewr && (r_u1_tk[LG_BASE_L-1:0] == w_rd_tk[LG_BASE_L-1:0]);
 	r_lb_t1 <= t_t1wr && (r_u1_i1 == t_rd_i1);
 	r_lb_t2 <= t_t2wr && (r_u1_i2 == t_rd_i2);
 	r_ub_b <= t_bwr && (w_u1_set == w_u0_kk[LG_BSETS-1:0]);
-	r_ub_base <= t_basewr && (r_u1_kk[LG_BASE_L-1:0] == w_u0_kk[LG_BASE_L-1:0]);
+	r_ub_base <= t_basewr && (r_u1_tk[LG_BASE_L-1:0] == w_u0_tk[LG_BASE_L-1:0]);
 	r_ub_t1 <= t_t1wr && (r_u1_i1 == t_u0_i1);
 	r_ub_t2 <= t_t2wr && (r_u1_i2 == t_u0_i2);
 	r_by_b <= t_bwr_row;
@@ -268,8 +276,8 @@ module bp68k(input logic clk,
    logic [LG_I-1:0] 	  t_lk_ii;
    always_comb
      begin
-	t_lk_ii = iidx(w_lk_kk, lk_ghr);
-	lk_itp_hit = lk_valid && r_iv[t_lk_ii] && (w_lk_i[32 +: ITAG_W] == itag(w_lk_kk, lk_ghr)) &&
+	t_lk_ii = iidx(w_lk_tk, lk_ghr);
+	lk_itp_hit = lk_valid && r_iv[t_lk_ii] && (w_lk_i[32 +: ITAG_W] == itag(w_lk_tk, lk_ghr)) &&
 		     (r_ictr[2*t_lk_ii +: 2] != 2'd0);
 	lk_itp_slot = w_lk_i[32 + ITAG_W +: 3];
 	lk_itp_tgt = w_lk_i[31:0];
@@ -350,13 +358,13 @@ module bp68k(input logic clk,
 
    always_comb
      begin
-	t_lk_i1 = tidx(w_lk_kk, lk_ghr, 16);
-	t_lk_i2 = tidx(w_lk_kk, lk_ghr, 48);
+	t_lk_i1 = tidx(w_lk_tk, lk_ghr, 16);
+	t_lk_i2 = tidx(w_lk_tk, lk_ghr, 48);
 	t_lk_e1 = {r_t1v[t_lk_i1], w_lk_t1, r_t1u[2*t_lk_i1 +: 2]};
 	t_lk_e2 = {r_t2v[t_lk_i2], w_lk_t2, r_t2u[2*t_lk_i2 +: 2]};
-	t_lk_h1 = e_v(t_lk_e1) && (e_tag(t_lk_e1) == ttag(w_lk_kk, lk_ghr, 16));
-	t_lk_h2 = e_v(t_lk_e2) && (e_tag(t_lk_e2) == ttag(w_lk_kk, lk_ghr, 48));
-	t_lk_base = r_basev[w_lk_kk[LG_BASE_L-1:0]] ? w_lk_brow : 16'h5555;
+	t_lk_h1 = e_v(t_lk_e1) && (e_tag(t_lk_e1) == ttag(w_lk_tk, lk_ghr, 16));
+	t_lk_h2 = e_v(t_lk_e2) && (e_tag(t_lk_e2) == ttag(w_lk_tk, lk_ghr, 48));
+	t_lk_base = r_basev[w_lk_tk[LG_BASE_L-1:0]] ? w_lk_brow : 16'h5555;
 	for(int s = 0; s < 8; s++)
 	  begin
 	     if(t_lk_h2 && (e_slot(t_lk_e2) == 3'(s)))
@@ -423,7 +431,7 @@ module bp68k(input logic clk,
 	t_up_e2 = {r_t2v[r_u1_i2], w_u1_t2, r_t2u[2*r_u1_i2 +: 2]};
 	t_up_h1 = e_v(t_up_e1) && (e_tag(t_up_e1) == r_u1_g1) && (e_slot(t_up_e1) == r_u1_sl);
 	t_up_h2 = e_v(t_up_e2) && (e_tag(t_up_e2) == r_u1_g2) && (e_slot(t_up_e2) == r_u1_sl);
-	t_up_base = r_basev[r_u1_kk[LG_BASE_L-1:0]] ? w_u1_brow : 16'h5555;
+	t_up_base = r_basev[r_u1_tk[LG_BASE_L-1:0]] ? w_u1_brow : 16'h5555;
 	t_bctr = t_up_base[2*r_u1_sl +: 2];
 	/* the provider (the longest hit) and the alternate under it */
 	t_have_p = t_up_h1 || t_up_h2;
@@ -569,12 +577,12 @@ module bp68k(input logic clk,
 	r_u1_sl <= w_u0_last[3:1];
 	r_u1_i1 <= t_u0_i1;
 	r_u1_i2 <= t_u0_i2;
-	r_u1_g1 <= ttag(w_u0_kk, up_ghr, 16);
-	r_u1_g2 <= ttag(w_u0_kk, up_ghr, 48);
+	r_u1_g1 <= ttag(w_u0_tk, up_ghr, 16);
+	r_u1_g2 <= ttag(w_u0_tk, up_ghr, 48);
 	r_u1_ind <= up_ind;
 	r_u1_mis <= up_mis;
 	r_u1_ii <= t_u0_ii;
-	r_u1_ig <= itag(w_u0_kk, up_ghr);
+	r_u1_ig <= itag(w_u0_tk, up_ghr);
      end
 
    /* the TAGE's flops: the ageing (every entry's u halved, the update's
@@ -608,7 +616,7 @@ module bp68k(input logic clk,
 	       end
 	     if(t_basewr)
 	       begin
-		  r_basev[r_u1_kk[LG_BASE_L-1:0]] <= 1'b1;
+		  r_basev[r_u1_tk[LG_BASE_L-1:0]] <= 1'b1;
 	       end
 	  end
      end

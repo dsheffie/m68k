@@ -41,3 +41,5 @@ obj_fpu/
 obj_pla/
 # scratch program image
 prog.hex
+# generator binary (built by the Makefile)
+gen_lfe68k

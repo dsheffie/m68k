@@ -104,6 +104,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
     * cycle after it entered takes the read's (ridx_of) */
    logic [4*CROW_DA-1:0] w_ix[2];
    logic [4*CROW_DA-1:0] r_ridx[NQ];
+   logic [4*CROW_DA-1:0] t_rx0, t_rx1;
    logic 		 r_ixv[2];
    logic [LG_NQ-1:0] 	 r_ixs[2];
    function automatic logic [4*CROW_DA-1:0] ridx_of(input logic [LG_NQ-1:0] e);
@@ -307,22 +308,21 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	  end
 	/* the ROM reads for the head two entries, from flops: their rows'
 	 * dictionary indexes */
-	for(int k = 0; k < 4; k++)
-	  begin
-	     t_ra[k] = ridx_of(h0)[CROW_DA * k +: CROW_DA];
-	  end
-	t_ra[4] = ridx_of(h1)[0 +: CROW_DA];
-	t_ra[5] = ridx_of(h1)[CROW_DA +: CROW_DA];
+	/* (through variables: Vivado takes no part-select of a function's result) */
+	t_rx0 = ridx_of(h0);
+	t_rx1 = ridx_of(h1);
 	if((r_dv0 | r_dv1) && !d_wr && !t_rew)
 	  begin
 	     /* held: read the decode register's rows again */
-	     for(int k = 0; k < 4; k++)
-	       begin
-		  t_ra[k] = ridx_of(w0)[CROW_DA * k +: CROW_DA];
-	       end
-	     t_ra[4] = ridx_of(w1)[0 +: CROW_DA];
-	     t_ra[5] = ridx_of(w1)[CROW_DA +: CROW_DA];
+	     t_rx0 = ridx_of(w0);
+	     t_rx1 = ridx_of(w1);
 	  end
+	for(int k = 0; k < 4; k++)
+	  begin
+	     t_ra[k] = t_rx0[CROW_DA * k +: CROW_DA];
+	  end
+	t_ra[4] = t_rx1[0 +: CROW_DA];
+	t_ra[5] = t_rx1[CROW_DA +: CROW_DA];
 	n_tail = r_tail;
 	if(t_restart)
 	  begin

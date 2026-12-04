@@ -4,6 +4,7 @@
 #define __fe68k_hh__
 
 #include <cstdint>
+#include <map>
 #include <string>
 
 namespace fe68k {
@@ -37,6 +38,8 @@ struct stats_t {
   uint64_t h2_bytes_short = 0, h2_queue_room = 0;   /* (of those: the model's run under 4 bytes; the model's queue with room in the raw queue) */
   uint64_t h3_takes = 0, h3_leaves = 0, h3_leave_run = 0, e1_entries = 0;
   uint64_t e2_rtl = 0, e2_model = 0;
+  std::map<std::string, uint64_t> mc_left;
+  std::map<std::string, uint64_t> other_why;   /* N8: routine words the model decodes, by why */
   uint64_t e3_words = 0, e3_leaves = 0, e3_miss[7] = {0};   /* E3: plain routine words the RTL took; the model's leaves */   /* E2: routine words from the RTL ROM's read, from the model's */   /* H3: the RTL's takes; the model's leaves (and the longest run at one pc) */
   uint64_t h2_both = 0, h2_rtl_only[8] = {0}, h2_model_only[7] = {0}, h2_own[7] = {0};
   uint64_t h1_checked = 0, h1_pla = 0, h1_miss = 0, h1_wrong = 0, h1_off = 0;   /* H1: the length ROM's pla bit */
@@ -46,7 +49,14 @@ struct stats_t {
   uint64_t trn_checked = 0, trn_wrong = 0, trn_model = 0;   /* R2: trn68k.sv's training */
   uint64_t fr_max = 0, fr_stalls = 0, fr_occ = 0, fr_cycles = 0, fr_bad = 0;   /* R1: fetch68k.sv's record table */
   uint64_t gd_recs = 0, gd_preds = 0, gd_dtgts = 0, gd_rec_wrong = 0;   /* G2c: rec68k.sv's records */   /* G2a: gdec68k.sv's answers */
-  uint64_t itp_preds = 0;   /* fetch's lookups the indirect-target predictor answered (bp68k.sv) */
+  uint64_t itp_preds = 0;
+  /* M1: the millicode predictor's lookups the shadow checked (bp68k.sv mbp), and the
+   * control words the model decoded first or second in a tick, in the looked-up
+   * line: on the RTL's right line and history (its answer compared), or not */
+  uint64_t mbp_checks = 0, mbp_words = 0, mbp_ok = 0, mbp_stale = 0;
+  uint64_t m2_ctl[8] = {0};
+  uint64_t m3_bx_known = 0, m3_bx_unknown = 0, m3_bx_rtl[2] = {0};
+  uint64_t model_dec[6] = {0}; uint64_t slow_why[6] = {0}; uint64_t e1_why[5] = {0}; std::map<int, uint64_t> e1_mce; std::map<uint32_t, uint64_t> xsel_left;   /* N: the model's own 68k decodes (fe68k.cc tick) */   /* M3: decode's bx by register (and the RTL's takes: [1] known) */   /* M2: the control words the RTL took, by class (fe68k.cc MCC_*) */   /* fetch's lookups the indirect-target predictor answered (bp68k.sv) */
   uint64_t linea_pushes = 0; /* line-A entries that pushed the RAS */
   uint64_t nc_fetches = 0;   /* of them uncached (a cache-inhibited ITT or page) */
   uint64_t nc_fetch_buserrs = 0;   /* uncached fills answered with a bus error */

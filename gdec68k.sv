@@ -43,6 +43,15 @@ module gdec68k(input logic clk,
 	       output logic [1:0]  out_route,
 	       output logic [3:0]  out_cls,
 	       output logic 	   out_pla,
+	       /* N6b: not known only because the opword's flow depends on its
+		* extension words (inc), the length otherwise settled: an XSEL
+		* opword low68k may resolve */
+	       output logic 	   out_inc,
+	       /* N8g: the length ROM's length is the opword's whatever its
+		* extension words (not inc), even with the window short of it */
+	       output logic 	   out_fixed,
+	       /* N8k: the brief length (without full-format words' displacements) */
+	       output logic [4:0]  out_blen,
 	       /* the opword's PLA map entry (pla68k_map.hex), read with the
 		* length ROM: a PLA record's template (H3), and (E1) a millicode
 		* opword whose routine the RTL enters itself (out_mce_v: kind
@@ -124,11 +133,14 @@ module gdec68k(input logic clk,
 		  ({1'b0, r_n} < t_len);
 	t_rsvd = (t_sx && ext_rsvd(t_sw)) || (t_dx && ext_rsvd(t_dw));
 	out_known = !t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22);
+	out_fixed = !t_inc && (t_blen != 6'd0) && (t_len <= 6'd22);
+	out_blen = t_blen[4:0];
 	out_full = (t_sx && t_sw[8]) || (t_dx && t_dw[8]);
 	out_len = t_len[4:0];
 	out_cls = t_rsvd ? 4'd0 : w_q[5:2];
 	out_route = t_rsvd ? 2'd3 : w_q[1:0];
 	out_pla = w_q[13] && !t_rsvd && !out_full;
+	out_inc = t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd;
      end
    assign out_v = r_v;
 

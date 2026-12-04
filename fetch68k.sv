@@ -62,6 +62,9 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		input logic 	     dt_pred,
 		input logic [1:0]    dt_bi,
 		input logic 	     dt_rs,   /* (E1: a millicode entry has no resteer) */
+		/* N7a: the RTL's own commands after the take's (an exception
+		 * entry's steer to its handler, line A's RAS push) */
+		input logic [127:0]  rx_cmd[2],
 		/* H3: this cycle's commands drop or redirect the queue (an
 		 * invalidate, the restart, a steer): no take may apply here */
 		output logic 	     cmd_flush,
@@ -368,9 +371,13 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     /* decode's commands, in order; then (H3) the RTL take's resteer
 	      * and pop (op 5: the head blocks that end by e, the model's
 	      * pop_done) */
-	     for(int c = 0; c < 8; c++)
+	     for(int c = 0; c < 10; c++)
 	       begin
-		  if(c < 6)
+		  if(c >= 8)
+		    begin
+		       t_c = rx_cmd[c - 8];
+		    end
+		  else if(c < 6)
 		    begin
 		       t_c = cmd[256 + 128 * c +: 128];
 		    end
