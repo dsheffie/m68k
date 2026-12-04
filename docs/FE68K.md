@@ -8666,6 +8666,28 @@ structs (low68k's row ROMs are plain vectors, cast at the read).
   per-lane translation of the model's loop, with no area budget: the
   synthesis view is complete, the structures are not yet hardware-shaped.
 
+### N8j: the whole design synthesized (2026-12-03)
+
+Vivado 2025.1, xczu3eg-sbva484-1-e out of context, no clock constraint
+(with one, timing optimization ran for hours on a total negative slack of
+-293 us and was stopped), hierarchy rebuilt:
+
+| | LUTs | flip-flops | RAMB36 | DSP |
+|---|---|---|---|---|
+| the device | 70,560 | 141,120 | 216 | 360 |
+| the whole design | 699,159 (991%) | 105,779 (75%) | 207 + 3 RAMB18 (97%) | 20 |
+| front end (fe_cxx and below) | 629,636 | 77,809 | 44 | 1 |
+| back end (core: rename, exec, FPU, register files) | 49,429 | 21,034 | 0 | 19 |
+| L1D, L1I, L2, MMU | 20,104 | 6,897 | 163 | 0 |
+
+The front end is 90% of the design and nine times the device. Rebuilt
+hierarchy moves logic across module boundaries (a 2r1w RAM bank shows 27K
+LUTs; low68k has no line of its own), so the per-module split below the
+front end is approximate; the decoder (dec68k, 345K) and the predictors (bp68k
+63K, the millicode one 37K) absorb most of it. Measured apart: fe_cxx's own
+logic 478K (the known-register file about 99K of it), low68k 73K, lf68k 22K,
+lfe68k 16K. The back end, around 50K LUTs, is the size of the RISC cores'.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's
