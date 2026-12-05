@@ -9,8 +9,8 @@
  *     start (lk_btb_hit; slot = the branch's last parcel, so its end is
  *     line + 2 * slot + 2), with their class and target; the hit ways are
  *     touched in way order (the model's lru clock: the last the most recent);
- *   - the direction of each of the line's 8 slots (lk_dir): the longest
- *     tagged table whose entry for this line names that slot, else the base's
+ *   - the direction of each of the line's 8 slots (lk_dir): the tagged
+ *     table T1 when its entry for this line names that slot, else the base's
  *     counter for it (superdupersparc l1i.sv's per-line mini-TAGE, 8 slots).
  * The training port (up_*: a retired branch, one a cycle, the model's
  * retire_branch) updates the TAGE for a conditional branch (up_cond, on the
@@ -19,14 +19,25 @@
  * touch when both are in one set.
  *
  * Block RAMs (ram2r1w): a BTB set's 4 ways are one row; the base's line of 8
- * counters, T1's and T2's entries (slot, tag, counter) are rows of theirs.
+ * counters, T1's entries are rows of theirs.
  * Port 0 is read at the edge before the lookup, with fetch68k's next lookup
  * (rd_*); port 1 with the training branch (the training's stage U0), whose
  * update is computed and written in the next cycle (U1).  A row written at
  * the edge a port read it reaches the reader through that port's bypass, so
  * a write is seen by the lookup of the next cycle and by the next training,
- * as with flops.  The valid bits, useful counters and LRU ranks stay flops
- * (packed vectors: a reset, or the ageing, is one write).
+ * as with flops.
+ *
+ * N9 step 3 (r9999 l1i.sv's mini-TAGE): every field of an entry is in its
+ * row -- a TAGE entry's valid bit and useful counter, a BTB way's valid bit,
+ * an indirect entry's valid bit and confidence; the base's counters are kept
+ * XORed with 01 so that a row of zeros is a line of weakly-not-taken
+ * counters.  An all-zero RAM is the reset state (the FPGA's configured
+ * contents); reset also sweeps zeros through every RAM, one row a cycle
+ * (2^11 cycles for the base), for a reset after configuration.  One tagged
+ * table over the base (T2, 48 bits of history, is gone).  There is no
+ * periodic ageing of the useful counters (a failed allocation's decay is the
+ * only one), and a full BTB set replaces the round-robin way (r_brr) rather
+ * than the LRU one, so a lookup writes nothing.
  *
  * The indirect-target predictor (fe68k.cc itp_t): 2^10 entries, keyed as the
  * TAGE's tables by the line and the block's history (all 48 bits), each a
@@ -37,9 +48,9 @@
  * train it.
  *
  * Geometry (fe68k.cc): BTB 256 sets x 4 ways by the end's line; base 2^11
- * lines x 8 2-bit counters; T1 / T2 2^10 entries on 16 / 48 bits of history,
+ * lines x 8 2-bit counters; T1 2^10 entries on 16 bits of history,
  * 9-bit tags, 3-bit signed counters (taken when >= 0), 2-bit useful
- * counters halved every 2^18 updates. */
+ * counters. */
 module bp68k #(parameter logic [27:0] KX = 28'd0)
   (input logic clk,
 	     input logic 	  reset,
@@ -74,22 +85,16 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
    localparam BTAG_W = 28 - LG_BSETS;
    localparam LG_BASE_L = 11, LG_T = 10, TAG_W = 9;
    localparam T_W = 1 + 3 + TAG_W + 3 + 2;   /* {v, slot, tag, ctr, u} */
-   localparam TR_W = T_W - 3;                /* a tagged row: {slot, tag, ctr} */
-   localparam BE_W = BTAG_W + 3 + 3 + 32;    /* a BTB way: {tag, slot, cls, target} */
+   localparam BE_W = 1 + BTAG_W + 3 + 3 + 32;   /* a BTB way: {v, tag, slot, cls, target} */
    localparam BR_W = BWAYS * BE_W;
    localparam LG_I = 10, ITAG_W = 12;
-   localparam IR_W = 3 + ITAG_W + 32;        /* an indirect entry: {slot, tag, target} */
+   localparam IR_W = 3 + ITAG_W + 32;        /* an indirect entry's {slot, tag, target} */
+   localparam IE_W = 1 + 2 + IR_W;           /* its row: {v, ctr, slot, tag, target} */
+   localparam [15:0] BASE_X = 16'h5555;      /* the base row's stored XOR (zeros: weakly not taken) */
 
-   /* ---- the flops ---- */
-   logic [BSETS*BWAYS-1:0] r_bv;
-   logic [2*BSETS*BWAYS-1:0] r_brank;   /* per way 2 bits: 0 most recent, 3 the victim */
-   logic [(1 << LG_BASE_L)-1:0] r_basev;   /* a line's counters written (else weakly not taken) */
-   logic [(1 << LG_T)-1:0] r_t1v, r_t2v;
-   logic [2*(1 << LG_T)-1:0] r_t1u, r_t2u;
-   localparam [2*(1 << LG_T)-1:0] U_LO = {(1 << LG_T){2'b01}};
-   logic [17:0] 	  r_updates;
-   logic [(1 << LG_I)-1:0] r_iv;
-   logic [2*(1 << LG_I)-1:0] r_ictr;
+   /* ---- the flops: the reset sweep's row, the BTB's round-robin way ---- */
+   logic [LG_BASE_L-1:0] r_init;
+   logic [1:0] 		  r_brr;
 
    /* the model's fold (dirp_t::fold): the len-bit history xored in w-bit chunks */
    function automatic logic [31:0] fold(input logic [47:0] h, input int len, input int w);
@@ -155,6 +160,9 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
       u_upd = up ? ((u == 2'd3) ? u : u + 2'd1) : ((u == 2'd0) ? u : u - 2'd1);
    endfunction
    /* a BTB way's fields in a row */
+   function automatic logic b_v(input logic [BR_W-1:0] r, input int w);
+      b_v = r[BE_W*w + 38 + BTAG_W];
+   endfunction
    function automatic logic [BTAG_W-1:0] b_tag(input logic [BR_W-1:0] r, input int w);
       b_tag = r[BE_W*w + 38 +: BTAG_W];
    endfunction
@@ -180,16 +188,14 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
    wire [27:0] 		  w_rd_tk = w_rd_kk ^ KX;
    wire [27:0] 		  w_lk_tk = w_lk_kk ^ KX;
    wire [27:0] 		  w_u0_tk = w_u0_kk ^ KX;
-   logic [LG_T-1:0] 	  t_rd_i1, t_rd_i2, t_u0_i1, t_u0_i2;
+   logic [LG_T-1:0] 	  t_rd_i1, t_u0_i1;
    logic [LG_I-1:0] 	  t_rd_ii, t_u0_ii;
    always_comb
      begin
 	t_rd_ii = iidx(w_rd_tk, rd_ghr);
 	t_u0_ii = iidx(w_u0_tk, up_ghr);
 	t_rd_i1 = tidx(w_rd_tk, rd_ghr, 16);
-	t_rd_i2 = tidx(w_rd_tk, rd_ghr, 48);
 	t_u0_i1 = tidx(w_u0_tk, up_ghr, 16);
-	t_u0_i2 = tidx(w_u0_tk, up_ghr, 48);
      end
 
    /* stage U1: the training branch of last cycle */
@@ -199,86 +205,106 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
    logic [27:0] 	  r_u1_kk;
    wire [27:0] 		  r_u1_tk = r_u1_kk ^ KX;
    logic [2:0] 		  r_u1_sl;
-   logic [LG_T-1:0] 	  r_u1_i1, r_u1_i2;
-   logic [TAG_W-1:0] 	  r_u1_g1, r_u1_g2;
+   logic [LG_T-1:0] 	  r_u1_i1;
+   logic [TAG_W-1:0] 	  r_u1_g1;
    logic 		  r_u1_ind, r_u1_mis;
    logic [LG_I-1:0] 	  r_u1_ii;
    logic [ITAG_W-1:0] 	  r_u1_ig;
    wire [LG_BSETS-1:0] 	  w_u1_set = r_u1_kk[LG_BSETS-1:0];
 
    /* the writes (stage U1) */
-   logic 		  t_bwr, t_basewr, t_t1wr, t_t2wr;
+   logic 		  t_bwr, t_basewr, t_t1wr;
    logic [BR_W-1:0] 	  t_bwr_row;
    logic [15:0] 	  t_base_wr;
-   logic [TR_W-1:0] 	  t_t1wr_row, t_t2wr_row;
-   logic 		  t_iwr, t_iwr_v;
-   logic [IR_W-1:0] 	  t_iwr_row;
-   logic [1:0] 		  t_iwr_ctr;
-   logic 		  t_ictr_wr;
+   logic [T_W-1:0] 	  t_t1wr_row;
+   logic 		  t_iwr;
+   logic [IE_W-1:0] 	  t_iwr_row;
+
+   /* the RAMs' writes: the training's, or the reset sweep's zeros */
+   logic 		  t_bwe, t_basewe, t_t1we, t_iwe;
+   logic [LG_BSETS-1:0]  t_bwa;
+   logic [LG_BASE_L-1:0] t_basewa;
+   logic [LG_T-1:0] 	  t_t1wa;
+   logic [LG_I-1:0] 	  t_iwa;
+   logic [BR_W-1:0] 	  t_bwd;
+   logic [15:0] 	  t_basewd;
+   logic [T_W-1:0] 	  t_t1wd;
+   logic [IE_W-1:0] 	  t_iwd;
+   always_comb
+     begin
+	t_bwe = reset || t_bwr;
+	t_basewe = reset || t_basewr;
+	t_t1we = reset || t_t1wr;
+	t_iwe = reset || t_iwr;
+	t_bwa = reset ? r_init[LG_BSETS-1:0] : w_u1_set;
+	t_basewa = reset ? r_init : r_u1_tk[LG_BASE_L-1:0];
+	t_t1wa = reset ? r_init[LG_T-1:0] : r_u1_i1;
+	t_iwa = reset ? r_init[LG_I-1:0] : r_u1_ii;
+	t_bwd = reset ? '0 : t_bwr_row;
+	t_basewd = reset ? '0 : (t_base_wr ^ BASE_X);
+	t_t1wd = reset ? '0 : t_t1wr_row;
+	t_iwd = reset ? '0 : t_iwr_row;
+     end
 
    logic [BR_W-1:0] 	  w_b0, w_b1;
    logic [15:0] 	  w_base0, w_base1;
-   logic [TR_W-1:0] 	  w_t10, w_t11, w_t20, w_t21;
-   logic [IR_W-1:0] 	  w_i0, w_i1;
-   ram2r1w #(.WIDTH(IR_W), .LG_DEPTH(LG_I)) itp_ram
+   logic [T_W-1:0] 	  w_t10, w_t11;
+   logic [IE_W-1:0] 	  w_i0, w_i1;
+   ram2r1w #(.WIDTH(IE_W), .LG_DEPTH(LG_I)) itp_ram
      (.clk(clk), .rd_addr0(t_rd_ii), .rd_addr1(t_u0_ii),
-      .wr_addr(r_u1_ii), .wr_data(t_iwr_row), .wr_en(t_iwr), .rd_data0(w_i0), .rd_data1(w_i1));
+      .wr_addr(t_iwa), .wr_data(t_iwd), .wr_en(t_iwe), .rd_data0(w_i0), .rd_data1(w_i1));
    ram2r1w #(.WIDTH(BR_W), .LG_DEPTH(LG_BSETS)) btb_ram
      (.clk(clk), .rd_addr0(w_rd_kk[LG_BSETS-1:0]), .rd_addr1(w_u0_kk[LG_BSETS-1:0]),
-      .wr_addr(w_u1_set), .wr_data(t_bwr_row), .wr_en(t_bwr), .rd_data0(w_b0), .rd_data1(w_b1));
+      .wr_addr(t_bwa), .wr_data(t_bwd), .wr_en(t_bwe), .rd_data0(w_b0), .rd_data1(w_b1));
    ram2r1w #(.WIDTH(16), .LG_DEPTH(LG_BASE_L)) base_ram
      (.clk(clk), .rd_addr0(w_rd_tk[LG_BASE_L-1:0]), .rd_addr1(w_u0_tk[LG_BASE_L-1:0]),
-      .wr_addr(r_u1_tk[LG_BASE_L-1:0]), .wr_data(t_base_wr), .wr_en(t_basewr), .rd_data0(w_base0), .rd_data1(w_base1));
-   ram2r1w #(.WIDTH(TR_W), .LG_DEPTH(LG_T)) t1_ram
+      .wr_addr(t_basewa), .wr_data(t_basewd), .wr_en(t_basewe), .rd_data0(w_base0), .rd_data1(w_base1));
+   ram2r1w #(.WIDTH(T_W), .LG_DEPTH(LG_T)) t1_ram
      (.clk(clk), .rd_addr0(t_rd_i1), .rd_addr1(t_u0_i1),
-      .wr_addr(r_u1_i1), .wr_data(t_t1wr_row), .wr_en(t_t1wr), .rd_data0(w_t10), .rd_data1(w_t11));
-   ram2r1w #(.WIDTH(TR_W), .LG_DEPTH(LG_T)) t2_ram
-     (.clk(clk), .rd_addr0(t_rd_i2), .rd_addr1(t_u0_i2),
-      .wr_addr(r_u1_i2), .wr_data(t_t2wr_row), .wr_en(t_t2wr), .rd_data0(w_t20), .rd_data1(w_t21));
+      .wr_addr(t_t1wa), .wr_data(t_t1wd), .wr_en(t_t1we), .rd_data0(w_t10), .rd_data1(w_t11));
 
-   /* the bypasses: a row written at the edge a port read it */
-   logic 		  r_lb_b, r_lb_base, r_lb_t1, r_lb_t2, r_ub_b, r_ub_base, r_ub_t1, r_ub_t2;
+   /* the bypasses: a row written at the edge a port read it (a read in a
+    * reset cycle sees the sweep's zeros) */
+   logic 		  r_lb_b, r_lb_base, r_lb_t1, r_ub_b, r_ub_base, r_ub_t1;
    logic [BR_W-1:0] 	  r_by_b;
    logic [15:0] 	  r_by_base;
-   logic [TR_W-1:0] 	  r_by_t1, r_by_t2;
+   logic [T_W-1:0] 	  r_by_t1;
    logic 		  r_lb_i, r_ub_i;
-   logic [IR_W-1:0] 	  r_by_i;
+   logic [IE_W-1:0] 	  r_by_i;
    always_ff@(posedge clk)
      begin
-	r_lb_b <= t_bwr && (w_u1_set == w_rd_kk[LG_BSETS-1:0]);
-	r_lb_base <= t_basewr && (r_u1_tk[LG_BASE_L-1:0] == w_rd_tk[LG_BASE_L-1:0]);
-	r_lb_t1 <= t_t1wr && (r_u1_i1 == t_rd_i1);
-	r_lb_t2 <= t_t2wr && (r_u1_i2 == t_rd_i2);
-	r_ub_b <= t_bwr && (w_u1_set == w_u0_kk[LG_BSETS-1:0]);
-	r_ub_base <= t_basewr && (r_u1_tk[LG_BASE_L-1:0] == w_u0_tk[LG_BASE_L-1:0]);
-	r_ub_t1 <= t_t1wr && (r_u1_i1 == t_u0_i1);
-	r_ub_t2 <= t_t2wr && (r_u1_i2 == t_u0_i2);
-	r_by_b <= t_bwr_row;
-	r_by_base <= t_base_wr;
-	r_by_t1 <= t_t1wr_row;
-	r_by_t2 <= t_t2wr_row;
-	r_lb_i <= t_iwr && (r_u1_ii == t_rd_ii);
-	r_ub_i <= t_iwr && (r_u1_ii == t_u0_ii);
-	r_by_i <= t_iwr_row;
+	r_lb_b <= reset || (t_bwr && (w_u1_set == w_rd_kk[LG_BSETS-1:0]));
+	r_lb_base <= reset || (t_basewr && (r_u1_tk[LG_BASE_L-1:0] == w_rd_tk[LG_BASE_L-1:0]));
+	r_lb_t1 <= reset || (t_t1wr && (r_u1_i1 == t_rd_i1));
+	r_ub_b <= reset || (t_bwr && (w_u1_set == w_u0_kk[LG_BSETS-1:0]));
+	r_ub_base <= reset || (t_basewr && (r_u1_tk[LG_BASE_L-1:0] == w_u0_tk[LG_BASE_L-1:0]));
+	r_ub_t1 <= reset || (t_t1wr && (r_u1_i1 == t_u0_i1));
+	r_by_b <= t_bwd;
+	r_by_base <= t_basewd;
+	r_by_t1 <= t_t1wd;
+	r_lb_i <= reset || (t_iwr && (r_u1_ii == t_rd_ii));
+	r_ub_i <= reset || (t_iwr && (r_u1_ii == t_u0_ii));
+	r_by_i <= t_iwd;
      end
    wire [BR_W-1:0] 	  w_lk_row = r_lb_b ? r_by_b : w_b0;
-   wire [15:0] 		  w_lk_brow = r_lb_base ? r_by_base : w_base0;
-   wire [TR_W-1:0] 	  w_lk_t1 = r_lb_t1 ? r_by_t1 : w_t10;
-   wire [TR_W-1:0] 	  w_lk_t2 = r_lb_t2 ? r_by_t2 : w_t20;
+   wire [15:0] 		  w_lk_brow = (r_lb_base ? r_by_base : w_base0) ^ BASE_X;
+   wire [T_W-1:0] 	  w_lk_t1 = r_lb_t1 ? r_by_t1 : w_t10;
    wire [BR_W-1:0] 	  w_u1_row = r_ub_b ? r_by_b : w_b1;
-   wire [15:0] 		  w_u1_brow = r_ub_base ? r_by_base : w_base1;
-   wire [TR_W-1:0] 	  w_u1_t1 = r_ub_t1 ? r_by_t1 : w_t11;
-   wire [TR_W-1:0] 	  w_u1_t2 = r_ub_t2 ? r_by_t2 : w_t21;
-   wire [IR_W-1:0] 	  w_lk_i = r_lb_i ? r_by_i : w_i0;
-   wire [IR_W-1:0] 	  w_u1_i = r_ub_i ? r_by_i : w_i1;
+   wire [15:0] 		  w_u1_brow = (r_ub_base ? r_by_base : w_base1) ^ BASE_X;
+   wire [T_W-1:0] 	  w_u1_t1 = r_ub_t1 ? r_by_t1 : w_t11;
+   wire [IE_W-1:0] 	  w_lk_i = r_lb_i ? r_by_i : w_i0;
+   wire [IE_W-1:0] 	  w_u1_i = r_ub_i ? r_by_i : w_i1;
+   /* an indirect row's fields */
+   wire 		  w_lk_iv = w_lk_i[IE_W-1];
+   wire [1:0] 		  w_lk_ic = w_lk_i[IE_W-2 -: 2];
+   wire 		  w_u1_iv = w_u1_i[IE_W-1];
+   wire [1:0] 		  w_u1_ic = w_u1_i[IE_W-2 -: 2];
 
    /* the indirect predictor's lookup: the line's entry, if confident */
-   logic [LG_I-1:0] 	  t_lk_ii;
    always_comb
      begin
-	t_lk_ii = iidx(w_lk_tk, lk_ghr);
-	lk_itp_hit = lk_valid && r_iv[t_lk_ii] && (w_lk_i[32 +: ITAG_W] == itag(w_lk_tk, lk_ghr)) &&
-		     (r_ictr[2*t_lk_ii +: 2] != 2'd0);
+	lk_itp_hit = lk_valid && w_lk_iv && (w_lk_i[32 +: ITAG_W] == itag(w_lk_tk, lk_ghr)) &&
+		     (w_lk_ic != 2'd0);
 	lk_itp_slot = w_lk_i[32 + ITAG_W +: 3];
 	lk_itp_tgt = w_lk_i[31:0];
      end
@@ -291,87 +317,56 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
    logic [1:0] 		  t_ic;
    always_comb
      begin
-	t_ic = r_ictr[2*r_u1_ii +: 2];
-	t_ihit = r_iv[r_u1_ii] && (w_u1_i[32 +: ITAG_W] == r_u1_ig) && (w_u1_i[32 + ITAG_W +: 3] == r_u1_sl);
+	t_ic = w_u1_ic;
+	t_ihit = w_u1_iv && (w_u1_i[32 +: ITAG_W] == r_u1_ig) && (w_u1_i[32 + ITAG_W +: 3] == r_u1_sl);
 	t_iwr = 1'b0;
-	t_ictr_wr = 1'b0;
-	t_iwr_v = r_iv[r_u1_ii];
 	t_iwr_row = w_u1_i;
-	t_iwr_ctr = t_ic;
 	if(r_u1_v && r_u1_ind)
 	  begin
 	     if(t_ihit)
 	       begin
-		  t_ictr_wr = 1'b1;
+		  t_iwr = 1'b1;
 		  if(w_u1_i[31:0] == r_u1_target)
 		    begin
-		       t_iwr_ctr = (t_ic == 2'd3) ? t_ic : t_ic + 2'd1;
+		       t_iwr_row[IE_W-2 -: 2] = (t_ic == 2'd3) ? t_ic : t_ic + 2'd1;
 		    end
 		  else if(t_ic != 2'd0)
 		    begin
-		       t_iwr_ctr = t_ic - 2'd1;
+		       t_iwr_row[IE_W-2 -: 2] = t_ic - 2'd1;
 		    end
 		  else
 		    begin
-		       t_iwr = 1'b1;
-		       t_iwr_row = {r_u1_sl, r_u1_ig, r_u1_target};
-		       t_iwr_ctr = 2'd1;
+		       t_iwr_row = {1'b1, 2'd1, r_u1_sl, r_u1_ig, r_u1_target};
 		    end
 	       end
 	     else if(r_u1_mis)
 	       begin
-		  t_ictr_wr = 1'b1;
-		  if(!r_iv[r_u1_ii] || (t_ic == 2'd0))
+		  t_iwr = 1'b1;
+		  if(!w_u1_iv || (t_ic == 2'd0))
 		    begin
-		       t_iwr = 1'b1;
-		       t_iwr_v = 1'b1;
-		       t_iwr_row = {r_u1_sl, r_u1_ig, r_u1_target};
-		       t_iwr_ctr = 2'd1;
+		       t_iwr_row = {1'b1, 2'd1, r_u1_sl, r_u1_ig, r_u1_target};
 		    end
 		  else
 		    begin
-		       t_iwr_ctr = t_ic - 2'd1;
+		       t_iwr_row[IE_W-2 -: 2] = t_ic - 2'd1;
 		    end
 	       end
-	  end
-     end
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_iv <= '0;
-	     r_ictr <= '0;
-	  end
-	else if(t_ictr_wr)
-	  begin
-	     r_iv[r_u1_ii] <= t_iwr_v;
-	     r_ictr[2*r_u1_ii +: 2] <= t_iwr_ctr;
 	  end
      end
 
    /* ---- the lookup ---- */
-   logic [LG_T-1:0] 	  t_lk_i1, t_lk_i2;
-   logic [T_W-1:0] 	  t_lk_e1, t_lk_e2;
-   logic 		  t_lk_h1, t_lk_h2;
+   logic [T_W-1:0] 	  t_lk_e1;
+   logic 		  t_lk_h1;
    logic [15:0] 	  t_lk_base;
-   logic [1:0] 		  t_lk_rank[BWAYS];
 
    always_comb
      begin
-	t_lk_i1 = tidx(w_lk_tk, lk_ghr, 16);
-	t_lk_i2 = tidx(w_lk_tk, lk_ghr, 48);
-	t_lk_e1 = {r_t1v[t_lk_i1], w_lk_t1, r_t1u[2*t_lk_i1 +: 2]};
-	t_lk_e2 = {r_t2v[t_lk_i2], w_lk_t2, r_t2u[2*t_lk_i2 +: 2]};
+	t_lk_e1 = w_lk_t1;
 	t_lk_h1 = e_v(t_lk_e1) && (e_tag(t_lk_e1) == ttag(w_lk_tk, lk_ghr, 16));
-	t_lk_h2 = e_v(t_lk_e2) && (e_tag(t_lk_e2) == ttag(w_lk_tk, lk_ghr, 48));
-	t_lk_base = r_basev[w_lk_tk[LG_BASE_L-1:0]] ? w_lk_brow : 16'h5555;
+	t_lk_base = w_lk_brow;
 	for(int s = 0; s < 8; s++)
 	  begin
-	     if(t_lk_h2 && (e_slot(t_lk_e2) == 3'(s)))
-	       begin
-		  lk_dir[s] = e_tk(t_lk_e2);
-	       end
-	     else if(t_lk_h1 && (e_slot(t_lk_e1) == 3'(s)))
+	     if(t_lk_h1 && (e_slot(t_lk_e1) == 3'(s)))
 	       begin
 		  lk_dir[s] = e_tk(t_lk_e1);
 	       end
@@ -380,192 +375,116 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
 		  lk_dir[s] = t_lk_base[2*s+1];
 	       end
 	  end
-	/* the BTB's ways, and their touch in way order */
+	/* the BTB's ways */
 	for(int w = 0; w < BWAYS; w++)
 	  begin
-	     t_lk_rank[w] = r_brank[2*{w_lk_set, 2'(w)} +: 2];
-	  end
-	for(int w = 0; w < BWAYS; w++)
-	  begin
-	     lk_btb_hit[w] = lk_valid && r_bv[{w_lk_set, 2'(w)}] && (b_tag(w_lk_row, w) == w_lk_kk[27:LG_BSETS]) &&
+	     lk_btb_hit[w] = lk_valid && b_v(w_lk_row, w) && (b_tag(w_lk_row, w) == w_lk_kk[27:LG_BSETS]) &&
 			     (b_slot(w_lk_row, w) >= lk_start[3:1]);
 	     lk_btb_slot[3*w +: 3] = b_slot(w_lk_row, w);
 	     lk_btb_cls[3*w +: 3] = b_cls(w_lk_row, w);
 	     lk_btb_tgt[32*w +: 32] = b_tgt(w_lk_row, w);
 	  end
-	for(int w = 0; w < BWAYS; w++)
-	  begin
-	     if(lk_btb_hit[w])
-	       begin
-		  for(int x = 0; x < BWAYS; x++)
-		    begin
-		       if(t_lk_rank[x] < t_lk_rank[w])
-			 begin
-			    t_lk_rank[x] = t_lk_rank[x] + 2'd1;
-			 end
-		    end
-		  t_lk_rank[w] = 2'd0;
-	       end
-	  end
      end
 
    /* ---- the training, stage U1 ---- */
-   logic [T_W-1:0] 	  t_up_e1, t_up_e2;
-   logic 		  t_up_h1, t_up_h2;
+   logic [T_W-1:0] 	  t_up_e1;
+   logic 		  t_up_h1;
    logic [15:0] 	  t_up_base;
    logic [1:0] 		  t_bctr;
-   logic 		  t_alt, t_pred, t_have_p;
-   logic 		  t_p2;   /* the provider is T2 (else T1, when t_have_p) */
-   logic 		  t_wr1, t_wr2, t_wr_base;
-   logic [T_W-1:0] 	  t_wr1_e, t_wr2_e;
-   logic 		  t_age;
+   logic 		  t_alt, t_pred;
+   logic 		  t_wr1, t_wr_base;
+   logic [T_W-1:0] 	  t_wr1_e;
    logic [2:0] 		  t_c;
    logic [1:0] 		  t_u;
-   logic [1:0] 		  t_up_rank[BWAYS];
-   logic 		  t_bhave;
-   logic [1:0] 		  t_bway, t_brank_old;
+   logic 		  t_bhave, t_bfree, t_brep;
+   logic [1:0] 		  t_bway;
 
    always_comb
      begin
-	t_up_e1 = {r_t1v[r_u1_i1], w_u1_t1, r_t1u[2*r_u1_i1 +: 2]};
-	t_up_e2 = {r_t2v[r_u1_i2], w_u1_t2, r_t2u[2*r_u1_i2 +: 2]};
+	t_up_e1 = w_u1_t1;
 	t_up_h1 = e_v(t_up_e1) && (e_tag(t_up_e1) == r_u1_g1) && (e_slot(t_up_e1) == r_u1_sl);
-	t_up_h2 = e_v(t_up_e2) && (e_tag(t_up_e2) == r_u1_g2) && (e_slot(t_up_e2) == r_u1_sl);
-	t_up_base = r_basev[r_u1_tk[LG_BASE_L-1:0]] ? w_u1_brow : 16'h5555;
+	t_up_base = w_u1_brow;
 	t_bctr = t_up_base[2*r_u1_sl +: 2];
-	/* the provider (the longest hit) and the alternate under it */
-	t_have_p = t_up_h1 || t_up_h2;
-	t_p2 = t_up_h2;
+	/* the provider (T1 when it hits) and the alternate under it (the base) */
 	t_alt = t_bctr[1];
-	if(t_up_h2 && t_up_h1)
-	  begin
-	     t_alt = e_tk(t_up_e1);
-	  end
-	t_pred = t_up_h2 ? e_tk(t_up_e2) : t_up_h1 ? e_tk(t_up_e1) : t_alt;
+	t_pred = t_up_h1 ? e_tk(t_up_e1) : t_alt;
 	t_wr1 = 1'b0;
-	t_wr2 = 1'b0;
 	t_wr_base = 1'b0;
 	t_wr1_e = t_up_e1;
-	t_wr2_e = t_up_e2;
 	t_base_wr = t_up_base;
-	if(t_have_p)
+	t_c = ctr_upd(e_ctr(t_up_e1), r_u1_took);
+	t_u = (t_pred != t_alt) ? u_upd(e_u(t_up_e1), t_pred == r_u1_took) : e_u(t_up_e1);
+	if(t_up_h1)
 	  begin
-	     if(t_p2)
-	       begin
-		  t_c = ctr_upd(e_ctr(t_up_e2), r_u1_took);
-		  t_u = (t_pred != t_alt) ? u_upd(e_u(t_up_e2), t_pred == r_u1_took) : e_u(t_up_e2);
-		  t_wr2 = 1'b1;
-		  t_wr2_e = mk_e(r_u1_sl, r_u1_g2, t_c, t_u);
-	       end
-	     else
-	       begin
-		  t_c = ctr_upd(e_ctr(t_up_e1), r_u1_took);
-		  t_u = (t_pred != t_alt) ? u_upd(e_u(t_up_e1), t_pred == r_u1_took) : e_u(t_up_e1);
-		  t_wr1 = 1'b1;
-		  t_wr1_e = mk_e(r_u1_sl, r_u1_g1, t_c, t_u);
-	       end
+	     t_wr1 = 1'b1;
+	     t_wr1_e = mk_e(r_u1_sl, r_u1_g1, t_c, t_u);
 	  end
 	else
 	  begin
-	     t_c = 3'd0;
-	     t_u = 2'd0;
 	     t_wr_base = 1'b1;
 	     t_base_wr[2*r_u1_sl +: 2] = r_u1_took ? ((t_bctr == 2'd3) ? t_bctr : t_bctr + 2'd1) :
 					 ((t_bctr == 2'd0) ? t_bctr : t_bctr - 2'd1);
-	  end
-	/* a misprediction allocates in a longer table: the first invalid or
-	 * not useful, else every longer table's entry decays */
-	if((t_pred != r_u1_took) && !t_p2)
-	  begin
-	     if(!t_have_p && (!e_v(t_up_e1) || (e_u(t_up_e1) == 2'd0)))
+	     /* the base mispredicted: allocate T1's entry when it is invalid or
+	      * not useful, else it decays */
+	     if(t_pred != r_u1_took)
 	       begin
 		  t_wr1 = 1'b1;
-		  t_wr1_e = mk_e(r_u1_sl, r_u1_g1, r_u1_took ? 3'd0 : 3'd7, 2'd0);
-	       end
-	     else if(!e_v(t_up_e2) || (e_u(t_up_e2) == 2'd0))
-	       begin
-		  t_wr2 = 1'b1;
-		  t_wr2_e = mk_e(r_u1_sl, r_u1_g2, r_u1_took ? 3'd0 : 3'd7, 2'd0);
-	       end
-	     else
-	       begin
-		  if(!t_have_p)
-		    begin
-		       t_wr1 = 1'b1;
-		       t_wr1_e = {t_up_e1[T_W-1:2], u_upd(e_u(t_up_e1), 1'b0)};
-		    end
-		  t_wr2 = 1'b1;
-		  t_wr2_e = {t_up_e2[T_W-1:2], u_upd(e_u(t_up_e2), 1'b0)};
+		  t_wr1_e = (!e_v(t_up_e1) || (e_u(t_up_e1) == 2'd0)) ?
+			    mk_e(r_u1_sl, r_u1_g1, r_u1_took ? 3'd0 : 3'd7, 2'd0) :
+			    {t_up_e1[T_W-1:2], u_upd(e_u(t_up_e1), 1'b0)};
 	       end
 	  end
-	t_age = r_u1_v && r_u1_cond && ((r_updates + 18'd1) == 18'd0);
 	t_t1wr = r_u1_v && r_u1_cond && t_wr1;
-	t_t2wr = r_u1_v && r_u1_cond && t_wr2;
 	t_basewr = r_u1_v && r_u1_cond && t_wr_base;
-	t_t1wr_row = t_wr1_e[T_W-2:2];
-	t_t2wr_row = t_wr2_e[T_W-2:2];
+	t_t1wr_row = t_wr1_e;
 
-	/* the BTB: the branch's entry, else an invalid way, else the LRU one,
-	 * from the ranks after this cycle's lookup touch */
-	for(int w = 0; w < BWAYS; w++)
-	  begin
-	     t_up_rank[w] = (lk_valid && (w_lk_set == w_u1_set)) ? t_lk_rank[w] : r_brank[2*{w_u1_set, 2'(w)} +: 2];
-	  end
+	/* the BTB: the branch's entry, else the first invalid way, else the
+	 * round-robin way (r_brr, advanced by the replacement) */
 	t_bhave = 1'b0;
 	t_bway = 2'd0;
 	for(int w = 0; w < BWAYS; w++)
 	  begin
-	     if(r_bv[{w_u1_set, 2'(w)}] && (b_tag(w_u1_row, w) == r_u1_kk[27:LG_BSETS]) && (b_slot(w_u1_row, w) == r_u1_sl))
+	     if(b_v(w_u1_row, w) && (b_tag(w_u1_row, w) == r_u1_kk[27:LG_BSETS]) && (b_slot(w_u1_row, w) == r_u1_sl))
 	       begin
 		  t_bhave = 1'b1;
 		  t_bway = 2'(w);
 	       end
 	  end
+	t_bfree = 1'b0;
 	if(!t_bhave)
 	  begin
+	     t_bway = r_brr;
 	     for(int w = BWAYS - 1; w >= 0; w--)
 	       begin
-		  if(t_up_rank[w] == 2'd3)
+		  if(!b_v(w_u1_row, w))
 		    begin
 		       t_bway = 2'(w);
-		    end
-	       end
-	     for(int w = BWAYS - 1; w >= 0; w--)
-	       begin
-		  if(!r_bv[{w_u1_set, 2'(w)}])
-		    begin
-		       t_bway = 2'(w);
+		       t_bfree = 1'b1;
 		    end
 	       end
 	  end
-	t_brank_old = t_up_rank[t_bway];
-	for(int x = 0; x < BWAYS; x++)
-	  begin
-	     if(t_up_rank[x] < t_brank_old)
-	       begin
-		  t_up_rank[x] = t_up_rank[x] + 2'd1;
-	       end
-	  end
-	t_up_rank[t_bway] = 2'd0;
 	t_bwr = r_u1_v && r_u1_btb;
+	t_brep = t_bwr && !t_bhave && !t_bfree;
 	t_bwr_row = w_u1_row;
-	t_bwr_row[BE_W*t_bway +: BE_W] = {r_u1_kk[27:LG_BSETS], r_u1_sl, r_u1_cls, r_u1_target};
+	t_bwr_row[BE_W*t_bway +: BE_W] = {1'b1, r_u1_kk[27:LG_BSETS], r_u1_sl, r_u1_cls, r_u1_target};
      end
 
-   /* the training's stages, the updates count (the useful counters age every 2^18) */
+   /* the training's stages; the reset sweep's row; the BTB's round robin */
    always_ff@(posedge clk)
      begin
 	if(reset)
 	  begin
 	     r_u1_v <= 1'b0;
-	     r_updates <= '0;
+	     r_init <= r_init + 1'b1;
+	     r_brr <= 2'd0;
 	  end
 	else
 	  begin
 	     r_u1_v <= up_valid;
-	     if(t_age || (r_u1_v && r_u1_cond))
+	     r_init <= '0;
+	     if(t_brep)
 	       begin
-		  r_updates <= r_updates + 18'd1;
+		  r_brr <= r_brr + 2'd1;
 	       end
 	  end
 	r_u1_cond <= up_cond;
@@ -576,71 +495,11 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
 	r_u1_kk <= w_u0_kk;
 	r_u1_sl <= w_u0_last[3:1];
 	r_u1_i1 <= t_u0_i1;
-	r_u1_i2 <= t_u0_i2;
 	r_u1_g1 <= ttag(w_u0_tk, up_ghr, 16);
-	r_u1_g2 <= ttag(w_u0_tk, up_ghr, 48);
 	r_u1_ind <= up_ind;
 	r_u1_mis <= up_mis;
 	r_u1_ii <= t_u0_ii;
 	r_u1_ig <= itag(w_u0_tk, up_ghr);
-     end
-
-   /* the TAGE's flops: the ageing (every entry's u halved, the update's
-    * written entry included: the model ages after the update) */
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_basev <= '0;
-	     r_t1v <= '0;
-	     r_t2v <= '0;
-	     r_t1u <= '0;
-	     r_t2u <= '0;
-	  end
-	else
-	  begin
-	     if(t_age)
-	       begin
-		  r_t1u <= (r_t1u >> 1) & U_LO;
-		  r_t2u <= (r_t2u >> 1) & U_LO;
-	       end
-	     if(t_t1wr)
-	       begin
-		  r_t1v[r_u1_i1] <= e_v(t_wr1_e);
-		  r_t1u[2*r_u1_i1 +: 2] <= t_age ? {1'b0, t_wr1_e[1]} : t_wr1_e[1:0];
-	       end
-	     if(t_t2wr)
-	       begin
-		  r_t2v[r_u1_i2] <= e_v(t_wr2_e);
-		  r_t2u[2*r_u1_i2 +: 2] <= t_age ? {1'b0, t_wr2_e[1]} : t_wr2_e[1:0];
-	       end
-	     if(t_basewr)
-	       begin
-		  r_basev[r_u1_tk[LG_BASE_L-1:0]] <= 1'b1;
-	       end
-	  end
-     end
-
-   /* the BTB's flops: the lookup's touch, then the training's entry */
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_bv <= '0;
-	     r_brank <= {BSETS{2'd3, 2'd2, 2'd1, 2'd0}};
-	  end
-	else
-	  begin
-	     if(lk_valid)
-	       begin
-		  r_brank[8*w_lk_set +: 8] <= {t_lk_rank[3], t_lk_rank[2], t_lk_rank[1], t_lk_rank[0]};
-	       end
-	     if(t_bwr)
-	       begin
-		  r_brank[8*w_u1_set +: 8] <= {t_up_rank[3], t_up_rank[2], t_up_rank[1], t_up_rank[0]};
-		  r_bv[{w_u1_set, t_bway}] <= 1'b1;
-	       end
-	  end
      end
 
 endmodule

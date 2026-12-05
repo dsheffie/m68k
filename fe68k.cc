@@ -305,8 +305,9 @@ struct dirp_t {
   /* gshare (S6): 2^LG_PHT 2-bit counters, index (addr >> 1) ^ ghr */
   uint8_t pht[1 << LG_PHT];
   /* TAGE */
-  static const int LG_BASE = 14, LG_T = 10, TAG_W = 9, NT = 2;
-  static constexpr int HLEN[NT] = {16, 48};
+  /* N9 step 3: one tagged table over the base (T2, on 48 bits, is gone) */
+  static const int LG_BASE = 14, LG_T = 10, TAG_W = 9, NT = 1;
+  static constexpr int HLEN[NT] = {16};
   uint8_t base[1 << LG_BASE];
   struct te {
     bool v = false;
@@ -316,7 +317,7 @@ struct dirp_t {
     uint8_t u = 0;     /* 2-bit useful */
   };
   te tab[NT][1 << LG_T];
-  uint64_t updates = 0, allocs = 0, alloc_fails = 0, provider_hits[NT] = {0, 0}, base_used = 0;
+  uint64_t updates = 0, allocs = 0, alloc_fails = 0, provider_hits[NT] = {0}, base_used = 0;
   /* F3: keyed by the line a branch ends in (its last byte's), the parcel
    * there a slot: the base holds 8 counters a line, a tagged entry names its
    * slot (superdupersparc l1i.sv's per-line mini-TAGE): one lookup a fetch
@@ -435,14 +436,8 @@ struct dirp_t {
 	}
       }
     }
-    /* the useful counters age: halved every 2^18 updates */
-    if((updates & ((1u << 18) - 1)) == 0) {
-      for(auto &row : tab) {
-	for(te &e : row) {
-	  e.u >>= 1;
-	}
-      }
-    }
+    /* N9 step 3: no periodic ageing (r9999 l1i.sv's mini-TAGE): a failed
+     * allocation's decay above is the only ageing, so u lives in the RAM row */
   }
 };
 constexpr int dirp_t::HLEN[dirp_t::NT];
@@ -664,7 +659,6 @@ struct btb_e {
   bool mc = false;   /* a millicode branch's (decision 5: the spaces overlap) */
   uint32_t end = 0, target = 0;
   int cls = BC_NONE;
-  uint32_t lru = 0;
 };
 
 struct bpu_e {
@@ -1146,9 +1140,12 @@ struct model {
    * model's own, btb_mc */
   btb_e btb[1 << LG_BTB_SETS][BTB_WAYS];
   btb_e btb_mc[1 << LG_BTB_SETS][BTB_WAYS];
+  /* N9 step 3: each BTB's replacement way when a set is full (bp68k.sv's
+   * r_brr: round robin, advanced by each replacement) -- no LRU, so a lookup
+   * writes nothing */
+  int btb_rr = 0, btb_mc_rr = 0;
   bpu_e bpu[BPU_TBL];
   int bpu_next = 0;
-  uint32_t lru_clock = 0;
   /* decode */
   uint32_t dpc = 0;
   bool running = false;             /* a restart gave a pc */
@@ -1987,7 +1984,7 @@ struct model {
   bool mbp_first_plain = false;
   /* a BTB write (the retire-time training): the branch's entry, else the
    * first invalid way, else the LRU one */
-  void btb_write(btb_e (*tbl)[BTB_WAYS], bool mc, uint32_t end, uint32_t target, int cls) {
+  void btb_write(btb_e (*tbl)[BTB_WAYS], int &rr, bool mc, uint32_t end, uint32_t target, int cls) {
     btb_e *set = tbl[btb_set(end)];
     btb_e *w = nullptr;
     for(int i = 0; i < BTB_WAYS; i++) {
@@ -1995,31 +1992,28 @@ struct model {
 	w = &set[i];
       }
     }
-    if(w == nullptr) {
-      w = &set[0];
-      for(int i = 0; i < BTB_WAYS; i++) {
-	if(not set[i].v) {
-	  w = &set[i];
-	  break;
-	}
-	if(set[i].lru < w->lru) {
-	  w = &set[i];
-	}
+    /* else the first invalid way, else the round-robin way (N9 step 3) */
+    for(int i = 0; i < BTB_WAYS and w == nullptr; i++) {
+      if(not set[i].v) {
+	w = &set[i];
       }
+    }
+    if(w == nullptr) {
+      w = &set[rr];
+      rr = (rr + 1) % BTB_WAYS;
     }
     w->v = true;
     w->mc = mc;
     w->end = end;
     w->target = target;
     w->cls = cls;
-    w->lru = ++lru_clock;
   }
   void bp_apply(const bp_upd &u) {
     if(u.cond) {
       g_dirp.update(u.end, false, u.ghr, u.took);
     }
     if(u.btb) {
-      btb_write(btb, false, u.end, u.target, u.cls);
+      btb_write(btb, btb_rr, false, u.end, u.target, u.cls);
     }
     if(u.ind) {
       g_itp.update(u.end, u.ghr, u.target, u.mis);
@@ -2062,11 +2056,6 @@ struct model {
       }
       g_stats.itp_preds += h ? 1 : 0;
     }
-    for(int w = 0; w < BTB_WAYS; w++) {
-      if((bp_hit >> w) & 1u) {
-	set[w].lru = ++lru_clock;
-      }
-    }
   }
   /* M1: the shadow's check of the RTL millicode predictor's answer to the
    * lookup of last tick (a line of routine words: the BTB's ways for it, the
@@ -2096,11 +2085,6 @@ struct model {
 	abort();
       }
     }
-    for(int w = 0; w < BTB_WAYS; w++) {
-      if((mbp_hit >> w) & 1u) {
-	set[w].lru = ++lru_clock;
-      }
-    }
     ++g_stats.mbp_checks;
   }
   /* M1: the shadow's millicode predictor updates the RTL has applied by
@@ -2112,7 +2096,7 @@ struct model {
 	g_mdirp.update(u.end, true, u.ghr, u.took);
       }
       if(u.btb) {
-	btb_write(btb_mc, true, u.end, u.target, u.cls);
+	btb_write(btb_mc, btb_mc_rr, true, u.end, u.target, u.cls);
       }
       mbp_q.pop_front();
     }
@@ -4872,7 +4856,7 @@ std::string bp_summary() {
   }
   o << "; folded base updates: " << g_stats.fold_post << " post, " << g_stats.fold_pre << " pre";
   o << "; direction: " << (g_dirp.tage ? "TAGE" : "gshare") << " (" << g_dirp.updates << " updates, provider T1 "
-    << g_dirp.provider_hits[0] << " T2 " << g_dirp.provider_hits[1] << " base " << g_dirp.base_used << ", "
+    << g_dirp.provider_hits[0] << " base " << g_dirp.base_used << ", "
     << g_dirp.allocs << " allocations, " << g_dirp.alloc_fails << " failed); RAS: " << g_stats.linea_pushes
     << " line-A pushes, " << g_stats.jret_preds << " returns predicted as jumps (" << g_jret.jumps << " jump-returns, "
     << g_jret.rets << " returns retired)" << "; indirect predictor: " << g_itp.updates << " updates, "

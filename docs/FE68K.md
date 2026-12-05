@@ -8786,6 +8786,75 @@ wrong).  Synthesized (Vivado 2025.1, xczu3eg, untimed):
 The front end is now 4.6 times the device's 70.5K LUTs, the whole design
 5.6 times.
 
+### N9 step 3: the predictors on r9999's mechanisms (2026-12-05)
+
+Where bp68k's LUTs went (n9a's checkpoint, every LUT grouped by the
+register it drives): about 26K of the 63K in bp's box are fetch68k's
+(r_q, r_spec, r_fpc, r_lk_start) and trn68k's r_ghr, put there by Vivado.
+The predictor's own cost was not its tables -- those were RAMs already --
+but the fields beside each entry kept as flops: the TAGE's valid bits and
+useful counters, the base's line-valid bits, the BTB's valid bits and LRU
+ranks, the indirect predictor's valid bits and confidence, about 14K bits
+a copy.  Each is a flop array read through a 1K- or 2K-way mux at two
+ports and written by a per-bit decode: 12.3K LUTs for the useful counters
+alone, 6.7K / 8.2K for the ranks, and millicode's copy (mbp) the same
+again.  They were flops for three things a RAM cannot do: reset in one
+cycle, halve all 2,048 useful counters at once every 2^18 updates, and
+rewrite a set's LRU ranks on every lookup hit.
+
+r9999's mini-TAGE (l1i.sv) needs none of them, and step 3 takes its
+choices:
+- every field of an entry is in its row: a TAGE entry {v, slot, tag, ctr,
+  u}, a BTB way {v, tag, slot, cls, target}, an indirect entry {v, ctr,
+  slot, tag, target}; the base's counters are stored XORed with 01, so a
+  row of zeros is weakly not taken;
+- an all-zero RAM is the reset state (the FPGA's configured contents), and
+  reset also sweeps zeros through every RAM, a row a cycle (r9999's
+  INIT_PHT; 2^11 cycles for the base -- the m68k harness holds reset for
+  2,048), for a reset after configuration;
+- no periodic ageing: a failed allocation's decay is the only one (r9999
+  has no other);
+- a full BTB set replaces the round-robin way (r_brr, advanced by each
+  replacement) instead of the LRU one, so a lookup writes nothing;
+- one tagged table over the base (dsheffie: "a bimodal + one tagged table
+  is probably great for the levels of perf this design will deliver"): T1
+  on 16 bits of history stays, T2 (48 bits) is gone.
+The model (fe68k.cc dirp_t, btb_write) makes the same choices, so the
+shadow still checks every lookup's answer.  The training still re-reads
+its rows at U0 (two read ports, the bypasses); the blind write from the
+fetch-time copy (r9999's) is left for later -- it would carry the entries
+through the fetch records.
+
+Results: the directed suite (178 of 179, fe68k_unit's older failure), all
+nine random batches clean, every benchmark and Mac window checked with 0
+wrong.  Performance against step 1, instructions in the same cycles:
+
+| window | step 1 | step 3 | | conditional right |
+|---|---|---|---|---|
+| bench A | 6,078,110 | 6,050,151 | -0.46% | 81.49% -> 81.09% |
+| bench B | 7,888,197 | 7,883,747 | -0.06% | 99.60% -> 99.57% |
+| bench C | 8,106,582 | 7,961,436 | -1.79% | 93.29% -> 92.16% |
+| bench D | 8,617,707 | 8,540,511 | -0.90% | 90.38% -> 89.90% |
+| bench E | 9,851,112 | 9,716,543 | -1.37% | 96.07% -> 95.51% |
+| bench F | 8,472,839 | 8,456,554 | -0.19% | 90.93% -> 90.70% |
+| bench G | 8,660,386 | 8,645,678 | -0.17% | 98.20% -> 97.96% |
+| bench H | 7,813,670 | 7,777,981 | -0.46% | 98.57% -> 98.33% |
+| Mac 3.0B | 11,133,458 | 11,067,864 | -0.59% | |
+| Mac 2.75B | 4,675,678 | 4,666,037 | -0.21% | |
+
+The benchmarks' geometric mean is 0.68% lower.  Synthesized (as step 1):
+
+| | LUTs | flip-flops | RAMB36 |
+|---|---|---|---|
+| the whole design | 327,325 (was 394,760) | 75,571 (was 104,188) | 208.5 |
+| front end | 260,218 (was 326,907) | 47,634 (was 76,260) | |
+| bp's box | 28,305 (was 63,033) | 1,086 (was 15,819) | |
+| mbp's box | 9,117 (was 36,029) | 891 (was 12,557) | |
+
+bp's box still holds fetch68k's ~25K; mbp's 9.1K is its own (4.2K of it
+distributed RAM).  The front end is 3.7 times the device, the whole design
+4.6 times.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's
