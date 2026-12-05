@@ -236,7 +236,10 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 			 end
 		       else
 			 begin
+			    /* (N9: a slow-path piece's lanes are at fixed slots: an
+			     * empty one is no lane) */
 			    d_slot[lo + k] = r_uop[e][k];
+			    d_lv[lo + k] = r_uop[e][k].v;
 			 end
 		    end
 		  fstep = fstep + 3'd1;

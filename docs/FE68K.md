@@ -8688,6 +8688,104 @@ front end is approximate; the decoder (dec68k, 345K) and the predictors (bp68k
 logic 478K (the known-register file about 99K of it), low68k 73K, lf68k 22K,
 lfe68k 16K. The back end, around 50K LUTs, is the size of the RISC cores'.
 
+### N9: shrinking the front end -- where the LUTs are, and the plan (2026-12-04)
+
+Where the 630K front-end LUTs are.  The rebuilt hierarchy's boxes say
+little: gdec68k's ROM box holds fe_cxx's logic, bp68k's RAM boxes hold
+bp68k's.  Grouped instead by the register each LUT cell feeds (the
+checkpoint's cell names; LUT cells, before Vivado's pairing into the
+reported LUTs, 721K in all):
+
+| cone (the register it ends at) | LUT cells | what it is |
+|---|---|---|
+| dec68k's `r_uop` | 384K (53%) | the slow-path hand-over: about ten sources (low68k, lf68k, lfe68k, millicode, exception, interrupt, single-uop pieces) muxed onto 2 pieces x 4 lanes, eight `uisa_uop`s, the packer (a writeback store's two slots at a variable position), dec68k's queue written at a variable tail |
+| lfe68k's `r_in` | 55K | low68k's whole lowered flow (up to 40 uops) latched in one cycle |
+| `r_lw_lok` | 23K | low68k's lowering check |
+| `r_kf` | 22K | the known-register file |
+| bp68k, the millicode predictor | ~100K | their own logic beside their tables (`r_q`, `r_brank`, `r_t1u`/`r_t2u`, `r_spec`, ...) |
+
+dec68k's own logic is about 12K LUTs (6.6K flip-flops, its 4 x 4 core
+slots), as synthesized alone; the 345K under its name is the cone above.
+Measured by removal (the whole design, untimed; the front end was 629.6K):
+low68k's hand lanes cut, 642K (nothing: low68k's cost is the lowering and
+its check, which stay); lf68k's and lfe68k's lanes cut, 484K (-146K);
+every slow-path source cut but the single-uop piece, 311K (-319K).
+
+The plan, biggest first.  Each step keeps the model's results (the
+directed suite, the random batches, the 8 benchmark windows and Mac 3.0B / 2.75B,
+counts compared), and is measured by an untimed run of the whole design.
+
+1. The hand-over (up to -319K).  One slow-path piece a cycle into dec68k,
+   at a fixed place: the sources' mux narrows to one piece of 4 lanes; a
+   lane that becomes two core slots (a writeback store, a cracked
+   access) takes the next lane's place instead of shifting the rest (the
+   source holds the remainder a cycle), so there is no packer; dec68k's
+   queue is a small RAM with one write port at the tail, not 16 flop slots
+   each with its own write mux; four `uisa_uop`s, not eight.  Only the slow
+   path slows: the PLA records keep their two-a-cycle path.  The cost to
+   watch is millicode, whose pieces come two at a time today: count its
+   cycles in the benchmark windows and Mac before and after.
+2. low68k (r_in 55K, r_lw_lok 23K; 73K alone).  low68k writes its lowered
+   flow into lfe68k's buffer a few uops a cycle through the buffer's one
+   write port (from a template ROM, as the millicode ROM does), not 40 at
+   once into a latch; its check becomes table reads.  low68k is the rare
+   path (an out-of-slice opword or an MA re-run, a few per million
+   instructions).
+3. The predictors (~100K): find what in bp68k's per-block logic (4 ways x 4
+   slots, the rank, the speculative-update queue) is per-lane copying, and
+   whether the millicode predictor needs a whole second bp68k.
+4. The known-register file (22K in place, 99K alone): sequence the
+   30-uop chain.
+5. dec68k itself (12K): after step 1, a slow-path entry can hold its
+   field lanes (or a ROM address) instead of four core slots.
+
+### N9 step 1: the hand slots at fixed places (2026-12-04)
+
+Measured first, by variants of the hand port (the whole design, untimed;
+the front end 629.6K LUTs): one piece a cycle instead of two, 491K; no
+packer (every lane one slot), 432K; both, 432K -- with no packer the
+second piece costs nothing, so dec68k keeps its two-entry write (and
+millicode its two words a cycle).  The packer's selects made shallow
+(the writeback-store test on the field op, not uisa_uop's eoi), 627K: the
+depth was not the cost.  Lane k always in slot k, 323K: the cost was the
+variable place -- slot n after the two-slot lanes before it -- which Vivado
+could not see was k.
+
+The design: a piece's lanes are at the core slots they fill.  Lane k fills
+slot k, and a lane that is two core slots (a writeback store; a millicode
+access under --crack) also slot k + 1, which the piece leaves free.  A
+slot nothing fills is empty: fe_cslot_t's new v is clear and dec68k gives
+it no lane (the core-queue push already skips lanes that are not valid, as
+it does decoder 1's lanes 2..3 behind a short decoder 0).  A piece's span
+(w_hl_span) is the lane places it uses; its lane count stays the field uops
+(d_nfield, the model's pops).  Only three sources ever make a two-slot lane
+(a probe over the base suite and five random batches): low68k's pieces
+(66K, 52K of them with a lane behind), a millicode word (one lane), lfe68k
+(17).  So:
+- low68k's lanes are laid out at their slots in fe_cxx (w_ss: piece 0 in
+  slots 0..3, piece 1 in 4..7, by low68k's own two-slot count, is_wb), the
+  select on its narrow outputs, before uisa_uop; this also ends the second
+  piece's shift by p1;
+- lfe68k puts each uop at its piece's core count (r_pcl), not its lane
+  count;
+- a millicode pair under --crack puts its second word at slot 2.
+Checks (Verilator): the lanes present are the field uops, and a two-slot
+lane's second slot is free and inside the entry.
+
+Results: the directed suite (178 of 179; fe68k_unit's failure is older),
+all nine random batches clean, the 8 benchmark windows and Mac 3.0B / 2.75B the
+same instructions in the same cycles as N8 (11,133,458 and 4,675,678, 0
+wrong).  Synthesized (Vivado 2025.1, xczu3eg, untimed):
+
+| | LUTs | flip-flops | RAMB36 |
+|---|---|---|---|
+| the whole design | 394,760 (was 699,159) | 104,188 | 208.5 |
+| front end | 326,907 (was 629,636) | 76,260 | |
+| dec68k's box | 41,420 (was 344,637) | 5,064 | |
+
+The front end is now 4.6 times the device's 70.5K LUTs, the whole design
+5.6 times.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's

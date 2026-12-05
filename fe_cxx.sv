@@ -610,7 +610,7 @@ module fe_cxx(clk,
    logic 	 w_take, w_f4_flush;
    /* N5 (FE68K.md "N5"): the slow take -- a K_PLA flow that is not a PLA
     * record, lowered in RTL (low68k) to one piece of at most 4 core uops,
-    * handed as lanes (w_sl) in place of a record; the rest of the take is
+    * handed as lanes (w_ss) in place of a record; the rest of the take is
     * H3's (w_take includes it) */
    logic 	 w_stake, w_lw_ok, w_lw_direct, w_lw_two, w_lw_xsel, w_lw_xfull, w_lw_xdef;
    logic [9:0] 	 w_lw_xi;
@@ -628,7 +628,11 @@ module fe_cxx(clk,
    logic 	 w_lw_bwb[16];
    logic [15:0]  w_lw_binc[16];
    logic [159:0] w_lw_w;
-   fe_lane_t 	 w_sl[8];
+   /* N9: its lanes at their slots: piece 0 in slots 0..3, piece 1 in 4..7,
+    * a writeback store's second slot left free (low68k's cut counts it two:
+    * is_wb); w_ss_c: each piece's slots */
+   fe_lane_t 	 w_ss[8];
+   logic [2:0] 	 w_ss_c[2];
    /* N5g (FE68K.md "N5g"): MOVEM's take, lowered and handed by lf68k over the
     * cycles its pieces take (decode holds; every other take waits) */
    logic 	 w_ltake, w_lf_busy, w_lf_busy_n;
@@ -680,6 +684,13 @@ module fe_cxx(clk,
    fe_lane_t 	 w_ml[5];
    fe_lane_t 	 w_hl[2][4];
    logic [2:0] 	 w_hl_len[2];
+   /* N9 (FE68K.md "N9"): the lane positions a piece spans: its lanes are at
+    * the core slots they fill (lane k in slot k; a lane that is two core
+    * slots -- a writeback store, a cracked access -- leaves slot k + 1 free
+    * for its second), so a lane is present when it is valid and inside the
+    * span.  The lane count (w_hl_len, the field uops) is the span but for
+    * low68k's and lfe68k's pieces, whose lanes are laid out at their slots */
+   logic [2:0] 	 w_hl_span[2];
    logic [2:0] 	 w_hl_clen[2];
    logic 	 w_hl_pla[2];
    logic 	 w_hl_sys[2];
@@ -2648,31 +2659,69 @@ module fe_cxx(clk,
 	  end
      end
    /* N5: the slow take's lanes: the 68k instruction's pc / npc, its last
-    * the prediction, the bpu index and the instruction's end */
+    * the prediction, the bpu index and the instruction's end.  N9: at their
+    * slots -- lane i's slot is the core uops before it in its piece (piece 1
+    * from slot 4); the selects are on low68k's narrow outputs */
    always_comb
      begin
-	for(int k = 0; k < 8; k++)
+	logic [2:0] c;
+	logic [2:0] sel[8];
+	logic has[8];
+	logic [3:0] pos;
+	c = 3'd0;
+	pos = 4'd0;
+	w_ss_c[0] = 3'd0;
+	w_ss_c[1] = 3'd0;
+	for(int s = 0; s < 8; s++)
+	  begin
+	     sel[s] = 3'd0;
+	     has[s] = 1'b0;
+	  end
+	for(int i = 0; i < 8; i++)
+	  begin
+	     if(5'(i) < w_lw_n)
+	       begin
+		  if(4'(i) == w_lw_p1)
+		    c = 3'd0;
+		  pos = ((4'(i) >= w_lw_p1) ? 4'd4 : 4'd0) + {1'b0, c};
+		  for(int s = 0; s < 8; s++)
+		    if(pos == 4'(s))
+		      begin
+			 sel[s] = 3'(i);
+			 has[s] = 1'b1;
+		      end
+		  c = c + (((w_lw_op[i] >= UISA_ST_8_PRE_H) && (w_lw_op[i] <= UISA_ST_32_POST_GA)) ? 3'd2 : 3'd1);
+		  if(4'(i) >= w_lw_p1)
+		    w_ss_c[1] = c;
+		  else
+		    w_ss_c[0] = c;
+	       end
+	  end
+	for(int s = 0; s < 8; s++)
 	  begin
 	     logic last;
-	     last = (5'(k + 1) == w_lw_n);
-	     w_sl[k] = '0;
-	     w_sl[k].valid = 1'b1;
-	     w_sl[k].op = w_lw_op[k];
-	     w_sl[k].rd = w_lw_rd[k];
-	     w_sl[k].rs1 = w_lw_rs1[k];
-	     w_sl[k].rs2 = w_lw_rs2[k];
-	     w_sl[k].imm = w_lw_imm[k];
-	     w_sl[k].pc = r_gd_pc2;
-	     w_sl[k].npc = w_rc_npc;
-	     w_sl[k].eoi = last;
-	     w_sl[k].iend = last;
-	     w_sl[k].pred = last && w_vf_pred;
-	     w_sl[k].ptgt = (last && w_vf_pred) ? w_vf_ptgt : w_rc_npc;
-	     w_sl[k].bpu = (last && (w_vf_cls != 3'd0)) ? t_bpu_hand : '0;
-	     w_sl[k].frec = {1'b1, w_vf_frec};
-	     w_sl[k].tag = r_next_tag + 64'(k);
-	     w_sl[k].bwb = w_lw_bwb[k];
-	     w_sl[k].binc = w_lw_binc[k];
+	     last = (5'(sel[s]) + 5'd1 == w_lw_n);
+	     w_ss[s] = '0;
+	     if(has[s])
+	       begin
+		  w_ss[s].valid = 1'b1;
+		  w_ss[s].op = w_lw_op[{1'b0, sel[s]}];
+		  w_ss[s].rd = w_lw_rd[{1'b0, sel[s]}];
+		  w_ss[s].rs1 = w_lw_rs1[{1'b0, sel[s]}];
+		  w_ss[s].rs2 = w_lw_rs2[{1'b0, sel[s]}];
+		  w_ss[s].imm = w_lw_imm[{1'b0, sel[s]}];
+		  w_ss[s].pc = r_gd_pc2;
+		  w_ss[s].npc = w_rc_npc;
+		  w_ss[s].eoi = last;
+		  w_ss[s].iend = last;
+		  w_ss[s].pred = last && w_vf_pred;
+		  w_ss[s].ptgt = (last && w_vf_pred) ? w_vf_ptgt : w_rc_npc;
+		  w_ss[s].bpu = (last && (w_vf_cls != 3'd0)) ? t_bpu_hand : '0;
+		  w_ss[s].frec = {1'b1, w_vf_frec};
+		  w_ss[s].tag = r_next_tag + 64'(sel[s]);
+		  w_ss[s].bwb = w_lw_bwb[{1'b0, sel[s]}];
+		  w_ss[s].binc = w_lw_binc[{1'b0, sel[s]}];
+	       end
 	  end
      end
    gdec68k gd(.clk(clk), .reset(reset | !m68k_mode), .in_v(r_gd_pc_v), .in_b(w_al_win), .in_n(w_al_n),
@@ -3025,12 +3074,34 @@ module fe_cxx(clk,
 			   w_hl_len[f], w_hclen[f], w_hl_clen[f]);
 		  $stop;
 	       end
+	     /* N9: the fixed slots -- the lanes present are the field uops, and
+	      * a two-slot lane's second slot is inside the piece and free */
+	     begin
+		int np;
+		np = 0;
+		for(int k = 0; k < 4; k++)
+		  if((3'(k) < w_hl_span[f]) && w_hl[f][k].valid)
+		    np = np + 1;
+		if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] && (np != int'(w_hl_len[f])))
+		  begin
+		     $display("FE SLOTS: piece %0d has %0d lanes present in a span of %0d, %0d field uops", f, np,
+			      w_hl_span[f], w_hl_len[f]);
+		     $stop;
+		  end
+	     end
 	     for(int k = 0; k < 4; k++)
 	       begin
-		  if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] && (3'(k) < w_hl_len[f]) &&
+		  if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] && (3'(k) < w_hl_span[f]) && w_hl[f][k].valid &&
 		     !t_hu[f][k].eoi && !t_hwb[f][k].eoi)
 		    begin
 		       $display("FE SLOTS: a three-uop crack (uop_c) in a handed piece");
+		       $stop;
+		    end
+		  if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] && (3'(k) < w_hl_span[f]) && w_hl[f][k].valid &&
+		     !t_hu[f][k].eoi && ((k == 3) || ((3'(k + 1) < w_hl_span[f]) && w_hl[f][(k < 3) ? k + 1 : 3].valid)))
+		    begin
+		       $display("FE SLOTS: piece %0d lane %0d (op %0d) is two core slots and slot %0d is not free (span %0d)",
+				f, k, w_hl[f][k].op, k + 1, w_hl_span[f]);
 		       $stop;
 		    end
 	       end
@@ -3068,68 +3139,75 @@ module fe_cxx(clk,
 				       .uop(u), .uop_wb(wb), .uop_c(cc));
 	end
    endgenerate
+   /* N9: the slots at fixed places -- lane k fills slot k, and a lane that
+    * is two core slots also slot k + 1, which its piece leaves free (the
+    * sources lay their lanes out so: w_hl_span).  A slot no lane fills stays
+    * empty (v clear; dec68k gives it no lane).  The core slots, clen, are
+    * through the last filled one.  (A packer that moved the later lanes
+    * along -- slot n after the two-slot lanes before it -- was 300K LUTs of
+    * the front end: Vivado could not see n was k.) */
    always_comb
      begin
 	fe_lane_t l;
 	uisa_dec_t d;
 	logic two;
-	int n;
+	logic [2:0] cl;
 	l = '0;
 	d = '0;
 	two = 1'b0;
-	n = 0;
+	cl = 3'd0;
 	for(int f = 0; f < 2; f++)
 	  begin
-	     n = 0;
+	     cl = 3'd0;
 	     for(int k = 0; k < 4; k++)
 	       w_hslot[f][k] = '0;
 	     for(int k = 0; k < 4; k++)
 	       begin
 		  l = w_hl[f][k];
-		  if((3'(k) < w_hl_len[f]) && !w_hl_pla[f] && (n < 4))
+		  if((3'(k) < w_hl_span[f]) && l.valid && !w_hl_pla[f])
 		    begin
 		       d = fe_fields_dec(l.op, l.rd, l.rs1, l.rs2, l.imm);
 		       two = !t_hu[f][k].eoi;
-		       w_hslot[f][n].u = t_hu[f][k];
-		       w_hslot[f][n].eoi = two ? 1'b0 : l.eoi;
-		       w_hslot[f][n].iend = two ? 1'b0 : l.iend;
-		       w_hslot[f][n].stop = two ? 1'b0 : l.stop;
-		       w_hslot[f][n].mc = l.mc;
-		       w_hslot[f][n].mis = l.mis;
-		       w_hslot[f][n].pk = l.ifault ? PK_NONE :
+		       w_hslot[f][k].u = t_hu[f][k];
+		       w_hslot[f][k].v = 1'b1;
+		       w_hslot[f][k].eoi = two ? 1'b0 : l.eoi;
+		       w_hslot[f][k].iend = two ? 1'b0 : l.iend;
+		       w_hslot[f][k].stop = two ? 1'b0 : l.stop;
+		       w_hslot[f][k].mc = l.mc;
+		       w_hslot[f][k].mis = l.mis;
+		       w_hslot[f][k].pk = l.ifault ? PK_NONE :
 					  (l.op == UISA_CALL) ? PK_CALL :
 					  (l.op == UISA_RET) ? PK_RET :
 					  ((l.op == UISA_RDG) || (l.op == UISA_WRG)) ? PK_GIDX : PK_NONE;
-		       w_hslot[f][n].rdg = l.op == UISA_RDG;
-		       w_hslot[f][n].rd = l.rd;
-		       w_hslot[f][n].rs2 = l.rs2;
-		       w_hslot[f][n].wr_rd = d.writes_rd & (l.rd != 6'd0);
+		       w_hslot[f][k].rdg = l.op == UISA_RDG;
+		       w_hslot[f][k].rd = l.rd;
+		       w_hslot[f][k].rs2 = l.rs2;
+		       w_hslot[f][k].wr_rd = d.writes_rd & (l.rd != 6'd0);
 `ifdef VERILATOR
-		       w_hslot[f][n].fl = l;
-		       w_hslot[f][n].fv = 1'b1;
-		       w_hslot[f][n].part = 1'b0;
+		       w_hslot[f][k].fl = l;
+		       w_hslot[f][k].fv = 1'b1;
+		       w_hslot[f][k].part = 1'b0;
 `endif
-		       n = n + 1;
-		       if(two && (n < 4))
+		       cl = 3'(k + 1);
+		       if(two && (k < 3))
 			 begin
-			    w_hslot[f][n].u = t_hwb[f][k];
-			    w_hslot[f][n].eoi = l.eoi;
-			    w_hslot[f][n].iend = l.iend;
-			    w_hslot[f][n].stop = l.stop;
-			    w_hslot[f][n].mc = l.mc;
-			    w_hslot[f][n].mis = l.mis;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].u = t_hwb[f][k];
+			    w_hslot[f][(k < 3) ? k + 1 : 3].v = 1'b1;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].eoi = l.eoi;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].iend = l.iend;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].stop = l.stop;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].mc = l.mc;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].mis = l.mis;
 `ifdef VERILATOR
-			    w_hslot[f][n].fl = l;
-			    w_hslot[f][n].fv = 1'b0;
-			    w_hslot[f][n].part = 1'b1;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].fl = l;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].fv = 1'b0;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].part = 1'b1;
 `endif
-			    n = n + 1;
+			    cl = 3'(k + 2);
 			 end
-		       else if(two)
-			 n = 5;
 		    end
 	       end
-	     w_hclen[f] = w_hl_pla[f] ? w_hl_clen[f] : 3'(n);
+	     w_hclen[f] = w_hl_pla[f] ? w_hl_clen[f] : cl;
 	  end
      end
 
@@ -3473,6 +3551,7 @@ module fe_cxx(clk,
 	for(int f = 0; f < 2; f++)
 	  begin
 	     w_hl_len[f] = r_hand_len[f];
+	     w_hl_span[f] = r_hand_len[f];
 	     w_hl_clen[f] = r_hand_clen[f];
 	     w_hl_pla[f] = r_hand_pla[f];
 	     w_hl_sys[f] = r_hand_sys[f] && (2'(f) < r_hand_n);
@@ -3484,8 +3563,10 @@ module fe_cxx(clk,
 	if(w_mtake)
 	  begin
 	     w_hl_len[0] = 3'd4;
+	     w_hl_span[0] = 3'd4;
 	     w_hl_clen[0] = 3'd4;
 	     w_hl_len[1] = 3'd1;
+	     w_hl_span[1] = 3'd1;
 	     w_hl_clen[1] = 3'd1;
 	     w_hl_pla[0] = 1'b0;
 	     w_hl_pla[1] = 1'b0;
@@ -3500,6 +3581,7 @@ module fe_cxx(clk,
 	  begin
 	     w_hl_n = 2'd1;
 	     w_hl_len[0] = 3'd4;
+	     w_hl_span[0] = 3'd4;
 	     w_hl_clen[0] = 3'd4;
 	     w_hl_pla[0] = 1'b0;
 	     for(int k = 0; k < 4; k++)
@@ -3513,6 +3595,7 @@ module fe_cxx(clk,
 	     for(int f = 0; f < 2; f++)
 	       begin
 		  w_hl_len[f] = w_lfe_plen[f];
+		  w_hl_span[f] = w_lfe_pclen[f];   /* (N9: its lanes are at their slots) */
 		  w_hl_clen[f] = w_lfe_pclen[f];
 		  w_hl_pla[f] = 1'b0;
 		  w_hl_sys[f] = (f == 0) && w_lfe_sys;
@@ -3528,12 +3611,14 @@ module fe_cxx(clk,
 	     for(int f = 0; f < 2; f++)
 	       begin
 		  w_hl_len[f] = 3'd2;
+		  w_hl_span[f] = (mc_crack != 6'd0) ? 3'd4 : 3'd2;
 		  w_hl_clen[f] = (mc_crack != 6'd0) ? 3'd4 : 3'd2;
 		  w_hl_pla[f] = 1'b0;
 		  w_hl_sys[f] = 1'b0;
 		  for(int k = 0; k < 4; k++)
 		    begin
-		       w_hl[f][k] = (k < 2) ? w_pl[2 * f + k] : '0;
+		       /* (N9: cracked, a word may be two slots: the second word at slot 2) */
+		       w_hl[f][k] = (k == 0) ? w_pl[2 * f] : (k == ((mc_crack != 6'd0) ? 2 : 1)) ? w_pl[2 * f + 1] : '0;
 		    end
 	       end
 	  end
@@ -3541,6 +3626,7 @@ module fe_cxx(clk,
 	  begin
 	     w_hl_n = 2'd1;
 	     w_hl_len[0] = 3'd1;
+	     w_hl_span[0] = 3'd1;
 	     w_hl_clen[0] = 3'd1;
 	     w_hl_pla[0] = 1'b0;
 	     w_hl_sys[0] = w_otake || w_rtake || w_dtake;
@@ -3553,6 +3639,7 @@ module fe_cxx(clk,
 	  begin
 	     w_hl_n = 2'd1;
 	     w_hl_len[0] = 3'd3;
+	     w_hl_span[0] = 3'd3;
 	     w_hl_clen[0] = 3'd3;
 	     w_hl_pla[0] = 1'b0;
 	     for(int k = 0; k < 4; k++)
@@ -3566,6 +3653,7 @@ module fe_cxx(clk,
 	     for(int f = 0; f < 2; f++)
 	       begin
 		  w_hl_len[f] = w_lf_plen[f];
+		  w_hl_span[f] = w_lf_plen[f];
 		  w_hl_clen[f] = 3'd4;
 		  w_hl_pla[f] = 1'b0;
 		  for(int k = 0; k < 4; k++)
@@ -3580,14 +3668,16 @@ module fe_cxx(clk,
 	     w_hl_n = w_lw_two ? 2'd2 : 2'd1;
 	     w_hl_len[0] = 3'(w_lw_p1);
 	     w_hl_len[1] = 3'(w_lw_n - {1'b0, w_lw_p1});
+	     w_hl_span[0] = w_ss_c[0];   /* (N9: low68k's lanes at their slots, w_ss) */
+	     w_hl_span[1] = w_ss_c[1];
 	     w_hl_clen[0] = 3'd4;   /* (the slots count) */
 	     w_hl_clen[1] = 3'd4;
 	     w_hl_pla[0] = 1'b0;
 	     w_hl_pla[1] = 1'b0;
 	     for(int k = 0; k < 4; k++)
 	       begin
-		  w_hl[0][k] = (4'(k) < w_lw_p1) ? w_sl[k] : '0;
-		  w_hl[1][k] = (5'(k) + {1'b0, w_lw_p1} < w_lw_n) ? w_sl[3'(4'(k) + w_lw_p1)] : '0;
+		  w_hl[0][k] = w_ss[k];
+		  w_hl[1][k] = w_ss[4 + k];
 	       end
 	  end
 	if(w_e3_n != 2'd0)
@@ -3598,6 +3688,7 @@ module fe_cxx(clk,
 		  if(2'(f) >= r_hand_n)
 		    begin
 		       w_hl_len[f] = 3'd1;
+		       w_hl_span[f] = 3'd1;
 		       w_hl_clen[f] = 3'd2;   /* (a writeback store or a cracked access: the slots count) */
 		       w_hl_pla[f] = 1'b0;
 		       for(int k = 0; k < 4; k++)
@@ -3608,6 +3699,7 @@ module fe_cxx(clk,
 		       if(w_gtake)
 			 begin
 			    w_hl_len[f] = 3'd4;
+			    w_hl_span[f] = 3'd4;
 			    w_hl_clen[f] = 3'd4;
 			    for(int k = 0; k < 4; k++)
 			      begin

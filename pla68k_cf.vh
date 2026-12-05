@@ -50,6 +50,8 @@ typedef struct packed {
  *            it is latched for this uop (gidx): rd / rs2 / wr_rd are its
  *            operands
  * u's flow bits are the packer's (set_flow): eoi / iend / stop / mc / mis here.
+ * v: a slow-path piece's slot holds a uop (N9: its lanes are at fixed slots,
+ * so one may be empty); a PLA entry's lanes are its clen rows.
  * Verilator only: fl is the field uop the slot came from (part 1: uisa_uop's
  * uop_wb of it), fv its first slot -- for the model's shadow and the check
  * that every slot is uisa_uop's core uop. */
@@ -65,6 +67,7 @@ typedef struct packed {
    logic [5:0] rd;
    logic [5:0] rs2;
    logic       wr_rd;
+   logic       v;      /* N9: a C++ piece's slot is filled (its pieces may leave a slot empty) */
 `ifdef VERILATOR
    fe_lane_t   fl;
    logic       fv;
