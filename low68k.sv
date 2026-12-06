@@ -21,7 +21,7 @@
  * Anything else stays the model's.  Combinational (one cycle, as the
  * model's decode; timing deferred: the row reads are 7 ports here, the
  * fast path's ROM copies are 3 dual-port). */
-module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct);
+module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, xd, xreg, xreg2, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct);
    input logic [15:0] op;
    input logic [159:0] w;                /* the words at pc + 2 .. pc + 21: w[15:0] at pc + 2 */
    input logic [31:0] pc;
@@ -35,19 +35,25 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
    output logic xfull;                   /* a full-format index word (the length ROM's inc entries do not size them) */
    output logic xdef;                    /* N7f: an XSEL opword whose extension word picks no variant: its default routine */
    output logic [9:0] xi;                /* N8: its XSEL index + 1 (0: not an XSEL opword; mc68k_sym.vh mc_xdef_entry) */
-   output logic [4:0] n;                 /* field uops (lanes), 1-16 (N8k: more than 8 only for the long-flow engine) */
+   output logic [15:0] xd;               /* N9 step 2: the XSEL variant's {len, base} (lw68k's rows) */
+   output logic [5:0] xreg, xreg2;       /* (and the extension word's registers) */
+   output logic [4:0] n;                 /* field uops (lanes), 1-8 (N9 step 2: longer lowerings are lw68k's) */
    output logic [3:0] p1;                /* the first piece's lanes (n: one piece) */
-   output uisa_pkg::uisa_op_t u_op[16];
-   output logic [5:0] u_rd[16], u_rs1[16], u_rs2[16];
-   output logic [31:0] u_imm[16];
-   output logic u_bwb[16];
-   output logic [15:0] u_binc[16];
+   output uisa_pkg::uisa_op_t u_op[8];
+   output logic [5:0] u_rd[8], u_rs1[8], u_rs2[8];
+   output logic [31:0] u_imm[8];
+   output logic u_bwb[8];
+   output logic [15:0] u_binc[8];
    output logic [2:0] cls;               /* fe68k.cc BC_* of the last uop */
    output logic direct;
 
    import uisa_pkg::*;
+`include "low68k_fn.vh"
    localparam BC_NONE = 3'd0, BC_COND = 3'd1, BC_UNCOND = 3'd2, BC_CALL = 3'd3, BC_RET = 3'd4, BC_IND = 3'd5;
-   localparam NI = 14, NO = 22;   /* (N8k: XSEL variants of up to 14 rows) */
+   /* N9 step 2: one cycle lowers at most 6 rows to at most 8 lanes (the
+    * one-chunk take's); a longer flow, or an XSEL variant of 7-14 rows, is
+    * lw68k's (the row walker), for the long-flow engine */
+   localparam NI = 6, NO = 8;
    localparam logic [5:0] TMP = 6'd31, A7 = 6'd47;
 
    /* the field rows at the core-row addresses (gen_frows68k.py: base is the
@@ -68,20 +74,6 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
 `ifndef PLA_XROWS_HEX
  `define PLA_XROWS_HEX "pla68k_xrows.hex"
 `endif
-   typedef struct packed {
-      logic       idx;
-      logic [9:0] op;
-      logic [7:0] ik;
-      logic [2:0] ioff;
-      logic [2:0] rd_sel;
-      logic [5:0] rd_c;
-      logic [2:0] rs1_sel;
-      logic [5:0] rs1_c;
-      logic [2:0] rs2_sel;
-      logic [5:0] rs2_c;
-      logic [3:0] imm_sel;
-      logic [31:0] imm_c;
-   } xrow_t;
    logic [9:0] xidx [0:65535];
    logic [15:0] xdir [0:(1 << 14) - 1];
    logic [$bits(xrow_t)-1:0] xrows [0:(1 << PLA_ROW_A) - 1];   /* (plain vectors: Vivado's $readmemh takes no struct) */
@@ -89,24 +81,6 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
    initial $readmemh(`PLA_XDIR_HEX, xdir);
    initial $readmemh(`PLA_XROWS_HEX, xrows);
 
-   /* a writeback store (st.N.pre / .post: two core uops, fe68k_scope.hh core_uops) */
-   function automatic logic is_wb(input uisa_op_t o);
-      is_wb = (o >= UISA_ST_8_PRE_H) && (o <= UISA_ST_32_POST_GA);
-   endfunction
-   function automatic logic f_reads(input logic idx, input uisa_op_t o, input logic [5:0] rd, input logic [5:0] rs1,
-				    input logic [5:0] rs2, input logic [5:0] x, input logic [5:0] r);
-      uisa_dec_t a;
-      a = uisa_attrs(o);
-      f_reads = idx ? ((rs1 == r) || (x == r)) :
-		((a.reads_rs1 && (rs1 == r)) || (a.reads_rs2 && (rs2 == r)) || (a.reads_rd && (rd == r)) ||
-		 (is_wb(o) && (rs2 == r)));
-   endfunction
-   function automatic logic f_writes(input logic idx, input uisa_op_t o, input logic [5:0] rd, input logic [5:0] r);
-      f_writes = idx ? (rd == r) : (uisa_attrs(o).writes_rd && (rd == r) && (r != 6'd0));
-   endfunction
-   function automatic logic is_temp(input logic [5:0] r);
-      is_temp = (r >= 6'd27) && (r <= 6'd31);
-   endfunction
    function automatic logic fold_mem_ok(input uisa_op_t o, input logic bwb);
       uisa_dec_t a;
       a = uisa_attrs(o);
@@ -120,71 +94,9 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
       fold_imm_ok = ($signed(v) >= -32768) && ($signed(v) <= 32767);
    endfunction
 
-   /* a lowered uop in a slot (valid, the fields, the base-update fold) */
-   typedef struct packed {
-      logic v;
-      uisa_op_t op;
-      logic [5:0] rd, rs1, rs2;
-      logic [31:0] imm;
-      logic bwb;
-      logic [15:0] binc;
-   } lslot_t;
    localparam NS = 5 * NI;   /* an input uop lowers to at most 5 (a pre-indexed full word with od) */
-   localparam NL = 16;       /* lanes out (the one-chunk take uses 8: ok) */
+   localparam NL = 8;        /* lanes out (the one-chunk take's) */
 
-   /* Machine::imm at the adjusted offset a (bytes from pc; the 11 words
-    * from the opword: W[16 i +: 16] at pc + 2 i): pla_resolve's kinds, the
-    * pc-relative ones from a */
-   function automatic logic [31:0] resolve_at(input logic [7:0] ik, input logic [4:0] a, input logic [31:0] c,
-					      input logic [175:0] W);
-      logic [15:0] h, l;
-      logic [31:0] s16, s8, l32, v;
-      begin
-	 h = (a[4:1] <= 4'd10) ? W[16 * a[4:1] +: 16] : 16'd0;
-	 l = (a[4:1] + 4'd1 <= 4'd10) ? W[16 * (a[4:1] + 4'd1) +: 16] : 16'd0;
-	 s16 = {{16{h[15]}}, h};
-	 s8 = {{24{h[7]}}, h[7:0]};
-	 l32 = {h, l};
-	 case(ik[5:0])
-	   6'd1, 6'd3, 6'd6: v = s16;
-	   6'd2: v = s8;
-	   6'd4, 6'd7: v = l32;
-	   6'd5: v = {24'd0, h[7:0]};
-	   6'd8: v = s16 + 32'd2;
-	   6'd9: v = l32 + 32'd2;
-	   6'd10: v = s16 + {27'd0, a};
-	   6'd11: v = s8 + {27'd0, a};
-	   /* the bitfield kinds (Machine::imm_at; BF_PACK(off, wid) = off | wid << 5) */
-	   6'd12: v = {30'd0, h[10:9]};                                             /* bfb */
-	   6'd13, 6'd14, 6'd15, 6'd16:                                              /* bfm1-4 */
-	     v = {22'd0, h[4:0], 5'(6'd32 - {ik[2:0] - 3'd4, 3'd0} + {3'd0, h[8:6]})};
-	   6'd17: v = {22'd0, h[4:0], h[10:6]};                                    /* bfr */
-	   6'd18: v = {22'd0, h[4:0], 5'(6'd32 - ((h[4:0] == 5'd0) ? 6'd32 : {1'b0, h[4:0]}))};   /* bfi */
-	   default: v = 32'd0;
-	 endcase
-	 if(ik[7])
-	   begin
-	      v = 32'd0 - v;
-	   end
-	 resolve_at = (ik[5:0] == 6'd0) ? c : v + c;
-      end
-   endfunction
-   function automatic logic [15:0] word_at(input logic [4:0] a, input logic [175:0] W);
-      word_at = (a[4:1] <= 4'd10) ? W[16 * a[4:1] +: 16] : 16'd0;
-   endfunction
-   /* Machine::full_disp_bytes: -1 a reserved word */
-   function automatic int disp_bytes(input logic [15:0] x);
-      int b;
-      b = (x[5:4] == 2'd0) ? -1 : (x[5:4] == 2'd1) ? 0 : (x[5:4] == 2'd2) ? 2 : 4;
-      if((b < 0) || x[3] || (x[2:0] == 3'd4) || (x[6] && (x[2:0] > 3'd3)))
-	begin
-	   disp_bytes = -1;
-	end
-      else
-	begin
-	   disp_bytes = b + ((x[1:0] == 2'd2) ? 2 : (x[1:0] == 2'd3) ? 4 : 0);
-	end
-   endfunction
 
    /* the input flow: field uops, immediates, index words */
    pla_uop_t t_pu[NI];
@@ -203,7 +115,7 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
     * extension word's registers */
    logic [9:0] t_xi;
    logic [3:0] t_xv;
-   logic t_xv_ok, t_xsel;
+   logic t_xv_ok, t_xsel, t_fit;
    logic [15:0] t_xd, t_e;
    logic [5:0] t_xreg, t_xreg2;
    logic [3:0] t_len;
@@ -280,14 +192,13 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
 	     t_xreg = 6'd40 + {3'd0, t_e[14:12]};
 	  end
 	t_xd = (t_xi != 10'd0) ? xdir[14'({t_xi - 10'd1, 4'd0}) + 14'(t_xv)] : 16'd0;
-	t_xsel = (t_xi != 10'd0) && t_xv_ok && (t_xd[15:12] != 4'd0) && (t_xd[15:12] <= 4'(NI));
+	t_xsel = (t_xi != 10'd0) && t_xv_ok && (t_xd[15:12] != 4'd0) && (t_xd[15:12] <= 4'd14);
 	t_len = t_xsel ? t_xd[15:12] : {1'b0, len};
+	t_fit = (t_len <= 4'(NI));
+	xd = t_xd;
+	xreg = t_xreg;
+	xreg2 = t_xreg2;
      end
-   /* an XSEL row as pla_sub's uop: sel 5 / 6 the extension word's registers */
-   function automatic logic [5:0] xreg_of(input logic [2:0] sel, input logic [5:0] c, input logic [15:0] o,
-					  input logic [5:0] x1, input logic [5:0] x2);
-      xreg_of = (sel == 3'd5) ? x1 : (sel == 3'd6) ? x2 : pla_reg(sel, c, o);
-   endfunction
    /* the field uops: the full-format scan (Machine::scan_full, in flow
     * order), then each uop's immediate and index word at its adjusted offset */
    always_comb
@@ -864,10 +775,10 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
 				    ((op & 16'hfff8) == 16'hf620)) &&
 		  !(t_xv_ok && (t_xd[15:12] != 4'd0)) &&
 		  !(((op[5:3] == 3'd6) || (op[5:0] == 6'b111011)) && w[24] && ((op & 16'hfff8) != 16'hf620));
-	   ok = (t_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !t_full && (t_nf >= 1) && (t_nf <= 8) && (c2 <= 4) &&
+	   ok = t_fit && (t_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !t_full && (t_nf >= 1) && (t_nf <= 8) && (c2 <= 4) &&
 		(t_core0 <= 8) && (t_nst <= 6) && (t_n <= NO);
 	   lmulti = (t_core0 > 8) || (t_nst > 6);
-	   lok = (t_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !t_full && (t_nf >= 1) && (t_nf <= NL) && (t_n <= NO);
+	   lok = t_fit && (t_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !t_full && (t_nf >= 1) && (t_nf <= NL) && (t_n <= NO);
 	end
 	n = 5'(t_nf);
 	cls = t_cls;

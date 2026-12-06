@@ -8907,6 +8907,84 @@ fetch68k by register now: r_q 7.6K (w 1.7K, filled 1.2K, rtgt 1.1K),
 r_spec 3.4K (ghr 2.0K, RAS 1.4K), r_fpc 0.7K (was 9.7K).  The whole
 design is 4.2 times the device, the front end 3.2 times.
 
+### N9 step 2: the row walker, and low68k cut to 6 rows (2026-12-06)
+
+The rule (P6's): decode produces at most about 4 uops a cycle; anything
+longer is sequenced.  low68k lowered up to 14 rows into 70 slots, packed
+them to 22, folded, and packed again to 16 lanes, all in one cycle, and
+lfe68k latched 40 entries in one cycle -- for a path that is a few hundred
+instructions a window.
+
+**Measured first** (a sim-only histogram in fe_cxx.sv, `FE N9H`, of the
+uops and PLA rows of each low68k take):
+
+| Window | one-cycle takes | of them more than 4 uops | engine takes (not MA) | MA re-runs |
+|---|---|---|---|---|
+| Mac 3.0B | 839K | 187K (1.7% of instructions) | 0 | 13 |
+| Mac 2.75B | 430K | 65K (1.4%) | 497 | 215 |
+| bench B | 737K | 94K (47K of them XSEL variants of 7-8 rows) | 0 | 2 |
+| bench A, bench C, bench D, bench E, bench F, bench G, bench H | -- | under 0.1% (bench A 0.2%) | 0-21 | 0-200 |
+
+The one-cycle path's flows are 2-3 rows, at most 6 for a plain flow; the
+long-flow engine's input is almost unused.
+
+**The design:**
+- `lw68k.sv` (new): low68k's lowering as a sequential machine.  It
+  latches the instruction (opword, words, pc, rows) and reads one PLA row
+  a cycle from its own copy of the row ROMs (registered: block RAM), then
+  makes low68k's passes one row a cycle -- the row and scan_full's
+  offsets, the immediates and index words, the fold sources, the drops of
+  folded gpcaddi temps -- and expands each row's slots out one lane a
+  cycle.  It holds the verdict (`lok`, `lmulti`) and up to 16 lanes for
+  its pc until the next start or a restart.  Folding (S7) is off, as in
+  the engine.  A 14-row flow is about 70 cycles.
+- The walker starts on any instruction the engine may take (an MA
+  re-run's, or a PLA / XSEL flow low68k does not hand in one cycle) once
+  its bytes are in.  The engine (`w_etake`) takes only on the walker's
+  verdict and lanes; lfe68k's input from low68k's lanes is gone.
+- `low68k.sv`: NI 14 -> 6 rows, NO 22 -> 8, NL 16 -> 8 lanes; a flow of
+  more rows (`t_fit`) is not ok / lok in one cycle.  Its xsel output now
+  means any XSEL variant up to 14 rows, and it exports the variant's rows
+  and registers (`xd`, `xreg`, `xreg2`) for the walker.  An XSEL variant
+  low68k does not lower is known (`w_gd_known2`) once the walker's
+  verdict is in.  The lowering's types and helpers moved to
+  `low68k_fn.vh`, shared by both modules.
+- The model: the one-cycle take also needs the flow's rows to fit
+  (`LOW_NI`, 6); a PLA flow on the long route waits for the walker's
+  verdict for its pc (`fe68k_lw_lok` now reports a pc other than the
+  decode pc until it is in).
+
+**Results** (0 wrong everywhere): directed 178/179 (the long-standing
+`fe68k_unit`), the 9 random batches 24/24 each, the 8 benchmark windows and
+Mac 3.0B / 2.75B.  The directed tests that stress long flows and MA
+re-runs take longer (they wait for the walker).
+
+| Window | n9c IPC | NI=6 | NI=8 |
+|---|---|---|---|
+| bench B | 0.525583 | 0.508213 (-3.3%) | 0.525573 |
+| bench H | 0.518532 | 0.512017 (-1.3%) | 0.518532 |
+| bench A, bench C, bench D, bench E, bench F, bench G | -- | -0.1% to -0.3% | within 0.03% |
+| Mac 3.0B / 2.75B | 0.276697 / 0.116651 | 0.276689 / 0.116643 | the same |
+
+NI=6's cost is bench B's 45K XSEL instructions of 7-8 rows a window
+(MULx.L / DIVx.L variants that lower to at most 8 lanes), now the
+walker's.
+
+**Synthesis** (zen5, out of context; low68k and lw68k read natively
+behind port-flattening wrappers -- sv2v finishes neither):
+
+| | n9c | NI=6 (committed) | NI=8 |
+|---|---|---|---|
+| whole design LUTs | 295,132 | 262,468 | 271,387 |
+| front end (fe_cxx) | 225,945 | 195,244 | 204,386 |
+| lw68k | -- | 5,049 LUTs, 3,641 FFs, 6 RAMB36 | the same |
+| block RAM | 208.5 / 216 | 214.5 / 216 | 214.5 / 216 |
+
+NI=6 was chosen (LUTs and timing over bench B's 3.3%).  Block RAM is now
+99.3%: the walker's row-ROM copies could share dec68k's, or the L2 (135
+of the 214.5) could shrink.  Not done yet: the one-cycle take still
+hands two pieces (up to 8 uops) a cycle; the 4-uop hand is next.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's

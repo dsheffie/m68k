@@ -235,6 +235,8 @@ const size_t ENTRY_CORE_MAX = 4;
 /* S7: base-update folding (top.cc --no-fold turns it off; fe_cxx.sv no_fold
  * then cracks writeback stores again) */
 static bool g_fold = true;
+/* N9 step 2: low68k.sv lowers at most this many PLA rows in one cycle (NI) */
+static constexpr int LOW_NI = 6;
 /* MA: top.cc --crack 2 / 4 (fe_cxx.sv mc_crack: a millicode word's guest
  * load or store becomes two core uops): a millicode word's split pieces are
  * then cut four to an ICQ instruction (at most 8 core uops, FLOW_MAX) */
@@ -3028,7 +3030,7 @@ struct model {
       const bool xsel_ok = flows::XSEL_INDEX[opword] < 0 or (f.len <= 14 and (ild_known(opword) or not any_full));
       const bool slow_ok = f.kind == K_PLA and xsel_ok and not pla_rec and not mis_mode and
 			   L.ends.size() == 1 and L.u.size() <= 8 and c2 <= ENTRY_CORE_MAX and not longf0 and
-			   getenv("FE68K_NO_N5") == nullptr;
+			   f.len <= LOW_NI and getenv("FE68K_NO_N5") == nullptr;
       slow_now = slow_ok;
       if(f.kind == K_PLA and not pla_rec and not longf0 and not follow) {
 	const int why = not xsel_ok ? 1 : mis_mode ? 2 : L.ends.size() != 1 ? 3 :
@@ -3049,10 +3051,18 @@ struct model {
       }
       /* N8i: a flow low68k lowers that is more than one ICQ instruction (or
        * more than two pieces) is the long-flow engine's (fe68k_h3 kind 18) */
-      if(not slow_ok and not mis_mode and not pla_rec and xsel_ok and lw_lok_rtl and L.u.size() <= 16 and not follow and
+      /* (N9 step 2: the RTL's verdict is the row walker's, lw68k, some
+       * cycles after the instruction reaches decode: wait for it) */
+      if(f.kind == K_PLA and not slow_ok and not mis_mode and not pla_rec and xsel_ok and L.u.size() <= 16 and not follow and
 	 not n8i_off() and not g_fold and n2d_free()) {
-	leave_now = true;
-	return false;
+	if(lw_lok_pc != dpc) {
+	  bytes_wait = true;
+	  return false;
+	}
+	if(lw_lok_rtl) {
+	  leave_now = true;
+	  return false;
+	}
       }
     }
     /* N5g: a MOVEM whose mode is not indexed is the RTL's (lf68k.sv) */

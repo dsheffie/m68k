@@ -622,12 +622,20 @@ module fe_cxx(clk,
    logic [4:0] 	 w_lw_n;
    logic [3:0] 	 w_lw_p1;
    logic [2:0] 	 w_lw_cls;
-   uisa_op_t 	 w_lw_op[16];
-   logic [5:0] 	 w_lw_rd[16], w_lw_rs1[16], w_lw_rs2[16];
-   logic [31:0]  w_lw_imm[16];
-   logic 	 w_lw_bwb[16];
-   logic [15:0]  w_lw_binc[16];
+   uisa_op_t 	 w_lw_op[8];
+   logic [5:0] 	 w_lw_rd[8], w_lw_rs1[8], w_lw_rs2[8];
+   logic [31:0]  w_lw_imm[8];
+   logic 	 w_lw_bwb[8];
+   logic [15:0]  w_lw_binc[8];
    logic [159:0] w_lw_w;
+   logic [15:0]  w_lw_xd;
+   logic [5:0] 	 w_lw_xreg, w_lw_xreg2;
+   /* N9 step 2: the row walker (lw68k): the long-flow engine's lowering, and
+    * the verdict on a flow longer than low68k's 6 rows / 8 lanes */
+   logic 	 w_wk_cand, w_wk_start, w_wk_busy, w_wk_done, w_wk_lok, w_wk_lmulti, w_wk_here;
+   logic [31:0]  w_wk_pc;
+   logic [4:0] 	 w_wk_n;
+   lfe_u_t 	 w_wk_u[16];
    /* N9: its lanes at their slots: piece 0 in slots 0..3, piece 1 in 4..7,
     * a writeback store's second slot left free (low68k's cut counts it two:
     * is_wb); w_ss_c: each piece's slots */
@@ -2116,7 +2124,7 @@ module fe_cxx(clk,
 	 * lowers that is more than one ICQ instruction (or more than two
 	 * pieces) */
 	w_etake = m68k_mode && w_gd_v && w_gd_known2 && ((w_gd_route2 == 2'd0) || (w_gd_route2 == 2'd1)) &&
-		  ((w_gd_map.kind == 3'd1) || w_lw_xsel) && w_lw_lok && r_lw_lok && (r_lw_lok_pc == r_gd_pc2) &&
+		  ((w_gd_map.kind == 3'd1) || w_lw_xsel) && w_wk_here && w_wk_lok && r_lw_lok && (r_lw_lok_pc == r_gd_pc2) &&
 		  (r_al_n >= w_gd_len) && (w_mahere || (!w_gd_pla && !w_lw_ok && !w_ltake)) && (r_h2_own == 7'd0) && (r_hand_n == 2'd0) && !w_h2_rs &&
 		  !w_lf_busy && !w_lfe_busy && !w_ipend && !w_ashere && !w_ucand && !w_h2_take && !w_stake &&
 		  !((w_rc_op & 16'hfb80) == 16'h4880);
@@ -2557,13 +2565,27 @@ module fe_cxx(clk,
 	w_lw_two = ({1'b0, w_lw_p1} != w_lw_n);
 	/* (N8k: an XSEL variant low68k lowers at all: a long one goes to the
 	 * long-flow engine, on the long route) */
-	w_gd_known2 = w_gd_known || (w_gd_inc && ((w_lw_xsel && w_lw_lok && !w_lw_xfull) || w_lw_xdef));
-	w_gd_route2 = w_gd_known ? w_gd_route : w_lw_xdef ? 2'd2 : (w_lw_xsel && w_lw_lmulti) ? 2'd1 : 2'd0;
+	/* (N9 step 2: an XSEL variant low68k does not lower in one cycle is
+	 * known once the row walker's verdict is in) */
+	w_wk_here = w_wk_done && (w_wk_pc == r_gd_pc2);
+	w_gd_known2 = w_gd_known || (w_gd_inc && ((w_lw_xsel && (w_lw_lok || (w_wk_here && w_wk_lok)) && !w_lw_xfull) || w_lw_xdef));
+	w_gd_route2 = w_gd_known ? w_gd_route : w_lw_xdef ? 2'd2 :
+		      (w_lw_xsel && (w_lw_lok ? w_lw_lmulti : (w_wk_here && w_wk_lmulti))) ? 2'd1 : 2'd0;
+	/* the walker lowers an instruction the engine may take: an MA re-run's,
+	 * or a flow low68k does not hand in one cycle, once its words are in */
+	w_wk_cand = m68k_mode && w_gd_v && ((w_gd_map.kind == 3'd1) || w_lw_xsel) && (w_mahere || (!w_gd_pla && !w_lw_ok)) &&
+		    (r_al_n >= w_gd_len) && !((w_rc_op & 16'hfb80) == 16'h4880);
+	w_wk_start = w_wk_cand && !((w_wk_busy || w_wk_done) && (w_wk_pc == r_gd_pc2));
 	w_gd_cls2 = w_gd_known ? w_gd_cls : 4'd0;
      end
    low68k lw(.op(w_rc_op), .w(w_lw_w), .pc(r_gd_pc2), .base(w_gd_map.base), .len(w_gd_map.len), .no_fold(no_fold), .ok(w_lw_ok), .lok(w_lw_lok), .lmulti(w_lw_lmulti), .xsel(w_lw_xsel), .xfull(w_lw_xfull), .xdef(w_lw_xdef), .xi(w_lw_xi),
+	      .xd(w_lw_xd), .xreg(w_lw_xreg), .xreg2(w_lw_xreg2),
 	      .n(w_lw_n), .p1(w_lw_p1), .u_op(w_lw_op), .u_rd(w_lw_rd), .u_rs1(w_lw_rs1), .u_rs2(w_lw_rs2), .u_imm(w_lw_imm),
 	      .u_bwb(w_lw_bwb), .u_binc(w_lw_binc), .cls(w_lw_cls), .direct(w_lw_direct));
+   lw68k wk(.clk(clk), .reset(reset || !m68k_mode), .flush(n_rs_new), .start(w_wk_start), .s_op(w_rc_op), .s_w(w_lw_w),
+	    .s_pc(r_gd_pc2), .s_base(w_gd_map.base), .s_len(w_gd_map.len), .s_xsel(w_lw_xsel), .s_xd(w_lw_xd),
+	    .s_xreg(w_lw_xreg), .s_xreg2(w_lw_xreg2), .busy(w_wk_busy), .done(w_wk_done), .d_pc(w_wk_pc), .lok(w_wk_lok),
+	    .lmulti(w_wk_lmulti), .n(w_wk_n), .u(w_wk_u));
    /* N5g: MOVEM's unit; its pieces go when the model hands nothing, as many
     * as the raw queue has room for (two at most) */
    assign w_lf_go = (!w_lf_busy || (r_hand_n != 2'd0) || w_h2_rs) ? 2'd0 :
@@ -2618,13 +2640,9 @@ module fe_cxx(clk,
 	  begin
 	     for(int i = 0; i < 16; i++)
 	       begin
-		  w_es_u[i].op = w_lw_op[i];
-		  w_es_u[i].rd = w_lw_rd[i];
-		  w_es_u[i].rs1 = w_lw_rs1[i];
-		  w_es_u[i].rs2 = w_lw_rs2[i];
-		  w_es_u[i].imm = w_lw_imm[i];
+		  w_es_u[i] = w_wk_u[i];
 	       end
-	     w_es_n = {1'd0, w_lw_n};
+	     w_es_n = {1'd0, w_wk_n};
 	     w_es_ma = w_mahere;
 	     w_es_pred = w_vf_pred;
 	     w_es_ptgt = w_vf_pred ? w_vf_ptgt : w_rc_npc;
@@ -2648,7 +2666,7 @@ module fe_cxx(clk,
      end
    always_ff@(posedge clk)
      begin
-	r_lw_lok <= !reset && m68k_mode && w_lw_lok;
+	r_lw_lok <= !reset && m68k_mode && w_wk_here && w_wk_lok;
 	r_lw_lok_pc <= r_gd_pc2;
 	if(w_ltake)
 	  begin
@@ -2705,11 +2723,11 @@ module fe_cxx(clk,
 	     if(has[s])
 	       begin
 		  w_ss[s].valid = 1'b1;
-		  w_ss[s].op = w_lw_op[{1'b0, sel[s]}];
-		  w_ss[s].rd = w_lw_rd[{1'b0, sel[s]}];
-		  w_ss[s].rs1 = w_lw_rs1[{1'b0, sel[s]}];
-		  w_ss[s].rs2 = w_lw_rs2[{1'b0, sel[s]}];
-		  w_ss[s].imm = w_lw_imm[{1'b0, sel[s]}];
+		  w_ss[s].op = w_lw_op[sel[s]];
+		  w_ss[s].rd = w_lw_rd[sel[s]];
+		  w_ss[s].rs1 = w_lw_rs1[sel[s]];
+		  w_ss[s].rs2 = w_lw_rs2[sel[s]];
+		  w_ss[s].imm = w_lw_imm[sel[s]];
 		  w_ss[s].pc = r_gd_pc2;
 		  w_ss[s].npc = w_rc_npc;
 		  w_ss[s].eoi = last;
@@ -2719,8 +2737,8 @@ module fe_cxx(clk,
 		  w_ss[s].bpu = (last && (w_vf_cls != 3'd0)) ? t_bpu_hand : '0;
 		  w_ss[s].frec = {1'b1, w_vf_frec};
 		  w_ss[s].tag = r_next_tag + 64'(sel[s]);
-		  w_ss[s].bwb = w_lw_bwb[{1'b0, sel[s]}];
-		  w_ss[s].binc = w_lw_binc[{1'b0, sel[s]}];
+		  w_ss[s].bwb = w_lw_bwb[sel[s]];
+		  w_ss[s].binc = w_lw_binc[sel[s]];
 	       end
 	  end
      end
@@ -3873,6 +3891,41 @@ module fe_cxx(clk,
    endtask
 `endif
    /* debug: +fe68k_csp traces the decode-side return stack depth */
+`ifdef VERILATOR
+   /* N9 step 2 (measurement): the uops (low68k's lanes) and the PLA rows
+    * of each low68k take, the one-cycle (w_stake) and the engine's
+    * (w_etake, not an MA re-run) -- how much a 4-uop cap moves */
+   int 		 n9h_s_n[32], n9h_s_r[32], n9h_e_n[32], n9h_e_r[32];
+   int 		 n9h_h2 = 0, n9h_lt = 0, n9h_ma = 0, n9h_cyc = 0;
+   initial for(int i = 0; i < 32; i++) begin n9h_s_n[i] = 0; n9h_s_r[i] = 0; n9h_e_n[i] = 0; n9h_e_r[i] = 0; end
+   always_ff@(posedge clk)
+     begin
+	if(m68k_mode && !reset)
+	  begin
+	     n9h_cyc = n9h_cyc + 1;
+	     if(w_h2_take) n9h_h2 = n9h_h2 + 1;
+	     if(w_ltake) n9h_lt = n9h_lt + 1;
+	     if(w_stake)
+	       begin
+		  n9h_s_n[w_lw_n] = n9h_s_n[w_lw_n] + 1;
+		  n9h_s_r[5'(w_gd_map.len)] = n9h_s_r[5'(w_gd_map.len)] + 1;
+	       end
+	     if(w_etake && w_mahere) n9h_ma = n9h_ma + 1;
+	     if(w_etake && !w_mahere)
+	       begin
+		  n9h_e_n[w_lw_n] = n9h_e_n[w_lw_n] + 1;
+		  n9h_e_r[5'(w_gd_map.len)] = n9h_e_r[5'(w_gd_map.len)] + 1;
+	       end
+	  end
+     end
+   final
+     begin
+	$display("FE N9H: cycles %0d h2_take %0d ltake %0d etake_ma %0d", n9h_cyc, n9h_h2, n9h_lt, n9h_ma);
+	for(int i = 0; i < 32; i++)
+	  if((n9h_s_n[i] | n9h_s_r[i] | n9h_e_n[i] | n9h_e_r[i]) != 0)
+	    $display("FE N9H: %0d stake_uops %0d stake_rows %0d etake_uops %0d etake_rows %0d", i, n9h_s_n[i], n9h_s_r[i], n9h_e_n[i], n9h_e_r[i]);
+     end
+`endif
    always_ff@(posedge clk)
      begin
 	if(m68k_mode && !reset && ($test$plusargs("fe68k_csp") != 0) &&
@@ -3896,7 +3949,9 @@ module fe_cxx(clk,
 		       int'(iwalk_rsp_mmusr), int'(iwalk_rsp_pa));
 	     fe68k_seq_in(int'(w_seq_free));
 	     fe68k_lf_busy((w_lf_busy_n || w_lfe_busy_n) ? 1 : 0);
-	     fe68k_lw_lok(w_lw_lok ? 1 : 0, int'(r_gd_pc2));
+	     /* (N9 step 2: the walker's verdict; until it is in, a pc not the
+	      * decode pc's -- the model waits) */
+	     fe68k_lw_lok((w_wk_here && w_wk_lok) ? 1 : 0, w_wk_here ? int'(r_gd_pc2) : int'(~r_gd_pc2));
 	     fe68k_l1i_rsp(w_lk_hit ? 1 : 0, bswap32(w_lk_data[31:0]), bswap32(w_lk_data[63:32]),
 			   bswap32(w_lk_data[95:64]), bswap32(w_lk_data[127:96]),
 			   w_l1i_evict ? 1 : 0, int'(w_l1i_inv_n), int'(w_l1i_drop_n),
