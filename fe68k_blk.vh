@@ -63,16 +63,41 @@
    function automatic logic [31:0] r_end(input blk_t b, input int i);
       r_end = b.line + {28'd0, b.rslot[i], 1'b0} + 32'd2;
    endfunction
-   /* the history after block b's predictions ending before e (with incl, at e too) */
+   /* the history after block b's predictions ending before e (with incl, at e too).
+    * N9 step 4: fetch68k's stage B ends a block at its first taken record
+    * (a call or a return is always taken), and a resteer only cuts the
+    * records' tail, so every record but the last is a not-taken
+    * conditional, in end order: the applied ones are a prefix, the history
+    * is the checkpoint shifted by one zero per conditional (the last's
+    * direction in bit 0) and at most one RAS op, the last record's -- the
+    * same history as applying them one by one, without the chain */
    function automatic hist_t h_at(input hist_t cur, input blk_t b, input logic [31:0] e, input logic incl);
       hist_t h;
+      logic [2:0] m, j, s;
+      logic 	  lc;
       begin
 	 h = h_repair(cur, b);
+	 m = 3'd0;
 	 for(int i = 0; i < NR; i++)
 	   begin
 	      if((3'(i) < b.nr) && ((r_end(b, i) < e) || (incl && (r_end(b, i) == e))))
 		begin
-		   h = h_apply(h, b.rcls[i], b.rtk[i], r_end(b, i));
+		   m = m + 3'd1;
+		end
+	   end
+	 j = m - 3'd1;
+	 lc = (b.rcls[2'(j)] == BC_COND);
+	 s = lc ? m : j;
+	 if(m != 3'd0)
+	   begin
+	      h.ghr = (h.ghr << s) | {47'd0, lc && b.rtk[2'(j)]};
+	      if(b.rcls[2'(j)] == BC_CALL)
+		begin
+		   h = h_push(h, r_end(b, int'(j)));
+		end
+	      else if(b.rcls[2'(j)] == BC_RET)
+		begin
+		   h = h_pop(h);
 		end
 	   end
 	 h_at = h;

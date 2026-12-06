@@ -177,6 +177,9 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    logic 	 r_hold, n_hold;
    logic [2:0] 	 r_out, n_out;
    logic [2:0] 	 r_qn, n_qn;
+   /* N9 step 4: the queue is a ring -- logical block i is r_q[r_hd + i]; a
+    * pop moves the head, no block moves */
+   logic [1:0] 	 r_hd, n_hd;
    blk_t 	 r_q[NQ], n_q[NQ];
    logic [3:0] 	 r_fn, n_fn;
    fill_t 	 r_f[NF], n_f[NF];
@@ -201,6 +204,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    logic [31:0]  t_rs_pc;
    /* stage A's result */
    logic [2:0] 	 t_a_qn;
+   logic [1:0] 	 t_a_hd;
+   logic [1:0] 	 t_p, t_rel;
    blk_t 	 t_a_q[NQ];
    hist_t 	 t_a_spec;
    logic [31:0]  t_a_fpc;
@@ -249,6 +254,13 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    logic [3:0] 	 t_op;
    logic [2:0] 	 t_k;
    logic [31:0]  t_e, t_tg, t_v;
+   /* stage B's ways (N9 step 4) */
+   logic [3:0] 	 t_wtk, t_wrec;
+   logic [1:0] 	 t_wrank[4];
+   logic [31:0]  t_wtgt[4];
+   logic [2:0] 	 t_ncond, t_lcls;
+   logic 	 t_ltk;
+   logic [31:0]  t_lend;
 
    always_comb
      begin
@@ -258,6 +270,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	n_hold = r_hold;
 	n_out = r_out;
 	n_qn = r_qn;
+	n_hd = r_hd;
 	n_fn = r_fn;
 	n_spec = r_spec;
 	n_fr_head = r_fr_head;
@@ -295,6 +308,19 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	t_pending = 1'b0;
 	t_hit = 1'b0;
 	t_stop = 1'b0;
+	t_p = 2'd0;
+	t_rel = 2'd0;
+	t_wtk = 4'd0;
+	t_wrec = 4'd0;
+	t_ncond = 3'd0;
+	t_lcls = 3'd0;
+	t_ltk = 1'b0;
+	t_lend = 32'd0;
+	for(int w = 0; w < 4; w++)
+	  begin
+	     t_wrank[w] = 2'd0;
+	     t_wtgt[w] = 32'd0;
+	  end
 	t_c = '0;
 	t_op = 4'd0;
 	t_k = 3'd0;
@@ -337,7 +363,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		  n_epoch = n_epoch + 32'd1;
 		  if(n_qn != 3'd0)
 		    begin
-		       n_fr_tail = n_q[0].frec + 5'd1;
+		       n_fr_tail = n_q[n_hd].frec + 5'd1;
 		    end
 		  n_qn = 3'd0;
 		  n_hold = 1'b1;
@@ -413,13 +439,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		  if(t_op == 4'd1)
 		    begin
 		       /* pop: the head blocks decode is done with */
-		       for(int j = 0; j < NQ; j++)
-			 begin
-			    if(3'(j) + t_k < 3'(NQ))
-			      begin
-				 n_q[j] = n_q[j + int'(t_k)];
-			      end
-			 end
+		       n_hd = n_hd + t_k[1:0];
 		       n_qn = n_qn - t_k;
 		    end
 		  else if(t_op == 4'd2)
@@ -451,7 +471,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 				 t_vf_fb = 1'b1;
 			      end
 			 end
-		       t_b = n_q[2'(t_k)];
+		       t_p = n_hd + t_k[1:0];
+		       t_b = n_q[t_p];
 		       t_h = h_at(n_spec, t_b, t_e, t_rincl);
 		       if(t_rhop == 2'd1)
 			 begin
@@ -471,7 +492,11 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       t_b.taken = t_rtk;
 		       t_b.target = t_rtg;
 		       t_b.fin = t_rtk ? t_e : t_b.line + 32'd16;
-		       n_q[2'(t_k)] = t_b;
+		       /* (only the fields a resteer changes) */
+		       n_q[t_p].nr = t_b.nr;
+		       n_q[t_p].taken = t_b.taken;
+		       n_q[t_p].target = t_b.target;
+		       n_q[t_p].fin = t_b.fin;
 		       n_qn = t_k + 3'd1;
 		       n_fr_tail = t_b.frec + 5'd1;
 		       n_spec = t_h;
@@ -484,8 +509,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       /* steer: every block goes, history = the decode point's (v: dpc) */
 		       if(n_qn != 3'd0)
 			 begin
-			    n_spec = h_at(n_spec, n_q[0], t_v, 1'b1);
-			    n_fr_tail = n_q[0].frec + 5'd1;
+			    n_spec = h_at(n_spec, n_q[n_hd], t_v, 1'b1);
+			    n_fr_tail = n_q[n_hd].frec + 5'd1;
 			 end
 		       n_qn = 3'd0;
 		       n_tag = n_tag + 32'd1;
@@ -503,18 +528,13 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       t_k = 3'd0;
 		       for(int j = 0; j < NQ; j++)
 			 begin
-			    if((3'(j) == t_k) && (t_k < n_qn) && n_q[j].filled && !n_q[j].taken && (n_q[j].fin <= t_e))
+			    if((3'(j) == t_k) && (t_k < n_qn) && n_q[2'(n_hd + 2'(j))].filled &&
+			       !n_q[2'(n_hd + 2'(j))].taken && (n_q[2'(n_hd + 2'(j))].fin <= t_e))
 			      begin
 				 t_k = t_k + 3'd1;
 			      end
 			 end
-		       for(int j = 0; j < NQ; j++)
-			 begin
-			    if(3'(j) + t_k < 3'(NQ))
-			      begin
-				 n_q[j] = n_q[j + int'(t_k)];
-			      end
-			 end
+		       n_hd = n_hd + t_k[1:0];
 		       n_qn = n_qn - t_k;
 		    end
 	       end
@@ -530,7 +550,9 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	       begin
 		  for(int i = 0; i < NQ; i++)
 		    begin
-		       if((3'(i) < n_qn) && !n_q[i].filled && !n_q[i].fault && (n_q[i].nc == n_f[0].nc) &&
+		       /* (physical slot i: logical i - hd, unsigned) */
+		       t_rel = 2'(unsigned'(i)) - n_hd;
+		       if(({1'b0, t_rel} < n_qn) && !n_q[i].filled && !n_q[i].fault && (n_q[i].nc == n_f[0].nc) &&
 			  (n_q[i].pa == n_f[0].line))
 			 begin
 			    if(n_f[0].nc && f_tag[4])
@@ -553,9 +575,10 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     n_fn = n_fn - 4'd1;
 	  end
 	t_a_qn = n_qn;
+	t_a_hd = n_hd;
 	for(int i = 0; i < NQ; i++)
 	  begin
-	     t_a_q[i] = n_q[i];
+	     t_a_q[i] = n_q[2'(n_hd + 2'(i))];
 	  end
 	t_a_spec = n_spec;
 	t_a_fpc = n_fpc;
@@ -567,11 +590,11 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	       begin
 		  if(3'(i) < n_qn)
 		    begin
-		       t_ahead = t_ahead + (n_q[i].fin - n_q[i].start);
+		       t_ahead = t_ahead + (n_q[2'(n_hd + 2'(i))].fin - n_q[2'(n_hd + 2'(i))].start);
 		    end
 	       end
 	     t_can = !w_stopped && !n_hold && (n_fpc[31:4] != 28'hfffffff) &&
-		     ((n_qn == 3'd0) || !n_q[2'(n_qn - 3'd1)].fault);
+		     ((n_qn == 3'd0) || !n_q[2'(n_hd + 2'(n_qn - 3'd1))].fault);
 	     if(r_lk && t_can && (r_lk_tag == n_tag) && (r_lk_start == n_fpc))
 	       begin
 		  t_b = '0;
@@ -594,7 +617,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 			    t_al_line = t_b.line;
 			    t_al_ghr = t_b.cghr;
 			    n_fr_tail = n_fr_tail + 5'd1;
-			    n_q[2'(n_qn)] = t_b;
+			    n_q[2'(n_hd + 2'(n_qn))] = t_b;
 			    n_qn = n_qn + 3'd1;
 			    n_fpc = t_b.line + 32'd16;
 			    t_done = 1'b1;
@@ -636,34 +659,75 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 			      begin
 				 n_st[2] = 1'b1;
 			      end
-			    /* the BTB's ways in end order, each applied to the
-			     * history; the first taken ends the block */
-			    t_stop = 1'b0;
-			    for(int s = 0; s < 8; s++)
+			    /* the BTB's ways in end order (slot, then way): the
+			     * first taken ends the block.  N9 step 4: each way's
+			     * place is the hits before it, and it is a record when
+			     * none of them is taken -- so every record but the
+			     * last is a not-taken conditional, and the history is
+			     * one shift per conditional and the last's RAS op (the
+			     * same as applying them in order, without the chain) */
+			    for(int w = 0; w < 4; w++)
 			      begin
-				 for(int w = 0; w < 4; w++)
+				 t_wtk[w] = (a_bp_cls[3*w +: 3] == BC_COND) ? a_bp_dir[a_bp_slot[3*w +: 3]] : 1'b1;
+				 t_wtgt[w] = (a_bp_cls[3*w +: 3] == BC_RET) ? n_spec.ras[n_spec.tos] :
+					     (a_itp_hit && (a_itp_slot == a_bp_slot[3*w +: 3]) &&
+					      (a_bp_cls[3*w +: 3] != BC_COND)) ? a_itp_tgt :
+					     a_bp_tgt[32*w +: 32];
+			      end
+			    for(int w = 0; w < 4; w++)
+			      begin
+				 t_wrec[w] = a_bp_hit[w];
+				 t_wrank[w] = 2'd0;
+				 for(int v = 0; v < 4; v++)
 				   begin
-				      if(!t_stop && a_bp_hit[w] && (a_bp_slot[3*w +: 3] == 3'(s)))
+				      if(a_bp_hit[v] && ((a_bp_slot[3*v +: 3] < a_bp_slot[3*w +: 3]) ||
+							 ((a_bp_slot[3*v +: 3] == a_bp_slot[3*w +: 3]) && (v < w))))
 					begin
-					   t_b.rslot[2'(t_b.nr)] = 3'(s);
-					   t_b.rcls[2'(t_b.nr)] = a_bp_cls[3*w +: 3];
-					   t_b.rtk[2'(t_b.nr)] = (a_bp_cls[3*w +: 3] == BC_COND) ? a_bp_dir[s] : 1'b1;
-					   t_b.rtgt[2'(t_b.nr)] = (a_bp_cls[3*w +: 3] == BC_RET) ? n_spec.ras[n_spec.tos] :
-								  (a_itp_hit && (a_itp_slot == 3'(s)) &&
-								   (a_bp_cls[3*w +: 3] != BC_COND)) ? a_itp_tgt :
-								  a_bp_tgt[32*w +: 32];
-					   n_spec = h_apply(n_spec, a_bp_cls[3*w +: 3], t_b.rtk[2'(t_b.nr)],
-							    t_b.line + {28'd0, 3'(s), 1'b0} + 32'd2);
-					   if(t_b.rtk[2'(t_b.nr)])
+					   t_wrank[w] = t_wrank[w] + 2'd1;
+					   if(t_wtk[v])
 					     begin
-						t_b.fin = t_b.line + {28'd0, 3'(s), 1'b0} + 32'd2;
-						t_b.taken = 1'b1;
-						t_b.target = t_b.rtgt[2'(t_b.nr)];
-						t_stop = 1'b1;
+						t_wrec[w] = 1'b0;
 					     end
-					   t_b.nr = t_b.nr + 3'd1;
 					end
 				   end
+			      end
+			    t_ncond = 3'd0;
+			    t_lcls = 3'd0;
+			    t_ltk = 1'b0;
+			    t_lend = 32'd0;
+			    for(int w = 0; w < 4; w++)
+			      begin
+				 if(t_wrec[w])
+				   begin
+				      t_b.rslot[t_wrank[w]] = a_bp_slot[3*w +: 3];
+				      t_b.rcls[t_wrank[w]] = a_bp_cls[3*w +: 3];
+				      t_b.rtk[t_wrank[w]] = t_wtk[w];
+				      t_b.rtgt[t_wrank[w]] = t_wtgt[w];
+				      t_b.nr = t_b.nr + 3'd1;
+				      if(a_bp_cls[3*w +: 3] == BC_COND)
+					begin
+					   t_ncond = t_ncond + 3'd1;
+					end
+				      if(t_wtk[w])
+					begin
+					   /* the taken record: the block's last */
+					   t_b.fin = t_b.line + {28'd0, a_bp_slot[3*w +: 3], 1'b0} + 32'd2;
+					   t_b.taken = 1'b1;
+					   t_b.target = t_wtgt[w];
+					   t_lcls = a_bp_cls[3*w +: 3];
+					   t_lend = t_b.fin;
+					   t_ltk = (a_bp_cls[3*w +: 3] == BC_COND);
+					end
+				   end
+			      end
+			    n_spec.ghr = (n_spec.ghr << t_ncond) | {47'd0, t_ltk};
+			    if(t_lcls == BC_CALL)
+			      begin
+				 n_spec = h_push(n_spec, t_lend);
+			      end
+			    else if(t_lcls == BC_RET)
+			      begin
+				 n_spec = h_pop(n_spec);
 			      end
 			    n_fpc = t_b.taken ? t_b.target : t_b.line + 32'd16;
 			    if(!t_hit && !t_pending)
@@ -684,7 +748,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 			    t_al_line = t_b.line;
 			    t_al_ghr = t_b.cghr;
 			    n_fr_tail = n_fr_tail + 5'd1;
-			    n_q[2'(n_qn)] = t_b;
+			    n_q[2'(n_hd + 2'(n_qn))] = t_b;
 			    n_qn = n_qn + 3'd1;
 			    t_done = 1'b1;
 			 end
@@ -697,7 +761,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     /* the next lookup (the gsr hold: S may change, and the line's
 	      * translation depends on it) */
 	     t_can = !w_stopped && !n_hold && (n_fpc[31:4] != 28'hfffffff) &&
-		     ((n_qn == 3'd0) || !n_q[2'(n_qn - 3'd1)].fault);
+		     ((n_qn == 3'd0) || !n_q[2'(n_hd + 2'(n_qn - 3'd1))].fault);
 	     n_st[8] = t_can && (t_ahead < 32'(FETCH_AHEAD)) && (n_qn < 3'(NQ)) &&
 		       m_gsr_busy && !s_free({n_fpc[31:4], 4'd0}, m_tc, m_itt0, m_itt1);
 	     t_fr_stall = t_can && (t_ahead < 32'(FETCH_AHEAD)) && (n_qn < 3'(NQ)) &&
@@ -796,6 +860,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     r_hold <= 1'b0;
 	     r_out <= '0;
 	     r_qn <= '0;
+	     r_hd <= '0;
 	     r_fn <= '0;
 	     r_spec <= '0;
 	     r_ret <= '0;
@@ -832,6 +897,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     r_hold <= n_hold;
 	     r_out <= n_out;
 	     r_qn <= n_qn;
+	     r_hd <= n_hd;
 	     r_fn <= n_fn;
 	     r_spec <= n_spec;
 	     r_ret <= n_ret;

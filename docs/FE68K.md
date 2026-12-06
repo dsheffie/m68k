@@ -8855,6 +8855,58 @@ bp's box still holds fetch68k's ~25K; mbp's 9.1K is its own (4.2K of it
 distributed RAM).  The front end is 3.7 times the device, the whole design
 4.6 times.
 
+### N9 step 4: fetch68k without the serial chains (2026-12-05)
+
+Where fetch68k's LUTs went (n9b's checkpoint, every LUT grouped by the
+register it drives, wherever Vivado put it): about 42K, not the 14.8K in
+its own box -- r_q 17.8K (rtgt 5.4K, the line w 4.9K, cghr 1.6K, the
+addresses 3.8K), r_spec 9.9K (the RAS 5.6K, ghr 4.0K), r_fpc 9.7K (about
+300 a bit).  The always_comb was the model's step-by-step semantics
+unrolled: up to ten chained commands a cycle, each able to shift the whole
+queue by a variable count (n_q[j] = n_q[j + k]), rewrite a whole 543-bit
+block at a variable index and recompute the history; then stage B's 8 x 4
+loop, 32 h_apply calls in a row, each able to write the RAS at a variable
+tos.  Every queue bit was a mux chain ten deep.
+
+The behavior was already cheap: a block ends at its first taken record (a
+call or a return is always taken), and a resteer only cuts the records'
+tail, so every record but a block's last is a not-taken conditional.  Step
+4 restructures without changing anything the model sees:
+- the queue is a ring (r_hd; logical block i is r_q[hd + i]): a pop moves
+  the head, a resteer writes only the four fields it changes (nr, taken,
+  target, fin), the line is written only by the push and the fill; view_q
+  is rotated back to logical order, so align68k, rec68k, r_al_blk and the
+  model's fe68k_f4_view are unchanged;
+- stage B places each BTB way by the hits before it (slot, then way) and
+  keeps it as a record when none of them is taken; the history is one ghr
+  shift per conditional (the last's direction in bit 0) and the last
+  record's RAS op, the same history as applying them in order;
+- h_at (fe68k_blk.vh, also rec68k's) the same way: the checkpoint, one
+  zero per applied conditional, the last applied record's direction or RAS
+  op.
+The model's six command slots stay: the FPGA view zeroes r_f4_cmd, but the
+simulation still sends the model's commands when it does not follow the
+RTL (an attempt to drop them failed 46 directed tests), and synthesis
+prunes them.  One trap on the way: 2'(i - int'(n_hd)) is a signed 2-bit
+value, and 3'() of it sign-extends logical slot 2 to 6, so a fill never
+matched a block there; the ring index is an unsigned 2-bit temporary.
+
+Results: cycle-identical to step 3.  The directed suite gives the same
+178 of 179 (fe68k_unit's older failure) and every test's cycle count
+unchanged; all nine random batches clean; all eight benchmark windows and both
+Mac windows give step 3's instruction counts exactly, 0 wrong.
+Synthesized:
+
+| | LUTs | flip-flops |
+|---|---|---|
+| the whole design | 295,132 (was 327,325) | 75,229 (was 75,571) |
+| front end | 225,945 (was 260,218) | 47,612 (was 47,634) |
+| fetch68k, by driven register | about 14.3K (was 42.4K) | |
+
+fetch68k by register now: r_q 7.6K (w 1.7K, filled 1.2K, rtgt 1.1K),
+r_spec 3.4K (ghr 2.0K, RAS 1.4K), r_fpc 0.7K (was 9.7K).  The whole
+design is 4.2 times the device, the front end 3.2 times.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's
