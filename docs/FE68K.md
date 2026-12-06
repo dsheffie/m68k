@@ -8985,6 +8985,36 @@ NI=6 was chosen (LUTs and timing over bench B's 3.3%).  Block RAM is now
 of the 214.5) could shrink.  Not done yet: the one-cycle take still
 hands two pieces (up to 8 uops) a cycle; the 4-uop hand is next.
 
+### The PLA-only bound (2026-12-06)
+
+How much of the design is there for what is not a PLA record?  `fe_cxx.sv`
+takes a synthesis-only define, `PLA_ONLY`: low68k, lw68k, lf68k and lfe68k
+are not instantiated (their outputs tied to zero), every take but the PLA
+record's (`w_h2_take`) is zero, and the millicode, MA, access-fault assist
+and interrupt state (`r_mcw_v`, `r_mis_mode`, `r_as`, `r_irq_lvl`) is held
+at zero, so Vivado prunes everything behind them -- millicode and its
+predictor, the known registers, XSEL, MOVEM, long flows, MA re-runs, and
+exceptions and interrupts too (an upper bound: a usable PLA-only machine
+still needs a small exception path).  It is a synthesis view only, not
+simulated (the PLA-only toolchain's bare-metal programs would be its
+test); without the define the build is unchanged.
+
+| | n9d (N9 step 2) | PLA_ONLY |
+|---|---|---|
+| whole design LUTs | 262,468 | 129,594 (-51%) |
+| FFs | 79,268 | 51,832 |
+| block RAM | 214.5 | 205.5 |
+| front end (fe_cxx) | 195,244 | 60,114 |
+| gdec68k | 47,745 | 6,621 |
+| dec68k | 40,302 | 14,052 |
+| lf68k / lfe68k + lw68k / millicode predictor | 29,889 / 15,035 / 6,579 | -- |
+| fe_cxx's own logic (the known registers among it) | 10,883 | 835 |
+| fetch68k / bp68k / l1i68k | 13.1K / 9.7K / 16.4K | 10.3K / 9.5K / 16.4K |
+
+About 135K LUTs of the front end -- 70% of it -- serve the paths that are
+not PLA records; the general decoder (gdec68k) is mostly theirs.  (Vivado's
+hierarchy boxes, not an attribution by driven register; the totals hold.)
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's
