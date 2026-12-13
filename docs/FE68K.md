@@ -9224,6 +9224,29 @@ three write ports to fold first).  Read in parallel, so flops by design
 until the handoff changes: lf68k's r_ul and lfe68k's r_in (the 40-wide
 MA handoff), r_kf, fetch68k's block queue.
 
+### W2d: the integer RATs (2026-12-13)
+
+Synthesis moves to the ZU7EV (xczu7ev-ffvc1156-1-e) for now: the design
+asked the ZU3EG for about 287 RAMB36 of its 216 (Synth 8-5835), and Vivado
+moved the overflow -- the L1D's tags, the L2's state bits, the predictors'
+tables -- into LUT RAM.  On the ZU7EV every cache array is block RAM (the
+L1D's data UltraRAM) with no attributes: whole design 176.0K LUTs, back end
+about 55.6K (L1D 11.0K -> 6.1K, L2 5.6K -> 2.0K).
+
+Against superdupersparc on the same settings (its core_l1d_l1i, the ZU7EV,
+flatten none: core 42.1K, its own logic 15.5K) our core's own logic was
+17.3K, the difference the integer RATs (4.9K against 2.8K: 64 x 8-bit
+against 48 x 7-bit, two more read ports, two more write ports).  Done:
+- A folded base update's displaced mapping is srcA's read (bdst is srcA's
+  register; an illegal tie no longer carries a base update): two 64:1
+  alloc-RAT read ports gone.
+- A base update writes A0-A7 only (registers 40-47): the 68k folds always
+  did; a uisa pre/post store to another register goes unfolded (uop_wb).
+  Both RATs' base-update write ports decode 8 entries, not 64.
+Core's own logic 17.3K -> 15.0K (the RATs 4.9K -> 2.9K), whole design
+176.0K -> 173.9K.  Directed 178 of 179 (fe68k_unit), random 216 of 216,
+the 8 benchmark windows none wrong, the same IPC.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's

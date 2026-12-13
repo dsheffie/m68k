@@ -856,7 +856,11 @@ module uisa_uop #(
 				 /* S7: folded, one uop -- the store and its base
 				  * update (rd = rs1 + imm, the old rs1: bdst).  Not
 				  * a gsr base (it serializes: t_wb) */
-				 if(fold && w_wr_rd && (w_rd != `LG_PRF_ENTRIES'(`UISA_GSR_REG)))
+				 /* (A0-A7 only, registers 40-47: core.sv's RATs write
+				  * a base update into those eight; another register's
+				  * writeback store goes unfolded, with uop_wb) */
+				 if(fold && w_wr_rd && (w_rd != `LG_PRF_ENTRIES'(`UISA_GSR_REG)) &&
+				    (w_rd[5:3] == 3'b101))
 				   begin
 				      t_u.eoi = 1'b1;
 				      t_u.bdst = w_rd;
@@ -867,6 +871,9 @@ module uisa_uop #(
 				   begin
 				      t_u.op = II;
 				      t_u.imm = {8'd0, `UISA_TT_ILLEGAL};
+				      /* (no base update: core.sv takes bdst's mapping
+				       * from srcA's read) */
+				      t_u.bdst_valid = 1'b0;
 				   end
 			      end
 			    else if(t_dec.is_probe)
@@ -921,7 +928,9 @@ module uisa_uop #(
 			 /* ld.32.f: the load also writes NZVC, from its data at the
 			  * response (exec.sv w_mwb_icc*); it needs a register result */
 			 t_u.flags_dst_valid = t_dec.writes_nzvc & t_dec.is_load & (t_dec.rd != 6'd0);
-			 /* S7: the 68k front end's folded base update */
+			 /* S7: the 68k front end's folded base update ((An)+ and
+			  * -(An): rs1 is A0-A7, registers 40-47, as core.sv's RATs
+			  * assume) */
 			 if(bwb && (t_dec.rs1 != 6'd0))
 			   begin
 			      t_u.bdst = w_rs1;

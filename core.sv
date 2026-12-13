@@ -2101,10 +2101,33 @@ module core(clk,
    wire [`LG_PRF_ENTRIES-1:0] w_rat_rd3 = r_alloc_rat[w_rat_rp3];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_old0 = r_alloc_rat[arch_idx(t_uop.dst)];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_old1 = r_alloc_rat[w_rat_op1];
-   /* S7: two more displaced-mapping reads, one per slot, for a folded base
-    * update's bdst (uop.vh) */
-   wire [`LG_PRF_ENTRIES-1:0] w_rat_bold0 = r_alloc_rat[arch_idx(t_uop.bdst)];
-   wire [`LG_PRF_ENTRIES-1:0] w_rat_bold1 = r_alloc_rat[arch_idx(t_uop2.bdst)];
+   /* S7: a folded base update's displaced mapping (uop.vh bdst): bdst is
+    * srcA's register (uisa_uop.sv; an illegal tie clears bdst_valid), so it is
+    * the srcA read -- slot 1's rd0, slot 2's rd2 (a uop that borrows rd2 for
+    * srcC/srcD allocates alone).  (Were two more 64:1 RAT read ports.) */
+   wire [`LG_PRF_ENTRIES-1:0] w_rat_bold0 = w_rat_rd0;
+   wire [`LG_PRF_ENTRIES-1:0] w_rat_bold1 = w_rat_rd2;
+`ifdef VERILATOR
+   always_ff@(negedge clk)
+     begin
+	if(!reset && ((t_alloc && t_uop.bdst_valid && (arch_idx(t_uop.bdst) >> 3) != 'd5) ||
+		      (t_alloc_two && t_uop2.bdst_valid && (arch_idx(t_uop2.bdst) >> 3) != 'd5)))
+	  begin
+	     $display("core: a base update's register %0d / %0d is not A0-A7", t_uop.bdst, t_uop2.bdst);
+	     $stop;
+	  end
+	if(!reset && t_alloc && t_uop.bdst_valid && (t_uop.bdst != t_uop.srcA))
+	  begin
+	     $display("core: slot 1's bdst %0d is not its srcA %0d", t_uop.bdst, t_uop.srcA);
+	     $stop;
+	  end
+	if(!reset && t_alloc_two && t_uop2.bdst_valid && ((t_uop2.bdst != t_uop2.srcA) || w_uop_cd))
+	  begin
+	     $display("core: slot 2's bdst %0d is not its srcA %0d (cd %b)", t_uop2.bdst, t_uop2.srcA, w_uop_cd);
+	     $stop;
+	  end
+     end
+`endif
    uop_t t_dq_push[4];   /* what the decode queue takes (fe_uop) */
    /* the instruction at the decode queue's head is all in the queue: a
     * serialized flow (ALLOC_FOR_SERIALIZE) is allocated whole, and nothing is
@@ -3957,7 +3980,7 @@ module core(clk,
 	     /* S7: the folded base update (a different arch register than dst) */
 	     if(t_uop.bdst_valid)
 	       begin
-		  n_alloc_rat[arch_idx(t_uop.bdst)] = n_prf_bentry;
+		  n_alloc_rat[{3'b101, t_uop.bdst[2:0]}] = n_prf_bentry;   /* (bdst is A0-A7, 40-47) */
 		  t_alloc_uop.bdst = n_prf_bentry;
 	       end
 
@@ -4004,7 +4027,7 @@ module core(clk,
 	/* S7: slot 2's folded base update, last (it is the youngest write) */
 	if(t_alloc_two && t_uop2.bdst_valid)
 	  begin
-	     n_alloc_rat[arch_idx(t_uop2.bdst)] = n_prf_bentry2;
+	     n_alloc_rat[{3'b101, t_uop2.bdst[2:0]}] = n_prf_bentry2;   /* (A0-A7) */
 	     t_alloc_uop2.bdst = n_prf_bentry2;
 	  end
 	
@@ -4181,7 +4204,7 @@ module core(clk,
 	  end
 	if(t_rrat_wr2)
 	  begin
-	     n_retire_rat[t_rrat_idx2] = t_rrat_val2;
+	     n_retire_rat[{3'b101, t_rrat_idx2[2:0]}] = t_rrat_val2;   /* (a base update: A0-A7) */
 	  end
 	if(t_rrat_wr1)
 	  begin
@@ -4189,7 +4212,7 @@ module core(clk,
 	  end
 	if(t_rrat_wr3)
 	  begin
-	     n_retire_rat[t_rrat_idx3] = t_rrat_val3;
+	     n_retire_rat[{3'b101, t_rrat_idx3[2:0]}] = t_rrat_val3;   /* (A0-A7) */
 	  end
 	
      end // always_comb
