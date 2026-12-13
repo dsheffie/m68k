@@ -91,6 +91,15 @@ endif
 ifeq ($(CPUSH_TO_DRAM),1)
 VFLAGS_EXTRA += +define+CPUSH_TO_DRAM
 endif
+# The 68k front end is its RTL alone (FE68K.md "W0"): the synthesis view in
+# Verilator, the C++ model (fe68k.cc) never ticked; retirement is checked
+# against m68k_ref.  FE_MODEL=1 builds the earlier lockstep simulation, the
+# model deciding beside the RTL through DPI (fe_cxx.sv FE_MODEL) -- it no
+# longer agrees with the RTL's W0 paths (indexed MOVEM, full-format XSEL)
+ifneq ($(FE_MODEL),1)
+VFLAGS_EXTRA += +define+FE_RTL_ONLY
+CXXFLAGS += -DFE_RTL_ONLY
+endif
 # the guest D-ATC's entries and the second-level ATC's log2 entries (machine.vh)
 ifneq ($(N_GATC_ENTRIES),)
 VFLAGS_EXTRA += +define+N_GATC_ENTRIES=$(N_GATC_ENTRIES)

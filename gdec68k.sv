@@ -118,7 +118,11 @@ module gdec68k(input logic clk,
 	t_blen = {1'b0, w_q[11:7]};
 	t_inc = w_q[6];
 	t_mv = (t_op[15:14] == 2'b00) && (t_op[13:12] != 2'b00);
-	t_sx = w_q[12] && ((t_op[5:3] == 3'd6) || (t_op[5:0] == 6'b111011));
+	/* (W0: an opword whose flow its extension words select, inc -- MULL /
+	 * DIVL, the bitfields, CHK2 / CMP2, MOVES, the FPU's -- has its one EA
+	 * in op[5:0] after them, so an indexed one's index word is its last
+	 * brief word too: the length ROM never marks them ix) */
+	t_sx = (w_q[12] || (w_q[6] && (t_blen >= 6'd6))) && ((t_op[5:3] == 3'd6) || (t_op[5:0] == 6'b111011));
 	t_dx = w_q[12] && t_mv && ((t_op[8:6] == 3'd6) || ({t_op[8:6], t_op[11:9]} == 6'b111011));
 	/* the source's index word, then the destination's */
 	t_soff = t_mv ? 6'd2 : (t_blen - 6'd2);

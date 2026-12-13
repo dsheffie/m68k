@@ -202,7 +202,10 @@ def check(name, img, want, maxcycle=50000000, expect=None):
                         r"\[RF-BANK\]|BWB CHECK|\[VALCHK\]|\[RDAGREE\]|\[ALU1[A-Z]+\]|^M68K CPUSH:", l)]
     if bad:
         return name, False, "rc %d: %s" % (rc, bad[0]), 0
-    if want == "halt" and end and expect:
+    # (W0: an RTL-only build has no C++ model, so none of its counts: the
+    # retire check and the halt are the test)
+    rtl_only = re.search(r"^M68K FE RTL-ONLY", text, re.M) is not None
+    if want == "halt" and end and expect and not rtl_only:
         got = bp_counts(text)
         off = ["%s %s (expected %s)" % (k, got.get(k), v) for k, v in expect.items() if not expect_ok(got.get(k), v)]
         if off:

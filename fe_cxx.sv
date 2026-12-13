@@ -4,6 +4,16 @@
 `include "fe_seq.vh"
 `include "pla68k_cf.vh"
 
+/* FE_MODEL: the C++ model (fe68k.cc) drives its decisions through DPI.
+ * Verilator only, and not with +define+FE_RTL_ONLY, which simulates the
+ * synthesis view: the front end's RTL decides everything, the model is
+ * never ticked (FE68K.md "W0") */
+`ifdef VERILATOR
+ `ifndef FE_RTL_ONLY
+  `define FE_MODEL 1
+ `endif
+`endif
+
 /* fe_cxx: the 68k front end as a C++ model (fe68k.cc) behind DPI, with the
  * core-side interface of fe_uisa.sv (core.sv's fe_* / be_* port comment) and
  * the l1i's restart handshake.  docs/FE68K.md is the design.
@@ -439,7 +449,7 @@ module fe_cxx(clk,
     * zero: Vivado's RAM inference crashed on that array's attribute lookups,
     * HARTHOptPrepRam::repReadAddrReg, before it folded them away) */
    fe_lane_t   w_hand[2][4];
-`ifdef VERILATOR
+`ifdef FE_MODEL
    always_comb
      for(int f = 0; f < 2; f++)
        for(int k = 0; k < 4; k++)
@@ -661,7 +671,7 @@ module fe_cxx(clk,
    /* (a model PLA record's branch class from the full opword map: simulation
     * only -- in hardware there are no model pieces) */
    logic 	 w_hpla_br[2];
-`ifdef VERILATOR
+`ifdef FE_MODEL
    always_comb
      begin
 	for(int f = 0; f < 2; f++)
@@ -832,13 +842,26 @@ module fe_cxx(clk,
     * one in each), muxed after the bank registers -- Vivado's RAM inference
     * crashed on the two reads of one array (HARTHOptPrepRam) */
    logic [36:0]  w_mcw0, w_mcw1;
-`ifdef VERILATOR
+`ifdef FE_MODEL
    assign w_mcw0 = r_mcw0;
    assign w_mcw1 = r_mcw1;
 `else
    logic [36:0]  mc_rom_e [0:4095], mc_rom_o [0:4095];
+`ifdef VERILATOR
+   /* (W0, the RTL-only simulation: the banks from the one image) */
+   initial
+     begin
+	$readmemh(`MC_ROM_HEX, mc_rom);   /* (again: whatever order the initial blocks run in) */
+	for(int i = 0; i < 4096; i++)
+	  begin
+	     mc_rom_e[i] = mc_rom[2 * i];
+	     mc_rom_o[i] = mc_rom[2 * i + 1];
+	  end
+     end
+`else
    initial $readmemh("mc68k_rom_e.hex", mc_rom_e);
    initial $readmemh("mc68k_rom_o.hex", mc_rom_o);
+`endif
    logic [36:0]  r_mce, r_mco;
    logic 	 r_msel;
    assign w_mcw0 = r_msel ? r_mco : r_mce;
@@ -2138,10 +2161,11 @@ module fe_cxx(clk,
 `endif
 	/* N5g: a MOVEM, not indexed (lf68k), on the long route */
 	w_ltake = m68k_mode && w_gd_v && w_gd_known && (w_gd_route == 2'd1) && ((w_rc_op & 16'hfb80) == 16'h4880) &&
+		  /* (W0: the indexed modes too, (d8,An,Xn) and (d8,PC,Xn): lf68k's address setup) */
 		  (w_rc_op[10] ? ((w_rc_op[5:3] == 3'd2) || (w_rc_op[5:3] == 3'd3) || (w_rc_op[5:3] == 3'd5) ||
-				  ((w_rc_op[5:3] == 3'd7) && (w_rc_op[2:0] <= 3'd2))) :
+				  (w_rc_op[5:3] == 3'd6) || ((w_rc_op[5:3] == 3'd7) && (w_rc_op[2:0] <= 3'd3))) :
 		   ((w_rc_op[5:3] == 3'd2) || (w_rc_op[5:3] == 3'd4) || (w_rc_op[5:3] == 3'd5) ||
-		    ((w_rc_op[5:3] == 3'd7) && (w_rc_op[2:0] <= 3'd1)))) &&
+		    (w_rc_op[5:3] == 3'd6) || ((w_rc_op[5:3] == 3'd7) && (w_rc_op[2:0] <= 3'd1)))) &&
 		  (r_al_n >= w_gd_len) && (r_h2_own == 7'd0) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy &&
 		  !w_h2_take && !w_stake && !w_ipend && !w_ashere && !w_lfe_busy;
 `ifdef PLA_ONLY
@@ -2205,7 +2229,7 @@ module fe_cxx(clk,
 `endif
 	/* N8c: the zero-divide's assist: a divide's routine */
 	w_ztake = w_ashere && !r_as_acc && (((w_rc_op & 16'hf0c0) == 16'h80c0) || ((w_rc_op & 16'hffc0) == 16'h4c40)) &&
-		  w_gd_v && !w_gd_full && (r_h2_own == 7'd0) && w_al10 &&
+		  w_gd_v && (r_h2_own == 7'd0) && w_al10 &&   /* (W0: a full-format EA too: the routine sizes it, w_mnpc) */
 		  (w_occ_free >= 3'd2) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ipend;
 `ifdef PLA_ONLY
 	w_ztake = 1'b0;
@@ -2214,7 +2238,9 @@ module fe_cxx(clk,
 `ifdef PLA_ONLY
 	w_mtake = 1'b0;
 `endif
-	w_mnpc = (w_utake && w_gd_full) ? r_gd_pc2 + {27'd0, w_gd_blen} : w_rc_npc;
+	/* (a routine sizes its own full-format words: its npc is the brief one --
+	 * W0: an inc opword's default routine too, whose length gdec68k now sizes) */
+	w_mnpc = (w_gd_full && (w_utake || w_ztake || (w_e1take && w_gd_inc))) ? r_gd_pc2 + {27'd0, w_gd_blen} : w_rc_npc;
 	/* N8g: the drop (no take this cycle) */
 	w_ecand = ((w_gd_route2 == 2'd2) && (w_gd_mce_v || w_rte || (w_gd_inc && w_lw_xdef))) || w_ucand ||
 		  (w_ashere && !r_as_acc);
@@ -2635,7 +2661,8 @@ module fe_cxx(clk,
 	/* (N9 step 2: an XSEL variant low68k does not lower in one cycle is
 	 * known once the row walker's verdict is in) */
 	w_wk_here = w_wk_done && (w_wk_pc == r_gd_pc2);
-	w_gd_known2 = w_gd_known || (w_gd_inc && ((w_lw_xsel && (w_lw_lok || (w_wk_here && w_wk_lok)) && !w_lw_xfull) || w_lw_xdef));
+	/* (W0: a full-format index word too: gdec68k sizes an inc opword's) */
+	w_gd_known2 = w_gd_known || (w_gd_inc && ((w_lw_xsel && (w_lw_lok || (w_wk_here && w_wk_lok))) || w_lw_xdef));
 	w_gd_route2 = w_gd_known ? w_gd_route : w_lw_xdef ? 2'd2 :
 		      (w_lw_xsel && (w_lw_lok ? w_lw_lmulti : (w_wk_here && w_wk_lmulti))) ? 2'd1 : 2'd0;
 	/* the walker lowers an instruction the engine may take: an MA re-run's,
@@ -2681,7 +2708,7 @@ module fe_cxx(clk,
 		    ((w_lf_np != 2'd0) && (w_occ_free >= 3'd1)) ? 2'd1 : 2'd0;
 `ifndef PLA_ONLY
    lf68k lf(.clk(clk), .reset(reset || !m68k_mode), .flush(n_rs_new), .take(w_ltake), .ma(w_mahere), .op(w_rc_op),
-	    .mask(w_lw_w[15:0]), .e16(w_lw_w[31:16]), .e32({w_lw_w[31:16], w_lw_w[47:32]}), .pc(r_gd_pc2), .npc(w_rc_npc),
+	    .mask(w_lw_w[15:0]), .e16(w_lw_w[31:16]), .e32({w_lw_w[31:16], w_lw_w[47:32]}), .w(w_lw_w), .pc(r_gd_pc2), .npc(w_rc_npc),
 	    .frec({1'b1, w_vf_frec}), .tag(r_next_tag), .go(w_lf_go), .busy(w_lf_busy), .busy_n(w_lf_busy_n),
 	    .n_pieces(w_lf_np), .lanes(w_lf_lanes), .plen(w_lf_plen), .ma_rdy(w_lf_rdy), .ul(w_lf_ul), .un(w_lf_un));
    /* N8i: the long-flow engine; its pieces go as lf68k's (two at most) */
@@ -3891,7 +3918,7 @@ module fe_cxx(clk,
 	  end
      end
 
-`ifdef VERILATOR
+`ifdef FE_MODEL
    /* R1: a lane from the model's fields: lane l it offers (fe68k_out) */
    function automatic fe_lane_t fo_lane(input int f0, input int f1, input int f2, input int f3,
 					input int f4, input int f5, input int f6, input int f7,
@@ -4573,11 +4600,17 @@ module fe_cxx(clk,
 `endif
 	r_mis_pend <= !reset && m68k_mode && n_mis_pend;
 	r_mis_first <= !reset && m68k_mode && n_mis_first;
+`ifdef VERILATOR
+	/* (W0: a checkpoint restore's SR and STOP state, which top.cc sets;
+	 * the hardware's reset is 2700) */
+	r_rst_info <= 32'(fe68k_reset_info());
+`else
 	r_rst_info <= 32'h2700;
+`endif
 	/* N8d: the fetch commands: the RTL's header, no model commands */
 	r_f4_v <= !reset;
 	r_f4_cmd <= '0;
-	r_f4h <= {64'd0, 32'd0, n_f4_rh_val, 12'd0, n_ifl_vpn, n_f4_rs_pv, n_f4_rs ? n_f4_rs_pc : 32'd0, 32'd0,
+	r_f4h <= {32'd0, 32'd0, (n_f4_rh && (n_f4_rh_op == 2'd2)) ? n_f4_rh_val : 32'd0, 12'd0, n_ifl_vpn, n_f4_rs_pv, n_f4_rs ? n_f4_rs_pc : 32'd0, 32'd0,
 		  20'd0, n_f4_rh ? n_f4_rh_op : 2'd0, n_f4_rh && (n_f4_rh_op == 2'd1) && n_f4_rh_took, n_f4_rh, n_ifl_s, n_ifl_v, 1'b0,
 		  r_running || n_rs_new, n_f4_rs_push, n_f4_rs, n_inv_ack, 1'b0};
 	r_upc_v <= !reset && m68k_mode && n_upc_v;
@@ -4598,4 +4631,36 @@ module fe_cxx(clk,
      end
 `endif
 
+`ifdef VERILATOR
+`ifndef FE_MODEL
+   /* W0: the interrupt acknowledge, to the checker (top.cc): the gexit of an
+    * interrupt routine retiring this cycle (the branch port and the retire
+    * outputs are registered at the same edge), so the reference takes the
+    * interrupt at that boundary.  (With the model, its uop record says so:
+    * fe68k::uop_irq) */
+   import "DPI-C" function void fe68k_w0_irq(input int ack, input int level, input int pc);
+   always_comb
+     fe68k_w0_irq(n_irq_ack ? 1 : 0, int'(n_irq_ack_level), int'(branch_pc[31:0]));
+`endif
+`endif
+`ifdef VERILATOR
+`ifndef FE_MODEL
+   /* W0: the RTL-only view's decode trace (+w0_dbg): the decode pc, the
+    * general decoder's answer and every take, each cycle a window is up */
+   always_ff@(posedge clk)
+     begin
+	if(m68k_mode && !reset && ($test$plusargs("w0_dbg") != 0) && (w_gd_v || r_mcw_v || (r_h2_own != 7'd0)))
+	  begin
+	     $display("[W0] %0d pc %x v %b op %x known %b route %0d pla %b len %0d al_n %0d own %x mcw %b upc %x | h2 %b s %b l %b e %b m %b p %b w %b e1 %b u %b x %b i %b o %b f %b d %b a %b dx %b | lfb %b lfeb %b ip %b as %b mah %b hn %0d free %0d",
+		      $time, r_gd_pc2, w_gd_v, w_rc_op, w_gd_known, w_gd_route, w_gd_pla, w_gd_len, r_al_n, r_h2_own, r_mcw_v, r_upc,
+		      w_h2_take, w_stake, w_ltake, w_etake, w_mtake, w_ptake, w_wtake, w_e1take, w_utake, w_xtake, w_itake,
+		      w_otake, w_ftake, w_dtake, w_atake, w_dxtake, w_lf_busy, w_lfe_busy, w_ipend, w_ashere, w_mahere,
+		      w_dhand_n, w_seq_free);
+	     $display("[W0x] xsel %b xfull %b xdef %b lok %b ok %b inc %b known2 %b route2 %0d | wk cand %b start %b busy %b done %b here %b lok %b pc %x n %0d",
+		      w_lw_xsel, w_lw_xfull, w_lw_xdef, w_lw_lok, w_lw_ok, w_gd_inc, w_gd_known2, w_gd_route2,
+		      w_wk_cand, w_wk_start, w_wk_busy, w_wk_done, w_wk_here, w_wk_lok, w_wk_pc, w_wk_n);
+	  end
+     end
+`endif
+`endif
 endmodule // fe_cxx

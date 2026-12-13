@@ -9015,6 +9015,79 @@ About 135K LUTs of the front end -- 70% of it -- serve the paths that are
 not PLA records; the general decoder (gdec68k) is mostly theirs.  (Vivado's
 hierarchy boxes, not an attribution by driven register; the totals hold.)
 
+### The FPGA-fit experiment (2026-12-06)
+
+PLA_ONLY synthesized with the hierarchy kept (`-flatten_hierarchy none`:
+the boxes are then the modules' own, unlike the rebuilt runs above), 129,649
+LUTs: the uisa core 49.7K (its own logic 18.9K, exec with the register file
+29.3K), the 68k front end 61.7K (l1i68k 18.0K, fetch68k 14.3K, fe_cxx's own
+12.3K, bp68k 8.7K, dec68k 3.2K, trn68k 2.4K, rec68k 1.3K, gdec68k 0.4K with
+the opword ROM in 16.5 BRAM tiles), L1D 11.0K, L2 5.6K.  The general decoder
+is small; the rebuilt runs' 6.6K under its name was other logic.
+
+The caches, by machine.vh's size knobs alone (`LG_L1D_NUM_SETS=10`, 16 KB;
+`LG_L2_NUM_SETS=13`, 128 KB): 109,617 LUTs and 103 BRAM tiles (from 205.5).
+With block RAM free, Vivado moves the L1D tags, the L2's valid / dirty bits
+and bp68k's tables out of LUT RAM on its own (forcing `ram_style` changed
+nothing).  Their cost (benchmark windows, 15M cycles from cold caches):
+-6.9% geomean IPC, from -1.1% (bench D) to -11.8% (bench A); the two Mac OS
+windows -0.1%.  Not adopted.  l1i68k is the front end's largest block: its
+tags, valid bits and ranks are 6.4K flip-flops, every line compared with an
+invalidate or a drop in its cycle.
+
+## W: one 68k instruction a cycle (plan, 2026-12-12)
+
+The front end hands at most one piece (at most 4 core uops) a cycle into
+dec68k, which has one decoder, and every path that is not a PLA record is
+sequenced (FE68K.md's 4-uop rule: no lowering or latch wider than that in
+a cycle).  The PLA path already hands one record a cycle; what is wider is
+dec68k (a two-entry write, decoder 1) and the slow paths' hands (low68k's
+two pieces, lf68k's and lfe68k's two, millicode's four words as two
+pieces, its entry's 4 + 1 lanes).
+
+- W0: the front end's RTL alone in simulation (below): what synthesis
+  builds is what the tests run, checked against m68k_ref.  The C++ model
+  is no longer kept in step, so the narrowing is RTL only.
+- W1 on: dec68k's hand port and decoder to one; each slow source to one
+  piece a cycle; MOVEM, the long flows and the MA re-runs through one
+  sequencer of at most 4 uops a cycle in place of lf68k's and lfe68k's
+  40-wide latches and low68k's one-cycle lowering.
+
+### Status: W0, the front end's RTL alone (2026-12-12)
+
+`make` now builds the synthesis view in Verilator (`FE_RTL_ONLY`; fe_cxx.sv
+`FE_MODEL` marks the model's regions, `make FE_MODEL=1` the old lockstep
+build): no `fe68k_tick`, no model pieces, fetch commands or decode-pc
+events, the millicode ROM in its two banks.  Retirement is checked against
+m68k_ref as before; what the model told the checker comes from the RTL:
+- the stop: the core's (a halt uop is the end; a stop inside an
+  instruction whose millicode uops have begun retiring is a stop in a
+  routine, which compares memory only);
+- an interrupt's entry: the RTL's acknowledge (`fe68k_w0_irq`, the gexit
+  retiring that cycle and its level), where the model's uop record was;
+- a checkpoint's SR and STOP state at reset (top.cc's, as before).
+The test runner skips the model's statistics (`predictor:` expectations)
+for such a build (its "M68K FE RTL-ONLY" line).
+
+What only the model did, now RTL (the N8 list's remainder):
+- indexed MOVEM, `(d8,An,Xn)` and `(d8,PC,Xn)`, brief and full format:
+  lf68k's address setup, lower_idx's uops into x30 (at most 5), the index
+  register a reader like An;
+- an XSEL opword (MULL / DIVL, the bitfields, ...) with a full-format index
+  word: gdec68k sizes its displacements (its one EA is in op[5:0] after the
+  extension words; the length ROM never marks these ix), so low68k's
+  variant or default routine takes it; a routine entered for one (E1's
+  default routine, the uncached and zero-divide re-runs) gets the brief
+  npc, as the routine sizes its own words.
+Also: the synthesis view's fetch header was packed in 288 bits for 256
+(harmless: leading zeros).
+
+Results (the RTL-only build): the directed suite 178 of 179 (fe68k_unit's
+failure is older), the nine random batches 216 of 216, and the 8 the benchmarks
+windows and Mac 3.0B / 2.75B the same instructions in the same cycles as
+n9d (11,067,550 and 4,665,722), none wrong: in these windows the model's
+remaining decisions never changed what the RTL did.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's

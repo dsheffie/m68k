@@ -524,6 +524,17 @@ static std::string m68k_pnr_probe(const uint32_t *rtl_r, uint32_t rtl_ccr_v) {
  * the VBR with the reference's */
 static uint32_t g_rtl_csr[256] = {0};
 static bool g_rtl_csr_written[256] = {false};
+#ifdef FE_RTL_ONLY
+/* W0: the RTL's interrupt acknowledge this cycle (fe_cxx.sv fe68k_w0_irq):
+ * the gexit at w0_irq_pc retiring now ends an interrupt entry at w0_irq_level */
+static int w0_irq_ack = 0, w0_irq_level = 0;
+static uint32_t w0_irq_pc = 0;
+extern "C" void fe68k_w0_irq(int ack, int level, int pc) {
+  w0_irq_ack = ack;
+  w0_irq_level = level;
+  w0_irq_pc = static_cast<uint32_t>(pc);
+}
+#endif
 extern "C" void rtl_csr_wr(int idx, int v) {
   g_rtl_csr[idx & 255] = static_cast<uint32_t>(v);
   g_rtl_csr_written[idx & 255] = true;
@@ -2542,6 +2553,9 @@ int main(int argc, char **argv) {
   }
   s->pc = ss->pc = entry;
   if(g_m68k) {
+#ifdef FE_RTL_ONLY
+    std::cout << "M68K FE RTL-ONLY: the front end's RTL decides everything; the C++ model is not ticked\n";
+#endif
     g_ref_bus.m = sm1;
     if(g_m68k_board != nullptr) {
       g_ref_bus.board = true;
@@ -3238,7 +3252,11 @@ int main(int argc, char **argv) {
 	   * step (q800sim's step takes a pending interrupt above the mask
 	   * instead of the instruction; at or below it, it runs the instruction
 	   * and the core's interrupt shows as a desync) */
+#ifdef FE_RTL_ONLY
+	  const int irq_l = (w0_irq_ack and mc and static_cast<uint32_t>(rpc) == w0_irq_pc) ? w0_irq_level : 0;
+#else
 	  const int irq_l = fe68k::uop_irq(static_cast<uint32_t>((i == 0) ? tb->retire_insn : tb->retire_two_insn));
+#endif
 	  if(irq_l != 0) {
 	    if(g_m68k_board != nullptr and ((m68k_ipl_seen >> irq_l) & 1) == 0) {
 	      std::cout << "M68K IRQ: the core took level " << irq_l << ", which the board has not presented since the "
@@ -3571,8 +3589,24 @@ int main(int argc, char **argv) {
     if(tb->got_break and g_m68k) {
       /* the core stopped at epc: the front end's end opword (a halt) or an
        * instruction outside its slice (an illegal uop) */
-      const fe68k::stop_info &st = fe68k::last_stop();
       const uint32_t epc = static_cast<uint32_t>(tb->epc);
+#ifdef FE_RTL_ONLY
+      /* W0: no model, so the stop is the core's: a halt uop is the end
+       * opword, anything else an out-of-slice or routine stop at epc (the
+       * reference's pc is then the instruction's) */
+      fe68k::stop_info st_rtl;
+      st_rtl.valid = true;
+      st_rtl.halt = rtl_stop == uisa_iss::STOP_HALT;
+      st_rtl.pc = epc;
+      /* (in a routine: the stop came inside an instruction whose millicode
+       * uops have begun retiring -- a double fault, a gfault's stop) */
+      st_rtl.mc = (g_m68k_in_insn and g_m68k_cur_mc_uops != 0) or g_ref->pc() != epc;
+      st_rtl.insn_pc = g_ref->pc();
+      st_rtl.why = st_rtl.mc ? "a stop in a routine (RTL-only: the core's)" : "the core's stop (RTL-only)";
+      const fe68k::stop_info &st = st_rtl;
+#else
+      const fe68k::stop_info &st = fe68k::last_stop();
+#endif
       program_ended = true;
       std::cout << "RTL stop at pc " << std::hex << epc << std::dec << ": "
 		<< uisa_iss::stop_name(rtl_stop) << " (" << m68k_dis(epc) << ")\n";

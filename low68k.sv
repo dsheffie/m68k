@@ -769,12 +769,10 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
 	   xsel = t_xsel;
 	   xfull = (t_fn != 0);
 	   /* N7f: a bitfield, DIVx.L or MOVE16 that select_flow leaves on its
-	    * default flow (millicode), and no full-format index word at pc + 4
-	    * (its EA's, which the length ROM does not size for these opwords) */
+	    * default flow (millicode) */
 	   xdef = (t_xi != 10'd0) && (((op[15:11] == 5'b11101) && (op[7:6] == 2'b11)) || ((op & 16'hffc0) == 16'h4c40) ||
 				    ((op & 16'hfff8) == 16'hf620)) &&
-		  !(t_xv_ok && (t_xd[15:12] != 4'd0)) &&
-		  !(((op[5:3] == 3'd6) || (op[5:0] == 6'b111011)) && w[24] && ((op & 16'hfff8) != 16'hf620));
+		  !(t_xv_ok && (t_xd[15:12] != 4'd0));   /* (W0: a full-format index word too: gdec68k sizes it) */
 	   ok = t_fit && (t_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !t_full && (t_nf >= 1) && (t_nf <= 8) && (c2 <= 4) &&
 		(t_core0 <= 8) && (t_nst <= 6) && (t_n <= NO);
 	   lmulti = (t_core0 > 8) || (t_nst > 6);
