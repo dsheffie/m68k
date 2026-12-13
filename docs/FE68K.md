@@ -9111,6 +9111,46 @@ Still wider than the 4-uop rule: low68k lowers both pieces in one cycle
 (up to 8 uops), the routine entry builds 5 lanes, and lf68k / lfe68k latch
 a whole 40-uop flow.  Those are W2.
 
+### W1's area, honestly (2026-12-12)
+
+The whole design synthesized with the hierarchy kept (`-flatten_hierarchy
+none`, zen5, out of context): 261,112 LUTs.  The front end 193.0K:
+fe_cxx's own logic 61.2K (12.3K of it in PLA_ONLY: about 49K is the slow
+paths' glue -- millicode, the known registers, the take muxes), low68k
+27.9K, lf68k 27.4K, l1i68k 18.0K, fetch68k 15.6K, lfe68k 9.5K, bp68k 8.7K,
+the millicode predictor 6.1K, lw68k 6.1K, dec68k 4.7K, trn68k 2.4K, rec68k
+1.3K, gdec68k 0.4K (its ROM in block RAM).  The core 49.8K, L1D 11K, L2 5.6K.
+
+### W2a: MOVEM as a sequencer (2026-12-12)
+
+lf68k no longer builds MOVEM's flow as a list (56 slots packed into 40,
+then chunked, then two pieces cut from it at a variable index: 27.4K
+LUTs).  The flow is a run of segments -- the indexed modes' address
+setup, the predecrement base copy, a load or store per mask bit, the two
+groups of moves, the base update, the empty mask's nop -- and a cursor
+walks it, up to 4 uops a cycle (the segment, its mask bits left, the uop
+index).  The chunk ends come from the flow's shape, known at the take:
+its length, the start of the last chunk (the longest suffix of at most 8
+uops and 6 stores, by arithmetic: only M's uops are stores, and only to
+memory) and the first guest write (a direct load's rank, else the first
+move or base update), with the greedy chunks' counters carried in the
+cursor.  An MA re-run's take writes the flow into the engine's input a
+uop a cycle instead.  4,767 LUTs (2,678 FFs, mostly that MA buffer).
+
+The old unit is kept for simulation as lf68k_ref.sv, and every uop the
+sequencer hands or fills is checked against its list (op, registers,
+immediate, chunk end) and the flow's length.  The directed suite 178 of
+179 (fe68k_unit), the nine random batches 216 of 216, the 8 benchmark windows
+the same cycles as W1, Mac 3.0B the same and 2.75B within 24 instructions
+of 4.66M, none wrong and no check fired.
+
+low68k is not narrowed: its area is the rows it reads in one cycle, not
+its lanes (6 rows / 8 lanes 28.2K LUTs, 6 / 4 29.0K, 4 / 8 17.5K), and 4
+rows costs bench B 21% (0.508 -> 0.399: its MULx.L / DIVx.L variants are
+5-6 rows, about 320K takes a window, which then go to the walker and the
+engine) and bench A 2%.  Smaller needs its rows read from a registered ROM
+(as dec68k's are), a pipeline stage, not a cap.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's
