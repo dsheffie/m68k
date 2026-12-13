@@ -1066,6 +1066,14 @@ module fe_cxx(clk,
      BC_EXIT = 3'd6;
 `include "fe68k_blk.vh"
    localparam MREC_N = 1 << `LG_BPU_TBL_SZ;
+   /* W2b: the bpu-indexed tables' write ports.  Ports 0-7 (and the r_rh
+    * table's 0-9) are the model's hand lanes, never written without it: a
+    * table with one port is LUT RAM, nine are flip-flops and a mux */
+`ifdef FE_MODEL
+   localparam MRW0 = 0, RHW0 = 0;
+`else
+   localparam MRW0 = 8, RHW0 = 10;
+`endif
    hist_t 	 r_mh, r_mhr, t_mh_hand, t_mh_take, t_mhr_n;
    typedef struct packed {
       logic [63:0][31:0] x;
@@ -1107,8 +1115,11 @@ module fe_cxx(clk,
 	 endcase
 	 if(op_writes_rd(op) && (rd != 6'd0))
 	   begin
-	      f.k[rd] = kn;
-	      f.x[rd] = kn ? v : 32'd0;
+	      /* W2b: values are kept for x1-x31 and x48 only (millicode's bx
+	       * registers, the entry's and the stack role's): a write to another
+	       * leaves it unknown, and nothing writes it known */
+	      f.k[rd] = kn && ((rd < 6'd32) || (rd == 6'd48));
+	      f.x[rd] = (kn && ((rd < 6'd32) || (rd == 6'd48))) ? v : 32'd0;
 	   end
 	 k_apply = f;
       end
@@ -1149,11 +1160,14 @@ module fe_cxx(clk,
    /* W1: dec68k's hand port takes one piece a cycle.  A take of two pieces
     * (a routine's entry, a patch, low68k's two) hands the first and leaves
     * the second in the carry, which goes the next cycle; while it is full
-    * nothing takes (w_hn, as the model's hand did) */
+    * nothing takes (w_hn, as the model's hand did).  W2b: the carry holds
+    * the second piece's lanes, which go through piece 0's decoders the next
+    * cycle (there are no piece-1 decoders) */
    logic 	 r_cy_v, n_cy_v, r_cy_rh;
-   logic [2:0] 	 r_cy_len, n_cy_len, r_cy_clen, n_cy_clen;
+   logic [2:0] 	 r_cy_len, n_cy_len, r_cy_span, n_cy_span, r_cy_clen, n_cy_clen;
    logic 	 r_cy_sys, n_cy_sys;
-   fe_cslot_t 	 r_cy_slot[4], n_cy_slot[4];
+   fe_lane_t 	 r_cy_l[4], n_cy_l[4];
+   logic [1:0] 	 w_hl_n0;
    logic [1:0] 	 w_hn;
    logic [1:0] 	 w_pn;
    logic [2:0] 	 w_plen[2], w_pclen[2];
@@ -1315,8 +1329,9 @@ module fe_cxx(clk,
 	     cls = w[35:33];
 	     sl = {pc[3:2], 1'b1};
 	     fresh = r_mlk_v && (pc[31:4] == r_mlk_line[31:4]) && (r_mlk_ghr == t_mh_hand.ghr);
-	     /* M3: a bx on a known register: its table entry (exec.sv w_bx_target) */
-	     kx = t_kf_hand.k[w_ed[k].rs1];
+	     /* M3: a bx on a known register: its table entry (exec.sv w_bx_target)
+	      * (W1: word 1 is never taken) */
+	     kx = (k == 0) && t_kf_hand.k[w_ed[k].rs1];
 	     xm = (w_ed[k].imm[9:5] == 5'd0) ? 32'hffffffff : ~(32'hffffffff << w_ed[k].imm[9:5]);
 	     xv = npc + (((t_kf_hand.x[w_ed[k].rs1] >> w_ed[k].imm[4:0]) & xm) << 2);
 	     bh = 1'b0;
@@ -1481,7 +1496,7 @@ module fe_cxx(clk,
 	     r_mh <= n_rs_new ? t_mhr_n : t_mh_take;
 	     r_mhr <= t_mhr_n;
 	  end
-	for(int i = 0; i < 9; i++)
+	for(int i = MRW0; i < 9; i++)
 	  begin
 	     if(t_mrw_v[i])
 	       begin
@@ -1538,46 +1553,19 @@ module fe_cxx(clk,
 	      * the model's follow saw the whole flow); the model's the same */
 	     t_kf_take = '0;
 	  end
-	else if(w_ptake)
+	else if(w_ptake || w_rtake || w_itake || w_xtake)
 	  begin
-	     for(int k = 0; k < 4; k++)
-	       begin
-		  t_kf_take = k_apply(t_kf_take, 1'b0, w_pl[k].op, w_pl[k].rd, w_pl[k].rs1, w_pl[k].rs2, w_pl[k].imm, 1'b0);
-	       end
+	     /* W2b: the rare entries (a patch, the reset sequence, an interrupt's
+	      * or an exception's routine) clear it: their routines' bx are
+	      * predicted without it (each lane a take writes is a link in the
+	      * file's update chain: 19.4K LUTs in W1) */
+	     t_kf_take = '0;
 	  end
-	else if(w_rtake)
-	  begin
-	     t_kf_take = k_apply(t_kf_take, 1'b0, w_sp.op, w_sp.rd, w_sp.rs1, w_sp.rs2, w_sp.imm, 1'b0);
-	  end
-	else if(w_itake)
-	  begin
-	     for(int k = 0; k < 3; k++)
-	       begin
-		  t_kf_take = k_apply(t_kf_take, k == 0, w_il[k].op, w_il[k].rd, w_il[k].rs1, w_il[k].rs2, w_il[k].imm,
-				      1'b0);
-	       end
-	  end
-	else if(w_xtake)
-	  begin
-	     for(int k = 0; k < 4; k++)
-	       begin
-		  t_kf_take = k_apply(t_kf_take, k == 0, w_xl[k].op, w_xl[k].rd, w_xl[k].rs1, w_xl[k].rs2, w_xl[k].imm,
-				      1'b0);
-	       end
-	  end
-	/* (N5g: a MOVEM's uops do not move it, the model's neither: they are 68k
-	 * ones, outside any routine, and its pieces go out over cycles a
-	 * restart may cut) */
+	/* (W2b: a 68k flow's lanes (w_stake) leave it as it is, as a PLA
+	 * record's do: the file is for the routine decode is in, and every
+	 * routine's entry clears it first) */
 	else if(w_stake)
 	  begin
-	     for(int k = 0; k < 8; k++)
-	       begin
-		  if(5'(k) < w_lw_n)
-		    begin
-		       t_kf_take = k_apply(t_kf_take, 1'b0, w_lw_op[k], w_lw_rd[k], w_lw_rs1[k], w_lw_rs2[k], w_lw_imm[k],
-					   w_lw_bwb[k]);
-		    end
-	       end
 	  end
 	else if(w_gtake)
 	  begin
@@ -1588,13 +1576,10 @@ module fe_cxx(clk,
 	  end
 	else
 	  begin
-	     for(int k = 0; k < 2; k++)
+	     /* (W1: one word a cycle) */
+	     if(w_e3_n != 2'd0)
 	       begin
-		  if(2'(k) < w_e3_n)
-		    begin
-		       t_kf_take = k_apply(t_kf_take, 1'b0, w_ed[k].op, w_ed[k].rd, w_ed[k].rs1, w_ed[k].rs2, w_ed[k].imm,
-					   1'b0);
-		    end
+		  t_kf_take = k_apply(t_kf_take, 1'b0, w_ed[0].op, w_ed[0].rd, w_ed[0].rs1, w_ed[0].rs2, w_ed[0].imm, 1'b0);
 	       end
 	  end
      end
@@ -1723,7 +1708,7 @@ module fe_cxx(clk,
      end
    always_ff@(posedge clk)
      begin
-	for(int i = 0; i < 11; i++)
+	for(int i = RHW0; i < 11; i++)
 	  begin
 	     if(t_rhw_v[i])
 	       begin
@@ -1941,7 +1926,7 @@ module fe_cxx(clk,
 	     r_rq_ers[4'(r_rq_h + 4'(t_rq_n - 5'd1))] <= t_kf_hand.k[48] ? t_kf_hand.x[48] : 32'd0;
 	  end
 	/* N7e: a gexit's bpu record has its routine's stack role */
-	for(int i = 0; i < 9; i++)
+	for(int i = MRW0; i < 9; i++)
 	  begin
 	     if(t_mrw_v[i] && (t_mrw_cls[i] == BC_EXIT))
 	       begin
@@ -2004,7 +1989,7 @@ module fe_cxx(clk,
 	  end
 	/* N7a: a gexit's record has its routine's vector; one retiring trains
 	 * the vector's handler (fe68k.cc retire_branch's vtgt) */
-	for(int i = 0; i < 9; i++)
+	for(int i = MRW0; i < 9; i++)
 	  begin
 	     if(t_mrw_v[i] && (t_mrw_cls[i] == BC_EXIT))
 	       begin
@@ -3249,7 +3234,7 @@ module fe_cxx(clk,
 
    always_ff@(negedge clk)
      begin
-	for(int f = 0; f < 2; f++)
+	for(int f = 0; f < 1; f++)   /* (W2b: piece 1 is checked as the carry's piece 0) */
 	  begin
 	     if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] &&
 		((w_hclen[f] == 3'd0) || (w_hclen[f] > 3'd4) || (w_hclen[f] > w_hl_clen[f])))
@@ -3299,9 +3284,9 @@ module fe_cxx(clk,
     * or two for a writeback store or a cracked millicode access.  What only
     * decode knows -- the return stack depth, the guest register index, the
     * flush -- it fills in (cs_fill); here a call / ret gets depth 1 */
-   uop_t t_hu[2][4], t_hwb[2][4], t_hc[2][4];
+   uop_t t_hu[1][4], t_hwb[1][4], t_hc[1][4];
    generate
-      for(genvar g = 0; g < 8; g++)
+      for(genvar g = 0; g < 4; g++)   /* (W2b: piece 0 only) */
 	begin : hu
 	   localparam int F = g / 4, K = g % 4;
 	   uop_t u, wb, cc;
@@ -3340,7 +3325,10 @@ module fe_cxx(clk,
 	d = '0;
 	two = 1'b0;
 	cl = 3'd0;
-	for(int f = 0; f < 2; f++)
+	for(int k = 0; k < 4; k++)
+	  w_hslot[1][k] = '0;
+	w_hclen[1] = 3'd0;
+	for(int f = 0; f < 1; f++)
 	  begin
 	     cl = 3'd0;
 	     for(int k = 0; k < 4; k++)
@@ -3893,6 +3881,21 @@ module fe_cxx(clk,
 		    end
 	       end
 	  end
+	/* W2b: the carry's piece (nothing takes while it is full: w_hn) */
+	w_hl_n0 = w_hl_n;
+	if(r_cy_v)
+	  begin
+	     w_hl_n = 2'd1;
+	     w_hl_len[0] = r_cy_len;
+	     w_hl_span[0] = r_cy_span;
+	     w_hl_clen[0] = r_cy_clen;
+	     w_hl_pla[0] = 1'b0;
+	     w_hl_sys[0] = r_cy_sys;
+	     for(int k = 0; k < 4; k++)
+	       begin
+		  w_hl[0][k] = r_cy_l[k];
+	       end
+	  end
      end
 
    /* H3: the RTL take's record, and dec68k's hand port: the take's record
@@ -3936,13 +3939,15 @@ module fe_cxx(clk,
    assign w_hn = r_hand_n + {1'b0, r_cy_v};
    always_comb
      begin
-	w_pn = w_dhand_n;
-	n_cy_v = r_cy_v;
+	/* (the carry's piece is piece 0 of the hand lanes: it waits for room) */
+	w_pn = (w_dhand_n == 2'd2) ? 2'd1 : (r_cy_v && (w_occ_free == 3'd0)) ? 2'd0 : w_dhand_n;
+	n_cy_v = r_cy_v && (w_occ_free == 3'd0);
 	n_cy_len = r_cy_len;
+	n_cy_span = r_cy_span;
 	n_cy_clen = r_cy_clen;
 	n_cy_sys = r_cy_sys;
 	for(int k = 0; k < 4; k++)
-	  n_cy_slot[k] = r_cy_slot[k];
+	  n_cy_l[k] = r_cy_l[k];
 	for(int f = 0; f < 2; f++)
 	  begin
 	     w_plen[f] = (f == 0) ? w_dhand_len[0] : 3'd0;
@@ -3953,28 +3958,15 @@ module fe_cxx(clk,
 	     for(int k = 0; k < 4; k++)
 	       w_pslot[f][k] = (f == 0) ? w_hslot[0][k] : '0;
 	  end
-	if(r_cy_v)
+	if(!r_cy_v && (w_dhand_n == 2'd2))
 	  begin
-	     /* (nothing takes: w_hn) */
-	     w_pn = (w_occ_free != 3'd0) ? 2'd1 : 2'd0;
-	     w_plen[0] = r_cy_len;
-	     w_pclen[0] = r_cy_clen;
-	     w_ppla[0] = 1'b0;
-	     w_psys[0] = r_cy_sys;
-	     w_prec[0] = '0;
-	     for(int k = 0; k < 4; k++)
-	       w_pslot[0][k] = r_cy_slot[k];
-	     n_cy_v = (w_occ_free == 3'd0);
-	  end
-	else if(w_dhand_n == 2'd2)
-	  begin
-	     w_pn = 2'd1;
 	     n_cy_v = 1'b1;
-	     n_cy_len = w_dhand_len[1];
-	     n_cy_clen = w_dhand_clen[1];
-	     n_cy_sys = w_dhand_sys[1];
+	     n_cy_len = w_hl_len[1];
+	     n_cy_span = w_hl_span[1];
+	     n_cy_clen = w_hl_clen[1];
+	     n_cy_sys = w_hl_sys[1];
 	     for(int k = 0; k < 4; k++)
-	       n_cy_slot[k] = w_hslot[1][k];
+	       n_cy_l[k] = w_hl[1][k];
 	  end
 	/* (a restart drops the raw queue and this cycle's hand: dec68k's t_restart) */
 	if(restart_valid && !r_cy_rh)
@@ -3985,17 +3977,18 @@ module fe_cxx(clk,
 	r_cy_v <= reset || !m68k_mode ? 1'b0 : n_cy_v;
 	r_cy_rh <= restart_valid;
 	r_cy_len <= n_cy_len;
+	r_cy_span <= n_cy_span;
 	r_cy_clen <= n_cy_clen;
 	r_cy_sys <= n_cy_sys;
 	for(int k = 0; k < 4; k++)
-	  r_cy_slot[k] <= n_cy_slot[k];
+	  r_cy_l[k] <= n_cy_l[k];
      end
 `ifdef VERILATOR
    always_ff@(posedge clk)
      begin
-	if(!reset && m68k_mode && r_cy_v && (w_dhand_n != 2'd0))
+	if(!reset && m68k_mode && r_cy_v && ((w_hl_n0 != 2'd0) || w_h2_take))
 	  begin
-	     $display("W1 CARRY: a take (%0d pieces) while the carry is full", w_dhand_n);
+	     $display("W1 CARRY: a take (%0d pieces) while the carry is full", w_hl_n0);
 	     $stop;
 	  end
      end

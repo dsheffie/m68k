@@ -9151,6 +9151,39 @@ rows costs bench B 21% (0.508 -> 0.399: its MULx.L / DIVx.L variants are
 engine) and bench A 2%.  Smaller needs its rows read from a registered ROM
 (as dec68k's are), a pipeline stage, not a cap.
 
+### W2b: fe_cxx's own glue (2026-12-12)
+
+fe_cxx's own 61.2K LUTs, by the signal each LUT drives (W1's checkpoint):
+the known registers (r_kf) 19.4K, the core's write port (fe_push: each
+lane's cs_fill, which the PLA path needs too) 11.2K, the hand lanes'
+decoders (hu) 6.7K, the millicode records (r_mrec_*, r_rh_*) about 10K,
+the routine queue (r_rq_*) 4K.  Done:
+- The known registers: every take that hands lanes was a chain of
+  k_apply (a 64:1 read and a write each) through the 64 x 32 file.  A 68k
+  flow's lanes no longer move it (PLA records' never did: the file is for
+  the routine decode is in, and every routine's entry clears it); the rare
+  entries (a patch, the reset sequence, an interrupt's or an exception's
+  routine) clear it; values are kept for x1-x31 and x48 only (millicode's
+  bx registers are x1, x5, x20, x22, its compiled code's low registers).
+- The carry holds the second piece's lanes, not its slots: they go
+  through piece 0's decoders the next cycle, and piece 1's four decoders
+  are gone.
+- The bpu-indexed tables (r_mrec_*, r_rh_*, r_mrec_vec) had nine write
+  ports, eight of them the model's hand lanes, never written without it:
+  outside FE_MODEL they have the one, and are LUT RAM.
+
+Whole design 261,112 -> 218,234 LUTs (with W2a; fe_cxx's own 61.2K ->
+42.6K), 210.5 block RAM tiles.  The directed suite 178 of 179
+(fe68k_unit), the nine random batches 216 of 216, the 8 benchmark windows and
+Mac 3.0B / 2.75B the same instructions in the same cycles as W2a, none
+wrong: no prediction these windows make used what was dropped.
+
+Left in fe_cxx's own (42.6K): the known registers' word-group chain (a
+millicode word's four lanes, 14K with the file), fe_push 12.7K, the
+carry's lanes 2.9K, the routine queue.  The front end's largest blocks are
+now low68k 27.9K (its six row reads), l1i68k 18.0K, fetch68k 15.6K,
+lfe68k 9.7K.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's
