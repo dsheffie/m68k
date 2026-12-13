@@ -115,10 +115,12 @@
  * instructions, each with its eoi, the last with insn_end; no new signal.)
  *
  * 4-uop decode (dec68k.sv): the raw instruction queue's decode register
- * gives up to four field lanes a cycle, all of them written: each becomes one
- * core uop, or two for a writeback store, packed into the core's four write
- * slots (fe_push, fe_n; the accept reserved the room).  The model learns how
- * many field uops were written (fe68k_tick ack0) at the edge.
+ * holds an entry of up to four core uops and gives two lanes a cycle (W2f:
+ * the core allocates two a cycle), its first half then its second: each
+ * valid lane is one core uop, packed into the core's two write slots
+ * (fe_push, fe_n; the accept reserved the room for the whole entry).  The
+ * model learns how many field uops were written (fe68k_tick ack0) at the
+ * edge of the entry's last half.
  *
  * Millicode (S4) is decode-side state here, as in fe_uisa, not the model's:
  * the return-stack depth r_dec_csp that call / ret decode with (reloaded from
@@ -224,7 +226,7 @@ module fe_cxx(clk,
    input logic [5:0] mc_crack;
 
    /* the core's decode queue (core.sv): fe_push[0..fe_n-1] written, no ack */
-   output uop_t	      fe_push[4];
+   output uop_t	      fe_push[2];
    output logic [2:0] fe_n;
    output logic	      fe_exc_pending;
 
@@ -424,12 +426,12 @@ module fe_cxx(clk,
     * raw_insn, a Verilator-only debug word with no hardware counterpart,
     * which the core keeps per ROB entry and top.cc reads back at retire (the
     * checker reads raw_insn only in uisa mode) */
-   /* the decode register's lanes (dec68k.sv): lane k's core slot w_s[k]
-    * (pla68k_cf.vh), valid in w_lv[k], all written into the core's queue when
-    * w_dwr */
-   fe_cslot_t  w_s[4];
-   logic       w_lv[4];
-   logic       w_dwr;
+   /* the decode register's half (dec68k.sv; W2f: two lanes a cycle): lane
+    * k's core slot w_s[k] (pla68k_cf.vh), valid in w_lv[k], both written into
+    * the core's queue when w_dwr; w_dhalf: the entry's lanes 2..3 */
+   fe_cslot_t  w_s[2];
+   logic       w_lv[2];
+   logic       w_dwr, w_dhalf;
    logic [2:0] w_dnfield;
    /* the decode output register: the queue entries the model handed this
     * cycle (fe68k_hand), written into the raw instruction queue at the next
@@ -2999,7 +3001,8 @@ module fe_cxx(clk,
     * op, at an instruction boundary only (r_sof): it goes in place of the
     * decode register (dec68k rewinds to it); it restarts at that
     * instruction's pc, so the model keeps the instruction (nothing written) */
-   wire w_xflush0 = be_xflush_req & r_sof;
+   /* (W2f: and on an entry's first half: a rewind goes back to the entry) */
+   wire w_xflush0 = be_xflush_req & r_sof & !w_dhalf;
    wire w_dec_ok = m68k_mode & be_dec_active & !be_dec_hold;
 
    /* rdg/wrg (uisa_uop.sv) in millicode, as fe_uisa: the U_GIDX first pass
@@ -3013,7 +3016,7 @@ module fe_cxx(clk,
    logic r_gidx_valid;
    logic [4:0] r_gidx;
    logic [`M_WIDTH-1:0] r_gidx_pc;
-   logic w_gidx[4];
+   logic w_gidx[2];
 
    /* the millicode return stack depth at decode (uisa_uop.sv: call / ret name
     * the renamed arch registers 50 + csp), as fe_uisa's r_dec_csp: the depth
@@ -3028,12 +3031,12 @@ module fe_cxx(clk,
 	      .hand_v(w_pn != 2'd0), .hand_len(w_plen[0]), .hand_clen(w_pclen[0]), .hand_uop(w_pslot[0]),
 	      .hand_pla(w_ppla[0]), .hand_sys(w_psys[0]), .hand_rec(w_prec[0]), .free_entries(w_seq_free),
 	      .occ_free(w_occ_free),
-	      .d_wr(w_dwr), .d_slot(w_s), .d_lv(w_lv), .d_nfield(w_dnfield));
+	      .d_wr(w_dwr), .d_half(w_dhalf), .d_slot(w_s), .d_lv(w_lv), .d_nfield(w_dnfield));
 
    /* lane k's depth: the lanes before it (uisa_uop's rule: a call pushes
     * unless the stack is full, a return pops unless it is empty), so the four
     * decode in parallel */
-   logic [2:0] w_csp0, w_csp1, w_csp2, w_csp3;
+   logic [2:0] w_csp0, w_csp1;
    function automatic logic [2:0] csp_sdelta(input logic v, input fe_cslot_t s, input logic [2:0] csp);
       begin
 	 csp_sdelta = 3'd0;
@@ -3045,10 +3048,8 @@ module fe_cxx(clk,
    endfunction
    assign w_csp0 = r_dec_csp;
    assign w_csp1 = w_csp0 + csp_sdelta(w_lv[0], w_s[0], w_csp0);
-   assign w_csp2 = w_csp1 + csp_sdelta(w_lv[1], w_s[1], w_csp1);
-   assign w_csp3 = w_csp2 + csp_sdelta(w_lv[2], w_s[2], w_csp2);
    function automatic logic [2:0] csp_of(input int k);
-      csp_of = (k == 0) ? w_csp0 : (k == 1) ? w_csp1 : (k == 2) ? w_csp2 : w_csp3;
+      csp_of = (k == 0) ? w_csp0 : w_csp1;
    endfunction
 
    /* return-stack entry i is arch register 50 + i (uisa_uop.sv rstk_reg) */
@@ -3149,10 +3150,10 @@ module fe_cxx(clk,
       end
    endfunction
 
-   uop_t t_core[4];
+   uop_t t_core[2];
    always_comb
      begin
-	for(int k = 0; k < 4; k++)
+	for(int k = 0; k < 2; k++)
 	  begin
 	     w_gidx[k] = r_gidx_valid & w_s[k].mc & (w_s[k].u.pc == r_gidx_pc);
 	     t_core[k] = cs_fill(w_s[k], csp_of(k), w_gidx[k], r_gidx);
@@ -3163,9 +3164,9 @@ module fe_cxx(clk,
    /* the checks: every lane's core uop is what uisa_uop makes of its field
     * uop, with this cycle's depth, guest register index and flush (the
     * field-form decode this replaces) */
-   uop_t t_cu[4], t_cwb[4];
+   uop_t t_cu[2], t_cwb[2];
    generate
-      for(genvar g = 0; g < 4; g++)
+      for(genvar g = 0; g < 2; g++)
 	begin : cu
 	   uop_t u, wb, cc;
 	   assign t_cu[g] = with_frec(u, w_s[g].fl.frec);
@@ -3177,7 +3178,7 @@ module fe_cxx(clk,
 				       .raw_insn(w_s[g].fl.tag[31:0]),
 				       .pc(w_s[g].fl.pc), .npc(w_s[g].fl.npc), .pred(w_s[g].fl.pred), .pred_target(w_s[g].fl.ptgt),
 				       .bpu_idx(w_s[g].fl.bpu), .fold(!no_fold), .bwb(w_s[g].fl.bwb), .binc(w_s[g].fl.binc),
-				       .csp((g == 0) ? w_csp0 : (g == 1) ? w_csp1 : (g == 2) ? w_csp2 : w_csp3), .crack(w_s[g].fl.mc ? mc_crack : 6'd0),
+				       .csp((g == 0) ? w_csp0 : w_csp1), .crack(w_s[g].fl.mc ? mc_crack : 6'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 				       .fetch_cycle(64'd0),
 `endif
@@ -3223,7 +3224,7 @@ module fe_cxx(clk,
 	     $display("  uisa %x", cf_noinfo(t_cu[0]));
 	     $stop;
 	  end
-	for(int k = 0; k < 4; k++)
+	for(int k = 0; k < 2; k++)
 	  begin
 	     if(m68k_mode && !reset && w_dwr && !be_dq_clear && w_lv[k] && !w_s[k].pstop &&
 		(cf_noflow(t_core[k]) != cf_noflow(w_s[k].part ? t_cwb[k] : t_cu[k])))
@@ -3412,7 +3413,7 @@ module fe_cxx(clk,
    logic [2:0] t_n;
    always_comb
      begin
-	for(int k = 0; k < 4; k++)
+	for(int k = 0; k < 2; k++)
 	  begin
 	     fe_push[k] = t_core[0];
 	  end
@@ -3428,12 +3429,12 @@ module fe_cxx(clk,
 	  end
 	else if(w_dwr)
 	  begin
-	     for(int k = 0; k < 4; k++)
+	     for(int k = 0; k < 2; k++)
 	       begin
 		  if(w_lv[k])
 		    begin
-		       fe_push[t_n[1:0]] = set_flow(t_core[k], t_first, w_s[k].eoi, w_s[k].mc, w_s[k].iend, w_s[k].stop);
-		       fe_push[t_n[1:0]].mis = w_s[k].mis;
+		       fe_push[t_n[0]] = set_flow(t_core[k], t_first, w_s[k].eoi, w_s[k].mc, w_s[k].iend, w_s[k].stop);
+		       fe_push[t_n[0]].mis = w_s[k].mis;
 		       t_n = t_n + 3'd1;
 		       t_first = w_s[k].eoi;
 		    end
@@ -3451,7 +3452,7 @@ module fe_cxx(clk,
 	  end
 	else if(t_n != 3'd0)
 	  begin
-	     n_sof = fe_push[t_n[1:0] - 2'd1].eoi;
+	     n_sof = fe_push[t_n[0] - 1'b1].eoi;
 	  end
      end
 
@@ -3467,8 +3468,7 @@ module fe_cxx(clk,
 	     r_gidx <= be_gidx;
 	     r_gidx_pc <= be_gidx_pc;
 	  end
-	else if(!be_dq_clear && ((w_dwr && ((w_lv[0] & w_gidx[0]) | (w_lv[1] & w_gidx[1]) | (w_lv[2] & w_gidx[2]) |
-					      (w_lv[3] & w_gidx[3]))) || (t_xf & w_gidx[0])))
+	else if(!be_dq_clear && ((w_dwr && ((w_lv[0] & w_gidx[0]) | (w_lv[1] & w_gidx[1]))) || (t_xf & w_gidx[0])))
 	  begin
 	     r_gidx_valid <= 1'b0;
 	  end
@@ -3486,7 +3486,7 @@ module fe_cxx(clk,
 	  end
 	else if(w_dwr)
 	  begin
-	     r_dec_csp <= w_csp3 + csp_sdelta(w_lv[3], w_s[3], w_csp3);
+	     r_dec_csp <= w_csp1 + csp_sdelta(w_lv[1], w_s[1], w_csp1);
 	  end
      end
 
@@ -4102,7 +4102,7 @@ module fe_cxx(clk,
       fe_lane_t m;
       begin
 	 l = 0;
-	 for(int k = 0; k < 4; k++)
+	 for(int k = 0; k < 2; k++)
 	   begin
 	      if(w_dwr && w_lv[k] && w_s[k].fv)
 		begin
@@ -4617,8 +4617,7 @@ module fe_cxx(clk,
 `ifndef ENABLE_FOLD
 	/* (the RTL has no folding: machine.vh ENABLE_FOLD; top.cc --no-fold 0 asks
 	 * the model for it) */
-	if(!reset && m68k_mode && ((w_lv[0] && w_s[0].fl.bwb) || (w_lv[1] && w_s[1].fl.bwb) ||
-				   (w_lv[2] && w_s[2].fl.bwb) || (w_lv[3] && w_s[3].fl.bwb)))
+	if(!reset && m68k_mode && ((w_lv[0] && w_s[0].fl.bwb) || (w_lv[1] && w_s[1].fl.bwb)))
 	  begin
 	     $display("FOLD: a folded uop, but this RTL has no base-update folding (+define+ENABLE_FOLD)");
 	     $stop;

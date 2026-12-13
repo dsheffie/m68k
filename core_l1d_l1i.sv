@@ -832,7 +832,7 @@ module core_l1d_l1i(clk,
    logic w_fe_uop0_valid, w_fe_uop1_valid, w_fe_uop_pair, w_fe_exc_pending;
    logic w_be_dq_ack0, w_be_dq_ack1, w_be_dq_clear, w_be_dec_active, w_be_dec_hold;
    /* the core's decode-queue port (core.sv): up to four uops, no ack */
-   uop_t w_fe_push[4];
+   uop_t w_fe_push[2];
    logic [2:0] w_fe_n;
    logic [`LG_DQ_ENTRIES:0] w_be_dq_free;
    logic [2:0] w_be_arch_csp;
@@ -1378,7 +1378,7 @@ module core_l1d_l1i(clk,
    uop_t w_uisa_uop0, w_uisa_uop1;
    logic w_uisa_uop0_valid, w_uisa_uop1_valid, w_uisa_uop_pair, w_uisa_exc_pending;
    logic w_cxx_exc_pending;
-   uop_t w_cxx_push[4];
+   uop_t w_cxx_push[2];
    logic [2:0] w_cxx_n;
    always_comb
      begin
@@ -1402,8 +1402,6 @@ module core_l1d_l1i(clk,
 	w_fe_n = m68k_mode ? w_cxx_n : {1'b0, w_be_dq_ack1, w_be_dq_ack0 & !w_be_dq_ack1};
 	w_fe_push[0] = m68k_mode ? w_cxx_push[0] : w_fe_uop0;
 	w_fe_push[1] = m68k_mode ? w_cxx_push[1] : w_fe_uop1;
-	w_fe_push[2] = m68k_mode ? w_cxx_push[2] : w_fe_uop1;
-	w_fe_push[3] = m68k_mode ? w_cxx_push[3] : w_fe_uop1;
      end
 
    fe_cxx fe68 (

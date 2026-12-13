@@ -312,7 +312,7 @@ module core(clk,
    /* ---- the front-end interface (fe_uisa.sv; a DPI front end presents the same) ----
     *
     * front end -> back end: up to four uops a cycle into the decode queue (r_dq)
-    *   fe_uop / fe_n             fe_uop[0..fe_n-1], oldest first, written this cycle.
+    *   fe_uop / fe_n             fe_uop[0..fe_n-1] (fe_n <= 2), oldest first, written this cycle.
     *                             No ack: the front end writes only what fits
     *                             (be_dq_free); be_dq_clear overrides (nothing written)
     *   (each uop's eoi bit marks an instruction's last uop.  The back end tracks instruction boundaries in the
@@ -340,7 +340,7 @@ module core(clk,
     *   be_exc_req                an m68k-mode exception is taken at the ROB head (pulse)
     *   be_exc_pc                 the excepting instruction's pc (held until the next one)
     */
-   input uop_t	fe_uop[4];
+   input uop_t	fe_uop[2];
    input logic [2:0] fe_n;
    input logic	fe_exc_pending;
    output logic [`LG_DQ_ENTRIES:0] be_dq_free;
@@ -602,21 +602,22 @@ module core(clk,
 
    logic [2:0] 				  t_push_n;
    
-   /* the decode queue, banked four ways by entry index into LUTRAM: the
-    * front end's up-to-four pushes go to tail .. tail+3 and the two reads to
-    * head / head+1, all different banks, so each bank needs one write and one
-    * read port (as exec.sv's uop queue, r9999 f939744).  Entry i is bank
-    * i % 4, row i / 4.  Each entry's eoi is also in flops (the whole-flow scan,
+   /* the decode queue, banked two ways by entry index into LUTRAM: the
+    * front end's up-to-two pushes go to tail / tail+1 and the two reads to
+    * head / head+1, each pair in different banks, so each bank needs one
+    * write and one read port (as exec.sv's uop queue, r9999 f939744; W2f: the
+    * 68k front end pushes two a cycle, as fe_uisa).  Entry i is bank i % 2,
+    * row i / 2.  Each entry's eoi is also in flops (the whole-flow scan,
     * w_dq_head_whole) */
-   localparam N_DQ_ROWS = N_DQ_ENTRIES / 4;
+   localparam N_DQ_ROWS = N_DQ_ENTRIES / 2;
    logic r_dq_eoi[N_DQ_ENTRIES-1:0];
-   uop_t t_dq_rd[4];
-   logic [`LG_DQ_ENTRIES-3:0] r_dq_raddr[4];
+   uop_t t_dq_rd[2];
+   logic [`LG_DQ_ENTRIES-2:0] r_dq_raddr[2];
    logic [`LG_DQ_ENTRIES:0] t_dq_head_nx;
    generate
-      if(`LG_DQ_ENTRIES < 3)
+      if(`LG_DQ_ENTRIES < 2)
 	begin
-	   $error("core: the banked decode queue needs LG_DQ_ENTRIES >= 3");
+	   $error("core: the banked decode queue needs LG_DQ_ENTRIES >= 2");
 	end
    endgenerate
 
@@ -2128,7 +2129,7 @@ module core(clk,
 	  end
      end
 `endif
-   uop_t t_dq_push[4];   /* what the decode queue takes (fe_uop) */
+   uop_t t_dq_push[2];   /* what the decode queue takes (fe_uop) */
    /* the instruction at the decode queue's head is all in the queue: a
     * serialized flow (ALLOC_FOR_SERIALIZE) is allocated whole, and nothing is
     * pushed outside ACTIVE.  Only the youngest instruction in the queue can be
@@ -2144,7 +2145,7 @@ module core(clk,
 	if(reset | t_clr_dq)
 	  r_dq_open <= 1'b0;
 	else if(t_push_n != 3'd0)
-	  r_dq_open <= !t_dq_push[t_push_n[1:0] - 2'd1].eoi;
+	  r_dq_open <= !t_dq_push[t_push_n[0] - 1'b1].eoi;
      end
    logic w_dq_head_whole;
    always_comb
@@ -6208,7 +6209,7 @@ module core(clk,
 
    always_ff@(posedge clk)
      begin
-	for(integer k = 0; k < 4; k = k + 1)
+	for(integer k = 0; k < 2; k = k + 1)
 	  begin
 	     if(3'(k) < t_push_n)
 	       begin
@@ -6216,7 +6217,7 @@ module core(clk,
 	       end
 	  end
      end
-   /* bank b takes push k = (b - tail) % 4, at row (tail + k) / 4; it is read at
+   /* bank b takes push k = (b - tail) % 2, at row (tail + k) / 2; it is read at
     * the row of whichever of head / head+1 is in it, registered from the next
     * head so the LUTRAM address comes straight from a flop */
    always_comb
@@ -6224,15 +6225,15 @@ module core(clk,
 	t_dq_head_nx = (reset | t_clr_rob) ? 'd0 : n_dq_head_ptr;
      end
    generate
-      for(genvar b = 0; b < 4; b++)
+      for(genvar b = 0; b < 2; b++)
 	begin : dqb
 	   (* ram_style = "distributed" *) uop_t r_rows[N_DQ_ROWS];
-	   logic [1:0] t_k;
+	   logic [0:0] t_k;
 	   logic [`LG_DQ_ENTRIES-1:0] t_wi;
 	   logic [`LG_DQ_ENTRIES:0] t_h1;
 	   always_comb
 	     begin
-		t_k = 2'(b) - r_dq_tail_ptr[1:0];
+		t_k = 1'(b) - r_dq_tail_ptr[0:0];
 		t_wi = r_dq_tail_ptr[`LG_DQ_ENTRIES-1:0] + `LG_DQ_ENTRIES'(t_k);
 		t_h1 = t_dq_head_nx + 'd1;
 		t_dq_rd[b] = r_rows[r_dq_raddr[b]];
@@ -6240,8 +6241,8 @@ module core(clk,
 	   always_ff@(posedge clk)
 	     begin
 		if(3'(t_k) < t_push_n)
-		  r_rows[t_wi[`LG_DQ_ENTRIES-1:2]] <= t_dq_push[t_k];
-		r_dq_raddr[b] <= (t_dq_head_nx[1:0] == 2'(b)) ? t_dq_head_nx[`LG_DQ_ENTRIES-1:2] : t_h1[`LG_DQ_ENTRIES-1:2];
+		  r_rows[t_wi[`LG_DQ_ENTRIES-1:1]] <= t_dq_push[t_k];
+		r_dq_raddr[b] <= (t_dq_head_nx[0:0] == 1'(b)) ? t_dq_head_nx[`LG_DQ_ENTRIES-1:1] : t_h1[`LG_DQ_ENTRIES-1:1];
 	     end
 	end
    endgenerate
@@ -6250,19 +6251,19 @@ module core(clk,
    uop_t r_dq_sh[N_DQ_ENTRIES-1:0];
    always_ff@(posedge clk)
      begin
-	for(integer k = 0; k < 4; k = k + 1)
+	for(integer k = 0; k < 2; k = k + 1)
 	  if(3'(k) < t_push_n)
 	    r_dq_sh[r_dq_tail_ptr[`LG_DQ_ENTRIES-1:0] + `LG_DQ_ENTRIES'(k)] <= t_dq_push[k];
      end
    always_ff@(negedge clk)
      begin
-	if(!reset && (r_dq_cnt != 'd0) && (t_dq_rd[r_dq_head_ptr[1:0]] != r_dq_sh[r_dq_head_ptr[`LG_DQ_ENTRIES-1:0]]))
+	if(!reset && (r_dq_cnt != 'd0) && (t_dq_rd[r_dq_head_ptr[0]] != r_dq_sh[r_dq_head_ptr[`LG_DQ_ENTRIES-1:0]]))
 	  begin
 	     $display("DQ BANKS: the head entry differs from the flop copy");
 	     $stop;
 	  end
 	if(!reset && (r_dq_cnt > 'd1) &&
-	   (t_dq_rd[r_dq_next_head_ptr[1:0]] != r_dq_sh[r_dq_next_head_ptr[`LG_DQ_ENTRIES-1:0]]))
+	   (t_dq_rd[r_dq_next_head_ptr[0]] != r_dq_sh[r_dq_next_head_ptr[`LG_DQ_ENTRIES-1:0]]))
 	  begin
 	     $display("DQ BANKS: the head+1 entry differs from the flop copy");
 	     $stop;
@@ -6287,8 +6288,8 @@ module core(clk,
 	
 	n_dq_cnt = r_dq_cnt;
 		
-	t_uop = t_dq_rd[r_dq_head_ptr[1:0]];
-	t_uop2 = t_dq_rd[r_dq_next_head_ptr[1:0]];
+	t_uop = t_dq_rd[r_dq_head_ptr[0]];
+	t_uop2 = t_dq_rd[r_dq_next_head_ptr[0]];
 	/* W3 (FE68K.md "Milestone 2"): with TC.E set a probe may walk the
 	 * 68040 tables, which only the l1d can (mmu040.sv): it goes to the LSU
 	 * (exec.sv w_mp_*), its rd from the mem PRF pool.  TC is final here: a
@@ -6305,7 +6306,7 @@ module core(clk,
 	     t_uop2.is_mem = 1'b1;
 	  end
 	
-	for(integer k = 0; k < 4; k = k + 1)
+	for(integer k = 0; k < 2; k = k + 1)
 	  begin
 	     t_dq_push[k] = fe_uop[k];
 	  end

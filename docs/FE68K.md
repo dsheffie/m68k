@@ -9267,6 +9267,36 @@ whole design 173.9K -> 151.3K, block RAM 250 of 312.  Directed 178 of 179
 (fe68k_unit), random 216 of 216, the 8 benchmark windows none wrong, IPC 0.04%
 to 0.9% lower (bench A the most).
 
+### W2f: two uops a cycle into the core (2026-12-13)
+
+fe_cxx's own 43.1K LUTs (w2n, by the signal each drives): fe_push 11.9K,
+the known registers (r_kf) 9.0K, the routine queue (r_rq_*) 4.9K, the hand
+lanes' decoders 3.2K, the carry 2.1K.  fe_push was four cs_fill copies and
+the pack of four lanes into four slots (slot 0 a 4:1 mux of 331-bit uops:
+4.8K; slot 3 1.7K).  The core allocates two uops a cycle, so four written
+only refill the queue faster; superdupersparc's front end and fe_uisa push
+two.  Now:
+- dec68k's decode register gives its entry two lanes a cycle: lanes 0..1,
+  then (more than two core uops) lanes 2..3 the next cycle, the register
+  and its PLA rows held between.  The accept still reserves room for the
+  whole entry and takes the next entry only on the last half; an entry
+  commits on its last half; an external flush op goes in only on a first
+  half (a rewind returns to the entry).
+- fe_cxx: two cs_fill copies, a two-lane return-stack depth chain, a 2:1
+  pack into two slots.
+- core.sv: fe_uop[2]; the decode queue banked two ways (tail / tail+1 and
+  head / head+1 in different banks), not four.
+Whole design 151.3K -> 139.7K LUTs (fe_cxx's own 39.6K -> 31.4K, the core's
+own 15.1K -> 12.4K, dec68k 3.1K -> 2.4K).  Directed 178 of 179
+(fe68k_unit), random 216 of 216, the 8 benchmark windows none wrong, IPC 0.05%
+bench D) to 1.1% (bench H) lower; Mac 3.0B 0.30% and 2.75B 0.01% fewer
+instructions in the same cycles, none wrong.
+
+Left in fe_cxx's own: the known registers keep all 64 x 32 bits although
+only x1-x31 and x48 are ever known (W2b zeroed the rest's writes; Vivado
+cannot prove a register reset to 0 and written 0 stays 0): about 3K LUTs
+and 1K flip-flops.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's

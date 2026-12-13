@@ -24,7 +24,9 @@
  * writes this cycle).  The PLA ROM is read for the head entry every cycle
  * from the registered head (two copies for its four rows), so its output
  * register lines up with the decode register: the next cycle the taken
- * entry is expanded into lanes 0..3 and fe_cxx packs them into the core's
+ * entry is expanded into lanes 0..1, and (more than two core uops) the cycle
+ * after into lanes 2..3, the decode register and its rows held between (W2f:
+ * the core allocates two a cycle); fe_cxx packs each half into the core's
  * queue.  The ROM's rows are core form (pla68k_cf.vh): a PLA lane is one core
  * uop, its row's template with the instruction's registers, immediate, pc and
  * prediction filled in (pla_cfill), so a PLA entry has clen lanes, as does a
@@ -42,7 +44,7 @@
  *            before (the model cleared its queue) */
 module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_only,
 	      hand_v, hand_len, hand_clen, hand_uop, hand_pla, hand_sys, hand_rec, free_entries, occ_free,
-	      d_wr, d_slot, d_lv, d_nfield);
+	      d_wr, d_half, d_slot, d_lv, d_nfield);
    localparam LG_NQ = 2;
    localparam NQ = 1 << LG_NQ;
    input logic clk;
@@ -70,11 +72,12 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    output logic [LG_NQ:0] free_entries;
    /* H3: the free entries before this cycle's hand (fe_cxx.sv's take gates on it: free_entries depends on the take) */
    output logic [LG_NQ:0] occ_free;
-   /* the decode register's group: written into the core's queue this cycle */
+   /* the decode register's half: written into the core's queue this cycle */
    output logic d_wr;
-   output fe_cslot_t d_slot[4];  /* lane k's core slot (u's flow bits are the packer's) */
-   output logic d_lv[4];
-   output logic [2:0] d_nfield;      /* field uops written (the model's pops) */
+   output logic d_half;          /* lanes 2..3 (W2f: an external flush waits for the first half) */
+   output fe_cslot_t d_slot[2];  /* lane 2*d_half + j's core slot (u's flow bits are the packer's) */
+   output logic d_lv[2];
+   output logic [2:0] d_nfield;      /* field uops written, on the entry's last half (the model's pops) */
 
    /* the queue */
    /* W2c: the entries' bodies are LUT RAM, written at the tail, read at the
@@ -93,6 +96,11 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
     * ROMs' output registers) */
    logic r_dv0, n_dv0;
    logic [LG_NQ:0] r_di0, n_di0;
+   /* W2f: the half the decode register writes next, and whether this one is
+    * its entry's last (an entry of at most two core uops is one half) */
+   logic r_dh, n_dh, t_last;
+   assign d_half = r_dh;
+   assign t_last = r_dh | (r_clen[r_di0[LG_NQ-1:0]] <= 3'd2);
 
    logic t_restart, t_rew, t_room_ok, t_take0;
    logic [LG_NQ:0] t_di1;
@@ -148,98 +156,85 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
       end
    endfunction
 
-   /* the decode register's lanes: the entry's n lanes, from lane 0 and rows
-    * 0..3.  A PLA entry's
-    * lanes are its core rows: the last field uop's (plast) are the last row,
-    * and the one before it when the last is a writeback store's second half;
-    * fstep is the field uop of a row (the pipetrace tag) */
+   /* the decode register's lanes: the entry's n lanes, two a cycle (W2f: the
+    * core allocates two a cycle, as superdupersparc's and fe_uisa's pushes):
+    * half r_dh's lanes 2*r_dh and 2*r_dh + 1, from rows 0..3.  An entry of
+    * more than two core uops takes two cycles and holds the decode register
+    * between them.  A PLA entry's lanes are its core rows: the last field
+    * uop's (plast) are the last row, and the one before it when the last is
+    * a writeback store's second half; t_fs[k] is row k's field uop (the
+    * pipetrace tag) */
    always_comb
      begin
 	logic [LG_NQ-1:0] e;
-	logic [2:0] n, fstep;
+	logic [2:0] n, fs;
+	logic [2:0] t_fs[4];
+	logic [1:0] k;
 	logic lwb2, dv, wb2, cend;
-	int lo, nl, r0;
-	e = '0;
-	n = 3'd0;
-	fstep = 3'd0;
+	e = r_di0[LG_NQ-1:0];
+	dv = r_dv0;
+	n = r_clen[e];
+	d_nfield = (r_dv0 && t_last) ? r_flen[e] : 3'd0;
 	lwb2 = 1'b0;
-	dv = 1'b0;
 	wb2 = 1'b0;
 	cend = 1'b0;
-	lo = 0;
-	nl = 0;
-	r0 = 0;
-	d_nfield = 3'd0;
-	for(int k = 0; k < 4; k++)
+	fs = 3'd0;
+	for(int r = 0; r < 4; r++)
 	  begin
-	     d_slot[k] = '0;
-	     d_lv[k] = 1'b0;
+	     if(3'(r) == (n - 3'd1))
+	       lwb2 = w_row[r].wb2;
+	     if(w_row[r].wb2)
+	       fs = fs - 3'd1;
+	     t_fs[r] = fs;
+	     fs = fs + 3'd1;
 	  end
-	for(int d = 0; d < 1; d++)
+	for(int j = 0; j < 2; j++)
 	  begin
-	     e = r_di0[LG_NQ-1:0];
-	     dv = r_dv0;
-	     lo = 0;
-	     nl = 4;
-	     r0 = 0;
-	     n = r_clen[e];
-	     lwb2 = 1'b0;
-	     for(int k = 0; k < 4; k++)
+	     d_slot[j] = '0;
+	     d_lv[j] = 1'b0;
+	     k = {r_dh, 1'(j)};
+	     if(dv && ({1'b0, k} < n))
 	       begin
-		  if((k < nl) && (3'(k) == (n - 3'd1)))
-		    lwb2 = w_row[r0 + k].wb2;
-	       end
-	     fstep = 3'd0;
-	     for(int k = 0; k < 4; k++)
-	       begin
-		  if(dv && (k < nl) && (3'(k) < n))
+		  d_lv[j] = 1'b1;
+		  if(pla_only && !r_pla[e] && !r_sys[e])
 		    begin
-		       d_lv[lo + k] = 1'b1;
-		       if(pla_only && !r_pla[e] && !r_sys[e])
+		       if((j == 0) && !r_dh)
 			 begin
-			    if(k == 0)
-			      begin
-				 d_slot[lo] = w_uop[0];
-				 d_slot[lo].u = cf_stop(w_uop[0].u, w_uop[0].u.uisa_op, `UISA_TT_PLAONLY);
-				 d_slot[lo].eoi = 1'b1;
-				 d_slot[lo].iend = 1'b1;
-				 d_slot[lo].pk = PK_NONE;
+			    d_slot[j] = w_uop[0];
+			    d_slot[j].u = cf_stop(w_uop[0].u, w_uop[0].u.uisa_op, `UISA_TT_PLAONLY);
+			    d_slot[j].eoi = 1'b1;
+			    d_slot[j].iend = 1'b1;
+			    d_slot[j].pk = PK_NONE;
 `ifdef VERILATOR
-				 d_slot[lo].part = 1'b0;
-				 d_slot[lo].pstop = 1'b1;
-`endif
-			      end
-			    else
-			      d_lv[lo + k] = 1'b0;
-			 end
-		       else if(r_pla[e])
-			 begin
-			    wb2 = w_row[r0 + k].wb2;
-			    if(wb2)
-			      fstep = fstep - 3'd1;
-			    cend = 3'(k) == (n - 3'd1);
-			    d_slot[lo + k].u = pla_cfill(w_row[r0 + k], r_rec[e],
-							 cend | ((3'(k) == (n - 3'd2)) & lwb2), fstep);
-			    d_slot[lo + k].eoi = cend;
-			    d_slot[lo + k].iend = cend;
-`ifdef VERILATOR
-			    d_slot[lo + k].fl = pla_lane(w_row[r0 + k].f, r_rec[e], fstep);
-			    d_slot[lo + k].fv = !wb2;
-			    d_slot[lo + k].part = wb2;
+			    d_slot[j].part = 1'b0;
+			    d_slot[j].pstop = 1'b1;
 `endif
 			 end
 		       else
-			 begin
-			    /* (N9: a slow-path piece's lanes are at fixed slots: an
-			     * empty one is no lane) */
-			    d_slot[lo + k] = w_uop[k];
-			    d_lv[lo + k] = w_uop[k].v;
-			 end
+			 d_lv[j] = 1'b0;
 		    end
-		  fstep = fstep + 3'd1;
+		  else if(r_pla[e])
+		    begin
+		       wb2 = w_row[k].wb2;
+		       cend = {1'b0, k} == (n - 3'd1);
+		       d_slot[j].u = pla_cfill(w_row[k], r_rec[e], cend | (({1'b0, k} == (n - 3'd2)) & lwb2), t_fs[k]);
+		       d_slot[j].eoi = cend;
+		       d_slot[j].iend = cend;
+`ifdef VERILATOR
+		       d_slot[j].fl = pla_lane(w_row[k].f, r_rec[e], t_fs[k]);
+		       d_slot[j].fv = !wb2;
+		       d_slot[j].part = wb2;
+`endif
+		    end
+		  else
+		    begin
+		       /* (N9: a slow-path piece's lanes are at fixed slots: an
+			* empty one is no lane) */
+		       d_slot[j] = w_uop[k];
+		       d_lv[j] = w_uop[k].v;
+		    end
 	       end
 	  end
-	d_nfield = r_dv0 ? r_flen[r_di0[LG_NQ-1:0]] : 3'd0;
      end
 
    always_comb
@@ -260,25 +255,36 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	d_wr = r_dv0 & dec_ok & !dq_clear & !t_restart & !xflush;
 	t_rew = dq_clear | (r_dv0 & dec_ok & xflush);
 	w0 = r_di0[LG_NQ-1:0];
-	t_dcnt = d_wr ? {1'b0, r_clen[w0]} : 4'd0;
-	/* commit: past the written entry when it ends its instruction */
+	/* (this half's core uops: lanes 2*r_dh .. of clen) */
+	t_dcnt = !d_wr ? 4'd0 : r_dh ? {1'b0, r_clen[w0] - 3'd2} : (r_clen[w0] > 3'd2) ? 4'd2 : {1'b0, r_clen[w0]};
+	/* commit: past the written entry, on its last half, when it ends its
+	 * instruction */
 	n_ihead = r_ihead;
 	t_di1 = r_di0 + 1'b1;
-	if(d_wr && r_eoi[w0])
+	if(d_wr && t_last && r_eoi[w0])
 	  begin
 	     n_ihead = t_di1;
 	  end
+	/* the next half: the second after a first that is not the last, else
+	 * the first (a rewind or a restart starts the entry again) */
+	n_dh = r_dh;
+	if(t_rew || t_restart)
+	  n_dh = 1'b0;
+	else if(d_wr)
+	  n_dh = !t_last;
 	/* the accept: the head entry's clen against the room */
 	h0 = r_head[LG_NQ-1:0];
 	t_room = 4'(dq_free) - t_dcnt;
-	t_room_ok = (!r_dv0 | d_wr) & dec_ok & !t_rew & !t_restart;
+	/* (the room the accept saw covers both halves: nothing else writes the
+	 * core's queue, so the next entry is accepted only on the last half) */
+	t_room_ok = (!r_dv0 | (d_wr & t_last)) & dec_ok & !t_rew & !t_restart;
 	t_take0 = t_room_ok & (r_head != r_tail) & ({1'b0, r_clen[h0]} <= t_room);
 	n_dv0 = t_take0;
 	n_di0 = r_head;
 	n_head = r_head + (LG_NQ+1)'(t_take0);
-	if(r_dv0 && !d_wr && !t_rew)
+	if(r_dv0 && !(d_wr && t_last) && !t_rew)
 	  begin
-	     /* held: the decode register stays */
+	     /* held, or its first half written: the decode register stays */
 	     n_dv0 = r_dv0;
 	     n_di0 = r_di0;
 	  end
@@ -290,9 +296,9 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 * indexes */
 	/* (through a variable: Vivado takes no part-select of a function's result) */
 	t_rx0 = ridx_of(h0);
-	if(r_dv0 && !d_wr && !t_rew)
+	if(r_dv0 && !(d_wr && t_last) && !t_rew)
 	  begin
-	     /* held: read the decode register's rows again */
+	     /* held, or between its halves: read the decode register's rows again */
 	     t_rx0 = ridx_of(w0);
 	  end
 	for(int k = 0; k < 4; k++)
@@ -327,6 +333,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	     r_ihead <= '0;
 	     r_held <= 1'b0;
 	     r_dv0 <= 1'b0;
+	     r_dh <= 1'b0;
 	  end
 	else
 	  begin
@@ -335,6 +342,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	     r_ihead <= n_ihead;
 	     r_held <= n_held;
 	     r_dv0 <= n_dv0;
+	     r_dh <= n_dh;
 	  end
 	r_di0 <= n_di0;
 	for(int i = 0; i < NQ; i++)
