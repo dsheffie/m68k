@@ -9088,6 +9088,29 @@ windows and Mac 3.0B / 2.75B the same instructions in the same cycles as
 n9d (11,067,550 and 4,665,722), none wrong: in these windows the model's
 remaining decisions never changed what the RTL did.
 
+### Status: W1, one piece a cycle into one decoder (2026-12-12)
+
+- dec68k: one hand entry a cycle and one decoder (the head entry, up to 4
+  core uops); decoder 1 and its PLA row ROM copy are gone, as is the
+  dictionary read's second port.
+- MOVEM (lf68k), the long-flow engine (lfe68k) and the routine words (E3)
+  hand one piece a cycle.
+- A take of two pieces -- a routine's entry (4 + 1 lanes), a patch's two
+  word pairs, low68k's two -- hands its first and leaves the second in a
+  one-entry carry (fe_cxx r_cy_*), which goes the next cycle; while it is
+  full nothing takes (w_hn, where the model's hand stood).  A restart drops
+  it with the raw queue.
+
+Results: the directed suite 178 of 179 (fe68k_unit), the nine random
+batches 216 of 216, the 8 benchmark windows none wrong at 0.0-0.3% less IPC than
+W0 (bench H 0.5120 -> 0.5102, bench E 0.6463 -> 0.6459); Mac 3.0B none wrong at
+1.5% less (11,067,550 -> 10,904,571 in 40M cycles: routine-heavy, the
+carry's cycle), 2.75B 0.07% less (4,665,722 -> 4,662,487).
+
+Still wider than the 4-uop rule: low68k lowers both pieces in one cycle
+(up to 8 uops), the routine entry builds 5 lanes, and lf68k / lfe68k latch
+a whole 40-uop flow.  Those are W2.
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's

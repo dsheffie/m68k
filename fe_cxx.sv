@@ -1146,6 +1146,20 @@ module fe_cxx(clk,
    fe_lane_t 	 w_el[2];
    uisa_dec_t 	 w_ed[2];
    logic [1:0] 	 w_dhand_n;
+   /* W1: dec68k's hand port takes one piece a cycle.  A take of two pieces
+    * (a routine's entry, a patch, low68k's two) hands the first and leaves
+    * the second in the carry, which goes the next cycle; while it is full
+    * nothing takes (w_hn, as the model's hand did) */
+   logic 	 r_cy_v, n_cy_v, r_cy_rh;
+   logic [2:0] 	 r_cy_len, n_cy_len, r_cy_clen, n_cy_clen;
+   logic 	 r_cy_sys, n_cy_sys;
+   fe_cslot_t 	 r_cy_slot[4], n_cy_slot[4];
+   logic [1:0] 	 w_hn;
+   logic [1:0] 	 w_pn;
+   logic [2:0] 	 w_plen[2], w_pclen[2];
+   fe_cslot_t 	 w_pslot[2][4];
+   logic 	 w_ppla[2], w_psys[2];
+   pla_rec_t 	 w_prec[2];
    logic [2:0] 	 w_dhand_len[2];
    logic [2:0] 	 w_dhand_clen[2];
    logic 	 w_dhand_pla[2];
@@ -2094,19 +2108,19 @@ module fe_cxx(clk,
 	/* N8i: an MA re-run's 68k instruction at its pc */
 	w_mahere = m68k_mode && r_mis_mode && !r_mis_mc && (r_gd_pc2 == r_mis_pc);
 	w_ipend = m68k_mode && (r_irq_lvl != 3'd0) && !r_irq_hold;
-	w_itake = w_ipend && !(w_ashere && r_as_acc) && !w_lfe_busy && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy;
+	w_itake = w_ipend && !(w_ashere && r_as_acc) && !w_lfe_busy && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy;
 `ifdef PLA_ONLY
 	w_itake = 1'b0;
 `endif
 	/* N8f: the stops and the fetch fault */
 	w_otake = m68k_mode && w_gd_v && w_gd_known && !w_gd_inc && !w_gd_full && (w_gd_route == 2'd3) && (w_gd_cls != 4'd9) && (r_al_n >= w_gd_len) &&
-		  (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ipend &&
+		  (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ipend &&
 		  !w_ashere && !r_fstop && !r_rst_pend;
 `ifdef PLA_ONLY
 	w_otake = 1'b0;
 `endif
 	w_ftake = m68k_mode && (r_al_qn != 3'd0) && r_al_fault_end && (r_al_n < 5'd2) && (r_h2_own == 7'd0) &&
-		  (w_occ_free != 3'd0) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ipend && !w_ashere && !r_fstop &&
+		  (w_occ_free != 3'd0) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ipend && !w_ashere && !r_fstop &&
 		  !r_rst_pend;
 `ifdef PLA_ONLY
 	w_ftake = 1'b0;
@@ -2127,7 +2141,7 @@ module fe_cxx(clk,
 	w_privf = ((w_rc_op & 16'hfffe) == 16'h4e7a) || (((w_rc_op & 16'hff00) == 16'h0e00) && (w_rc_op[7:6] != 2'd3)) ||
 		  ((w_rc_op & 16'hffc0) == 16'h40c0) || ((w_rc_op & 16'hffc0) == 16'h46c0) || ((w_rc_op & 16'hff80) == 16'hf300);
 	w_fxcand = m68k_mode && (r_al_qn != 3'd0) && r_al_fault_end && (r_al_n >= 5'd2) && w_gd_v && (w_fxneed > {1'b0, r_al_n}) &&
-		   (dvec_rom[w_rc_op] == 8'd0) && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (r_hand_n == 2'd0) &&
+		   (dvec_rom[w_rc_op] == 8'd0) && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (w_hn == 2'd0) &&
 		   !w_h2_rs && !w_lf_busy && !w_ipend && !w_ashere && !r_fstop && !r_rst_pend &&
 		   !(w_privf && ((w_occ_free != 3'd4) || be_gsr_busy));
 	w_pxtake = w_fxcand && w_privf && !be_gsr_s;
@@ -2138,12 +2152,12 @@ module fe_cxx(clk,
 `ifdef PLA_ONLY
 	w_fxtake = 1'b0;
 `endif
-	w_btake = m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (r_hand_n == 2'd0) && (w_occ_free != 3'd0) && !w_lfe_busy &&
+	w_btake = m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (w_hn == 2'd0) && (w_occ_free != 3'd0) && !w_lfe_busy &&
 		  !(n_rs_new || r_rs_new || be_dq_clear) && !w_lf_busy && (w_ed[0].op == UISA_BRK) && !r_fstop && !r_rst_pend;
 `ifdef PLA_ONLY
 	w_btake = 1'b0;
 `endif
-	w_rtake = m68k_mode && r_rst_pend && (w_occ_free != 3'd0) && (r_hand_n == 2'd0) && !n_rs_new;
+	w_rtake = m68k_mode && r_rst_pend && (w_occ_free != 3'd0) && (w_hn == 2'd0) && !n_rs_new;
 `ifdef PLA_ONLY
 	w_rtake = 1'b0;
 `endif
@@ -2151,10 +2165,10 @@ module fe_cxx(clk,
 	 * instruction's operand words too, else it is N8l's fetch fault) */
 	w_al10 = (r_al_n >= 5'd10) || (r_al_fault_end && !w_gd_full && ({1'b0, r_al_n} >= w_fxneed));
 	w_h2_take = m68k_mode && w_gd_v && w_gd_known && w_gd_pla && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) &&
-		    (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ucand && !w_ipend && !w_ashere && !w_mahere && !w_lfe_busy;
+		    (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ucand && !w_ipend && !w_ashere && !w_mahere && !w_lfe_busy;
 	w_stake = m68k_mode && w_gd_v && w_gd_known2 && !w_gd_pla && (w_gd_route2 == 2'd0) && ((w_gd_map.kind == 3'd1) || w_lw_xsel) &&
 		  w_lw_ok && (r_al_n >= w_gd_len) && (r_h2_own == 7'd0) && (w_occ_free >= (w_lw_two ? 3'd2 : 3'd1)) &&
-		  (r_hand_n == 2'd0) && !w_h2_rs && !w_h2_take && !w_lf_busy && !w_ucand && !w_ipend && !w_ashere && !w_mahere &&
+		  (w_hn == 2'd0) && !w_h2_rs && !w_h2_take && !w_lf_busy && !w_ucand && !w_ipend && !w_ashere && !w_mahere &&
 		  !w_lfe_busy;
 `ifdef PLA_ONLY
 	w_stake = 1'b0;
@@ -2166,7 +2180,7 @@ module fe_cxx(clk,
 				  (w_rc_op[5:3] == 3'd6) || ((w_rc_op[5:3] == 3'd7) && (w_rc_op[2:0] <= 3'd3))) :
 		   ((w_rc_op[5:3] == 3'd2) || (w_rc_op[5:3] == 3'd4) || (w_rc_op[5:3] == 3'd5) ||
 		    (w_rc_op[5:3] == 3'd6) || ((w_rc_op[5:3] == 3'd7) && (w_rc_op[2:0] <= 3'd1)))) &&
-		  (r_al_n >= w_gd_len) && (r_h2_own == 7'd0) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy &&
+		  (r_al_n >= w_gd_len) && (r_h2_own == 7'd0) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy &&
 		  !w_h2_take && !w_stake && !w_ipend && !w_ashere && !w_lfe_busy;
 `ifdef PLA_ONLY
 	w_ltake = 1'b0;
@@ -2176,7 +2190,7 @@ module fe_cxx(clk,
 	 * pieces) */
 	w_etake = m68k_mode && w_gd_v && w_gd_known2 && ((w_gd_route2 == 2'd0) || (w_gd_route2 == 2'd1)) &&
 		  ((w_gd_map.kind == 3'd1) || w_lw_xsel) && w_wk_here && w_wk_lok && r_lw_lok && (r_lw_lok_pc == r_gd_pc2) &&
-		  (r_al_n >= w_gd_len) && (w_mahere || (!w_gd_pla && !w_lw_ok && !w_ltake)) && (r_h2_own == 7'd0) && (r_hand_n == 2'd0) && !w_h2_rs &&
+		  (r_al_n >= w_gd_len) && (w_mahere || (!w_gd_pla && !w_lw_ok && !w_ltake)) && (r_h2_own == 7'd0) && (w_hn == 2'd0) && !w_h2_rs &&
 		  !w_lf_busy && !w_lfe_busy && !w_ipend && !w_ashere && !w_ucand && !w_h2_take && !w_stake &&
 		  !((w_rc_op & 16'hfb80) == 16'h4880);
 `ifdef PLA_ONLY
@@ -2186,14 +2200,14 @@ module fe_cxx(clk,
 	/* N7a: an exception decode raises (route out, class trap, the vector
 	 * ROM's vector), steered to its handler when the cache has it */
 	w_dxtake = m68k_mode && w_gd_v && w_gd_known && (w_gd_route == 2'd3) && (w_gd_cls == 4'd9) && (dvec_rom[w_rc_op] != 8'd0) &&
-		   (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy && !w_take && !w_ipend &&
+		   (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy && !w_take && !w_ipend &&
 		   !w_ashere && !w_lfe_busy;
 `ifdef PLA_ONLY
 	w_dxtake = 1'b0;
 `endif
 	/* N8c: the access fault's assist (its bytes: the SSW patch's verdict) */
 	w_atake = w_ashere && r_as_acc && !r_as_dbl && !t_await && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) &&
-		  (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy;
+		  (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy;
 `ifdef PLA_ONLY
 	w_atake = 1'b0;
 `endif
@@ -2201,7 +2215,7 @@ module fe_cxx(clk,
 `ifdef PLA_ONLY
 	w_xtake = 1'b0;
 `endif
-	w_dtake = w_ashere && r_as_acc && r_as_dbl && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (r_hand_n == 2'd0) &&
+	w_dtake = w_ashere && r_as_acc && r_as_dbl && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) && (w_hn == 2'd0) &&
 		  !w_h2_rs && !w_lf_busy;
 `ifdef PLA_ONLY
 	w_dtake = 1'b0;
@@ -2216,13 +2230,13 @@ module fe_cxx(clk,
 	w_rte = (w_rc_op == 16'h4e73);
 	w_e1take = m68k_mode && w_gd_v && w_gd_known2 && (w_gd_route2 == 2'd2) &&
 		   (w_gd_mce_v || w_rte || (w_gd_inc && w_lw_xdef)) && (r_h2_own == 7'd0) &&
-		   w_al10 && (w_occ_free >= 3'd2) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy &&
+		   w_al10 && (w_occ_free >= 3'd2) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy &&
 		   !w_ipend && !w_ashere && !w_lfe_busy;
 `ifdef PLA_ONLY
 	w_e1take = 1'b0;
 `endif
 	w_utake = w_ucand && w_gd_v && w_gd_known && (w_gd_route == 2'd0) && (r_h2_own == 7'd0) &&
-		  w_al10 && (w_occ_free >= 3'd2) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy &&
+		  w_al10 && (w_occ_free >= 3'd2) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy &&
 		  !w_ipend && !w_ashere && !w_lfe_busy;
 `ifdef PLA_ONLY
 	w_utake = 1'b0;
@@ -2230,7 +2244,7 @@ module fe_cxx(clk,
 	/* N8c: the zero-divide's assist: a divide's routine */
 	w_ztake = w_ashere && !r_as_acc && (((w_rc_op & 16'hf0c0) == 16'h80c0) || ((w_rc_op & 16'hffc0) == 16'h4c40)) &&
 		  w_gd_v && (r_h2_own == 7'd0) && w_al10 &&   /* (W0: a full-format EA too: the routine sizes it, w_mnpc) */
-		  (w_occ_free >= 3'd2) && (r_hand_n == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ipend;
+		  (w_occ_free >= 3'd2) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ipend;
 `ifdef PLA_ONLY
 	w_ztake = 1'b0;
 `endif
@@ -2249,7 +2263,7 @@ module fe_cxx(clk,
 	w_drop = m68k_mode && w_gd_v && r_al_taken_end && !r_al_fault_end &&
 		 ((w_gd_fixed && (r_al_n < w_gd_len)) ||
 		  ((((w_gd_route == 2'd2) && (w_gd_mce_v || w_rte)) || w_ucand || (w_ashere && !r_as_acc) || w_ecand) &&
-		   (r_al_n < 5'd10))) && (r_h2_own == 7'd0) && (r_hand_n == 2'd0) &&
+		   (r_al_n < 5'd10))) && (r_h2_own == 7'd0) && (w_hn == 2'd0) &&
 		 !w_h2_rs && !w_lf_busy && !w_ipend && !(w_ashere && r_as_acc) && !w_take && !w_mtake && !w_xtake;
 	w_drop_k = ({1'b0, r_al_n} <= r_al_n0) ? 2'd0 : ({1'b0, r_al_n} <= r_al_n0 + r_al_n1) ? 2'd1 : 2'd2;
 	/* E3: the plain routine words at the read's pc */
@@ -2263,25 +2277,25 @@ module fe_cxx(clk,
 	 * locked) goes to the engine */
 	w_wword0 = r_mis_mode && (lfe_split(w_ed[0].op) || (lfe_locked(w_ed[0].op) && r_mis_first));
 	w_wword1 = r_mis_mode && lfe_split(w_ed[1].op);
-	w_wtake = m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (r_hand_n == 2'd0) && !(n_rs_new || r_rs_new || be_dq_clear) &&
+	w_wtake = m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (w_hn == 2'd0) && !(n_rs_new || r_rs_new || be_dq_clear) &&
 		  !w_lf_busy && !w_lfe_busy && !r_fstop && !r_rst_pend && w_wword0;
 `ifdef PLA_ONLY
 	w_wtake = 1'b0;
 `endif
 	/* N8h: a patched routine's gexit: the patch first */
 	t_ppend = (t_rq_n != 5'd0) && t_rq_cur[1] && !t_rq_curfixo;
-	w_ptake = m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (r_hand_n == 2'd0) && !(n_rs_new || r_rs_new || be_dq_clear) &&
+	w_ptake = m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (w_hn == 2'd0) && !(n_rs_new || r_rs_new || be_dq_clear) &&
 		  !w_lfe_busy &&
 		  !w_lf_busy && !r_fstop && !r_rst_pend && (w_mcw0[35:34] == 2'b11) && t_ppend && (w_occ_free >= 3'd2);
 `ifdef PLA_ONLY
 	w_ptake = 1'b0;
 `endif
-	if(m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (r_hand_n != 2'd2) && !(n_rs_new || r_rs_new || be_dq_clear) && !w_lf_busy &&
+	if(m68k_mode && r_mcw_v && (r_e3_own == 6'd0) && (w_hn == 2'd0) && !(n_rs_new || r_rs_new || be_dq_clear) && !w_lf_busy &&
 	   !r_fstop && !r_rst_pend && !(t_ppend && (w_mcw0[35:34] == 2'b11)) && !w_wword0 && !w_lfe_busy &&
-	   w_m2_ok[0] && (w_occ_free > 3'(r_hand_n)))
+	   w_m2_ok[0] && (w_occ_free != 3'd0))
 	  begin
-	     w_e3_n = (w_mcw0[32] && w_m2_ok[1] && (r_hand_n == 2'd0) && (w_occ_free >= 3'd2) &&
-		       !(t_ppend && (w_mcw1[35:34] == 2'b11)) && !w_wword1) ? 2'd2 : 2'd1;
+	     /* (W1: one word a cycle) */
+	     w_e3_n = 2'd1;
 	  end
 `ifdef PLA_ONLY
 	w_e3_n = 2'd0;
@@ -2703,8 +2717,8 @@ module fe_cxx(clk,
 `endif
    /* N5g: MOVEM's unit; its pieces go when the model hands nothing, as many
     * as the raw queue has room for (two at most) */
-   assign w_lf_go = (!w_lf_busy || (r_hand_n != 2'd0) || w_h2_rs) ? 2'd0 :
-		    ((w_lf_np == 2'd2) && (w_occ_free >= 3'd2)) ? 2'd2 :
+   /* (W1: one piece a cycle) */
+   assign w_lf_go = (!w_lf_busy || (w_hn != 2'd0) || w_h2_rs) ? 2'd0 :
 		    ((w_lf_np != 2'd0) && (w_occ_free >= 3'd1)) ? 2'd1 : 2'd0;
 `ifndef PLA_ONLY
    lf68k lf(.clk(clk), .reset(reset || !m68k_mode), .flush(n_rs_new), .take(w_ltake), .ma(w_mahere), .op(w_rc_op),
@@ -2753,8 +2767,8 @@ module fe_cxx(clk,
 	  end
      end
 `endif
-   assign w_lfe_go = (!w_lfe_busy || (r_hand_n != 2'd0) || (n_rs_new || r_rs_new || be_dq_clear || w_f4_flush)) ? 2'd0 :
-		     ((w_lfe_np == 2'd2) && (w_occ_free >= 3'd2)) ? 2'd2 :
+   /* (W1: one piece a cycle) */
+   assign w_lfe_go = (!w_lfe_busy || (w_hn != 2'd0) || (n_rs_new || r_rs_new || be_dq_clear || w_f4_flush)) ? 2'd0 :
 		     ((w_lfe_np != 2'd0) && (w_occ_free >= 3'd1)) ? 2'd1 : 2'd0;
    /* the engine's input: lf68k's MOVEM, low68k's flow, or the routine word */
    always_comb
@@ -3021,8 +3035,8 @@ module fe_cxx(clk,
    /* the raw instruction queue and its decode register (dec68k.sv) */
    dec68k dec(.clk(clk), .reset(reset | !m68k_mode), .dq_clear(be_dq_clear), .restart_valid(restart_valid),
 	      .dec_ok(w_dec_ok), .xflush(w_xflush0), .dq_free(be_dq_free), .pla_only(pla_only),
-	      .hand_n(w_dhand_n), .hand_len(w_dhand_len), .hand_clen(w_dhand_clen), .hand_uop(w_hslot),
-	      .hand_pla(w_dhand_pla), .hand_sys(w_dhand_sys), .hand_rec(w_dhand_rec), .free_entries(w_seq_free),
+	      .hand_v(w_pn != 2'd0), .hand_len(w_plen[0]), .hand_clen(w_pclen[0]), .hand_uop(w_pslot[0]),
+	      .hand_pla(w_ppla[0]), .hand_sys(w_psys[0]), .hand_rec(w_prec[0]), .free_entries(w_seq_free),
 	      .occ_free(w_occ_free),
 	      .d_wr(w_dwr), .d_slot(w_s), .d_lv(w_lv), .d_nfield(w_dnfield));
 
@@ -3917,6 +3931,75 @@ module fe_cxx(clk,
 	     w_dhand_rec[0] = w_dt_rec;
 	  end
      end
+
+   /* W1: the carry (above) */
+   assign w_hn = r_hand_n + {1'b0, r_cy_v};
+   always_comb
+     begin
+	w_pn = w_dhand_n;
+	n_cy_v = r_cy_v;
+	n_cy_len = r_cy_len;
+	n_cy_clen = r_cy_clen;
+	n_cy_sys = r_cy_sys;
+	for(int k = 0; k < 4; k++)
+	  n_cy_slot[k] = r_cy_slot[k];
+	for(int f = 0; f < 2; f++)
+	  begin
+	     w_plen[f] = (f == 0) ? w_dhand_len[0] : 3'd0;
+	     w_pclen[f] = (f == 0) ? w_dhand_clen[0] : 3'd0;
+	     w_ppla[f] = (f == 0) && w_dhand_pla[0];
+	     w_psys[f] = (f == 0) && w_dhand_sys[0];
+	     w_prec[f] = (f == 0) ? w_dhand_rec[0] : '0;
+	     for(int k = 0; k < 4; k++)
+	       w_pslot[f][k] = (f == 0) ? w_hslot[0][k] : '0;
+	  end
+	if(r_cy_v)
+	  begin
+	     /* (nothing takes: w_hn) */
+	     w_pn = (w_occ_free != 3'd0) ? 2'd1 : 2'd0;
+	     w_plen[0] = r_cy_len;
+	     w_pclen[0] = r_cy_clen;
+	     w_ppla[0] = 1'b0;
+	     w_psys[0] = r_cy_sys;
+	     w_prec[0] = '0;
+	     for(int k = 0; k < 4; k++)
+	       w_pslot[0][k] = r_cy_slot[k];
+	     n_cy_v = (w_occ_free == 3'd0);
+	  end
+	else if(w_dhand_n == 2'd2)
+	  begin
+	     w_pn = 2'd1;
+	     n_cy_v = 1'b1;
+	     n_cy_len = w_dhand_len[1];
+	     n_cy_clen = w_dhand_clen[1];
+	     n_cy_sys = w_dhand_sys[1];
+	     for(int k = 0; k < 4; k++)
+	       n_cy_slot[k] = w_hslot[1][k];
+	  end
+	/* (a restart drops the raw queue and this cycle's hand: dec68k's t_restart) */
+	if(restart_valid && !r_cy_rh)
+	  n_cy_v = 1'b0;
+     end
+   always_ff@(posedge clk)
+     begin
+	r_cy_v <= reset || !m68k_mode ? 1'b0 : n_cy_v;
+	r_cy_rh <= restart_valid;
+	r_cy_len <= n_cy_len;
+	r_cy_clen <= n_cy_clen;
+	r_cy_sys <= n_cy_sys;
+	for(int k = 0; k < 4; k++)
+	  r_cy_slot[k] <= n_cy_slot[k];
+     end
+`ifdef VERILATOR
+   always_ff@(posedge clk)
+     begin
+	if(!reset && m68k_mode && r_cy_v && (w_dhand_n != 2'd0))
+	  begin
+	     $display("W1 CARRY: a take (%0d pieces) while the carry is full", w_dhand_n);
+	     $stop;
+	  end
+     end
+`endif
 
 `ifdef FE_MODEL
    /* R1: a lane from the model's fields: lane l it offers (fe68k_out) */
