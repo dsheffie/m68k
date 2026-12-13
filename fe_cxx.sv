@@ -1083,10 +1083,39 @@ module fe_cxx(clk,
    localparam MRW0 = 8, RHW0 = 10;
 `endif
    hist_t 	 r_mh, r_mhr, t_mh_hand, t_mh_take, t_mhr_n;
+   /* W2g: values are kept for x1-x31 and x48 only, so the file holds those
+    * 32: x1-x31 at their own index, x48 at 0 (x0 is the zero register, never
+    * written; the other registers are never known).  Storing all 64 left
+    * Vivado 31 registers it could not prove were always 0 (about 3K LUTs and
+    * 1K flip-flops) */
    typedef struct packed {
-      logic [63:0][31:0] x;
-      logic [63:0] 	 k;
+      logic [31:0][31:0] x;
+      logic [31:0] 	 k;
    } kfile_t;
+   function automatic logic kf_live(input logic [5:0] r);
+      kf_live = ((r != 6'd0) && (r < 6'd32)) || (r == 6'd48);
+   endfunction
+   function automatic logic [4:0] kf_i(input logic [5:0] r);
+      kf_i = (r == 6'd48) ? 5'd0 : r[4:0];
+   endfunction
+   /* register r is known in f, and its value (meaningful only when known) */
+   function automatic logic kf_known(input kfile_t f, input logic [5:0] r);
+      kf_known = kf_live(r) && f.k[kf_i(r)];
+   endfunction
+   function automatic logic [31:0] kf_val(input kfile_t f, input logic [5:0] r);
+      kf_val = f.x[kf_i(r)];
+   endfunction
+   /* (the check's and the debug's: the known mask by register number) */
+   function automatic logic [63:0] kf_mask(input kfile_t f);
+      logic [63:0] m;
+      begin
+	 m = 64'd0;
+	 for(int r = 1; r < 32; r++)
+	   m[r] = f.k[r];
+	 m[48] = f.k[0];
+	 kf_mask = m;
+      end
+   endfunction
    kfile_t 	 r_kf, t_kf_hand, t_kf_take;
    function automatic kfile_t k_apply(input kfile_t f0, input logic head, input uisa_op_t op, input logic [5:0] rd,
 				      input logic [5:0] rs1, input logic [5:0] rs2, input logic [31:0] imm,
@@ -1098,16 +1127,16 @@ module fe_cxx(clk,
 	 f = f0;
 	 if(head)
 	   begin
-	      f.k = 64'd0;
+	      f.k = 32'd0;
 	   end
-	 if(bwb && (rs1 != 6'd0))
+	 if(bwb && kf_live(rs1))
 	   begin
-	      f.k[rs1] = 1'b0;
+	      f.k[kf_i(rs1)] = 1'b0;
 	   end
-	 k1 = (rs1 == 6'd0) || f.k[rs1];
-	 k2 = (rs2 == 6'd0) || f.k[rs2];
-	 v1 = (rs1 == 6'd0) ? 32'd0 : f.x[rs1];
-	 v2 = (rs2 == 6'd0) ? 32'd0 : f.x[rs2];
+	 k1 = (rs1 == 6'd0) || kf_known(f, rs1);
+	 k2 = (rs2 == 6'd0) || kf_known(f, rs2);
+	 v1 = (rs1 == 6'd0) ? 32'd0 : kf_val(f, rs1);
+	 v2 = (rs2 == 6'd0) ? 32'd0 : kf_val(f, rs2);
 	 kn = 1'b0;
 	 v = 32'd0;
 	 case(op)
@@ -1121,13 +1150,13 @@ module fe_cxx(clk,
 	   UISA_ADD: begin kn = k1 && k2; v = v1 + v2; end
 	   default: ;
 	 endcase
-	 if(op_writes_rd(op) && (rd != 6'd0))
+	 if(op_writes_rd(op) && kf_live(rd))
 	   begin
 	      /* W2b: values are kept for x1-x31 and x48 only (millicode's bx
 	       * registers, the entry's and the stack role's): a write to another
 	       * leaves it unknown, and nothing writes it known */
-	      f.k[rd] = kn && ((rd < 6'd32) || (rd == 6'd48));
-	      f.x[rd] = (kn && ((rd < 6'd32) || (rd == 6'd48))) ? v : 32'd0;
+	      f.k[kf_i(rd)] = kn;
+	      f.x[kf_i(rd)] = kn ? v : 32'd0;
 	   end
 	 k_apply = f;
       end
@@ -1139,7 +1168,7 @@ module fe_cxx(clk,
 	 s = 32'd0;
 	 for(int r = 0; r < 64; r++)
 	   begin
-	      s = s + (f.k[r] ? f.x[r] * 32'(2 * r + 1) : 32'd0);
+	      s = s + (kf_known(f, 6'(r)) ? kf_val(f, 6'(r)) * 32'(2 * r + 1) : 32'd0);
 	   end
 	 k_sum = s;
       end
@@ -1339,9 +1368,9 @@ module fe_cxx(clk,
 	     fresh = r_mlk_v && (pc[31:4] == r_mlk_line[31:4]) && (r_mlk_ghr == t_mh_hand.ghr);
 	     /* M3: a bx on a known register: its table entry (exec.sv w_bx_target)
 	      * (W1: word 1 is never taken) */
-	     kx = (k == 0) && t_kf_hand.k[w_ed[k].rs1];
+	     kx = (k == 0) && kf_known(t_kf_hand, w_ed[k].rs1);
 	     xm = (w_ed[k].imm[9:5] == 5'd0) ? 32'hffffffff : ~(32'hffffffff << w_ed[k].imm[9:5]);
-	     xv = npc + (((t_kf_hand.x[w_ed[k].rs1] >> w_ed[k].imm[4:0]) & xm) << 2);
+	     xv = npc + (((kf_val(t_kf_hand, w_ed[k].rs1) >> w_ed[k].imm[4:0]) & xm) << 2);
 	     bh = 1'b0;
 	     bt = npc;
 	     for(int x = 0; x < 4; x++)
@@ -1931,7 +1960,7 @@ module fe_cxx(clk,
 	  begin
 	     r_rq_npc[4'(r_rq_h + 4'(t_rq_n - 5'd1))] <= w_gtgt;
 	     r_rq_exc[4'(r_rq_h + 4'(t_rq_n - 5'd1))] <= 1'b1;
-	     r_rq_ers[4'(r_rq_h + 4'(t_rq_n - 5'd1))] <= t_kf_hand.k[48] ? t_kf_hand.x[48] : 32'd0;
+	     r_rq_ers[4'(r_rq_h + 4'(t_rq_n - 5'd1))] <= kf_known(t_kf_hand, 6'd48) ? kf_val(t_kf_hand, 6'd48) : 32'd0;
 	  end
 	/* N7e: a gexit's bpu record has its routine's stack role */
 	for(int i = MRW0; i < 9; i++)
@@ -3654,8 +3683,8 @@ module fe_cxx(clk,
 	  end
 	/* (its fetch commands: the steer, then line A's RAS push) */
 	/* N7c: the gfault's vector, its handler, its lanes */
-	w_gvv = (w_ed[0].op == UISA_GFAULT) || t_kf_hand.k[w_ed[0].rs1];
-	w_gvec = (w_ed[0].op == UISA_GFAULT) ? w_ed[0].imm[7:0] : t_kf_hand.x[w_ed[0].rs1][7:0];
+	w_gvv = (w_ed[0].op == UISA_GFAULT) || kf_known(t_kf_hand, w_ed[0].rs1);
+	w_gvec = (w_ed[0].op == UISA_GFAULT) ? w_ed[0].imm[7:0] : 8'(kf_val(t_kf_hand, w_ed[0].rs1));
 	w_gtgt = (w_gvv && r_vtgt_v[w_gvec]) ? r_vtgt[w_gvec] : r_dpc;
 	w_gsteer = w_gtake && (w_gtgt != r_dpc);
 	for(int k = 0; k < 4; k++)
@@ -4246,9 +4275,9 @@ module fe_cxx(clk,
 	       end
 	     /* M3: the known values through this cycle's hand-over are the
 	      * model's after its last tick */
-	     if(!reset && r_f4_v && !w_lfe_busy && !w_lf_busy && ($test$plusargs("no_m3") == 0) && ((t_kf_hand.k != r_mxk) || (k_sum(t_kf_hand) != r_mxv)))
+	     if(!reset && r_f4_v && !w_lfe_busy && !w_lf_busy && ($test$plusargs("no_m3") == 0) && ((kf_mask(t_kf_hand) != r_mxk) || (k_sum(t_kf_hand) != r_mxv)))
 	       begin
-		  $display("FE M3: the known registers are %x (sum %x), the model's %x (sum %x)", t_kf_hand.k,
+		  $display("FE M3: the known registers are %x (sum %x), the model's %x (sum %x)", kf_mask(t_kf_hand),
 			   k_sum(t_kf_hand), r_mxk, r_mxv);
 		  $stop;
 	       end
@@ -4474,7 +4503,7 @@ module fe_cxx(clk,
 	       begin
 		  $display("N8I DBG start %b (lf %b e %b w %b ma %b n %0d pc %x) go %0d np %0d fail %b flush %b kf %x",
 			   w_lfe_start, w_lf_rdy, w_etake, w_wtake, w_es_ma, w_es_n, w_es_pc, w_lfe_go, w_lfe_np, w_lfe_fail,
-			   n_rs_new && w_lfe_busy, t_kf_take.k);
+			   n_rs_new && w_lfe_busy, kf_mask(t_kf_take));
 	       end
 	     if(!reset && r_mcw_v && (w_mcw0[35:34] == 2'b11) && ($test$plusargs("n8h_dbg") != 0))
 	       begin

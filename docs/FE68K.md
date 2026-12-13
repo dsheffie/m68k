@@ -9292,10 +9292,18 @@ own 15.1K -> 12.4K, dec68k 3.1K -> 2.4K).  Directed 178 of 179
 bench D) to 1.1% (bench H) lower; Mac 3.0B 0.30% and 2.75B 0.01% fewer
 instructions in the same cycles, none wrong.
 
-Left in fe_cxx's own: the known registers keep all 64 x 32 bits although
-only x1-x31 and x48 are ever known (W2b zeroed the rest's writes; Vivado
-cannot prove a register reset to 0 and written 0 stays 0): about 3K LUTs
-and 1K flip-flops.
+### W2g: the known registers' 32 live entries (2026-12-13)
+
+The known registers kept all 64 x 32 bits although only x1-x31 and x48 are
+ever known: W2b zeroed the others' writes, but Vivado cannot prove a
+register reset to 0 and only written 0 stays 0, so all 2,112 bits stayed
+(3,245 flip-flops with replication, about 97 LUTs a register).  The file
+now holds 32 entries: x1-x31 at their own index, x48 at 0 (kf_live, kf_i;
+x0 is the zero register).  Every read port is 32:1, not 64:1.  fe_cxx's own
+31.4K -> 23.7K LUTs and 9,319 -> 8,252 flip-flops, whole design 139.7K ->
+132.1K.  Directed 178 of 179 (fe68k_unit), random 216 of 216, the 8 the benchmarks
+windows and Mac 3.0B / 2.75B the same instructions in the same cycles as
+W2f, none wrong.
 
 ### N8: what is still the model's (2026-12-03)
 
