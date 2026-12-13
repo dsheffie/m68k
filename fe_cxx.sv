@@ -186,6 +186,7 @@ module fe_cxx(clk,
 	      l2_drop_req,
 	      l2_drop_addr,
 	      l2_drop_line,
+	      l2_drop_done,
 	      /* the retired-branch report (the l1i's in uisa mode) */
 	      branch_pc_valid,
 	      branch_pc,
@@ -286,6 +287,8 @@ module fe_cxx(clk,
    input logic 	      l2_drop_req;
    input logic [`PA_WIDTH-1:0] l2_drop_addr;
    input logic 	      l2_drop_line;
+   /* W2c: the L1I has walked the drop (a pulse; the L2 waits for it) */
+   output logic 	      l2_drop_done;
    input g_mmu_regs_t g_mmu_regs;
    input atc_flush_t  atc_flush;
    input logic	      be_gsr_s;
@@ -510,8 +513,8 @@ module fe_cxx(clk,
     * pulse (ic_inv_req, op, address), held until the L1I acks */
    logic       r_inv_valid, r_inv_ack;
    /* N1: the acknowledges: a restart's on its first cycle (n_rs_new), the
-    * invalidate port's on the first cycle of a request (r_inv_busy after) */
-   logic       r_inv_busy, n_inv_ack;
+    * invalidate port's when the L1I's walk of it is done (W2c: l1i68k inv_done) */
+   logic       n_inv_ack, w_l1i_inv_done;
    /* be_exc_req a cycle later, when be_exc_pc (core.sv r_trap_pc, latched
     * with the trap) holds the trapped instruction's pc; the restart at it
     * comes later still (WRITE_EPC, then the drain) */
@@ -1291,7 +1294,7 @@ module fe_cxx(clk,
 	      .fill_addr({r_ifq_addr[0][31:4], 4'd0}), .fill_data(ifill_rsp_data),
 	      .inv_valid(m68k_mode & r_inv_valid), .inv_op(r_inv_op), .inv_addr(r_inv_addr),
 	      .inv_8k(g_mmu_regs.tc[14]),
-	      .drop_valid(m68k_mode & l2_drop_req), .drop_addr(32'(l2_drop_addr)), .drop_line(l2_drop_line),
+	      .drop_valid(m68k_mode & l2_drop_req), .drop_addr(32'(l2_drop_addr)), .drop_line(l2_drop_line), .drop_done(l2_drop_done), .inv_done(w_l1i_inv_done),
 	      .st_evict(w_l1i_evict), .st_inv_n(w_l1i_inv_n), .st_drop_n(w_l1i_drop_n));
    /* F3c: the BTB and the TAGE, looked up with the L1I */
    bp68k bp(.clk(clk), .reset(reset),
@@ -2925,7 +2928,7 @@ module fe_cxx(clk,
     * last one the queue took had eoi, or it was cleared) */
    logic       r_sof, n_sof;
 
-   assign n_inv_ack = m68k_mode && r_inv_valid && !r_inv_busy;
+   assign n_inv_ack = m68k_mode && r_inv_valid && w_l1i_inv_done;
    /* N7b: the uncached re-run's arming (fe68k.cc unc_assist / unc_armed: a
     * restart, then the core's report, in the model's tick order), consumed
     * when the decode pc leaves it */
@@ -2958,7 +2961,6 @@ module fe_cxx(clk,
      begin
 	r_restart_ack <= !reset && n_rs_new;
 	r_inv_ack <= !reset && n_inv_ack;
-	r_inv_busy <= !reset && m68k_mode && r_inv_valid && (r_inv_busy || n_inv_ack);
      end
    assign restart_ack = r_restart_ack;
    assign irq_ack = r_irq_ack;

@@ -199,13 +199,13 @@ $(Q8_SF_LIB):
 # uisa: the generated decoder (uisa_pkg.sv), guest-op semantics in
 # SystemVerilog (uisa_gop.sv, tools/gen_sv.py), ISS op table (uisa.h) and
 # semantics (uisa_sem.inc) are copies of the uisa tree's build/ outputs (from
-# spec/uisa.yaml), checked in so the core builds on its own; uisa_csr.vh is
-# derived from uisa.h.  `make uisa-gen` refreshes them all.
+# spec/uisa.yaml), checked in so the core builds on its own, as is uisa_csr.vh
+# (the CSRs' write masks and which CSRs exist).  `make uisa-gen` refreshes them all.
 .PHONY : uisa-gen
 uisa-gen :
 	$(MAKE) -C $(UISA_DIR) gen gen-sv
-	cp $(UISA_DIR)/build/uisa_pkg.sv $(UISA_DIR)/build/uisa_gop.sv $(UISA_DIR)/build/uisa.h $(UISA_DIR)/build/uisa_sem.inc .
-	python3 gen_uisa_csr.py uisa.h uisa_csr.vh
+	cp $(UISA_DIR)/build/uisa_pkg.sv $(UISA_DIR)/build/uisa_gop.sv $(UISA_DIR)/build/uisa.h $(UISA_DIR)/build/uisa_sem.inc \
+	   $(UISA_DIR)/build/uisa_csr.vh .
 
 # the generated 68k PLA (gen_pla68k.py: pla68k.vh, pla68k_map.sv, pla68k_rows.sv)
 # from the uisa tree's flow table, and its exhaustive check against that table

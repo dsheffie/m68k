@@ -77,13 +77,16 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    output logic [2:0] d_nfield;      /* field uops written (the model's pops) */
 
    /* the queue */
-   pla_rec_t r_rec[NQ], n_rec[NQ];
+   /* W2c: the entries' bodies are LUT RAM, written at the tail, read at the
+    * decode register's entry (no per-entry next state); the uops are four
+    * banks, one per slot (below: as exec.sv's banked queues) */
+   pla_rec_t r_rec[NQ];
    logic r_pla[NQ], n_pla[NQ];
    logic r_sys[NQ], n_sys[NQ];
    logic [2:0] r_flen[NQ], n_flen[NQ];
    logic [2:0] r_clen[NQ], n_clen[NQ];
    logic r_eoi[NQ], n_eoi[NQ];       /* the entry ends its instruction */
-   fe_cslot_t r_uop[NQ][4], n_uop[NQ][4];
+   fe_cslot_t w_uop[4];   /* the decode register's entry's slots, from the banks */
    logic [LG_NQ:0] r_head, n_head, r_tail, n_tail, r_ihead, n_ihead;
    logic r_held, n_held;
    /* the decode register: the entries taken last cycle (their rows are the
@@ -196,8 +199,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 			 begin
 			    if(k == 0)
 			      begin
-				 d_slot[lo] = r_uop[e][0];
-				 d_slot[lo].u = cf_stop(r_uop[e][0].u, r_uop[e][0].u.uisa_op, `UISA_TT_PLAONLY);
+				 d_slot[lo] = w_uop[0];
+				 d_slot[lo].u = cf_stop(w_uop[0].u, w_uop[0].u.uisa_op, `UISA_TT_PLAONLY);
 				 d_slot[lo].eoi = 1'b1;
 				 d_slot[lo].iend = 1'b1;
 				 d_slot[lo].pk = PK_NONE;
@@ -229,8 +232,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 			 begin
 			    /* (N9: a slow-path piece's lanes are at fixed slots: an
 			     * empty one is no lane) */
-			    d_slot[lo + k] = r_uop[e][k];
-			    d_lv[lo + k] = r_uop[e][k].v;
+			    d_slot[lo + k] = w_uop[k];
+			    d_lv[lo + k] = w_uop[k].v;
 			 end
 		    end
 		  fstep = fstep + 3'd1;
@@ -244,16 +247,11 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	logic [LG_NQ-1:0] h0, w0;
 	for(int i = 0; i < NQ; i++)
 	  begin
-	     n_rec[i] = r_rec[i];
 	     n_pla[i] = r_pla[i];
 	     n_sys[i] = r_sys[i];
 	     n_flen[i] = r_flen[i];
 	     n_clen[i] = r_clen[i];
 	     n_eoi[i] = r_eoi[i];
-	     for(int k = 0; k < 4; k++)
-	       begin
-		  n_uop[i][k] = r_uop[i][k];
-	       end
 	  end
 	n_held = restart_valid;
 	t_restart = restart_valid & !r_held;
@@ -311,16 +309,11 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	  end
 	else if(hand_v)
 	  begin
-	     n_rec[r_tail[LG_NQ-1:0]] = hand_rec;
 	     n_pla[r_tail[LG_NQ-1:0]] = hand_pla;
 	     n_sys[r_tail[LG_NQ-1:0]] = hand_sys;
 	     n_flen[r_tail[LG_NQ-1:0]] = hand_len;
 	     n_clen[r_tail[LG_NQ-1:0]] = hand_clen;
 	     n_eoi[r_tail[LG_NQ-1:0]] = hand_pla | hand_uop[2'(hand_clen - 3'd1)].eoi;
-	     for(int k = 0; k < 4; k++)
-	       begin
-		  n_uop[r_tail[LG_NQ-1:0]][k] = hand_uop[k];
-	       end
 	     n_tail = r_tail + 1'b1;
 	  end
      end
@@ -346,18 +339,38 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	r_di0 <= n_di0;
 	for(int i = 0; i < NQ; i++)
 	  begin
-	     r_rec[i] <= n_rec[i];
 	     r_pla[i] <= n_pla[i];
 	     r_sys[i] <= n_sys[i];
 	     r_flen[i] <= n_flen[i];
 	     r_clen[i] <= n_clen[i];
 	     r_eoi[i] <= n_eoi[i];
-	     for(int k = 0; k < 4; k++)
-	       begin
-		  r_uop[i][k] <= n_uop[i][k];
-	       end
 	  end
      end
+
+   /* the bodies' write port: the hand's entry at the tail */
+   always_ff@(posedge clk)
+     begin
+	if(hand_v && !t_restart)
+	  begin
+	     r_rec[r_tail[LG_NQ-1:0]] <= hand_rec;
+	  end
+     end
+   /* the uop banks: bank k holds slot k of every entry -- one write (the
+    * tail), one read (the decode register's entry) */
+   generate
+      for(genvar k = 0; k < 4; k++)
+	begin : g_ubank
+	   (* ram_style = "distributed" *) fe_cslot_t r_bank[NQ];
+	   always_ff@(posedge clk)
+	     begin
+		if(hand_v && !t_restart)
+		  begin
+		     r_bank[r_tail[LG_NQ-1:0]] <= hand_uop[k];
+		  end
+	     end
+	   assign w_uop[k] = r_bank[r_di0[LG_NQ-1:0]];
+	end
+   endgenerate
 
    /* the dictionary indexes: the record entering at this edge (slot r_tail,
     * none on a restart) is read now; the read goes beside its entry at the

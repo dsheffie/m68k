@@ -65,17 +65,24 @@ module trn68k(input logic clk,
    localparam NFR = 16;
    localparam BC_COND = 3'd1;
 
+   /* W2c: the records' contents are LUT RAM (one write port each, no reset:
+    * a record is written when fetch gives it, its slots when decode notes
+    * them; r_sv, the slots' valid bits, are the flops that say what is live) */
+   typedef struct packed {
+      logic [2:0]  cls;
+      logic 	   ppred;
+      logic 	   btb;
+      logic 	   pht;
+      logic 	   ind;
+      logic 	   rts;
+      logic [31:0] ptgt;
+   } trn_note_t;
    logic [27:0]  r_line[NFR];
    logic [47:0]  r_ghr[NFR];
    logic [7:0] 	 r_sv[NFR];
-   logic [2:0] 	 r_scls[NFR][8];
-   logic 	 r_sppred[NFR][8];
-   logic 	 r_sbtb[NFR][8];
-   logic 	 r_spht[NFR][8];
-   logic 	 r_sind[NFR][8];
-   logic 	 r_srts[NFR][8];
+   trn_note_t 	 r_note[NFR * 8];
    logic [1:0] 	 r_jr[256];
-   logic [31:0]  r_sptgt[NFR][8];
+   trn_note_t 	 t_nt;
 
    logic 	 t_jr_v;
    logic [7:0] 	 t_jr_i;
@@ -89,34 +96,49 @@ module trn68k(input logic clk,
 	       begin
 		  r_sv[i] <= 8'd0;
 	       end
-	     for(int i = 0; i < 256; i++)
-	       begin
-		  r_jr[i] <= 2'd0;
-	       end
 	  end
 	else
 	  begin
 	     if(al_v)
 	       begin
-		  r_line[al_frec[3:0]] <= al_line[31:4];
-		  r_ghr[al_frec[3:0]] <= al_ghr;
 		  r_sv[al_frec[3:0]] <= 8'd0;
 	       end
 	     if(note_v)
 	       begin
 		  r_sv[note_frec[3:0]][note_slot] <= 1'b1;
-		  r_scls[note_frec[3:0]][note_slot] <= note_cls;
-		  r_sppred[note_frec[3:0]][note_slot] <= note_ppred;
-		  r_sbtb[note_frec[3:0]][note_slot] <= note_btb;
-		  r_spht[note_frec[3:0]][note_slot] <= note_pht;
-		  r_sind[note_frec[3:0]][note_slot] <= note_ind;
-		  r_srts[note_frec[3:0]][note_slot] <= note_rts;
-		  r_sptgt[note_frec[3:0]][note_slot] <= note_ptgt;
 	       end
-	     if(t_jr_v)
-	       begin
-		  r_jr[t_jr_i] <= t_jr_n;
-	       end
+	  end
+     end
+   /* the RAMs (the jump-return table's counters start at 0 from the
+    * bitstream, not a reset) */
+   initial
+     begin
+	for(int i = 0; i < 256; i++)
+	  begin
+	     r_jr[i] = 2'd0;
+	  end
+     end
+   always_ff@(posedge clk)
+     begin
+	if(!reset && al_v)
+	  begin
+	     r_line[al_frec[3:0]] <= al_line[31:4];
+	     r_ghr[al_frec[3:0]] <= al_ghr;
+	  end
+     end
+   always_ff@(posedge clk)
+     begin
+	if(!reset && note_v)
+	  begin
+	     r_note[{note_frec[3:0], note_slot}] <= '{cls: note_cls, ppred: note_ppred, btb: note_btb, pht: note_pht,
+						      ind: note_ind, rts: note_rts, ptgt: note_ptgt};
+	  end
+     end
+   always_ff@(posedge clk)
+     begin
+	if(!reset && t_jr_v)
+	  begin
+	     r_jr[t_jr_i] <= t_jr_n;
 	  end
      end
 
@@ -132,20 +154,21 @@ module trn68k(input logic clk,
 	t_s = t_e[3:1];
 	t_found = rep_v && rep_frec[5] && !rep_mc && (t_e[31:4] == r_line[t_i]) && r_sv[t_i][t_s];
 	t_actual = rep_took ? rep_target : rep_npc;
-	up_cls = r_scls[t_i][t_s];
+	t_nt = r_note[{t_i, t_s}];
+	up_cls = t_nt.cls;
 	up_cond = t_found && (up_cls == BC_COND);
 	up_btb = t_found && rep_took;
-	up_ind = t_found && r_sind[t_i][t_s];
+	up_ind = t_found && t_nt.ind;
 	up_took = rep_took;
 	up_end = rep_npc;
-	up_mis = up_ind && ((r_sppred[t_i][t_s] ? r_sptgt[t_i][t_s] : rep_npc) != t_actual);
+	up_mis = up_ind && ((t_nt.ppred ? t_nt.ptgt : rep_npc) != t_actual);
 	up_target = up_ind ? t_actual : rep_target;
-	up_ghr = (up_ind || r_spht[t_i][t_s]) ? r_ghr[t_i] : ret_ghr;
+	up_ghr = (up_ind || t_nt.pht) ? r_ghr[t_i] : ret_ghr;
 	up_v = up_cond || up_btb || up_ind;
 	/* the jump-return table: read for decode, trained by a retired return */
 	jr_jump = r_jr[jr_idx[8:1]] >= 2'd2;
 	t_jr_i = rep_npc[8:1];
-	t_jr_v = t_found && r_srts[t_i][t_s] && ret_top_v;
+	t_jr_v = t_found && t_nt.rts && ret_top_v;
 	t_jr_n = (rep_target != ret_top) ? ((r_jr[t_jr_i] == 2'd3) ? 2'd3 : r_jr[t_jr_i] + 2'd1) :
 		 ((r_jr[t_jr_i] == 2'd0) ? 2'd0 : r_jr[t_jr_i] - 2'd1);
      end

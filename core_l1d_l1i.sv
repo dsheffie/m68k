@@ -1028,6 +1028,9 @@ module core_l1d_l1i(clk,
 
    /* R10000 block op: the L2 has the L1I invalidate the block (l2.sv, l1i.sv) */
    wire w_l1i_blk_inv_req, w_l1i_blk_inv_done, w_l1i_blk_inv_line;
+   /* W2c: in m68k mode the L2's drop is done when fe_cxx's L1I has walked it */
+   wire w_uisa_blk_inv_done, w_cxx_drop_done;
+   assign w_l1i_blk_inv_done = m68k_mode ? w_cxx_drop_done : w_uisa_blk_inv_done;
    wire [`PA_WIDTH-1:0] w_l1i_blk_inv_addr;
    l2 l2cache (
 	       .clk(clk),
@@ -1332,7 +1335,7 @@ module core_l1d_l1i(clk,
 	      .blk_inv_req(w_l1i_blk_inv_req),
 	      .blk_inv_addr(w_l1i_blk_inv_addr),
 	      .blk_inv_line(w_l1i_blk_inv_line),
-	      .blk_inv_done(w_l1i_blk_inv_done),
+	      .blk_inv_done(w_uisa_blk_inv_done),
 	      .flush_complete(w_l1i_flush_complete_raw),
 	      .restart_pc(restart_pc),
 	      .dbg_arch_hist(w_dbg_arch_hist),
@@ -1453,6 +1456,7 @@ module core_l1d_l1i(clk,
 	       .l2_drop_req(w_l1i_blk_inv_req),
 	       .l2_drop_addr(w_l1i_blk_inv_addr),
 	       .l2_drop_line(w_l1i_blk_inv_line),
+	       .l2_drop_done(w_cxx_drop_done),
 	       .g_mmu_regs(w_g_mmu_regs),
 	       .atc_flush(w_atc_flush),
 	       .be_gsr_s(w_be_gsr_s),

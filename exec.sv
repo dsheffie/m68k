@@ -2796,6 +2796,13 @@ module exec(clk, m68k_mode,
    generate
       for(genvar i = 0; i < 256; i = i + 1)
 	begin : csr_file
+	   /* W2c: only the CSRs that exist are registers (uisa_csr.vh
+	    * UISA_CSR_IMPL, as rv64core builds only its own); the rest read 0 */
+	   if(!UISA_CSR_IMPL[i])
+	     begin : none
+		assign r_csr[i] = 32'd0;
+	     end
+	   else
 	   always_ff@(posedge clk)
 	     begin
 		if(reset)
