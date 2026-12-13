@@ -626,6 +626,9 @@ module fe_cxx(clk,
     * handed as lanes (w_ss) in place of a record; the rest of the take is
     * H3's (w_take includes it) */
    logic 	 w_stake, w_lw_ok, w_lw_direct, w_lw_two, w_lw_xsel, w_lw_xfull, w_lw_xdef;
+   /* W2e: low68k's row reads are registered: its verdict (ok, lok, lmulti,
+    * the lanes) is this decode pc's when rdy, a cycle after its rows settle */
+   logic 	 w_lw_rdy;
    logic [9:0] 	 w_lw_xi;
    logic 	 w_lw_lmulti;
    /* N8i: low68k's verdict as the model saw it (fe68k_lw_lok, the cycle
@@ -2155,7 +2158,7 @@ module fe_cxx(clk,
 	w_h2_take = m68k_mode && w_gd_v && w_gd_known && w_gd_pla && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) &&
 		    (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy && !w_ucand && !w_ipend && !w_ashere && !w_mahere && !w_lfe_busy;
 	w_stake = m68k_mode && w_gd_v && w_gd_known2 && !w_gd_pla && (w_gd_route2 == 2'd0) && ((w_gd_map.kind == 3'd1) || w_lw_xsel) &&
-		  w_lw_ok && (r_al_n >= w_gd_len) && (r_h2_own == 7'd0) && (w_occ_free >= (w_lw_two ? 3'd2 : 3'd1)) &&
+		  w_lw_rdy && w_lw_ok && (r_al_n >= w_gd_len) && (r_h2_own == 7'd0) && (w_occ_free >= (w_lw_two ? 3'd2 : 3'd1)) &&
 		  (w_hn == 2'd0) && !w_h2_rs && !w_h2_take && !w_lf_busy && !w_ucand && !w_ipend && !w_ashere && !w_mahere &&
 		  !w_lfe_busy;
 `ifdef PLA_ONLY
@@ -2178,7 +2181,7 @@ module fe_cxx(clk,
 	 * pieces) */
 	w_etake = m68k_mode && w_gd_v && w_gd_known2 && ((w_gd_route2 == 2'd0) || (w_gd_route2 == 2'd1)) &&
 		  ((w_gd_map.kind == 3'd1) || w_lw_xsel) && w_wk_here && w_wk_lok && r_lw_lok && (r_lw_lok_pc == r_gd_pc2) &&
-		  (r_al_n >= w_gd_len) && (w_mahere || (!w_gd_pla && !w_lw_ok && !w_ltake)) && (r_h2_own == 7'd0) && (w_hn == 2'd0) && !w_h2_rs &&
+		  (r_al_n >= w_gd_len) && (w_mahere || (!w_gd_pla && w_lw_rdy && !w_lw_ok && !w_ltake)) && (r_h2_own == 7'd0) && (w_hn == 2'd0) && !w_h2_rs &&
 		  !w_lf_busy && !w_lfe_busy && !w_ipend && !w_ashere && !w_ucand && !w_h2_take && !w_stake &&
 		  !((w_rc_op & 16'hfb80) == 16'h4880);
 `ifdef PLA_ONLY
@@ -2664,18 +2667,18 @@ module fe_cxx(clk,
 	 * known once the row walker's verdict is in) */
 	w_wk_here = w_wk_done && (w_wk_pc == r_gd_pc2);
 	/* (W0: a full-format index word too: gdec68k sizes an inc opword's) */
-	w_gd_known2 = w_gd_known || (w_gd_inc && ((w_lw_xsel && (w_lw_lok || (w_wk_here && w_wk_lok))) || w_lw_xdef));
+	w_gd_known2 = w_gd_known || (w_gd_inc && ((w_lw_xsel && ((w_lw_rdy && w_lw_lok) || (w_wk_here && w_wk_lok))) || w_lw_xdef));
 	w_gd_route2 = w_gd_known ? w_gd_route : w_lw_xdef ? 2'd2 :
-		      (w_lw_xsel && (w_lw_lok ? w_lw_lmulti : (w_wk_here && w_wk_lmulti))) ? 2'd1 : 2'd0;
+		      (w_lw_xsel && ((w_lw_rdy && w_lw_lok) ? w_lw_lmulti : (w_wk_here && w_wk_lmulti))) ? 2'd1 : 2'd0;
 	/* the walker lowers an instruction the engine may take: an MA re-run's,
 	 * or a flow low68k does not hand in one cycle, once its words are in */
-	w_wk_cand = m68k_mode && w_gd_v && ((w_gd_map.kind == 3'd1) || w_lw_xsel) && (w_mahere || (!w_gd_pla && !w_lw_ok)) &&
+	w_wk_cand = m68k_mode && w_gd_v && ((w_gd_map.kind == 3'd1) || w_lw_xsel) && (w_mahere || (!w_gd_pla && w_lw_rdy && !w_lw_ok)) &&
 		    (r_al_n >= w_gd_len) && !((w_rc_op & 16'hfb80) == 16'h4880);
 	w_wk_start = w_wk_cand && !((w_wk_busy || w_wk_done) && (w_wk_pc == r_gd_pc2));
 	w_gd_cls2 = w_gd_known ? w_gd_cls : 4'd0;
      end
 `ifndef PLA_ONLY
-   low68k lw(.op(w_rc_op), .w(w_lw_w), .pc(r_gd_pc2), .base(w_gd_map.base), .len(w_gd_map.len), .no_fold(no_fold), .ok(w_lw_ok), .lok(w_lw_lok), .lmulti(w_lw_lmulti), .xsel(w_lw_xsel), .xfull(w_lw_xfull), .xdef(w_lw_xdef), .xi(w_lw_xi),
+   low68k lw(.clk(clk), .rdy(w_lw_rdy), .op(w_rc_op), .w(w_lw_w), .pc(r_gd_pc2), .base(w_gd_map.base), .len(w_gd_map.len), .no_fold(no_fold), .ok(w_lw_ok), .lok(w_lw_lok), .lmulti(w_lw_lmulti), .xsel(w_lw_xsel), .xfull(w_lw_xfull), .xdef(w_lw_xdef), .xi(w_lw_xi),
 	      .xd(w_lw_xd), .xreg(w_lw_xreg), .xreg2(w_lw_xreg2),
 	      .n(w_lw_n), .p1(w_lw_p1), .u_op(w_lw_op), .u_rd(w_lw_rd), .u_rs1(w_lw_rs1), .u_rs2(w_lw_rs2), .u_imm(w_lw_imm),
 	      .u_bwb(w_lw_bwb), .u_binc(w_lw_binc), .cls(w_lw_cls), .direct(w_lw_direct));
@@ -2688,7 +2691,7 @@ module fe_cxx(clk,
     * walker are gone; only PLA records decode */
    always_comb
      begin
-	w_lw_ok = 1'b0; w_lw_lok = 1'b0; w_lw_lmulti = 1'b0; w_lw_xsel = 1'b0; w_lw_xfull = 1'b0; w_lw_xdef = 1'b0;
+	w_lw_rdy = 1'b1; w_lw_ok = 1'b0; w_lw_lok = 1'b0; w_lw_lmulti = 1'b0; w_lw_xsel = 1'b0; w_lw_xfull = 1'b0; w_lw_xdef = 1'b0;
 	w_lw_xi = 10'd0; w_lw_xd = 16'd0; w_lw_xreg = 6'd0; w_lw_xreg2 = 6'd0; w_lw_n = 5'd0; w_lw_p1 = 4'd0;
 	w_lw_cls = 3'd0; w_lw_direct = 1'b0;
 	for(int i = 0; i < 8; i++)

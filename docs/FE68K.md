@@ -9247,6 +9247,26 @@ Core's own logic 17.3K -> 15.0K (the RATs 4.9K -> 2.9K), whole design
 176.0K -> 173.9K.  Directed 178 of 179 (fe68k_unit), random 216 of 216,
 the 8 benchmark windows none wrong, the same IPC.
 
+### W2e: low68k's row ROMs in block RAM (2026-12-13)
+
+low68k read its two row tables (rows 4096 x 54, xrows 4096 x 58) through
+six consecutive combinational ports, so Vivado built them as LUTs: 17.1K
+of low68k's 28.9K.  Six consecutive rows from base fall in eight banks by
+address mod 8, one row per bank, so each bank needs one read port.
+rowbanks68k.py (called by gen_frows68k.py and gen_xsel68k.py) writes
+pla68k_frows_rom.sv and pla68k_xrows_rom.sv: eight registered case ROMs
+(rom_style block, only the nonzero rows listed), each bank addressed by
+the first row at or after base with its residue, and a rotate by the
+registered base[2:0] into q[0..5].  The hex files stay for lw68k.
+
+The read is now registered, so low68k gives rdy when the registered
+addresses equal the current base and xrow index; fe_cxx takes a lowering,
+a walker start and a known/route only with rdy.  A changed base costs one
+cycle.  low68k 28.9K -> 10.1K LUTs (each ROM about 570 LUTs + 16 RAMB18),
+whole design 173.9K -> 151.3K, block RAM 250 of 312.  Directed 178 of 179
+(fe68k_unit), random 216 of 216, the 8 benchmark windows none wrong, IPC 0.04%
+to 0.9% lower (bench A the most).
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's

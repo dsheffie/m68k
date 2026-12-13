@@ -21,7 +21,8 @@
  * Anything else stays the model's.  Combinational (one cycle, as the
  * model's decode; timing deferred: the row reads are 7 ports here, the
  * fast path's ROM copies are 3 dual-port). */
-module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, xd, xreg, xreg2, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct);
+module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, xd, xreg, xreg2, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct, rdy);
+   input logic clk;
    input logic [15:0] op;
    input logic [159:0] w;                /* the words at pc + 2 .. pc + 21: w[15:0] at pc + 2 */
    input logic [31:0] pc;
@@ -46,6 +47,10 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
    output logic [15:0] u_binc[8];
    output logic [2:0] cls;               /* fe68k.cc BC_* of the last uop */
    output logic direct;
+   /* W2e: the row reads are registered (block ROM): the outputs are this
+    * input's when rdy -- the rows read at the last edge were at this base and
+    * this XSEL variant's (one cycle after they settle) */
+   output logic rdy;
 
    import uisa_pkg::*;
 `include "low68k_fn.vh"
@@ -61,8 +66,6 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
 `ifndef PLA_FROWS_HEX
  `define PLA_FROWS_HEX "pla68k_frows.hex"
 `endif
-   logic [$bits(pla_row_t)-1:0] rows [0:(1 << PLA_ROW_A) - 1];   /* (plain vectors, as xrows) */
-   initial $readmemh(`PLA_FROWS_HEX, rows);
    /* N6: the second-level (XSEL) variants (gen_xsel68k.py): opword -> index
     * + 1, index * 16 + variant -> {len, base}, the rows (a 32-bit constant) */
 `ifndef PLA_XIDX_HEX
@@ -76,10 +79,23 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
 `endif
    logic [9:0] xidx [0:65535];
    logic [15:0] xdir [0:(1 << 14) - 1];
-   logic [$bits(xrow_t)-1:0] xrows [0:(1 << PLA_ROW_A) - 1];   /* (plain vectors: Vivado's $readmemh takes no struct) */
    initial $readmemh(`PLA_XIDX_HEX, xidx);
    initial $readmemh(`PLA_XDIR_HEX, xdir);
-   initial $readmemh(`PLA_XROWS_HEX, xrows);
+   /* W2e: an instruction's six field rows (at base) or XSEL rows (at its
+    * variant's base), a cycle later, from banked block ROM (generated:
+    * pla68k_frows_rom.sv, pla68k_xrows_rom.sv) */
+   logic [$bits(pla_row_t)-1:0] w_rrow[6];
+   logic [$bits(xrow_t)-1:0] w_xrow[6];
+   logic [PLA_ROW_A-1:0] r_rbase, r_xbase;
+   logic [15:0] t_xd;
+   pla68k_frows_rom #(.W($bits(pla_row_t))) rrom(.clk(clk), .a(base), .q(w_rrow));
+   pla68k_xrows_rom #(.W($bits(xrow_t))) xrom(.clk(clk), .a(t_xd[PLA_ROW_A-1:0]), .q(w_xrow));
+   always_ff@(posedge clk)
+     begin
+	r_rbase <= base;
+	r_xbase <= t_xd[PLA_ROW_A-1:0];
+     end
+   assign rdy = (r_rbase == base) && (r_xbase == t_xd[PLA_ROW_A-1:0]);
 
    function automatic logic fold_mem_ok(input uisa_op_t o, input logic bwb);
       uisa_dec_t a;
@@ -116,7 +132,7 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
    logic [9:0] t_xi;
    logic [3:0] t_xv;
    logic t_xv_ok, t_xsel, t_fit;
-   logic [15:0] t_xd, t_e;
+   logic [15:0] t_e;   /* (t_xd: above, with the row banks) */
    logic [5:0] t_xreg, t_xreg2;
    logic [3:0] t_len;
    /* lower's scan: fold_src (-1: none), from_sp, drop */
@@ -230,7 +246,7 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
 	for(int k = 0; k < NI; k++)
 	  begin
 	     t_pu[k] = '0;
-	     xr = xrow_t'(xrows[PLA_ROW_A'(t_xd[11:0] + 12'(k))]);
+	     xr = xrow_t'(w_xrow[k]);
 	     if(t_xsel)
 	       begin
 		  t_pu[k].idx = xr.idx;
@@ -244,7 +260,7 @@ module low68k(op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef,
 	       end
 	     else
 	       begin
-		  t_pu[k] = pla_sub(pla_row_t'(rows[PLA_ROW_A'(base + PLA_ROW_A'(k))]), op);
+		  t_pu[k] = pla_sub(pla_row_t'(w_rrow[k]), op);
 	       end
 	     t_iv[k] = 4'(k) < t_len;
 	     t_idx[k] = t_iv[k] && t_pu[k].idx;
