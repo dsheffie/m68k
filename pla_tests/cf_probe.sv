@@ -42,7 +42,7 @@ module cf_probe(input logic [PLA_ROW_W-1:0] row,
    always_comb
      begin
 	r = pla_row_t'(row);
-	s = pla_sub(r, op);
+	s = pla_xsub(r, op, w[15:0]);
 	imm = pla_resolve(s.ik, s.ioff, s.imm, op, w);
 	d = fe_fields_dec(uisa_pkg::uisa_op_t'(s.op), s.rd, s.rs1, s.rs2, imm);
      end

@@ -21,18 +21,41 @@
 #include <fstream>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <memory>
 #include <random>
 #include <string>
 #include <vector>
 #include "Vcf_probe.h"
 #include "verilated.h"
+#include "../uisa.h"
 
 static const int ROW_W = 61;
-static const int ROW_A = 12;
+static const int ROW_A = 12;    // an opword's template base (pla_map_t)
+static const int CROW_A = 13;   // T3: the core-row ROM (fe_seq.vh PLA_CROW_A): XSEL templates above 4096
+static const size_t CLEN_MAX = 4;  // fe68k.cc ENTRY_CORE_MAX
 static const int NREG = 6;   // srcA srcB srcC srcD dst bdst
 static const char *REG_N[NREG] = {"srcA", "srcB", "srcC", "srcD", "dst", "bdst"};
 static const char *IMM_N[3] = {"imm", "jmp_imm", "binc"};
+static const uint64_t OP_ADD = 1, OP_SEXT16 = 31;   // uisa_pkg.sv UISA_ADD, UISA_SEXT16
+
+// T3 (FE68K.md "T"): an XSEL opword's key {cls, ea} (gen_xpla68k.py xce,
+// pla68k_cf.vh pla_xkey), or -1
+static int xce(int op) {
+  int cls;
+  if ((op >> 11) == 0x1d && ((op >> 6) & 3) == 3) {
+    cls = (op >> 8) & 7;
+  } else if ((op & 0xffc0) == 0x4c00) {
+    cls = 8;
+  } else if ((op & 0xffc0) == 0x4c40) {
+    cls = 9;
+  } else {
+    return -1;
+  }
+  const int m = (op >> 3) & 7, r = op & 7;
+  const int ea = m < 7 ? m : r <= 4 ? 7 + r : -1;
+  return ea < 0 ? -1 : (cls << 4) | ea;
+}
 
 static std::vector<uint64_t> read_hex(const char *path) {
   std::ifstream f(path);
@@ -43,7 +66,7 @@ static std::vector<uint64_t> read_hex(const char *path) {
   std::vector<uint64_t> v;
   std::string l;
   while (std::getline(f, l)) {
-    if (!l.empty()) v.push_back(std::stoull(l, nullptr, 16));
+    if (!l.empty() && l[0] != '/') v.push_back(std::stoull(l, nullptr, 16));
   }
   return v;
 }
@@ -113,10 +136,19 @@ int main(int argc, char **argv) {
     }
   }
   // the templates: field base -> (len, clen, opwords)
+  // (T3: and the XSEL templates, XB + their base in pla68k_xfrows.hex,
+  // gen_xpla68k.py: probed with every opword of their keys)
   struct tmpl {
     int len = 0, clen = 0;
     std::vector<int> ops;
   };
+  const int XB = 1 << 20;
+  const auto xrows = read_hex("pla68k_xfrows.hex");
+  const auto xfmap = read_hex("pla68k_xfmap.hex");
+  if (xfmap.size() != 2048) {
+    fprintf(stderr, "gen_cf: pla68k_xfmap.hex has %zu entries\n", xfmap.size());
+    return 1;
+  }
   std::map<int, tmpl> tm;
   for (int op = 0; op < 65536; op++) {
     const uint64_t m = fmap[op];
@@ -125,6 +157,24 @@ int main(int argc, char **argv) {
     t.len = static_cast<int>((m >> 16) & 7);
     t.clen = static_cast<int>((m >> 19) & 15);
     t.ops.push_back(op);
+  }
+  {
+    std::vector<std::vector<int>> by_ce(256);
+    for (int op = 0; op < 65536; op++) {
+      if (xce(op) >= 0) by_ce[xce(op)].push_back(op);
+    }
+    for (int key = 0; key < 2048; key++) {
+      const uint64_t m = xfmap[key];
+      if ((m >> 23) != 1) continue;
+      tmpl &t = tm[XB + static_cast<int>(m & 0xfff)];
+      t.len = static_cast<int>((m >> 16) & 7);
+      for (int op : by_ce[key >> 3]) t.ops.push_back(op);
+    }
+    for (auto &kv : tm) {
+      if (kv.first < XB) continue;
+      std::sort(kv.second.ops.begin(), kv.second.ops.end());
+      kv.second.ops.erase(std::unique(kv.second.ops.begin(), kv.second.ops.end()), kv.second.ops.end());
+    }
   }
   std::mt19937_64 rng(1);
   const int trials = (argc > 1 && argv[1][0] != '+') ? atoi(argv[1]) : 6;
@@ -174,19 +224,146 @@ int main(int argc, char **argv) {
   const int lgprf = static_cast<int>(pr->lgprf);
   std::map<std::string, int> uniq;         // core row -> count
   std::map<int, std::vector<std::string>> seq;  // field base -> its core rows
+  std::set<int> hasx;                            // T2: the templates with transformed rows
+  std::map<int, int> flen;                       // field base -> its field rows
+  int ntx = 0;
   int nroute[NREG + 3] = {}, npser = 0, nwb = 0;
   for (auto &kv : tm) {
     const int base = kv.first;
     const tmpl &t = kv.second;
     std::vector<std::string> crow;
+    // T2 (FE68K.md "T"): the template's core rows do what lowering does
+    // (fe68k.cc pla_low_shape, fe68k_scope.hh lower), so a flow whose
+    // lowering is these is a PLA record:
+    //  - an idx field row (bit 60) is two core rows, xk 1 and 2
+    //    (pla68k_cf.vh): sext16 rd, rs1 (the fill puts Xn in srcA, or makes
+    //    a .L index shNadd rd, rs1, Xn) and add rd, rs1, rd (the fill makes
+    //    it shNadd by the scale, or a .L index's nop).  Probed as those field
+    //    uops: the idx row's rd / rs1 functions and ioff, no immediate;
+    //  - gpcaddi rd, b: addi rd, x0, b with ipc 1 (the fill adds the pc), or
+    //    no row when a gjr folds it and nothing else reads its temp;
+    //  - gpushr rs1, b (rd = rs1): addi x31, x0, b (ipc 1) ; st.32.pre.gd
+    //    x31, -4(rs1);
+    //  - gjr through a gpcaddi's register (its own immediate 0): jal x0 with
+    //    the gpcaddi's immediate; gjr x0, b: jal x0, b with ipc 2 (the fill
+    //    subtracts the pc).
+    // An ipc row is probed with its immediate an imm.L from the extension
+    // words (so its routes are found whatever its own immediate is); the
+    // core row keeps the real field row.
+    struct frow {
+      uint64_t row, probe;
+      int xk, ipc;
+    };
+    std::vector<frow> frs;
+    auto fld = [](uint64_t r, int lo, int n) { return static_cast<int>((r >> lo) & ((1ull << n) - 1)); };
+    auto op_of = [&](uint64_t r) { return ((r >> 60) & 1) ? -1 : fld(r, 50, 10); };
+    auto rdk = [&](uint64_t r) { return fld(r, 30, 9); };
+    auto rs1k = [&](uint64_t r) { return fld(r, 21, 9); };
+    auto rs2k = [&](uint64_t r) { return fld(r, 12, 9); };
+    auto creg = [](int c) { return static_cast<uint64_t>(c & 63); };   // a constant register's {sel 0, c}
+    const uint64_t M_OP = 0x3ffull << 50, M_IMMS = (0xffull << 42) | (7ull << 39) | 0xfffull;
+    const uint64_t M_RD = 0x1ffull << 30, M_RS1 = 0x1ffull << 21, M_RS2 = 0x1ffull << 12;
+    auto with_op = [&](uint64_t r, uint64_t o) { return (r & ~M_OP) | (o << 50); };
+    auto probe_of = [&](uint64_t r) { return (r & ~M_IMMS) | (7ull << 42) | (2ull << 39); };
+    auto reads = [&](uint64_t r, int key) {
+      const int o = op_of(r);
+      if (o < 0) return rs1k(r) == key;
+      const uisa::opinfo &oi = uisa::OPS[o];
+      return (oi.reads_rs1 && rs1k(r) == key) || ((oi.reads_rs2 || oi.wb != 0) && rs2k(r) == key) ||
+             (oi.reads_rd && rdk(r) == key);
+    };
+    auto writes = [&](uint64_t r, int key) {
+      const int o = op_of(r);
+      if (o < 0) return rdk(r) == key;
+      return uisa::OPS[o].writes_rd && rdk(r) == key && key != 0;
+    };
+    const bool isx = base >= XB;
+    const auto &R = isx ? xrows : rows;
+    const int fb = isx ? base - XB : base;
+    std::vector<uint64_t> fr(R.begin() + fb, R.begin() + fb + t.len);
+    std::vector<int> fold(t.len, -1);
+    std::vector<bool> drop(t.len, false);
+    {
+      std::map<int, int> konst;
+      for (int k = 0; k < t.len; k++) {
+        const int o = op_of(fr[k]);
+        if (o == uisa::UISA_GJR && konst.count(rs1k(fr[k]))) fold[k] = konst[rs1k(fr[k])];
+        if (o == uisa::UISA_GPCADDI) {
+          konst[rdk(fr[k])] = k;
+        } else if ((o < 0 || uisa::OPS[o].writes_rd) && rdk(fr[k]) != 0) {
+          konst.erase(rdk(fr[k]));
+        }
+      }
+      for (int k = 0; k < t.len; k++) {
+        const int j = fold[k];
+        if (j < 0) continue;
+        const int tk = rdk(fr[j]);
+        if (!((tk >> 6) == 0 && (tk & 63) >= 27 && (tk & 63) <= 31)) continue;   // a flow temp
+        bool rd_ = false;
+        for (int i = j + 1; i < t.len && !rd_; i++) {
+          if (i == k) {
+            if (writes(fr[i], tk)) break;
+            continue;
+          }
+          if (reads(fr[i], tk)) rd_ = true;
+          if (writes(fr[i], tk)) break;
+        }
+        drop[j] = !rd_;
+      }
+    }
+    bool xbad = false;   // (T3: an XSEL template the PLA cannot expand)
     for (int j = 0; j < t.len; j++) {
-      const uint64_t row = rows[base + j];
+      const uint64_t r = fr[j];
+      const int o = op_of(r);
+      if (o < 0) {
+        // (T3: an idx whose base is its own rd -- a PC base, idx t, t, Xn --
+        // would lose the base to the .W sext16 row: low68k's constant fold;
+        // T2a's pla_low_shape rejects a PC base for the opwords' records)
+        if (isx && rdk(r) == rs1k(r)) xbad = true;
+        const uint64_t keep = (7ull << 39) | M_RD | M_RS1;   // ioff, rd, rs1
+        const uint64_t a = (r & keep) | (static_cast<uint64_t>(OP_SEXT16) << 50);
+        const uint64_t b = (r & keep) | (static_cast<uint64_t>(OP_ADD) << 50) | (static_cast<uint64_t>(rdk(r)) << 12);
+        frs.push_back({a, a, 1, 0});
+        frs.push_back({b, b, 2, 0});
+        continue;
+      }
+      if (o == uisa::UISA_GPCADDI) {
+        if (drop[j]) continue;
+        const uint64_t a = with_op(r & ~M_RS1 & ~M_RS2, uisa::UISA_ADDI);
+        frs.push_back({a, probe_of(a), 0, 1});
+        continue;
+      }
+      if (o == uisa::UISA_GPUSHR && rdk(r) == rs1k(r)) {
+        const uint64_t a = with_op((r & ~M_RD & ~M_RS1 & ~M_RS2) | (creg(31) << 30), uisa::UISA_ADDI);
+        const uint64_t st = with_op((r & ~M_IMMS & ~M_RS2) | (creg(31) << 12) | 0xfcull, uisa::UISA_ST_32_PRE_GD);
+        frs.push_back({a, probe_of(a), 0, 1});
+        frs.push_back({st, st, 0, 0});
+        continue;
+      }
+      if (o == uisa::UISA_GJR && fold[j] >= 0 && fld(r, 42, 8) == 0 && fld(r, 0, 12) == 0) {
+        const uint64_t g = fr[fold[j]];
+        const uint64_t a = with_op((r & ~M_IMMS & ~M_RD & ~M_RS1 & ~M_RS2) | (g & M_IMMS), uisa::UISA_JAL);
+        frs.push_back({a, a, 0, 0});
+        continue;
+      }
+      if (o == uisa::UISA_GJR && rs1k(r) == 0) {
+        const uint64_t a = with_op(r & ~M_RD & ~M_RS1 & ~M_RS2, uisa::UISA_JAL);
+        frs.push_back({a, probe_of(a), 0, 2});
+        continue;
+      }
+      frs.push_back({r, r, 0, 0});
+    }
+    bool xf = static_cast<int>(frs.size()) != t.len;
+    for (int j = 0; j < static_cast<int>(frs.size()) && !xf; j++) xf = frs[j].row != fr[j] || frs[j].xk || frs[j].ipc;
+    for (int j = 0; j < static_cast<int>(frs.size()); j++) {
+      const uint64_t row = frs[j].row, prow = frs[j].probe;
+      const int xk = frs[j].xk, ipc = frs[j].ipc;
       std::vector<sample> ss;
       for (int op : t.ops) {
         for (int k = 0; k < trials; k++) {
           for (int pd = 0; pd < 2; pd++) {
             sample s;
-            run(row, op, ext(k, pd), pd != 0, 0, s);
+            run(prow, op, ext(k, pd), pd != 0, 0, s);
             ss.push_back(s);
           }
         }
@@ -256,7 +433,7 @@ int main(int argc, char **argv) {
           for (int k = 0; k < trials; k++) {
             for (int pd = 0; pd < 2; pd++) {
               sample s;
-              run(row, op, ext(k, pd), pd != 0, keep, s);
+              run(prow, op, ext(k, pd), pd != 0, keep, s);
               if (!pd) {
                 if (T.empty()) {
                   T = s.t[p];
@@ -276,7 +453,7 @@ int main(int argc, char **argv) {
           for (int k = 0; k < trials; k++) {
             uint64_t w = rng();
             sample s;
-            run(row, op, w, true, keep, s);
+            run(prow, op, w, true, keep, s);
             int ps = (s.t[p] == T) ? 0 : (s.t[p] == P) ? 1 : -2;
             if (ps == -2 || (pser >= 0 && ps != pser)) {
               fprintf(stderr, "gen_cf: row %d part %d: opword %04x: the prediction changes more than serialization\n",
@@ -292,28 +469,66 @@ int main(int argc, char **argv) {
         std::string c = bits_u(row, ROW_W) + (p ? "1" : "0") + (pser ? "1" : "0");
         for (int f = 0; f < NREG; f++) c += bits_u(static_cast<uint64_t>(route[f]), 2);
         for (int f = 0; f < 3; f++) c += iroute[f] ? "1" : "0";
+        c += bits_u(static_cast<uint64_t>(xk), 2);
+        c += bits_u(static_cast<uint64_t>(ipc), 2);
         c += T;
         crow.push_back(c);
         uniq[c]++;
       }
     }
-    if (static_cast<int>(crow.size()) != t.clen) {
-      fprintf(stderr, "gen_cf: template at %d: %zu core uops, the map's clen %d\n", base, crow.size(), t.clen);
-      return 1;
+    // (T2: the core rows are the transformed field rows' -- the field map's
+    // clen counts the untransformed ones; gen_cf writes its own)
+    if (isx && (xbad || crow.size() > CLEN_MAX)) {
+      continue;   // (T3: more core uops than a PLA record: its keys stay low68k's)
     }
     seq[base] = crow;
+    if (xf && !isx) {
+      hasx.insert(base);
+      ntx++;
+    }
+    flen[base] = t.len;
   }
   // lay the templates out: longest first, reusing a matching run or the tail
   std::vector<int> order;
   for (auto &kv : seq) order.push_back(kv.first);
-  std::stable_sort(order.begin(), order.end(),
-                   [&](int a, int b) { return seq[a].size() > seq[b].size(); });
+  // (T2: the templates with idx rows last, each at a start of its own: its
+  // field row k is at its core base + k (gen_frows68k.py), and an idx's two
+  // core rows put the two out of step, so it shares only a prefix of another
+  // such template, from that one's base)
+  // (T3: the XSEL templates after both, anywhere a run matches: no field
+  // rows at their core addresses, and their base may be past 4096)
+  auto grp = [&](int b) { return b >= XB ? 2 : hasx.count(b) ? 1 : 0; };
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+    if (grp(a) != grp(b)) return grp(a) < grp(b);
+    return seq[a].size() > seq[b].size();
+  });
   std::vector<std::string> rom;
   std::map<int, int> cbase;
+  std::vector<int> xstarts;
   for (int b : order) {
     const auto &s = seq[b];
     const int n = static_cast<int>(s.size());
     int at = -1;
+    if (hasx.count(b)) {
+      for (int i : xstarts) {
+        bool ok = i + n <= static_cast<int>(rom.size());
+        for (int k = 0; ok && k < n; k++) ok = rom[i + k] == s[k];
+        if (ok) {
+          at = i;
+          break;
+        }
+      }
+      if (at < 0) {
+        at = static_cast<int>(rom.size());
+        for (int k = 0; k < n; k++) rom.push_back(s[k]);
+        // (a fold's dropped gpcaddi can leave fewer core rows than field
+        // rows: unread rows after it keep gen_frows68k's field rows its own)
+        for (int k = n; k < flen[b]; k++) rom.push_back(std::string(s[0].size(), '0'));
+        xstarts.push_back(at);
+      }
+      cbase[b] = at;
+      continue;
+    }
     for (int i = 0; at < 0 && i + n <= static_cast<int>(rom.size()); i++) {
       bool ok = true;
       for (int k = 0; ok && k < n; k++) ok = rom[i + k] == s[k];
@@ -330,15 +545,19 @@ int main(int argc, char **argv) {
       for (int k = ov; k < n; k++) rom.push_back(s[k]);
     }
     cbase[b] = at;
+    if (b < XB && at + n > (1 << ROW_A)) {
+      fprintf(stderr, "gen_cf: opword template %d at core row %d, past the map's %d-bit base\n", b, at, ROW_A);
+      return 1;
+    }
   }
-  if (rom.size() > (1u << ROW_A)) {
-    fprintf(stderr, "gen_cf: %zu core rows, more than the %d-bit address\n", rom.size(), ROW_A);
+  if (rom.size() > (1u << CROW_A)) {
+    fprintf(stderr, "gen_cf: %zu core rows, more than the %d-bit address\n", rom.size(), CROW_A);
     return 1;
   }
   const int cw = static_cast<int>(rom[0].size());
   {
     std::ofstream fs("pla68k_crows.hex"), fy("pla68k_crows_syn.hex");
-    for (int i = 0; i < (1 << ROW_A); i++) {
+    for (int i = 0; i < (1 << CROW_A); i++) {
       const std::string c = i < static_cast<int>(rom.size()) ? rom[i] : std::string(cw, '0');
       fs << to_hex(c) << "\n";
       fy << to_hex(c.substr(0, cw - sim_only)) << "\n";
@@ -389,7 +608,16 @@ int main(int argc, char **argv) {
     char buf[16];
     for (int op = 0; op < 65536; op++) {
       uint64_t m = fmap[op];
-      if ((m >> 23) == 1) m = (m & ~0xfffull) | static_cast<uint64_t>(cbase[static_cast<int>(m & 0xfff)]);
+      if ((m >> 23) == 1) {
+        // (T2: clen is the core rows, an idx's two)
+        const size_t cl = seq[static_cast<int>(m & 0xfff)].size();
+        if (cl > 15) {
+          fprintf(stderr, "gen_cf: opword %04x: %zu core uops, more than clen holds\n", op, cl);
+          return 1;
+        }
+        m = (m & ~(0xfull << 19) & ~0xfffull) | (static_cast<uint64_t>(cl) << 19) |
+            static_cast<uint64_t>(cbase[static_cast<int>(m & 0xfff)]);
+      }
       if (mce[op] & 0x8000) {
         const uint64_t w = (mce[op] & 0x7fff) >> 2;
         if ((m >> 23) != 3 || (m & 0x7f0fffull) != 0 || w >= (1u << 13)) {
@@ -405,12 +633,34 @@ int main(int argc, char **argv) {
       fm << buf << "\n";
     }
   }
+  // T3: the XSEL key map (gdec68k): {v [20], clen [19:16], len [15:13],
+  // base [12:0]}, 0 for a key whose flow is not a PLA record
+  int nxk = 0;
+  {
+    std::ofstream fx("pla68k_xmap.hex");
+    char buf[16];
+    fx << "// Generated by pla_tests/gen_cf.cc: XSEL key -> {v, clen, len, core base} (pla68k_cf.vh pla_xkey). Do not edit.\n";
+    for (int key = 0; key < 2048; key++) {
+      const uint64_t m = xfmap[key];
+      uint64_t x = 0;
+      const int b = XB + static_cast<int>(m & 0xfff);
+      if ((m >> 23) == 1 && seq.count(b)) {
+        x = (1ull << 20) | (static_cast<uint64_t>(seq[b].size()) << 16) | (((m >> 16) & 7) << 13) |
+            static_cast<uint64_t>(cbase[b]);
+        nxk++;
+      }
+      snprintf(buf, sizeof buf, "%06llx", static_cast<unsigned long long>(x));
+      fx << buf << "\n";
+    }
+  }
   int core_total = 0;
   for (auto &kv : seq) core_total += static_cast<int>(kv.second.size());
   printf("gen_cf: %d millicode opwords' routines in the map\n", nmce);
   printf("gen_cf: %zu templates, %d core uops (%d writeback halves, %d serialize on a false hit), "
          "%zu distinct, %zu core rows of %d bits (%d in synthesis)\n",
          seq.size(), core_total, nwb, npser, uniq.size(), rom.size(), cw, cw - sim_only);
+  printf("gen_cf: %d templates with T2's transformed rows\n", ntx);
+  printf("gen_cf: %d XSEL keys are PLA records (T3)\n", nxk);
   printf("gen_cf: routed fields:");
   for (int f = 0; f < NREG; f++) printf(" %s %d", REG_N[f], nroute[f]);
   for (int f = 0; f < 3; f++) printf(" %s %d", IMM_N[f], nroute[NREG + f]);

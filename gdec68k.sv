@@ -26,10 +26,21 @@
  *   out_pla    H1: the ROM's pla bit -- the instruction is a PLA record
  *              (fe68k.cc pla_shape, for every extension word gen_ild68k
  *              probes; an indexed EA's never is), when out_known
+ *   out_xpla   T3 (FE68K.md "T"): an XSEL opword whose variant is a PLA
+ *              record: its key (pla68k_xkey.vh, from the opword and the
+ *              first extension word) has an entry in the XSEL key map
+ *              (pla68k_xmap.hex, gen_cf: out_xmap {v, clen[19:16],
+ *              len[15:13], base[12:0]}, read with the length ROM).  It is
+ *              then known, a PLA record of route PLA and class 0, its
+ *              length the ROM's (the variant leaves it as it is)
  *   out_known  the length, route and class are this decoder's: clear for an
  *              opword the ROM does not know, a reserved full-format word, or
  *              a window too short for the extension words or the length */
 `include "pla68k.vh"
+`include "pla68k_xkey.vh"
+`ifndef PLA_XMAP_HEX
+ `define PLA_XMAP_HEX "pla68k_xmap.hex"
+`endif
 
 module gdec68k(input logic clk,
 	       input logic 	   reset,
@@ -59,7 +70,9 @@ module gdec68k(input logic clk,
 		* index in {len[0], base}) */
 	       output pla_map_t 	   out_map,
 	       output logic 	   out_mce_v,
-	       output logic [14:0] out_mce);
+	       output logic [14:0] out_mce,
+	       output logic 	   out_xpla,
+	       output logic [20:0] out_xmap);
 
    logic 		   r_v;
    logic [175:0] 	   r_b;
@@ -80,6 +93,24 @@ module gdec68k(input logic clk,
    assign out_map = w_map;
    assign out_mce_v = (w_map.kind == 3'd3) && w_map.clen[3];
    assign out_mce = {w_map.len[0], w_map.base, 2'b00};
+
+   /* T3: the XSEL key map, read at the same edge by the opword and the
+    * window's first extension word */
+   (* rom_style = "block" *) logic [20:0] xmap [0:2047];
+   initial $readmemh(`PLA_XMAP_HEX, xmap);
+   logic [11:0] t_xk;
+   logic [20:0] r_xq;
+   logic 	r_xkv;
+   assign t_xk = pla_xkey(t_rop, in_b[159:144]);
+   always_ff@(posedge clk)
+     begin
+	if(in_v)
+	  begin
+	     r_xq <= xmap[t_xk[10:0]];
+	     r_xkv <= t_xk[11];
+	  end
+     end
+   assign out_xmap = r_xq;
 
    always_ff@(posedge clk)
      begin
@@ -107,7 +138,7 @@ module gdec68k(input logic clk,
    endfunction
 
    logic [15:0] t_op, t_sw, t_dw;
-   logic 	t_sx, t_dx, t_mv, t_inc, t_short, t_rsvd;
+   logic 	t_sx, t_dx, t_mv, t_inc, t_short, t_rsvd, t_full, t_xpla;
    logic [5:0] 	t_soff, t_doff, t_blen, t_len;
    logic [3:0] 	t_smore, t_dmore;
 
@@ -136,15 +167,19 @@ module gdec68k(input logic clk,
 	t_short = (t_sx && ({1'b0, r_n} < t_soff + 6'd2)) || (t_dx && ({1'b0, r_n} < t_doff + 6'd2)) ||
 		  ({1'b0, r_n} < t_len);
 	t_rsvd = (t_sx && ext_rsvd(t_sw)) || (t_dx && ext_rsvd(t_dw));
-	out_known = !t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22);
+	t_full = (t_sx && t_sw[8]) || (t_dx && t_dw[8]);
+	/* (T3: an XSEL variant that is a PLA record, brief words only) */
+	t_xpla = r_xkv && r_xq[20] && t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_full;
+	out_xpla = t_xpla;
+	out_known = (!t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22)) || t_xpla;
 	out_fixed = !t_inc && (t_blen != 6'd0) && (t_len <= 6'd22);
 	out_blen = t_blen[4:0];
-	out_full = (t_sx && t_sw[8]) || (t_dx && t_dw[8]);
+	out_full = t_full;
 	out_len = t_len[4:0];
-	out_cls = t_rsvd ? 4'd0 : w_q[5:2];
-	out_route = t_rsvd ? 2'd3 : w_q[1:0];
-	out_pla = w_q[13] && !t_rsvd && !out_full;
-	out_inc = t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd;
+	out_cls = (t_rsvd || t_xpla) ? 4'd0 : w_q[5:2];
+	out_route = t_rsvd ? 2'd3 : t_xpla ? 2'd0 : w_q[1:0];
+	out_pla = (w_q[13] && !t_rsvd && !t_full) || t_xpla;
+	out_inc = t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_xpla;
      end
    assign out_v = r_v;
 

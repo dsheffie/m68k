@@ -50,6 +50,11 @@ endfunction
 
 `include "pla68k.vh"
 
+/* T3 (FE68K.md "T"): the core-row ROM's address (pla_tests/gen_cf.cc): an
+ * opword's template is below 4096 (pla_map_t base), an XSEL variant's
+ * (pla68k_xmap.hex) may be above */
+localparam PLA_CROW_A = 13;
+
 /* PLA slice: an instruction the uop sequencer expands itself, from the PLA
  * ROM (pla68k_rows.sv): the decode output register's record of it.  base /
  * len are its PLA map entry (pla68k_map.hex); the prediction is its last
@@ -64,7 +69,7 @@ typedef struct packed {
    logic [`LG_BPU_TBL_SZ-1:0] bpu;
    logic [5:0] frec;     /* R2: uop.vh frec */
    logic [63:0] tag;
-   logic [PLA_ROW_A-1:0] base;
+   logic [PLA_CROW_A-1:0] base;
    logic [2:0] len;
 } pla_rec_t;
 

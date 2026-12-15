@@ -115,7 +115,7 @@ VFLAGS_EXTRA += +define+FE_SHADOW
 endif
 
 # the PLA slice's ROM images ($readmemh): absolute, as runs start elsewhere
-VFLAGS_EXTRA += +define+PLA_MAP_HEX=\"$(abspath pla68k_map.hex)\" +define+PLA_CROWS_HEX=\"$(abspath pla68k_crows_v.hex)\" +define+PLA_CRIX_HEX=\"$(abspath pla68k_crix.hex)\" +define+PLA_FROWS_HEX=\"$(abspath pla68k_frows.hex)\" +define+PLA_XIDX_HEX=\"$(abspath pla68k_xidx.hex)\" +define+PLA_XDIR_HEX=\"$(abspath pla68k_xdir.hex)\" +define+PLA_XROWS_HEX=\"$(abspath pla68k_xrows.hex)\" +define+PLA_DVEC_HEX=\"$(abspath pla68k_dvec.hex)\"
+VFLAGS_EXTRA += +define+PLA_MAP_HEX=\"$(abspath pla68k_map.hex)\" +define+PLA_CROWS_HEX=\"$(abspath pla68k_crows_v.hex)\" +define+PLA_CRIX_HEX=\"$(abspath pla68k_crix.hex)\" +define+PLA_FROWS_HEX=\"$(abspath pla68k_frows.hex)\" +define+PLA_XIDX_HEX=\"$(abspath pla68k_xidx.hex)\" +define+PLA_XDIR_HEX=\"$(abspath pla68k_xdir.hex)\" +define+PLA_XROWS_HEX=\"$(abspath pla68k_xrows.hex)\" +define+PLA_DVEC_HEX=\"$(abspath pla68k_dvec.hex)\" +define+PLA_XMAP_HEX=\"$(abspath pla68k_xmap.hex)\"
 VFLAGS_EXTRA += +define+CMAP_L1_HEX=\"$(abspath pla68k_cmap_l1.hex)\" +define+CMAP_L2_HEX=\"$(abspath pla68k_cmap_l2.hex)\" +define+MC_ROM_HEX=\"$(abspath mc68k_rom.hex)\"
 
 DEP = $(OBJ:.o=.d)
@@ -213,10 +213,12 @@ uisa-gen :
 .PHONY : pla-gen pla-unit
 # pla-gen: the field rows (gen_pla68k.py), then the core rows and the map the
 # RTL reads (pla_tests/gen_cf.cc: every row through uisa_uop.sv)
+# (T3: gen_xpla68k.py's XSEL templates too: the key map, pla68k_xmap.hex)
 # (gen_cf folds gen_ild68k's millicode entries, mc68k_entry.hex, and length
 # ROM, ild68k_map.hex, into the map: the general decoder's one opword ROM)
 pla-gen : mc68k_entry.hex ild68k_map.hex
 	python3 gen_pla68k.py $(UISA_DIR)/build .
+	python3 gen_xpla68k.py $(UISA_DIR)/build .
 	rm -rf obj_cf
 	$(MAKE) obj_cf/gen_cf
 	obj_cf/gen_cf

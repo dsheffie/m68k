@@ -9305,6 +9305,375 @@ x0 is the zero register).  Every read port is 32:1, not 64:1.  fe_cxx's own
 windows and Mac 3.0B / 2.75B the same instructions in the same cycles as
 W2f, none wrong.
 
+### W2h: a 4-entry routine queue and 10 known registers (2026-12-13)
+
+Measured with counters on the 8 benchmark windows, Mac 3.0B / 2.75B and the
+directed plus interrupt / fault random batches:
+- the routine queue (r_rq_*, a record per routine entry, popped as its
+  gexit retires) never held more than 3 of its 16 (3 for 1,119 cycles in the
+  tests; the benchmarks and Mac never past 2);
+- of the 32 known registers only ten are ever read by a consumer (bx's
+  target, gfault's vector, the record's exception stack): x1, x3-x7, x11,
+  x20, x22 and x48.  x8 is read by bx but never known.
+The queue is now 4 entries (RQ_N, LG_RQ).  It had no full guard; now every
+routine entry (E1, the uncached and zero-divide routines, the decode /
+assist / privilege exceptions, the interrupt) and the drop wait while it is
+full (w_rq_full), and Verilator stops on an overflow.  The known-register
+file keeps those ten (KF_SET, kf_i maps each to a slot); a write to any
+other register leaves nothing known.  The model check (M3) compares the
+known mask within KF_SET, and the sum only when the model knows nothing
+outside it.  fe_cxx's own 23.7K -> 18.0K LUTs, whole design 132.1K ->
+126.5K, flip-flops 47.1K -> 44.7K.  Directed 178 of 179 (fe68k_unit), random
+216 of 216, the 8 benchmark windows and Mac 3.0B / 2.75B the same instructions
+in the same cycles as W2g: nothing a known value fed was lost.
+
+### W3a: the long-flow engine's tables and input (2026-12-13)
+
+Measured: the front end delivers 1.0 uops a cycle on the benchmarks and 0.82 on Mac
+(the raw queue full a quarter of the cycles), and lf68k + lfe68k make 0.19%
+(the benchmarks) and 0.98% (Mac) of the uops.  Inside lfe68k (9.6K LUTs) the area was
+two tables and the input, not the machine:
+- r_fr / r_fw, each register's first reader and writer (64 x 8 bits, three
+  writes a cycle in S_CH_STAT): 5.4K LUTs.  Only x32-x49 are ever looked up
+  (the rename pass's guest register, the cut's guest / PC / SR write or
+  write-back base), so the tables keep those 18; Verilator stops on a
+  lookup outside them.  (Writing them one field a cycle into LUT RAM instead
+  cost bench B 4.5%: its stats pass is hot.)
+- r_in, the 40-uop input latched at start (2.3K flip-flops) and fe_cxx's
+  40-wide mux into it (3.6K LUTs), though the copy pass (S_SPLIT) reads it
+  one uop a cycle.  The engine now reads its input in place (in_ra / in_u,
+  while in_busy): lf68k's MA flow from its LUT RAM (ul_ra / ul_rd: r_ul was
+  2.3K flip-flops behind a 40-entry output), the walker's lanes (no walk
+  starts while in_busy), or the routine word latched in fe_cxx (r_es_w).
+lfe68k 9.6K -> 5.1K LUTs, whole design 126.5K -> 121.2K, flip-flops 44.7K
+-> 39.2K.  Directed 178 of 179 (fe68k_unit), random 216 of 216, the 8 the benchmarks
+windows and Mac 3.0B / 2.75B the same instructions in the same cycles as
+W2h.
+
+## T: the two-path front end (plan, 2026-12-14)
+
+At 0.5-1 uops a cycle the front end is sized for more than it delivers:
+after W3a it is 71K of the 121K LUTs, and most of that is queuing and
+engines the instruction mix barely uses (lf68k + lfe68k make 0.19% of
+the benchmarks' uops, 0.98% of Mac's).  The target is two buffers, two decode paths
+and one signal between the front end and the core.
+
+```
+ IC + BPU --> 22-byte window --> gdec68k --> detected instruction
+                                                  |
+                         +------------------------+----------------+
+                         | PLA path                                | millicode path
+                         v                                         v
+                  decode PLA (<= 4 uops)              millicode ROMs + sequencer
+                         |                                (sequencer FSM)
+                         +------------------> mux <--------------+
+                                               |
+                                               v
+                                    backend (be_dq)  -- credits --> back to the front
+```
+
+### The pieces
+
+- **Window.**  fetch68k's 4-block queue (4 x 543 bits) and its view muxes
+  (view_q / view_spec / view_qn, ~8.8K LUTs) become a 22-byte window (the
+  longest 68k instruction) shifted in from the L1I, with enough fetch-ahead
+  to cover the L1I's latency.  fetch68k + align68k are 17.5K LUTs today.
+- **Detected instruction.**  gdec68k already decodes the window's head in
+  one ROM lookup (391 LUTs + ~17.5 BRAM): length, route (PLA / long flow /
+  millicode / stop), branch class, millicode entry, known.  The detected
+  instruction is that answer with its bytes, pc and prediction.  It goes
+  down exactly one of two paths.
+- **PLA path.**  dec68k's PLA ROM and the hu[] uop builders: one detected
+  instruction, at most 4 core uops (the 4-uop rule), all or nothing.
+- **Millicode path.**  Everything that is not a PLA record: today's
+  millicode routines, and (new) everything low68k, lf68k (MOVEM) and lfe68k
+  (the long flows) lower now.  One sequencer runs one routine at a time,
+  emitting uops into the mux; the next detected instruction waits while it
+  runs, which keeps program order without the mux knowing anything.
+- **Credits.**  The core returns a registered credit count as be_dq frees;
+  the front end keeps the counter (less each push, plus each return).
+  Nothing from the core's same cycle reaches the front end's accept.
+  - PLA: an instruction goes only with credits >= its uop count; its credits
+    are reserved up front, so a 3-4 uop instruction drains over two cycles
+    (W2f: the core takes two a cycle) without stalling half way.  No PLA
+    instruction is ever partly in the core.
+  - Millicode: one credit per uop; the sequencer pauses on zero.  A routine
+    has no bound on its length, so it cannot reserve up front, and need not.
+  dec68k's accept already reads only flops (clen and be_dq_free less this
+  cycle's writes); credits make that a returned count instead of a level.
+
+### What goes away
+
+| Today | Size | In T |
+|---|---|---|
+| fetch68k block queue + view | 4 x 543 bits, ~17.5K LUTs | 22-byte window |
+| dec68k raw queue | 4 entries | gone: a PLA instruction issues from the window on credits |
+| fe_cxx routine queue | 4 entries | gone: one routine at a time |
+| low68k | 10.1K LUTs | gone: its instructions are millicode (for now) |
+| lf68k `r_ul` and lanes | 40 uops, 4.4K LUTs | gone: MOVEM is millicode |
+| lfe68k `r_w` and tables | 192 uops, 5.1K LUTs | gone: the long flows are millicode |
+| lw68k `r_u` | 16 uops | the sequencer's output register (~2 uops) |
+| be_dq | | stays: the one real queue, sized for the credit round trip |
+
+The shape is rv64core's: fetch buffer, decode, allocation queue with a free
+count.
+
+### Steps
+
+1. **Measure first** (done: T1 below).  low68k's instructions are compiled
+   code's everyday forms, not rare ones; millicode for all of them would
+   cost up to 30%.
+2. **low68k -> PLA records, the rest -> millicode** (T1's list 1-4: brief
+   index words, calls and jumps, XSEL, full-format without indirection;
+   routines for what is left); gdec68k's pla bit grows to match; low68k
+   removed.  Tests and the benchmarks / Mac IPC against W3a.
+3. **MOVEM and the long flows -> millicode.**  lf68k and lfe68k removed (and
+   fe_cxx's glue into them: the es mux, r_es_w, the walker's in_busy hold).
+4. **Credits.**  The core's return count and the front end's counter in
+   place of be_dq_free; dec68k's raw queue and the routine queue removed.
+   Check the loss of dec68k's 4 entries does not expose L1I misses or
+   redirects it hid (the same IPC runs).
+5. **The window.**  fetch68k's block queue and view replaced by the 22-byte
+   window feeding gdec68k directly.
+Each step keeps directed / random clean and reports LUTs (whole, fe_cxx)
+and IPC against the step before it.
+
+### T1: what low68k takes, and what millicode would cost it (2026-12-14)
+
+Measured (a sim-only block in fe_cxx.sv, since removed; binaries
+ooo_core.t1b): every take's kind, the cycles from it to the next take
+(occupancy), to its first uop pushed (latency), and its uops; and each
+low68k take's opword.  The 8 benchmark windows (15M cycles) and Mac 3.0B /
+2.75B (40M).
+
+| window | low68k share of insns | first uop: low68k | first uop: millicode | bound |
+|---|---|---|---|---|
+| bench A | 21.0% | 0.78 | 3.28 | +29.6% |
+| bench B | 8.7% | 1.05 | 3.88 | +12.5% |
+| bench C | 5.8% | 0.84 | 3.25 | +8.7% |
+| bench D | 2.8% | 0.93 | 3.36 | +4.8% |
+| bench E | 2.3% | 1.12 | 3.46 | +3.9% |
+| bench F | 11.3% | 0.80 | 3.38 | +18.1% |
+| bench G | 7.1% | 0.99 | 3.30 | +9.8% |
+| bench H | 6.5% | 0.87 | 3.50 | +8.8% |
+| Mac 3.0B | 7.1% | 0.80 | 5.07 | +8.8% |
+| Mac 2.75B | 6.0% | 1.24 | 4.18 | +3.1% |
+
+"First uop" is cycles from the take to its first uop pushed; millicode's
+is today's routine entries (E1).  "Bound" is low68k's takes times the
+difference, over the window's cycles: the added cycles if none of it
+overlapped (the raw queue is full about a quarter of the cycles, so some
+would hide).  low68k's lowerings are short: 1-4 uops for 98% of the benchmarks'
+takes (2: 28%, 3: 57%, 4: 10%); Mac's 87% (12% are 5-7).
+
+What low68k takes is not rare forms but compiled code's everyday ones:
+- the benchmarks (5.8M takes): an indexed EA (d8,An,Xn) 64% (`move.l (a0,d0.w),d0`,
+  `movea.l`, `lea`, `add.l`, `tst.b`; bench A is 92% of these, a fifth of its
+  full-format index words), calls 23% (`jsr abs.l` 10.7%, `jsr (An)` 9%,
+  `jsr d16(pc)`), XSEL variants 13% (`mulu.l`, `bfextu`, `bfins`, `bftst`).
+- Mac (1.25M takes): calls and jumps 73% (`jsr d16(pc)` 43%, `jmp abs.l`
+  10%, `bsr` 10%, `jsr (a0,d0.w)` 6%), `dbcc` 7%, `cmpm.l` 3%, indexed
+  moves / `lea` the rest.
+None has a routine (no millicode entry).
+
+So low68k -> millicode as planned would cost up to ~30% on bench A and 12-18%
+on bench B / bench F.  Decision (2026-12-14): these fit the 4-uop rule, so
+they become **PLA records**, and only the remainder goes to millicode.
+
+Why they are not PLA records today: pla_shape (fe68k.cc) takes a flow
+whose lowering is at most an opcode rename (pla_cov 0 / 1), not an XSEL
+opword, one ICQ instruction, at most 10 bytes and 4 core uops.  low68k's
+are the rest:
+- pla_cov 4 / 5, an index word: lower_idx expands the flow's `idx` from the
+  extension word (Xn, .W / .L, the scale; d8; a full-format word's bd / od,
+  memory indirection);
+- pla_cov 2 / 3, the guest-pc ops: gpushr becomes `addi x31, x0, pc + b ;
+  st.32.pre.gd`, `gjr x0, b` the direct `jal x0, b - pc`, a gpcaddi + gjr the
+  folded `jal` (the immediates are pc-relative, the uop count changes);
+- XSEL, an opword whose extension word picks the flow (`mulu.l` / `divu.l`,
+  the bitfields).
+
+Split of low68k's takes by what would make them PLA records, and the
+bound (as above) if only the rest went to millicode:
+
+| window | brief idx / calls (<= 4 uops) | full-format idx | XSEL | > 4 uops | rest -> mc | rest + full -> mc |
+|---|---|---|---|---|---|---|
+| bench A | 77.2% | 21.5% | 0.6% | 0.7% | +0.4% | +6.7% |
+| bench B | 45.2% | 6.9% | 47.9% | 0.0% | +6.0% | +6.9% |
+| bench C | 67.3% | 31.8% | 0.9% | 0.0% | +0.1% | +2.8% |
+| bench D | 63.3% | 34.0% | 2.7% | 0.0% | +0.1% | +1.8% |
+| bench E | 99.3% | 0.0% | 0.6% | 0.0% | 0.0% | 0.0% |
+| bench F | 31.7% | 35.2% | 33.1% | 0.0% | +6.0% | +12.4% |
+| bench G | 99.6% | 0.0% | 0.4% | 0.0% | 0.0% | 0.0% |
+| bench H | 97.7% | 1.7% | 0.6% | 0.0% | +0.1% | +0.2% |
+| Mac 3.0B | 77.6% | 0.0% | 0.0% | 22.3% | +2.0% | +2.0% |
+| Mac 2.75B | 74.6% | 4.7% | 5.2% | 15.4% | +0.6% | +0.8% |
+
+("rest" is XSEL and > 4 uops.)  the benchmarks' XSEL takes are `mulu.l` 45%,
+`bfextu` 31%, `bfins` 13%, `bftst` 9%.  Mac's over 4 uops: `jsr (a0,d0.w)`
+and `move.l (a0,d0.w),d16(a7)` with a full-format word (51%), `dbne` /
+`dbeq` (33%), `cmpm.l (a1)+,(a0)+` (13%).
+
+So the PLA takes, in order of what they are worth:
+1. **Brief index words.**  The row keeps the `idx` as a row kind the fill
+   expands from the extension word: Xn into the register field (as
+   G_XREG), the scale into the op (add / sh1add / sh2add / sh3add), a .W
+   index a `sext16` row before it (a PC base: the constant `pc + b`).  The
+   uop count depends on bit 11 (.W / .L): either the length ROM reports
+   it, or a .L index takes a filler uop so clen is the opword's alone.
+2. **Calls and jumps.**  The generator writes the lowered form into the
+   rows (gpushr as its two uops, the folded `jal`), and the fill gains the
+   pc-relative immediates (`pc + b`, `b - pc`).  `jsr abs.l` is 10.7% of
+   the benchmarks' low68k takes, `jsr d16(pc)` 43% of Mac's.
+3. **XSEL, as a second-level PLA lookup** (the opword and the extension
+   word's selecting bits): bench B and bench F's +6% each.
+4. **Full-format index words without memory indirection**: as brief, with
+   bd added (an immediate the fill already resolves; gdec68k sizes the
+   words).  bench A's +6.3%, bench F's +6.4%, bench C's +2.7%.  The memory-indirect
+   ones (a load in the middle) stay millicode.
+Millicode keeps: over 4 uops (`dbcc`, `cmpm.l`, memory-indirect full-format
+words), and anything the PLA rows cannot express.  Bound after 1-4: Mac
++0.6-2.0%, the benchmarks ~0.
+
+### T2a: brief index words as PLA records (2026-12-14)
+
+An opword whose flow has an `idx` (an (d8,An,Xn) EA) is now a PLA record
+when its index word is brief, its base a register (not the PC), and
+nothing else of its flow is lowered beyond a rename:
+- fe68k.cc `pla_idx_shape` (pla_probe_at, for pla_cov 4): walks the
+  flow's uops against low68k's lowering (lower_idx: a .W index `sext16 rd,
+  Xn ; shNadd rd, rs1, rd`, a .L one `shNadd rd, rs1, Xn`), the rest
+  unchanged; at most 4 core uops counting an idx as two.  gen_ild68k's pla
+  bit no longer excludes the indexed opwords (it probes brief words);
+  gdec68k's out_pla is already clear for a full-format one, which stays
+  low68k's.  PLA records 35,980 -> 38,660 opwords.
+- gen_cf: an idx field row becomes two core rows (pla_crow_t xk 1 / 2),
+  probed as `sext16 rd, rs1` and `add rd, rs1, rd`; the map's clen counts
+  them.  Templates with idx rows are laid out after the others and share
+  only a prefix of another such template (gen_frows68k's field row k at
+  core base + k).  3,671 -> 3,915 core rows (of 4,096), 724 -> 736
+  distinct; the row is 539 bits (411 in synthesis).
+- pla_cfill (pla68k_cf.vh), from the index word at the row's ioff
+  (pla_xword): xk 1 is `sext16 rd, Xn` (Xn in srcA), or for .L the whole
+  `shNadd rd, rs1, Xn` (Xn in srcB); xk 2 is `shNadd rd, rs1, rd`, or for
+  .L a nop.  dec68k skips that nop row (t_xskip / t_rk: the lanes past it
+  read the next row, so the entry is clen - 1 lanes; the accept reserved
+  clen), so a .L indexed load is 2 core uops in one decode cycle, as
+  low68k's was.  (A first version kept clen fixed with a `.L` copy before
+  the shNadd: bench A -3.9%, bench G -2.1% -- the extra dependent ALU op on the
+  load's address.  The nop alone, still two decode cycles: bench A -0.6%,
+  bench H -1.0%.)
+- dec68k's field-lane check (pla_lane) builds the idx rows' real field
+  uops, so the Verilator check that every PLA lane is uisa_uop's core uop
+  covers them.
+
+Directed 178 of 179 (fe68k_unit), random 216 of 216.  The benchmarks against W3a:
+bench A 0.4002 -> 0.4031 (+0.7%), bench C +0.15%, bench G / bench H +0.1%, the rest
++0.0%.  Mac 3.0B / 2.75B the same IPC to six digits (their brief
+register-base indexed instructions are few: Mac's low68k takes are calls,
+PC-relative and full-format index words).  (ooo_core.t2c)
+
+### T2b: calls and jumps as PLA records (2026-12-14)
+
+The guest-pc ops' lowering (fe68k_scope.hh lower) is now done by the PLA's
+core rows, so JSR / BSR / JMP in every mode of at most 4 core uops are PLA
+records (PLA records 38,660 -> 39,270 opwords):
+- fe68k.cc `pla_low_shape` (replacing T2a's pla_idx_shape, for pla_cov
+  2-4) runs lower()'s fold / drop analysis and walks the flow against
+  lowering: `gpcaddi rd, b` -> `addi rd, x0, pc + b`, or nothing when a gjr
+  folds it and nothing else reads its temp; `gpushr` -> `addi x31, x0, pc +
+  b ; st.32.pre.gd x31, -4(a7)`; a folding `gjr` (its own immediate 0) ->
+  `jal x0, b1`; `gjr x0, b` -> `jal x0, b - pc`; idx as T2a.
+- gen_cf makes the same transforms on each template's field rows (304
+  templates), with pla_crow_t `ipc`: 1 the fill adds the pc to the
+  immediate, 2 subtracts it.  An ipc row is probed with an imm.L from the
+  extension words, so its immediate's routes are found whatever its own
+  immediate; the core row keeps the real field row.  A dropped gpcaddi can
+  leave fewer core rows than field rows: the template is padded with unread
+  rows (gen_frows68k's field row k at core base + k).  3,945 core rows of
+  4,096, 739 distinct, 541 bits (413 in synthesis).
+- dec68k's field-lane check takes the row's last flag from its place (as
+  pla_cfill's plast), not from counting field steps, which a gpushr's two
+  rows and a dropped gpcaddi put out of step.
+
+Directed 178 of 179 (fe68k_unit), random 216 of 216.  The benchmarks against T2a:
++0.0-0.04% (bench A 0.4032, bench C 0.5293, bench G 0.5745, bench H 0.5070).  Mac 3.0B
+0.27155 -> 0.27188 (+0.12%), 2.75B 0.116562 -> 0.116565.  (ooo_core.t2d)
+As expected: low68k lowered these in one cycle too, so T2's gain is not
+IPC but what it lets go -- low68k now takes only full-format and PC-base
+index words, XSEL, and flows over 4 uops (T1's list 3-4 and the rest).
+
+### T3: XSEL variants as PLA records, a second-level lookup (2026-12-14)
+
+MULx.L, DIVx.L and the eight bitfield instructions are PLA records when
+their extension word picks a variant of at most 4 core uops.  The variant,
+the instruction's class and its EA fix the flow, up to the registers the
+opword and the extension word name.  So a second PLA map is indexed by a key
+made from the opword and the first extension word, read beside the opword
+map:
+- `pla68k_xkey.vh` pla_xkey: {cls, ea, xv}, 11 bits.  cls is a bitfield's
+  type (opword 10:8), 8 MULx.L, 9 DIVx.L.  ea is the mode, or 7 + the
+  register for mode 7.  xv is the variant, low68k's t_xv: a bitfield with
+  an immediate offset and width by the bytes it touches, MULx.L ext 11:10,
+  DIVx.L ext 11:10 plus Dr = Dq.
+- gen_xpla68k.py (pla-gen, after gen_pla68k): for every key, the variants
+  of its opwords as one template of field rows.  G_XREG / G_XREG2 (60 / 61)
+  become register selects 5 / 6, checked against the table for every
+  opword: 267 keys, 210 templates, 870 field rows.
+- gen_cf probes them like the opwords' templates (cf_probe through
+  pla_xsub).  It keeps a key when its core rows are at most 4 and no idx
+  row writes its own base: 140 keys.  A PC-indexed EA (`idx t, t, Xn`)
+  would lose the base to the .W sext16 row, which is T2a's exclusion; the
+  first build missed this and a misaligned/faulting random seed caught it
+  (`bfextu (d8,pc,a0.w)`'s fault-frame address).  The rest are DIVx.L with
+  a remainder, MULx.L 64-bit, and bitfields on memory that store or touch 3
+  bytes.  The templates go after the opwords' templates, anywhere a run of
+  rows matches: 3,945 -> 4,183 core rows, 739 -> 806 distinct (the 10-bit
+  dictionary holds 1,024).
+- The core-row address is 13 bits on the decode side only (fe_seq.vh
+  PLA_CROW_A: pla_rec_t base, pla68k_crix, now 8,192 x 40 bits).  An
+  opword's template stays below 4096 (pla_map_t base, low68k's field rows
+  at core addresses); an XSEL template may be above.  gen_cf writes
+  pla68k_xmap.hex (2,048 x {v, clen, len, base[12:0]}).
+- gdec68k reads the key map at the edge it reads the opword map (the key
+  from the input window's opword and first extension word).  On a hit for
+  an inc opword with brief words only, the instruction is known, a PLA
+  record, route PLA, class 0, at the length ROM's length (out_xpla,
+  out_xmap).  fe_cxx's take record (w_dt_map / w_dt_rec) takes its base,
+  len and clen from the key map.  Nothing else changes: w_h2_take is the
+  take, and low68k's own XSEL path sees out_pla and stands aside.
+- The fill: pla_xsub (pla68k_cf.vh) resolves selects 5 / 6 from the first
+  extension word (pla_cfill, dec68k's lane check, cf_probe).  pla_resolve
+  (pla68k_imm.vh) gains the bitfield immediate kinds (bfb, bfm1-4, bfr,
+  bfi) and ik bit 6's byte offset, low68k_fn.vh resolve_at's.
+
+Directed 178 of 179 (fe68k_unit), random 216 of 216, plus 72 more
+misaligned / faulting / cf seeds clean.  The benchmarks against T2b: bench F 0.55970 ->
+0.56014 (+0.08%), the rest the same to five digits (bench B 0.50591).  Mac
+the same to six digits.  (ooo_core.t3b)  As with T2, the IPC is low68k's
+already: its XSEL variants took one cycle too.  Not measured: how many
+XSEL instructions take the new path (the RTL-only runs print no take
+counts).  low68k now takes full-format and PC-base index words, XSEL
+variants over 4 core uops (or with a PC index), and flows over 4 uops.
+
+### Later: a decoded-instruction cache (performance, after T)
+
+Intrater and Spillinger, "Performance Evaluation of a Decoded Instruction
+Cache for Variable Instruction-Length Computers" (ISCA 1992, NS32000): a
+DINC sits between the single decoder and the rest of the pipeline, one
+entry per instruction, tagged by its pc, holding the decoded instruction,
+its next pc / branch target and (optionally) a folded branch condition.  A
+hit skips fetch, the window and decode; a miss decodes through the one
+decoder and fills.  Like a uop cache, but one instruction an entry and no
+trace building.  For T it would cache the detected instruction (or the PLA
+path's uops) by pc, taking the window and gdec68k off the hit path and
+giving a taken branch its target with no decode bubble.  The paper's
+guidance: index with the low pc bits shifted by about log2 of the mean
+instruction length (68k: ~1, mean ~3-4 bytes), at least 8-way (empty and
+colliding sets otherwise), and multi-instruction lines only within a basic
+block (LDINC).  Folding a Bcc into the compare before it was their biggest
+gain (~20% on their pipeline).
+
 ### N8: what is still the model's (2026-12-03)
 
 Measured with the model's per-kind counts (its stats line: "the model's

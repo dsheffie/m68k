@@ -7,8 +7,8 @@
  * C++ model, as their extension words move).
  *
  *   ik    the immediate kind (gen_model.py IK): bits 5:0 the kind, bit 7
- *         negates (bit 6, the bitfield byte offset, is in no PLA row:
- *         gen_pla68k.py checks)
+ *         negates, bit 6 adds the bitfield byte offset (T3: an XSEL
+ *         variant's rows only; gen_pla68k.py checks the opwords' have none)
  *   ioff  the extension word's offset from the instruction address
  *   c     the row's constant (pla_uop_t imm), added to any run-time value
  *   w     the instruction's words at offsets 2, 4, 6, 8: w[15:0] at 2
@@ -40,13 +40,25 @@ function automatic logic [31:0] pla_resolve(input logic [7:0] ik, input logic [2
 	6'd9: v = l32 + 32'd2;                     /* br.L */
 	6'd10: v = s16 + {29'd0, ioff};            /* (d16,PC): from the pc */
 	6'd11: v = s8 + {29'd0, ioff};             /* (d8,PC,Xn) */
+	/* T3: the bitfield kinds, an XSEL variant's (low68k_fn.vh resolve_at;
+	 * BF_PACK(off, wid) = off | wid << 5) */
+	6'd12: v = {30'd0, h[10:9]};                                             /* bfb */
+	6'd13, 6'd14, 6'd15, 6'd16:                                              /* bfm1-4 */
+	  v = {22'd0, h[4:0], 5'(6'd32 - {ik[2:0] - 3'd4, 3'd0} + {3'd0, h[8:6]})};
+	6'd17: v = {22'd0, h[4:0], h[10:6]};                                    /* bfr */
+	6'd18: v = {22'd0, h[4:0], 5'(6'd32 - ((h[4:0] == 5'd0) ? 6'd32 : {1'b0, h[4:0]}))};   /* bfi */
 	default: v = 32'd0;
       endcase
       if(ik[7])
 	begin
 	   v = 32'd0 - v;
 	end
-      pla_resolve = (ik[5:0] == 6'd0) ? c : v + c;
+      v = (ik[5:0] == 6'd0) ? c : v + c;
+      /* (T3: a bitfield's byte offset, ik bit 6, from the first extension
+       * word: low68k.sv's) */
+      if(ik[6] && (ik[5:0] != 6'd0))
+	v = v + {30'd0, w[10:9]};
+      pla_resolve = v;
    end
 endfunction
 

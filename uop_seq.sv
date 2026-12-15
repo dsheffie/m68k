@@ -255,7 +255,7 @@ module uop_seq(clk, reset, ack0, ack1, dq_clear, restart_valid,
 	     n_wv[k] = t_wv[k];
 	     n_wslot[k] = t_wh[k][LG_NS-1:0];
 	     n_wstep[k] = t_ws[k];
-	     t_ra[k] = n_rec[t_wh[k][LG_NS-1:0]].base + PLA_ROW_A'(t_ws[k]);
+	     t_ra[k] = PLA_ROW_A'(n_rec[t_wh[k][LG_NS-1:0]].base) + PLA_ROW_A'(t_ws[k]);
 	  end
 	n_a = (t_restart | dq_clear) ? 2'd0 : t_adv;
      end

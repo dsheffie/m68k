@@ -853,6 +853,155 @@ static bool pla_shape(uint16_t opword, int cov_cls, const lowered &L, uint32_t i
   return cl <= ENTRY_CORE_MAX;
 }
 
+/* T2 (FE68K.md "T"): pla_shape for a flow that lowering does more to than
+ * rename (pla_cov 2-4), when the PLA's core rows (gen_cf) do the same:
+ *   idx      a brief index word on a register base: two rows (pla68k_cf.vh
+ *            xk), sext16 rd, Xn ; shNadd rd, rs1, rd -- or for .L the one
+ *            shNadd rd, rs1, Xn and a skipped nop (lower_idx's)
+ *   gpcaddi  addi rd, x0, pc + b (pla68k_cf.vh ipc 1), or nothing when a gjr
+ *            folds it and nothing else reads its temp (lower's drop)
+ *   gpushr   addi x31, x0, pc + b (ipc 1) ; st.32.pre.gd x31, -4(rs1)
+ *   gjr      through a gpcaddi's register: jal x0, its b (gen_cf folds
+ *            only a gjr whose own immediate is 0); through x0: jal x0,
+ *            b - pc (ipc 2); else as it is
+ * everything else unchanged but an opcode rename; one ICQ instruction, at
+ * most 10 bytes and 4 core uops. */
+static bool pla_low_shape(uint16_t opword, const std::vector<uisa_model::uisa_fuop> &us,
+			  const std::vector<uint32_t> &imms, const std::vector<idx_word> &iw, const lowered &L,
+			  uint32_t pc, uint32_t ilen) {
+  using namespace uisa;
+  if(not(flows::XSEL_INDEX[opword] < 0 and flows::FLOW_KIND[opword] == uisa_model::K_PLA and L.ends.size() == 1 and
+	 ilen <= 10)) {
+    return false;
+  }
+  const size_t n = us.size();
+  /* lower()'s folds and drops */
+  std::vector<int> fold(n, -1), ix(n, -1);
+  std::vector<bool> drop(n, false);
+  int konst[64];
+  for(int &r : konst) {
+    r = -1;
+  }
+  {
+    size_t m = 0;
+    for(size_t k = 0; k < n; k++) {
+      const uisa_model::uisa_fuop &u = us[k];
+      if(u.op == uisa_model::UISA_PSEUDO_IDX) {
+	if(m >= iw.size() or konst[u.rs1] >= 0) {
+	  return false;   /* (a PC base: lower_idx's constant fold, not the PLA's) */
+	}
+	ix[k] = idx_xreg(iw[m++].w);
+	konst[u.rd] = -1;
+	continue;
+      }
+      if(u.op == UISA_GJR and konst[u.rs1] >= 0) {
+	fold[k] = konst[u.rs1];
+      }
+      if(u.op == UISA_GPCADDI) {
+	konst[u.rd] = static_cast<int>(k);
+      }
+      else if(OPS[u.op].writes_rd and u.rd != 0) {
+	konst[u.rd] = -1;
+      }
+    }
+  }
+  for(size_t k = 0; k < n; k++) {
+    const int j = fold[k];
+    if(j < 0 or not is_flow_temp(us[static_cast<size_t>(j)].rd)) {
+      continue;
+    }
+    const int t = us[static_cast<size_t>(j)].rd;
+    bool read = false;
+    for(size_t i = static_cast<size_t>(j) + 1; i < n and not read; i++) {
+      if(i == k) {
+	if(fu_writes(us[i], t)) {
+	  break;
+	}
+	continue;
+      }
+      if(fu_reads(us[i], t, ix[i])) {
+	read = true;
+      }
+      if(fu_writes(us[i], t)) {
+	break;
+      }
+    }
+    drop[static_cast<size_t>(j)] = not read;
+  }
+  static const uint16_t shadd[4] = {UISA_ADD, UISA_SH1ADD, UISA_SH2ADD, UISA_SH3ADD};
+  size_t j = 0, m = 0, cl = 0;
+  auto want = [&](uint16_t op, uint8_t rd, uint8_t rs1, uint8_t rs2, uint32_t imm) {
+    if(j >= L.u.size()) {
+      return false;
+    }
+    const low_uop &l = L.u[j];
+    if(l.op != op or l.rd != rd or l.rs1 != rs1 or l.rs2 != rs2 or l.imm != imm or l.bwb) {
+      return false;
+    }
+    j++;
+    cl += (op >= UISA_ST_8_PRE_H and op <= UISA_ST_32_POST_GA) ? 2 : 1;
+    return true;
+  };
+  for(size_t k = 0; k < n; k++) {
+    const uisa_model::uisa_fuop &u = us[k];
+    if(drop[k]) {
+      continue;
+    }
+    if(u.op == uisa_model::UISA_PSEUDO_IDX) {
+      if(iw[m].full) {
+	return false;
+      }
+      const uint16_t w = iw[m++].w;
+      const uint8_t X = static_cast<uint8_t>(idx_xreg(w));
+      const bool lng = (w & 0x800) != 0;
+      if(not lng and not want(UISA_SEXT16, u.rd, X, 0, 0)) {
+	return false;
+      }
+      if(not want(shadd[(w >> 9) & 3], u.rd, u.rs1, lng ? X : u.rd, 0)) {
+	return false;
+      }
+      if(lng) {
+	cl++;   /* (the skipped nop row is still a row of the entry's clen) */
+      }
+      continue;
+    }
+    if(u.op == UISA_GPCADDI) {
+      if(not want(UISA_ADDI, u.rd, 0, 0, pc + imms[k])) {
+	return false;
+      }
+      continue;
+    }
+    if(u.op == UISA_GPUSHR) {
+      if(u.rd != u.rs1 or not want(UISA_ADDI, FE_TMP, 0, 0, pc + imms[k]) or
+	 not want(UISA_ST_32_PRE_GD, u.rs1, u.rs1, FE_TMP, static_cast<uint32_t>(-4))) {
+	return false;
+      }
+      continue;
+    }
+    if(u.op == UISA_GJR and fold[k] >= 0) {
+      if(u.ik != 0 or u.imm != 0 or not want(UISA_JAL, 0, 0, 0, imms[static_cast<size_t>(fold[k])] + imms[k])) {
+	return false;
+      }
+      continue;
+    }
+    if(u.op == UISA_GJR and u.rs1 == 0) {
+      if(not want(UISA_JAL, 0, 0, 0, imms[k] - pc)) {
+	return false;
+      }
+      continue;
+    }
+    if(j >= L.u.size()) {
+      return false;
+    }
+    const low_uop &l = L.u[j++];
+    if(l.rd != u.rd or l.rs1 != u.rs1 or l.rs2 != u.rs2 or l.imm != imms[k] or l.bwb) {
+      return false;
+    }
+    cl += (l.op >= UISA_ST_8_PRE_H and l.op <= UISA_ST_32_POST_GA) ? 2 : 1;
+  }
+  return j == L.u.size() and m == iw.size() and cl <= ENTRY_CORE_MAX;
+}
+
 /* H1: pla_shape for the instruction at pc whose bytes mem gives (decode's
  * selection, index words, immediates and lowering) */
 static bool pla_probe_at(uisa_model::Mem &mem, uint32_t pc) {
@@ -884,7 +1033,8 @@ static bool pla_probe_at(uisa_model::Mem &mem, uint32_t pc) {
   if(not L.why.empty() or not L.chunk_why.empty() or L.ends.empty() or L.ends.back() + 1 != L.u.size()) {
     return false;
   }
-  return pla_shape(opword, pla_cov(us, imms, iw, L), L, ilen);
+  const int cov = pla_cov(us, imms, iw, L);
+  return (cov >= 2 and cov <= 4) ? pla_low_shape(opword, us, imms, iw, L, pc, ilen) : pla_shape(opword, cov, L, ilen);
 }
 
 /* E1 (FE68K.md "E"): the routine of a millicode instruction at a line's

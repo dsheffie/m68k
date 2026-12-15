@@ -59,7 +59,10 @@ int main(int argc, char **argv) {
 	v |= 1 << 12;
       }
     }
-    if(not f_inc(v) and (v & 3) == 0 and not(v & (1 << 12))) {
+    /* (T2: an indexed opword too -- pla_probe_at's brief index words; a
+     * full-format one is not a record: gdec68k's out_pla is clear with
+     * out_full) */
+    if(not f_inc(v) and (v & 3) == 0) {
       bool all = true;
       for(int i = 0; i < 4 and all; i++) {
 	all = fe68k_pla_probe(op, fills[i]) != 0;

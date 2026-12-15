@@ -20,7 +20,16 @@
  *          imm[31:16], imm[15:0])
  *   pser   a BTB false hit (the prediction on a non-branch) serializes it:
  *          serializing_op and br_type BT_NOTBR, as uisa_uop's
- *   wb2    the second uop of a writeback store */
+ *   wb2    the second uop of a writeback store
+ *   xk     T2 (FE68K.md "T"): half of a brief index word's expansion, from
+ *          the word at the row's ioff (pla_xword), shNadd the scale's add /
+ *          sh1add / sh2add / sh3add.  A .W index: 1 sext16 rd, Xn (Xn in
+ *          srcA), 2 shNadd rd, rs1, rd.  A .L index (lower_idx's one uop):
+ *          1 shNadd rd, rs1, Xn (Xn in srcB), 2 a nop (add x0, x0, x0).
+ *          gen_cf probes them as sext16 rd, rs1 and add rd, rs1, rd.
+ *   ipc    T2: the immediate is pc-relative lowering's (fe68k_scope.hh
+ *          lower): 1 the pc added (gpcaddi / gpushr's addi rd, x0, pc + b),
+ *          2 the pc subtracted (gjr x0, b's jal x0, b - pc) */
 typedef struct packed {
    pla_row_t   f;
    logic       wb2;
@@ -34,8 +43,56 @@ typedef struct packed {
    logic       i_imm;
    logic       i_jmp;
    logic       i_binc;
+   logic [1:0] xk;
+   logic [1:0] ipc;
    uop_t       t;
 } pla_crow_t;
+
+/* T2: an idx row's index word (the extension word at its ioff, as
+ * pla_resolve reads one), its index register (d0-a7: x32-x47) and the
+ * uisa ops of its two rows */
+function automatic logic [15:0] pla_xword(input logic [2:0] ioff, input logic [15:0] op, input logic [63:0] w);
+   logic [79:0] words;
+   begin
+      words = {w, op};
+      pla_xword = words[16 * {1'b0, ioff[2:1]} +: 16];
+   end
+endfunction
+function automatic logic [5:0] pla_xreg(input logic [15:0] x);
+   pla_xreg = 6'd32 + {2'd0, x[15], x[14:12]};
+endfunction
+function automatic uisa_pkg::uisa_op_t pla_xop(input logic [1:0] xk, input logic [15:0] x);
+   uisa_pkg::uisa_op_t sa;
+   begin
+      case(x[10:9])
+	2'd0: sa = uisa_pkg::UISA_ADD;
+	2'd1: sa = uisa_pkg::UISA_SH1ADD;
+	2'd2: sa = uisa_pkg::UISA_SH2ADD;
+	default: sa = uisa_pkg::UISA_SH3ADD;
+      endcase
+      if(xk == 2'd1)
+	pla_xop = x[11] ? sa : uisa_pkg::UISA_SEXT16;
+      else
+	pla_xop = x[11] ? uisa_pkg::UISA_ADD : sa;
+   end
+endfunction
+
+/* T3 (FE68K.md "T"): an XSEL variant as a PLA record.  Its field rows
+ * (gen_xpla68k.py) name the extension word's registers with two more
+ * selects: 5 its bits 14:12, 6 its bits 2:0, as Dn (G_XREG / G_XREG2) */
+function automatic pla_uop_t pla_xsub(input pla_row_t r, input logic [15:0] op, input logic [15:0] e);
+   pla_uop_t u;
+   begin
+      u = pla_sub(r, op);
+      if(r.rd_sel == 3'd5) u.rd = 6'd32 + {3'd0, e[14:12]};
+      if(r.rd_sel == 3'd6) u.rd = 6'd32 + {3'd0, e[2:0]};
+      if(r.rs1_sel == 3'd5) u.rs1 = 6'd32 + {3'd0, e[14:12]};
+      if(r.rs1_sel == 3'd6) u.rs1 = 6'd32 + {3'd0, e[2:0]};
+      if(r.rs2_sel == 3'd5) u.rs2 = 6'd32 + {3'd0, e[14:12]};
+      if(r.rs2_sel == 3'd6) u.rs2 = 6'd32 + {3'd0, e[2:0]};
+      pla_xsub = u;
+   end
+endfunction
 
 /* A core slot: one core uop of a raw-queue entry, as decode writes it into
  * the core's queue (docs/FE68K_RTL.md "Core-form rows").  Every entry is core
@@ -184,10 +241,13 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
    pla_uop_t s;
    logic [31:0] imm;
    logic pred;
+   logic [15:0] x;
    uop_t u;
    begin
-      s = pla_sub(c.f, rec.op);
+      s = pla_xsub(c.f, rec.op, rec.w[15:0]);   /* (T3: an XSEL variant's selects 5 / 6) */
       imm = pla_resolve(s.ik, s.ioff, s.imm, rec.op, rec.w);
+      if(c.ipc == 2'd1) imm = imm + rec.pc;
+      if(c.ipc == 2'd2) imm = imm - rec.pc;
       pred = plast & rec.pred;
       u = c.t;
       u.srcA = cf_reg(c.r_srcA, c.t.srcA, s);
@@ -199,6 +259,30 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
       if(c.i_imm) u.imm = imm[15:0];
       if(c.i_jmp) u.jmp_imm = imm[31:16];
       if(c.i_binc) u.binc = imm[15:0];
+      if(c.xk != 2'd0)
+	begin
+	   x = pla_xword(s.ioff, rec.op, rec.w);
+	   u.uisa_op = pla_xop(c.xk, x);
+	   if((c.xk == 2'd1) && !x[11])
+	     u.srcA = `LG_PRF_ENTRIES'(pla_xreg(x));
+	   if((c.xk == 2'd1) && x[11])
+	     begin
+		u.srcB = `LG_PRF_ENTRIES'(pla_xreg(x));
+		u.srcB_valid = 1'b1;
+	     end
+	   if((c.xk == 2'd2) && x[11])
+	     begin
+		/* (uisa_uop's rd = x0 ALU op) */
+		u.op = NOP;
+		u.is_int = 1'b0;
+		u.srcA = '0;
+		u.srcB = '0;
+		u.dst = '0;
+		u.srcA_valid = 1'b0;
+		u.srcB_valid = 1'b0;
+		u.dst_valid = 1'b0;
+	     end
+	end
       u.pc = rec.pc;
       u.npc = rec.npc;
       u.br_pred = pred;

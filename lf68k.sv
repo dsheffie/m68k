@@ -31,7 +31,7 @@
  * re-run's take (ma) instead writes the flow into ul, a uop a cycle, for the
  * long-flow engine (ma_rdy the cycle it is complete). */
 module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, tag, go, busy, busy_n, n_pieces, lanes, plen,
-	     ma_rdy, ul, un);
+	     ma_rdy, ul_ra, ul_rd, un);
    input logic clk;
    input logic reset;
    input logic flush;                    /* a restart: the flow is dropped */
@@ -49,7 +49,8 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    output fe_lane_t lanes[2][4];         /* (piece 1 is never used) */
    output logic [2:0] plen[2];
    output logic ma_rdy;                  /* the cycle the MA flow in ul is complete */
-   output lfe_u_t ul[40];
+   input logic [5:0] ul_ra;              /* W3a: the MA flow read in place (lfe68k's copy pass) */
+   output lfe_u_t ul_rd;
    output logic [5:0] un;
 
    import uisa_pkg::*;
@@ -538,9 +539,7 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    assign busy_n = !flush && (take || (r_busy && !(t_adv && t_last)) || (r_fill && !t_last));
    assign ma_rdy = r_rdy;
    assign un = t_n;
-   always_comb
-     for(int q = 0; q < NB; q++)
-       ul[q] = r_ul[q];
+   assign ul_rd = r_ul[ul_ra];
 
    always_ff@(posedge clk)
      begin

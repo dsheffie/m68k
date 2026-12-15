@@ -22,7 +22,7 @@
  * point-of-no-return rule cannot cut): the caller stops there, as the
  * model's decode does.  Folding (S7) is off: the engine runs only with
  * no_fold (top.cc's default). */
-module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc, s_frec, s_tag, s_pred, s_ptgt, s_bpu,
+module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_busy, s_pc, s_npc, s_frec, s_tag, s_pred, s_ptgt, s_bpu,
 	      mc_crack, go, busy, busy_n, fail, sys, n_pieces, lanes, plen, pclen);
    input logic clk;
    input logic reset;
@@ -30,7 +30,11 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
    input logic start;
    input logic s_ma, s_pla, s_mc;
    input logic [5:0] s_n;
-   input lfe_u_t s_u[40];
+   /* W3a: the input list is read in place, one uop a cycle at in_ra, while
+    * in_busy (the copy pass): the caller holds it until then */
+   output logic [5:0] in_ra;
+   input lfe_u_t in_u;
+   output logic in_busy;
    input logic [31:0] s_pc, s_npc;
    input logic [5:0] s_frec;
    input logic [63:0] s_tag;
@@ -65,7 +69,6 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 
    /* the state */
    st_t r_st, n_st, r_ret, n_ret, r_ret2, n_ret2;
-   lfe_u_t r_in[NIN];
    logic [5:0] r_in_n;
    logic r_ma, r_pla, r_mc;
    logic [31:0] r_pc, r_npc, r_ptgt;
@@ -98,7 +101,24 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
    /* the scans' results */
    logic [7:0] r_core, n_core, r_nst, n_nst, r_g0, n_g0, r_frn, n_frn, r_frx, n_frx;
    logic r_anyld, n_anyld;
-   logic [7:0] r_fr[64], n_fr[64], r_fw[64], n_fw[64];
+   /* W3a: each register's first reader / writer, kept for x32-x49 only (the
+    * guest registers, PC, SR): the only registers the cut and rename passes
+    * look up (fr_rd / fw_rd; Verilator stops on any other) */
+   localparam int FRN = 18;
+   logic t_frbad;
+   logic [7:0] r_fr[FRN], n_fr[FRN], r_fw[FRN], n_fw[FRN];
+   function automatic logic fr_in(input logic [5:0] x);
+      fr_in = (x >= 6'd32) && (x < 6'd50);
+   endfunction
+   function automatic logic [4:0] fr_i(input logic [5:0] x);
+      fr_i = 5'(x - 6'd32);
+   endfunction
+   function automatic logic [7:0] fr_rd(input logic [5:0] x);
+      fr_rd = fr_in(x) ? r_fr[fr_i(x)] : 8'hff;
+   endfunction
+   function automatic logic [7:0] fw_rd(input logic [5:0] x);
+      fw_rd = fr_in(x) ? r_fw[fr_i(x)] : 8'hff;
+   endfunction
    logic [2:0] r_why, n_why;          /* pnr_check: 0 ok, 1 P1, 2 P3, 3 P4, 4 P2 flags, 5 P2 reg */
    logic [7:0] r_fw_c, n_fw_c, r_c, n_c, r_cur, n_cur, r_cst, n_cst;
    logic r_first, n_first;
@@ -277,6 +297,8 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 	endcase
      end
    assign w_rd = r_w[t_ra];
+   assign in_ra = r_i[5:0];
+   assign in_busy = (r_st == S_SPLIT);
    assign w_i = w_rd;
    assign w_j = w_rd;
    assign w_k = w_rd;
@@ -314,7 +336,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 	  end
 	n_ncp = r_ncp; n_cpi = r_cpi;
 	n_core = r_core; n_nst = r_nst; n_g0 = r_g0; n_frn = r_frn; n_frx = r_frx; n_anyld = r_anyld;
-	for(int r = 0; r < 64; r++)
+	for(int r = 0; r < FRN; r++)
 	  begin
 	     n_fr[r] = r_fr[r];
 	     n_fw[r] = r_fw[r];
@@ -323,6 +345,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 	n_ins_at = r_ins_at; n_del_at = r_del_at; n_ins_u = r_ins_u;
 	n_h = r_h;
 	ss = '0; sc = '0; om = '0; ov = '0; v = '0; tw = '0; fx = 6'd0; ta = 6'd0; tb = 6'd0; rr = 6'd0;
+	t_frbad = 1'b0;
 	wr[0] = 6'd0; wr[1] = 6'd0; fld[0] = 6'd0; fld[1] = 6'd0; fld[2] = 6'd0;
 	reg_w = 1'b0; dup = 1'b0; last = 1'b0; bad = 1'b0; fend = 8'd0; cur = 8'd0; cst = 8'd0; cu = 3'd0; l = '0;
 	case(r_st)
@@ -334,13 +357,13 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 		 begin
 		    n_st = r_ma ? S_SK_LA : S_C_GO;
 		 end
-	       else if(r_ma && lfe_locked(r_in[r_i[5:0]].op))
+	       else if(r_ma && lfe_locked(in_u.op))
 		 begin
 		    n_st = S_FAIL;
 		 end
-	       else if(r_ma && lfe_split(r_in[r_i[5:0]].op))
+	       else if(r_ma && lfe_split(in_u.op))
 		 begin
-		    ss = split_step(r_in[r_i[5:0]], r_sub);
+		    ss = split_step(in_u, r_sub);
 		    n_we = 1'b1; n_wa = r_n; n_wd = ss[63:0];
 		    n_n = r_n + 8'd1;
 		    n_sub = ss[64] ? 6'd0 : r_sub + 6'd1;
@@ -350,7 +373,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 		 end
 	       else
 		 begin
-		    n_we = 1'b1; n_wa = r_n; n_wd = r_in[r_i[5:0]];
+		    n_we = 1'b1; n_wa = r_n; n_wd = in_u;
 		    n_n = r_n + 8'd1;
 		    n_i = r_i + 8'd1;
 		 end
@@ -738,7 +761,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 	       if(r_k == 8'd0)
 		 begin
 		    n_core = 8'd0; n_nst = 8'd0; n_anyld = 1'b0; n_g0 = r_n; n_frn = 8'hff; n_frx = 8'hff;
-		    for(int r = 0; r < 64; r++)
+		    for(int r = 0; r < FRN; r++)
 		      begin
 			 n_fr[r] = 8'hff;
 			 n_fw[r] = 8'hff;
@@ -763,8 +786,8 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 		    fld[0] = w_k.rd; fld[1] = w_k.rs1; fld[2] = w_k.rs2;
 		    for(int q = 0; q < 3; q++)
 		      begin
-			 if((fld[q] != 6'd0) && reads_r(w_k, fld[q]) && (n_fr[fld[q]] == 8'hff)) n_fr[fld[q]] = r_k;
-			 if((fld[q] != 6'd0) && writes_r(w_k, fld[q]) && (n_fw[fld[q]] == 8'hff)) n_fw[fld[q]] = r_k;
+			 if(fr_in(fld[q]) && reads_r(w_k, fld[q]) && (n_fr[fr_i(fld[q])] == 8'hff)) n_fr[fr_i(fld[q])] = r_k;
+			 if(fr_in(fld[q]) && writes_r(w_k, fld[q]) && (n_fw[fr_i(fld[q])] == 8'hff)) n_fw[fr_i(fld[q])] = r_k;
 		      end
 		    n_k = r_k + 8'd1;
 		    if(8'(r_k + 8'd1) >= r_n)
@@ -821,7 +844,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 		    n_st = S_CH_STAT;
 		 end
 	       else if(op_writes_rd(w_i.op) && (w_i.rd >= G_D) && (w_i.rd < G_PC) && (lfe_wb(w_i.op) == 2'd0) &&
-		       (r_fr[w_i.rd] <= r_i) && !(r_fw[w_i.rd] < r_fr[w_i.rd]))
+		       (fr_rd(w_i.rd) <= r_i) && !(fw_rd(w_i.rd) < fr_rd(w_i.rd)))
 		 begin
 		    n_r = w_i.rd;
 		    n_k = 8'd0;
@@ -1010,7 +1033,8 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 		    else if(!last && ((ov.writes_rd && (w_k.rd >= G_D) && (w_k.rd <= G_SR)) || (lfe_wb(w_k.op) != 2'd0)))
 		      begin
 			 rr = (lfe_wb(w_k.op) != 2'd0) ? w_k.rs1 : w_k.rd;
-			 if((r_fr[rr] <= r_k) && !(r_fw[rr] < r_fr[rr]))
+			 t_frbad = !fr_in(rr);
+			 if((fr_rd(rr) <= r_k) && !(fw_rd(rr) < fr_rd(rr)))
 			   n_why = 3'd5;
 		      end
 		    if((r_fw_c == 8'hff) && guest_w(w_k))
@@ -1442,20 +1466,23 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, s_u, s_pc, s_npc
 	  end
 	r_ncp <= n_ncp; r_cpi <= n_cpi;
 	r_core <= n_core; r_nst <= n_nst; r_g0 <= n_g0; r_frn <= n_frn; r_frx <= n_frx; r_anyld <= n_anyld;
-	for(int r = 0; r < 64; r++)
+	for(int r = 0; r < FRN; r++)
 	  begin
 	     r_fr[r] <= n_fr[r];
 	     r_fw[r] <= n_fw[r];
 	  end
+`ifdef VERILATOR
+	if(!reset && t_frbad)
+	  begin
+	     $display("lfe68k W3a: a first reader / writer looked up outside x32-x49");
+	     $stop;
+	  end
+`endif
 	r_why <= n_why; r_fw_c <= n_fw_c; r_c <= n_c; r_cur <= n_cur; r_cst <= n_cst; r_first <= n_first;
 	r_ins_at <= n_ins_at; r_del_at <= n_del_at; r_ins_u <= n_ins_u;
 	r_h <= n_h;
 	if(start)
 	  begin
-	     for(int c = 0; c < NIN; c++)
-	       begin
-		  r_in[c] <= s_u[c];
-	       end
 	     r_in_n <= s_n;
 	     r_ma <= s_ma;
 	     r_pla <= s_pla;
