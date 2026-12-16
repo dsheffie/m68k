@@ -102,7 +102,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    /* T2 (FE68K.md "T"): a .L index's second row (xk 2) is no uop: the
     * decode register's entry skips it (t_xskip, at row t_xp), so its lanes
     * are its clen less that, rows past t_xp one on (the accept reserved the
-    * clen) */
+    * clen).  T4: a full word's nop row too (pla68k_cf.vh pla_xnop) */
    logic t_xskip;
    logic [1:0] t_xp;
    logic [2:0] t_neff;
@@ -137,7 +137,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	for(int r = 3; r >= 0; r--)
 	  begin
 	     x = pla_xword(w_row[r].f.ioff, r_rec[e].op, r_rec[e].w);
-	     if(r_pla[e] && (3'(r) < r_clen[e]) && (w_row[r].xk == 2'd2) && x[11])
+	     if(r_pla[e] && (3'(r) < r_clen[e]) && pla_xnop(w_row[r].xk, x, pla_xbd(w_row[r].f.ioff, r_rec[e].op, r_rec[e].w, x)))
 	       begin
 		  t_xskip = 1'b1;
 		  t_xp = 2'(r);
@@ -168,10 +168,13 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 u = pla_xsub(row, rec.op, rec.w[15:0]);   /* (T3: an XSEL variant's selects 5 / 6) */
 	 /* T2: an idx row's field uop (pla68k_cf.vh xk) */
 	 x = pla_xword(u.ioff, rec.op, rec.w);
-	 if(xk != 2'd0) u.op = 10'(pla_xop(xk, x));
+	 if((xk == 2'd1) || (xk == 2'd2)) u.op = 10'(pla_xop(xk, x));
 	 if((xk == 2'd1) && !x[11]) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
 	 if((xk == 2'd1) && x[11]) u.rs2 = pla_xreg(x);
 	 if((xk == 2'd2) && x[11]) begin u.rd = 6'd0; u.rs1 = 6'd0; u.rs2 = 6'd0; end
+	 /* (T4: a suppressed base: slli rd, Xn, scale; addi rd, Xn, bd for scale 1) */
+	 if((xk == 2'd1) && pla_xbs(x)) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
+	 if((xk == 2'd3) && pla_xbs(x) && (x[10:9] == 2'd0)) u.rs1 = pla_xreg(x);
 	 /* (T2: the row's place, as pla_cfill's plast -- a gpushr's two rows
 	  * and a dropped gpcaddi put the field steps out of step) */
 	 last = plast;
@@ -182,6 +185,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 l.rs1 = u.rs1;
 	 l.rs2 = u.rs2;
 	 l.imm = pla_resolve(u.ik, u.ioff, u.imm, rec.op, rec.w);
+	 if(xk == 2'd3) l.imm = pla_xbd(u.ioff, rec.op, rec.w, x);   /* (T4: addi rd, rd, bd) */
+	 if((xk == 2'd1) && pla_xbs(x)) l.imm = {30'd0, x[10:9]};
 	 if(ipc == 2'd1) l.imm = l.imm + rec.pc;
 	 if(ipc == 2'd2) l.imm = l.imm - rec.pc;
 	 l.pc = rec.pc;
@@ -223,9 +228,9 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	lwb2 = w_row[t_rk[2'(n - 3'd1)]].wb2;
 	for(int r = 0; r < 4; r++)
 	  begin
-	     /* (a writeback store's second row, and an idx's second (T2: xk
-	      * 2), are the field uop of the row before) */
-	     if(w_row[r].wb2 || (w_row[r].xk == 2'd2))
+	     /* (a writeback store's second row, and an idx's second and
+	      * third (T2: xk 2, T4: xk 3), are the field uop of the row before) */
+	     if(w_row[r].wb2 || (w_row[r].xk == 2'd2) || (w_row[r].xk == 2'd3))
 	       fs = fs - 3'd1;
 	     t_fs[r] = fs;
 	     fs = fs + 3'd1;

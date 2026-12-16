@@ -100,6 +100,10 @@ ifneq ($(FE_MODEL),1)
 VFLAGS_EXTRA += +define+FE_RTL_ONLY
 CXXFLAGS += -DFE_RTL_ONLY
 endif
+# SMALL_CONFIG=1: the area-diet configuration (machine.vh SMALL_CONFIG)
+ifeq ($(SMALL_CONFIG),1)
+VFLAGS_EXTRA += +define+SMALL_CONFIG
+endif
 # the guest D-ATC's entries and the second-level ATC's log2 entries (machine.vh)
 ifneq ($(N_GATC_ENTRIES),)
 VFLAGS_EXTRA += +define+N_GATC_ENTRIES=$(N_GATC_ENTRIES)

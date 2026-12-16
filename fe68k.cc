@@ -857,7 +857,11 @@ static bool pla_shape(uint16_t opword, int cov_cls, const lowered &L, uint32_t i
  * rename (pla_cov 2-4), when the PLA's core rows (gen_cf) do the same:
  *   idx      a brief index word on a register base: two rows (pla68k_cf.vh
  *            xk), sext16 rd, Xn ; shNadd rd, rs1, rd -- or for .L the one
- *            shNadd rd, rs1, Xn and a skipped nop (lower_idx's)
+ *            shNadd rd, rs1, Xn and a skipped nop (lower_idx's); T4: a
+ *            full-format one with a .L index, without memory indirection
+ *            or a suppressed index, lower_idx's two uops (shNadd rd, rs1,
+ *            Xn ; addi rd, rd, bd, or with a suppressed base slli rd, Xn,
+ *            scale ; addi rd, rd, bd), a skipped nop for the one it omits
  *   gpcaddi  addi rd, x0, pc + b (pla68k_cf.vh ipc 1), or nothing when a gjr
  *            folds it and nothing else reads its temp (lower's drop)
  *   gpushr   addi x31, x0, pc + b (ipc 1) ; st.32.pre.gd x31, -4(rs1)
@@ -948,16 +952,41 @@ static bool pla_low_shape(uint16_t opword, const std::vector<uisa_model::uisa_fu
       continue;
     }
     if(u.op == uisa_model::UISA_PSEUDO_IDX) {
-      if(iw[m].full) {
-	return false;
-      }
+      const bool full = iw[m].full;
+      const uint32_t bd = iw[m].bd;
       const uint16_t w = iw[m++].w;
       const uint8_t X = static_cast<uint8_t>(idx_xreg(w));
       const bool lng = (w & 0x800) != 0;
+      const int sh = (w >> 9) & 3;
+      if(full) {
+	/* T4: a full-format word with a .L index, without memory indirection
+	 * or a suppressed index: its template's full variant, two rows as
+	 * lower_idx lowers it, one of them a skipped nop at most */
+	if((w & 0x40) or (w & 7) or not lng) {
+	  return false;
+	}
+	if(w & 0x80) {
+	  /* (a suppressed base: lower_idx's constant 0) */
+	  if(sh != 0 and not want(UISA_SLLI, u.rd, X, 0, static_cast<uint32_t>(sh))) {
+	    return false;
+	  }
+	  if(not want(UISA_ADDI, u.rd, sh != 0 ? u.rd : X, 0, bd)) {
+	    return false;
+	  }
+	  cl += (sh == 0) ? 1 : 0;
+	}
+	else {
+	  if(not want(shadd[sh], u.rd, u.rs1, X, 0) or (bd != 0 and not want(UISA_ADDI, u.rd, u.rd, 0, bd))) {
+	    return false;
+	  }
+	  cl += (bd == 0) ? 1 : 0;
+	}
+	continue;
+      }
       if(not lng and not want(UISA_SEXT16, u.rd, X, 0, 0)) {
 	return false;
       }
-      if(not want(shadd[(w >> 9) & 3], u.rd, u.rs1, lng ? X : u.rd, 0)) {
+      if(not want(shadd[sh], u.rd, u.rs1, lng ? X : u.rd, 0)) {
 	return false;
       }
       if(lng) {

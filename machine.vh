@@ -129,6 +129,26 @@
 
 `define BIG_ENDIAN 1
 
+/* SMALL_CONFIG: the area-diet configuration (2026-12-15), for synthesis and
+ * area work while performance is not the goal.  Build it with `make
+ * SMALL_CONFIG=1` (Verilator) or `sv2v -D=SMALL_CONFIG` (synthesis).  The
+ * caches shrink: L1D 64 KB -> 4 KB (inside a page, no colours), L2 512 KB ->
+ * 16 KB, the uisa L1I (unused in m68k mode) 2 x 32 KB -> 2 x 4 KB.  Not
+ * TINY_CORE: its 4 LSU slots are below the 68k front end's flow cut
+ * (fe68k_scope.hh FE68K_FLOW_STORES; core.sv stops on FLOW STORES).
+ * Without it the sizes are the performance configuration. */
+`ifdef SMALL_CONFIG
+ `ifndef LG_L1D_NUM_SETS
+  `define LG_L1D_NUM_SETS 8
+ `endif
+ `ifndef LG_L1I_NUM_SETS
+  `define LG_L1I_NUM_SETS 8
+ `endif
+ `ifndef LG_L2_NUM_SETS
+  `define LG_L2_NUM_SETS 10
+ `endif
+`endif
+
 /* TINY_CORE: a deliberately small core (LSU 4, ALU scheduler 4, L1D 4KB, L1I 2x4KB,
  * L2 16KB; ROB stays 16) for fast synth/impl turnaround when core performance does not
  * matter -- SoC/device bring-up (e.g. Newport).  Sizes passed explicitly still win. */

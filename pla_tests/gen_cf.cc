@@ -143,6 +143,13 @@ int main(int argc, char **argv) {
     std::vector<int> ops;
   };
   const int XB = 1 << 20;
+  // T4 (FE68K.md "T"): an opword template's full-format variant, FB + its
+  // base, for a .L index: the idx's second row (the .L nop) is addi rd, rd,
+  // bd (pla68k_cf.vh xk 3), so it has its brief template's rows.  Laid out
+  // at that one's core base + FOFF, so gdec68k finds it without another
+  // table
+  const int FB = 1 << 21;
+  const int FOFF = 1 << ROW_A;
   const auto xrows = read_hex("pla68k_xfrows.hex");
   const auto xfmap = read_hex("pla68k_xfmap.hex");
   if (xfmap.size() != 2048) {
@@ -175,6 +182,16 @@ int main(int argc, char **argv) {
       std::sort(kv.second.ops.begin(), kv.second.ops.end());
       kv.second.ops.erase(std::unique(kv.second.ops.begin(), kv.second.ops.end()), kv.second.ops.end());
     }
+    // (T4: every opword template with one idx row gets a full variant; the
+    // others are dropped below)
+    std::vector<std::pair<int, tmpl>> fv;
+    for (auto &kv : tm) {
+      if (kv.first >= XB) continue;
+      int nidx = 0;
+      for (int k = 0; k < kv.second.len; k++) nidx += static_cast<int>((rows[kv.first + k] >> 60) & 1);
+      if (nidx == 1) fv.push_back({FB + kv.first, kv.second});
+    }
+    for (auto &f : fv) tm[f.first] = f.second;
   }
   std::mt19937_64 rng(1);
   const int trials = (argc > 1 && argv[1][0] != '+') ? atoi(argv[1]) : 6;
@@ -277,9 +294,10 @@ int main(int argc, char **argv) {
       if (o < 0) return rdk(r) == key;
       return uisa::OPS[o].writes_rd && rdk(r) == key && key != 0;
     };
-    const bool isx = base >= XB;
+    const bool isf = base >= FB;
+    const bool isx = base >= XB && !isf;
     const auto &R = isx ? xrows : rows;
-    const int fb = isx ? base - XB : base;
+    const int fb = isf ? base - FB : isx ? base - XB : base;
     std::vector<uint64_t> fr(R.begin() + fb, R.begin() + fb + t.len);
     std::vector<int> fold(t.len, -1);
     std::vector<bool> drop(t.len, false);
@@ -324,7 +342,15 @@ int main(int argc, char **argv) {
         const uint64_t a = (r & keep) | (static_cast<uint64_t>(OP_SEXT16) << 50);
         const uint64_t b = (r & keep) | (static_cast<uint64_t>(OP_ADD) << 50) | (static_cast<uint64_t>(rdk(r)) << 12);
         frs.push_back({a, a, 1, 0});
-        frs.push_back({b, b, 2, 0});
+        if (isf) {
+          // (T4: a .L index's nop row becomes addi rd, rd, bd: no immediate
+          // of its own, the idx's ioff; probed with an imm.L)
+          const uint64_t c = (r & ((7ull << 39) | M_RD)) | (static_cast<uint64_t>(rdk(r)) << 21) |
+                             (static_cast<uint64_t>(uisa::UISA_ADDI) << 50);
+          frs.push_back({c, probe_of(c), 3, 0});
+        } else {
+          frs.push_back({b, b, 2, 0});
+        }
         continue;
       }
       if (o == uisa::UISA_GPCADDI) {
@@ -481,8 +507,11 @@ int main(int argc, char **argv) {
     if (isx && (xbad || crow.size() > CLEN_MAX)) {
       continue;   // (T3: more core uops than a PLA record: its keys stay low68k's)
     }
+    if (isf && crow.size() > CLEN_MAX) {
+      continue;   // (T4: its full-format words stay low68k's)
+    }
     seq[base] = crow;
-    if (xf && !isx) {
+    if (xf && !isx && !isf) {
       hasx.insert(base);
       ntx++;
     }
@@ -490,7 +519,9 @@ int main(int argc, char **argv) {
   }
   // lay the templates out: longest first, reusing a matching run or the tail
   std::vector<int> order;
-  for (auto &kv : seq) order.push_back(kv.first);
+  for (auto &kv : seq) {
+    if (kv.first < FB) order.push_back(kv.first);   // (T4: the full variants after, at their places)
+  }
   // (T2: the templates with idx rows last, each at a start of its own: its
   // field row k is at its core base + k (gen_frows68k.py), and an idx's two
   // core rows put the two out of step, so it shares only a prefix of another
@@ -505,10 +536,59 @@ int main(int argc, char **argv) {
   std::vector<std::string> rom;
   std::map<int, int> cbase;
   std::vector<int> xstarts;
+  bool fplaced = false;
+  int nfv = 0;
+  // (T4: once the opwords' templates are laid out, each full variant at its
+  // brief template's base + FOFF; a slot two variants share must agree.  The
+  // XSEL templates then go where a run matches or the slots are free:
+  // empty strings)
+  auto place_full = [&]() -> bool {
+    for (auto &kv : seq) {
+      if (kv.first < FB) continue;
+      const int bb = kv.first - FB;
+      if (!cbase.count(bb) || seq[bb].size() != kv.second.size()) {
+        fprintf(stderr, "gen_cf: template %d's full variant has no brief template of its rows\n", bb);
+        return false;
+      }
+      const int at = cbase[bb] + FOFF;
+      const int n = static_cast<int>(kv.second.size());
+      if (static_cast<int>(rom.size()) < at + n) rom.resize(at + n);
+      for (int k = 0; k < n; k++) {
+        if (!rom[at + k].empty() && rom[at + k] != kv.second[k]) {
+          fprintf(stderr, "gen_cf: template %d's full variant conflicts at core row %d\n", bb, at + k);
+          return false;
+        }
+        rom[at + k] = kv.second[k];
+      }
+      cbase[kv.first] = at;
+      nfv++;
+    }
+    return true;
+  };
+  int nlow = 0;   // the opwords' rows: the XSEL templates go after
   for (int b : order) {
     const auto &s = seq[b];
     const int n = static_cast<int>(s.size());
     int at = -1;
+    if (b >= XB && !fplaced) {
+      nlow = static_cast<int>(rom.size());
+      if (!place_full()) return 1;
+      fplaced = true;
+    }
+    if (b >= XB) {
+      for (int i = 0; at < 0 && i + n <= static_cast<int>(rom.size()) + n; i++) {
+        bool ok = i >= nlow || i + n <= nlow;
+        for (int k = 0; ok && k < n; k++) {
+          ok = i + k >= static_cast<int>(rom.size()) || rom[i + k].empty() || rom[i + k] == s[k];
+          if (ok && i + k < nlow && rom[i + k] != s[k]) ok = false;
+        }
+        if (ok) at = i;
+      }
+      if (static_cast<int>(rom.size()) < at + n) rom.resize(at + n);
+      for (int k = 0; k < n; k++) rom[at + k] = s[k];
+      cbase[b] = at;
+      continue;
+    }
     if (hasx.count(b)) {
       for (int i : xstarts) {
         bool ok = i + n <= static_cast<int>(rom.size());
@@ -550,15 +630,26 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  if (!fplaced) {
+    nlow = static_cast<int>(rom.size());
+    if (!place_full()) return 1;
+  }
+  if (nlow > FOFF) {
+    fprintf(stderr, "gen_cf: the opwords' templates take %d core rows, past %d\n", nlow, FOFF);
+    return 1;
+  }
   if (rom.size() > (1u << CROW_A)) {
     fprintf(stderr, "gen_cf: %zu core rows, more than the %d-bit address\n", rom.size(), CROW_A);
     return 1;
   }
   const int cw = static_cast<int>(rom[0].size());
+  for (auto &r : rom) {
+    if (r.empty()) r = std::string(cw, '0');
+  }
   {
     std::ofstream fs("pla68k_crows.hex"), fy("pla68k_crows_syn.hex");
     for (int i = 0; i < (1 << CROW_A); i++) {
-      const std::string c = i < static_cast<int>(rom.size()) ? rom[i] : std::string(cw, '0');
+      const std::string c = (i < static_cast<int>(rom.size()) && !rom[i].empty()) ? rom[i] : std::string(cw, '0');
       fs << to_hex(c) << "\n";
       fy << to_hex(c.substr(0, cw - sim_only)) << "\n";
     }
@@ -653,6 +744,25 @@ int main(int argc, char **argv) {
       fx << buf << "\n";
     }
   }
+  // T4: gdec68k takes an opword's full variant (out_fpla) when it is a PLA
+  // record with the length ROM's ix bit and one indexed EA: every such
+  // opword's template must have one
+  int nfop = 0;
+  for (int op = 0; op < 65536; op++) {
+    const uint64_t m = fmap[op];
+    if ((m >> 23) != 1) continue;
+    const bool pla = (ild[op] >> 13) & 1, ix = (ild[op] >> 12) & 1;
+    const bool mv = ((op >> 14) & 3) == 0 && ((op >> 12) & 3) != 0;
+    const bool sx = ix && (((op >> 3) & 7) == 6 || (op & 63) == 0x3b);
+    const bool dx = ix && mv && (((op >> 6) & 7) == 6 || (((op >> 6) & 7) == 7 && ((op >> 9) & 7) == 3));
+    const int b = static_cast<int>(m & 0xfff);
+    if (!pla || sx == dx) continue;
+    if (!seq.count(FB + b)) {
+      fprintf(stderr, "gen_cf: opword %04x (template %d, %zu core rows) has no full variant\n", op, b, seq[b].size());
+      return 1;
+    }
+    nfop++;
+  }
   int core_total = 0;
   for (auto &kv : seq) core_total += static_cast<int>(kv.second.size());
   printf("gen_cf: %d millicode opwords' routines in the map\n", nmce);
@@ -661,6 +771,7 @@ int main(int argc, char **argv) {
          seq.size(), core_total, nwb, npser, uniq.size(), rom.size(), cw, cw - sim_only);
   printf("gen_cf: %d templates with T2's transformed rows\n", ntx);
   printf("gen_cf: %d XSEL keys are PLA records (T3)\n", nxk);
+  printf("gen_cf: %d full-format variants, %d opwords' full-format index words (T4)\n", nfv, nfop);
   printf("gen_cf: routed fields:");
   for (int f = 0; f < NREG; f++) printf(" %s %d", REG_N[f], nroute[f]);
   for (int f = 0; f < 3; f++) printf(" %s %d", IMM_N[f], nroute[NREG + f]);

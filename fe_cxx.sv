@@ -706,6 +706,7 @@ module fe_cxx(clk,
    logic 	 w_e1take, w_utake, w_ucand, r_unc_assist, r_unc_armed;
    logic [31:0]  r_unc_pc;
    pla_map_t 	 w_gd_map;   /* the opword's PLA map entry, read with the length ROM (gdec68k) */
+   logic 	 w_gd_fpla;   /* T4: a full-format index word's PLA record (gdec68k): its template's full variant */
    logic 	 w_gd_xpla;   /* T3: an XSEL variant that is a PLA record, and its key map entry (gdec68k) */
    logic [20:0]  w_gd_xmap;
    logic [14:0]  w_gd_mce;
@@ -2970,7 +2971,7 @@ module fe_cxx(clk,
    gdec68k gd(.clk(clk), .reset(reset | !m68k_mode), .in_v(r_gd_pc_v), .in_b(w_al_win), .in_n(w_al_n),
 	      .out_v(w_gd_v), .out_known(w_gd_known), .out_full(w_gd_full), .out_len(w_gd_len), .out_route(w_gd_route), .out_cls(w_gd_cls), .out_pla(w_gd_pla), .out_inc(w_gd_inc), .out_fixed(w_gd_fixed), .out_blen(w_gd_blen),
 	      .out_map(w_gd_map), .out_mce_v(w_gd_mce_v), .out_mce(w_gd_mce),
-	      .out_xpla(w_gd_xpla), .out_xmap(w_gd_xmap));
+	      .out_xpla(w_gd_xpla), .out_xmap(w_gd_xmap), .out_fpla(w_gd_fpla));
    fetch68k f4(.clk(clk), .reset(reset), .cmd_v(m68k_mode & r_f4_v), .cmd(w_f4_cmd),
 	       .core_rs_v(m68k_mode & restart_valid), .core_rs_pc(32'(restart_pc)), .core_rs_mc(restart_mc),
 	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words),
@@ -3994,7 +3995,7 @@ module fe_cxx(clk,
 	w_dt_rec.bpu = (w_vf_cls != 3'd0) ? t_bpu_hand : '0;
 	w_dt_rec.frec = {1'b1, w_vf_frec};
 	w_dt_rec.tag = r_next_tag;
-	w_dt_rec.base = w_gd_xpla ? w_gd_xmap[12:0] : {1'b0, w_dt_map.base};
+	w_dt_rec.base = w_gd_xpla ? w_gd_xmap[12:0] : {w_gd_fpla, w_dt_map.base};
 	w_dt_rec.len = w_dt_map.len;
 	w_dhand_n = w_h2_take ? 2'd1 : w_hl_n;
 	for(int f = 0; f < 2; f++)

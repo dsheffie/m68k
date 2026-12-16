@@ -33,6 +33,12 @@
  *              len[15:13], base[12:0]}, read with the length ROM).  It is
  *              then known, a PLA record of route PLA and class 0, its
  *              length the ROM's (the variant leaves it as it is)
+ *   out_fpla   T4: a PLA opword whose one indexed EA has a full-format word
+ *              with a .L index, without memory indirection or a suppressed
+ *              index, its last extension words (nothing after its
+ *              displacement moves), at most 10 bytes: the record is its
+ *              template's full variant (gen_cf: at the core base + 4096, the
+ *              same rows), and out_pla
  *   out_known  the length, route and class are this decoder's: clear for an
  *              opword the ROM does not know, a reserved full-format word, or
  *              a window too short for the extension words or the length */
@@ -72,7 +78,8 @@ module gdec68k(input logic clk,
 	       output logic 	   out_mce_v,
 	       output logic [14:0] out_mce,
 	       output logic 	   out_xpla,
-	       output logic [20:0] out_xmap);
+	       output logic [20:0] out_xmap,
+	       output logic 	   out_fpla);
 
    logic 		   r_v;
    logic [175:0] 	   r_b;
@@ -138,7 +145,8 @@ module gdec68k(input logic clk,
    endfunction
 
    logic [15:0] t_op, t_sw, t_dw;
-   logic 	t_sx, t_dx, t_mv, t_inc, t_short, t_rsvd, t_full, t_xpla;
+   logic 	t_sx, t_dx, t_mv, t_inc, t_short, t_rsvd, t_full, t_xpla, t_fpla;
+   logic [15:0] t_fw;
    logic [5:0] 	t_soff, t_doff, t_blen, t_len;
    logic [3:0] 	t_smore, t_dmore;
 
@@ -171,6 +179,11 @@ module gdec68k(input logic clk,
 	/* (T3: an XSEL variant that is a PLA record, brief words only) */
 	t_xpla = r_xkv && r_xq[20] && t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_full;
 	out_xpla = t_xpla;
+	/* (T4: a full-format word as a PLA record) */
+	t_fw = t_sx ? t_sw : t_dw;
+	t_fpla = w_q[13] && w_q[12] && !t_inc && (t_sx != t_dx) && t_fw[8] && t_fw[11] && !t_fw[6] && (t_fw[2:0] == 3'd0) &&
+		 !t_rsvd && ((t_sx ? t_soff : t_doff) == t_blen - 6'd2) && (t_len <= 6'd10);
+	out_fpla = t_fpla;
 	out_known = (!t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22)) || t_xpla;
 	out_fixed = !t_inc && (t_blen != 6'd0) && (t_len <= 6'd22);
 	out_blen = t_blen[4:0];
@@ -178,7 +191,7 @@ module gdec68k(input logic clk,
 	out_len = t_len[4:0];
 	out_cls = (t_rsvd || t_xpla) ? 4'd0 : w_q[5:2];
 	out_route = t_rsvd ? 2'd3 : t_xpla ? 2'd0 : w_q[1:0];
-	out_pla = (w_q[13] && !t_rsvd && !t_full) || t_xpla;
+	out_pla = (w_q[13] && !t_rsvd && !t_full) || t_xpla || t_fpla;
 	out_inc = t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_xpla;
      end
    assign out_v = r_v;

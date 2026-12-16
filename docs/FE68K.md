@@ -9656,6 +9656,95 @@ XSEL instructions take the new path (the RTL-only runs print no take
 counts).  low68k now takes full-format and PC-base index words, XSEL
 variants over 4 core uops (or with a PC index), and flows over 4 uops.
 
+### T4: full-format index words as PLA records (2026-12-14)
+
+A full-format index word with a .L index, no memory indirection and the
+index not suppressed (I/IS 000, IS 0) is a PLA record when it is the
+instruction's one indexed EA and its last extension words:
+- Each opword template with one idx row has a **full variant** at its core
+  base + 4096 (gen_cf: 74 variants, every one of the 2,680 PLA opwords with
+  one indexed EA; checked against gdec68k's condition).  It is the brief
+  template with the idx's second row (a .L index's nop) replaced by xk 3,
+  `addi rd, rd, bd` (pla68k_cf.vh), so it has the brief template's rows: the
+  same clen, no new map, no table for gdec68k.  The opwords' templates are
+  laid out first (below 4,096), the variants at their places, the XSEL
+  templates in the free rows between: 7,966 core rows of 8,192, 865
+  distinct.
+- The rows do what lower_idx does (fe68k_scope.hh, unchanged; low68k's and
+  lw68k's alike): a register base `shNadd rd, rs1, Xn ; addi rd, rd, bd`,
+  the addi a nop when bd is 0; a suppressed base (BS, lower_idx's constant
+  0) `slli rd, Xn, scale ; addi rd, rd, bd`, or `addi rd, Xn, bd` for scale
+  1 (the slli row a nop).  dec68k skips the one nop row as T2a's
+  (pla_xnop), so a full-format indexed load is the same 2-3 lanes as
+  low68k's lowering.
+- bd is read by the fill from the words after the index word (pla_xbd).
+  pla_resolve's d8 kinds are 0 (and for (d8,PC,Xn) the word's offset) when
+  the word is full-format, as Machine::imm's: a full word's low byte is no
+  displacement.  The first build missed this (the load added the word's
+  flag bits; the directed idx_full test caught it).
+- gdec68k out_fpla: a PLA opword with the ix bit, exactly one indexed EA,
+  its word full-format with a .L index and I/IS 000, IS 0, at the last brief
+  word's place (nothing after its displacements moves: rec.w and the rows'
+  ioffs stay the brief ones), the instruction at most 10 bytes.  fe_cxx's
+  take record sets the base's bit 12.  fe68k.cc pla_low_shape accepts the
+  same (H1).
+
+Rejected on the way: a .W index's full variant would be 5 core uops for a
+load (sext16, shNadd, addi, the load, flags), over the 4-uop rule, so .W
+full words stay low68k's.  A first version made the lowering regular (a
+suppressed base as x0 in the shNadd, the addi always) to need no skip; it
+cost bench A -0.43% and bench C -0.21% with the PLA take off, the extra uops, so the
+PLA follows lower_idx instead.
+
+Measured (a sim-only counter, since removed): the full-format PLA takes in
+15M cycles -- bench A 324K, bench F 372K, bench C 172K, bench D 101K, bench B 45K,
+bench H 8K.  low68k's full-format takes left: bench A 86K (most have no PLA
+opword, e.g. a PC base, or are over 10 bytes), bench C 1.8K (IS 1), the rest
+under 0.5K.  Mac takes almost none: its full words are .W indexes (117K in
+3.0B) or memory-indirect.
+
+Directed 178 of 179 (fe68k_unit), random 216 of 216.  The benchmarks against T3: bench A
+0.40319 -> 0.40362 (+0.11%), bench C 0.52926 -> 0.52966 (+0.08%), bench F
+0.56014 -> 0.56038 (+0.04%), the rest the same to five digits.  Mac the
+same to six digits.  (ooo_core.t4c; t4d is the same without the counter.)
+low68k now takes PC-base index words, .W and memory-indirect full-format
+words, XSEL variants over 4 core uops, and flows over 4 uops.
+
+Synthesized (zen5, ZU7EV, out of context, flatten none), T2a-T4 together
+against W3a: whole design 121,206 -> 121,724 LUTs (+0.4%), flip-flops
+39,236 -> 39,208, block RAM 250 -> 256.5 tiles of 312 (RAMB36 224 -> 230,
+RAMB18 52 -> 53).  dec68k 2,426 -> 3,337 LUTs (the field-lane selects and
+the generalized skip) and 13 -> 18 RAMB36 (the core-row ROM at 8,192 rows);
+gdec68k 391 -> 464; fe_cxx's own logic 16.5K -> 15.8K.  low68k is unchanged
+at 10.1K: it takes fewer instructions but none of its logic is gone yet.
+Same 36 critical warnings as W3a (the core's FP retire ports tied off).
+
+### SMALL_CONFIG: the area-diet configuration (2026-12-15)
+
+Until the work turns back to performance, area is measured on a small
+configuration: `make SMALL_CONFIG=1` (Verilator), `sv2v -D=SMALL_CONFIG` and
+`synth_design -verilog_define SMALL_CONFIG` (Vivado, for the files it reads
+natively).  machine.vh's SMALL_CONFIG shrinks the caches: L1D 64 KB -> 4 KB
+(256 sets, inside a page, so no colours), L2 512 KB -> 16 KB (1,024 lines,
+direct-mapped), and the uisa core's own L1I (unused in m68k mode, but still
+built) 2 x 32 KB -> 2 x 4 KB.  The 68k L1I (l1i68k, 4 KB) is unchanged.
+Without the define the sizes are the performance configuration, and a size
+passed on its own (LG_L1D_NUM_SETS etc.) still wins.
+
+It is not TINY_CORE: TINY_CORE's 4 LSU slots are below the front end's flow
+cut (fe68k_scope.hh FE68K_FLOW_STORES), and with it 52 directed tests and
+every random one stop on core.sv's FLOW STORES check.  Front-end and core
+area knobs can join SMALL_CONFIG later.
+
+Synthesized (smz7, as T4): whole design 121,724 -> 120,114 LUTs, block RAM
+256.5 -> 118.5 tiles (the L2 138 -> 5 RAMB36, the L1D's 4 UltraRAMs gone),
+flip-flops 39,208 -> 39,081.  It fits the ZU3EG's 216 block RAM tiles; the
+front end's 75 RAMB36 and 45 RAMB18 are now most of it.  The caches' LUTs
+are their control, so the LUTs barely move: the front end is 69.6K of the
+120.1K.  Directed 178 of 179 (fe68k_unit), random 216 of 216.  The benchmarks drops
+with the caches (bench A 0.40362 -> 0.24791, bench C 0.52966 -> 0.36274, bench E 0.64170
+-> 0.42986): compare SMALL_CONFIG runs with each other (ooo_core.t4sm).
+
 ### Later: a decoded-instruction cache (performance, after T)
 
 Intrater and Spillinger, "Performance Evaluation of a Decoded Instruction
