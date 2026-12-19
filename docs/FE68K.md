@@ -9789,6 +9789,34 @@ tables: run on the new images, the campaign's binary failed `jsr_full` and
 stopped on a `jsr ([,d2.w*4])` in the Mac ROM, neither of them real.  To
 re-run an old binary, rebuild its tree at its commit first.
 
+### ABCD / SBCD / NBCD as PLA flows (2026-12-19)
+
+The Mac OS window from 2.75B on the RTR binary stopped 28.3M instructions
+in (reference 2,778,294,988) on `abcd.b d5,d5` at pc 0x879e20: the BCD
+instructions were on uisa's millicode list with no routine.  uisa already
+had the guest ops (`abcd` / `sbcd` / `nbcd`, fn 20-22, byte, X in, Z only
+cleared); their semantics match the reference's `bcd_add` / `bcd_sub` on
+every operand pair, X and Z (N from bit 7, V 0; checked exhaustively in
+Python against q800sim's code).
+
+**The flows** (uisa `spec/flows.yaml`): ABCD and SBCD on ADDX's `alu`
+template, NBCD on NEGX's `unary`; off the millicode list.  `tools/flows.py`
+gives ABCD / SBCD ADDX's operand rule (Ry the source, Rx the destination):
+without it they fell to the `Dn,<ea>` rule of AND / OR and `ABCD
+-(A1),-(A0)` became `abcd d0,-(a1)`.  306 opwords move from millicode to
+the PLA (62,310 PLA opwords): ABCD 128, SBCD 128, NBCD 50.  The memory
+forms are 6 uops (ADDX's shape: Ry's decrement and load, Rx's, the op,
+the store; a7 steps by 2 for a byte).
+
+**Tests.** `bcd`: 100 xorshift rounds of all three on registers with a
+random X and Z (invalid digits included), an 8-byte BCD add and subtract
+through `-(Ay),-(Ax)` with Z set first, the `-(A7)` forms, and NBCD on
+Dn, (An), (An)+, -(An), d16(An), abs.L.  Mutant: ABCD's flow on `addx`:
+`bcd` fails at the first `abcd.b d1, d0`.  Directed and random 181 of 182
+(`fe68k_unit`, as before).  The Mac OS window from a q800sim checkpoint at
+2,778,200,000 runs clean past the ABCD to its 60M-cycle limit (12.1M
+instructions, reference 2,790,342,589).
+
 ### Later: a decoded-instruction cache (performance, after T)
 
 Intrater and Spillinger, "Performance Evaluation of a Decoded Instruction

@@ -187,6 +187,11 @@ def addx(size, ry, rx): return [0xd100 | (rx << 9) | (SIZES[size] << 6) | ry]
 def subx(size, ry, rx): return [0x9100 | (rx << 9) | (SIZES[size] << 6) | ry]
 def addx_m(size, ay, ax): return [0xd108 | (ax << 9) | (SIZES[size] << 6) | ay]
 def subx_m(size, ay, ax): return [0x9108 | (ax << 9) | (SIZES[size] << 6) | ay]
+def abcd(ry, rx): return [0xc100 | (rx << 9) | ry]          # ABCD Dy,Dx
+def abcd_m(ay, ax): return [0xc108 | (ax << 9) | ay]        # ABCD -(Ay),-(Ax)
+def sbcd(ry, rx): return [0x8100 | (rx << 9) | ry]          # SBCD Dy,Dx
+def sbcd_m(ay, ax): return [0x8108 | (ax << 9) | ay]        # SBCD -(Ay),-(Ax)
+def nbcd(dst): return [0x4800 | ea6(dst)] + dst[2]          # NBCD <ea>
 def cmpm(size, ay, ax): return [0xb108 | (ax << 9) | (SIZES[size] << 6) | ay]
 def bf(op, ea, offset, width, dn=0):
     """bftst / bfextu / bfchg / bfexts / bfclr / bfffo / bfset / bfins <ea>{#offset:#width}

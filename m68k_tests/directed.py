@@ -364,6 +364,34 @@ def xorshift(r, t):
             move("l", Dn(r), Dn(t)), shift_i("ls", True, "l", 5, t), eor("l", t, Dn(r))]
 
 
+def t_bcd():
+    """ABCD / SBCD / NBCD as PLA flows.  Register forms on xorshift bytes
+    (invalid BCD digits included) with a random X and Z from MOVE to CCR;
+    an 8-byte multi-precision BCD add and subtract through -(Ay),-(Ax)
+    with Z set first (it only clears); the -(A7) forms (a byte step of 2);
+    NBCD on Dn, (An), (An)+, -(An), d16(An) and abs.L"""
+    c = setup_regs()
+    c += [move("l", imm(0x2545f491, "l"), Dn(7)), move("w", imm(99, "w"), Dn(5)), Label("bt")] + xorshift(7, 6)
+    c += [move("l", Dn(7), Dn(0)), move("l", Dn(7), Dn(1)), swap(1), move("l", Dn(7), Dn(2)), shift_i("ls", False, "l", 3, 2),
+          move_to_ccr(Dn(7)), abcd(1, 0), add("l", Dn(0), 3),
+          move_to_ccr(Dn(2)), sbcd(0, 1), add("l", Dn(1), 3),
+          move_to_ccr(Dn(1)), nbcd(Dn(2)), add("l", Dn(2), 3),
+          move_to_ccr(Dn(0)), abcd(0, 0), sbcd(2, 2),
+          dbcc("f", 5, "bt")]
+    # 8-byte BCD numbers: (a0) += (a1), then (a0) -= (a2), low byte last in memory
+    c += [lea(absl(BUF + 0x108), 0), lea(absl(BUF + 0x208), 1), move_to_ccr(imm(0x04, "w"))]
+    c += [abcd_m(1, 0)] * 8
+    c += [lea(absl(BUF + 0x108), 0), lea(absl(BUF + 0x308), 2), move_to_ccr(imm(0x14, "w"))]
+    c += [sbcd_m(2, 0)] * 8
+    # the -(A7) forms: a7 steps by 2 for a byte
+    c += [movea("l", An(7), 5), lea(absl(BUF + 0x400), 7), lea(absl(BUF + 0x480), 4), move_to_ccr(imm(0x04, "w")),
+          abcd_m(7, 4), abcd_m(4, 7), sbcd_m(7, 7), movea("l", An(5), 7)]
+    # NBCD on memory
+    c += [lea(absl(BUF + 0x500), 0), move_to_ccr(imm(0x04, "w")), nbcd(ind(0)), nbcd(post(0)), nbcd(post(0)),
+          nbcd(pre(0)), nbcd(d16(0x10, 0)), nbcd(absl(BUF + 0x520)), move_to_ccr(imm(0x10, "w")), nbcd(Dn(4))]
+    return c
+
+
 def t_ras_repair():
     """a data-dependent branch (a bit of an xorshift sequence) in a
     subroutine, its two paths each ending in an RTS: each mispredict has a
@@ -4230,6 +4258,7 @@ TESTS = {
     "bsr_rts": ("halt", t_bsr_rts, {"ret_mis": 0}),
     "rtd": ("halt", t_rtd, {"ret_mis": 0}),
     "rtr": ("halt", t_rtr, {"ret_mis": 0}),
+    "bcd": ("halt", t_bcd),
     "jsr_an": ("halt", t_jsr_an),
     "jmp_pc": ("halt", t_jmp_pc),
     "rts_corrupt": ("halt", t_rts_corrupt),
