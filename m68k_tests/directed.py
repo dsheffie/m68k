@@ -228,6 +228,26 @@ def t_rtd():
     return c
 
 
+def rtr(): return [0x4e77]                  # RTR
+
+
+def t_rtr():
+    """RTR: CCR from the stacked word, then the return address from 2(a7),
+    a7 += 6.  A loop calls f with every CCR value (d6 = 31..0, X included);
+    f calls g (RTS) first, so the RAS holds two returns, then stacks d6 with
+    a system byte of 0xa7 (RTR must ignore it: SR's upper byte stays put),
+    sets the flags to something else, and returns with RTR.  The caller reads
+    CCR and SR back.  Every return is the RAS's (ret_mis 0)"""
+    c = setup_regs()
+    c += [moveq(0, 2), moveq(31, 6), Label("top"), bsr("f"), move_from_ccr(Dn(5)), move_from_sr(Dn(4)),
+          add("l", Dn(5), 2), dbcc("f", 6, "top"), bra_l("done", "w")]
+    c += [Label("f"), bsr("g"), move("w", Dn(6), Dn(1)), add("w", imm(0xa7e0, "w"), 1), move("w", Dn(1), pre(7)),
+          move_to_ccr(imm(0x0a, "w")), rtr()]
+    c += [Label("g"), addq("l", 1, Dn(3)), rts()]
+    c += [Label("done")]
+    return c
+
+
 def t_jsr_an():
     """JSR through (An), d16(An), abs.L and d16(PC); an indirect JMP (An)
     alternating between two targets (the BTB holds one)"""
@@ -523,6 +543,25 @@ def t_jsr_full():
               moveq(0, 1), jsr(fidx(0, "d1", TB + 0x10, "pre", 0, xl=True, scale=4, bs=True, bdsz=32)), moveq(4, 1)]
     c += [bra_l("jfend", "w"), Label("jfs0"), nop(), addq("l", 1, Dn(2)), rts(), Label("jfs1"), addq("l", 4, Dn(2)), rts(),
           Label("jfend")]
+    return c
+
+
+def t_jsr_full_bs():
+    """JSR / JMP memory indirect with the base suppressed and no bd:
+    ([,Dn.W*4]), the Mac ROM's interrupt dispatch through a low-memory table
+    of handlers (JSR at 0x40809a22, Mac OS 7.5.3).  The table is at LOW +
+    0x100, so the index is (LOW + 0x100) / 4 + k; also with an od, and
+    post-indexed ([bd],Dn.W*4) through a pointer to bs1 at LOW + 0x80"""
+    T = LOW + 0x100
+    c = setup_regs() + [moveq(0, 2), lea_pc("bs0", 0), move("l", An(0), absl(T)),
+                        lea_pc("bs1", 0), move("l", An(0), absl(T + 4)), move("l", An(0), absl(LOW + 0x80))]
+    for k in range(3):
+        c += [move("w", imm(T // 4, "w"), Dn(1)), jsr(fidx(0, "d1", 0, "pre", 0, scale=4, bs=True)), addq("l", 1, Dn(3)),
+              move("w", imm(T // 4 + 1, "w"), Dn(1)), jsr(fidx(0, "d1", 0, "pre", 0, scale=4, bs=True)), addq("l", 2, Dn(3)),
+              move("w", imm(T // 4, "w"), Dn(1)), jsr(fidx(0, "d1", 0, "pre", 2, scale=4, bs=True)), addq("l", 3, Dn(3)),
+              moveq(0, 1), jsr(fidx(0, "d1", LOW + 0x80, "post", 0, scale=4, bs=True)), addq("l", 4, Dn(3))]
+    c += [bra_l("bsend", "w"), Label("bs0"), nop(), addq("l", 1, Dn(2)), rts(), Label("bs1"), addq("l", 4, Dn(2)), rts(),
+          Label("bsend")]
     return c
 
 
@@ -4152,6 +4191,7 @@ TESTS = {
     "cpush_pa": ("halt", t_cpush_pa),
     "cpush_pa_8k": ("halt", lambda: t_cpush_pa(True)),
     "jsr_full": ("halt", t_jsr_full),
+    "jsr_full_bs": ("halt", t_jsr_full_bs),
     "ifetch": ("halt", t_ifetch, {"ifetch_faults": (">=", 13), "itlb_walks": (">=", 10)}),
     "ifetch8k": ("halt", lambda: t_ifetch(True), {"ifetch_faults": (">=", 13)}),
     "mis_divl": ("halt", t_mis_divl, {"mis_xpass": (">=", 16)}),
@@ -4189,6 +4229,7 @@ TESTS = {
     "dbf": ("halt", t_dbf),
     "bsr_rts": ("halt", t_bsr_rts, {"ret_mis": 0}),
     "rtd": ("halt", t_rtd, {"ret_mis": 0}),
+    "rtr": ("halt", t_rtr, {"ret_mis": 0}),
     "jsr_an": ("halt", t_jsr_an),
     "jmp_pc": ("halt", t_jmp_pc),
     "rts_corrupt": ("halt", t_rts_corrupt),

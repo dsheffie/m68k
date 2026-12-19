@@ -9745,6 +9745,50 @@ are their control, so the LUTs barely move: the front end is 69.6K of the
 with the caches (bench A 0.40362 -> 0.24791, bench C 0.52966 -> 0.36274, bench E 0.64170
 -> 0.42986): compare SMALL_CONFIG runs with each other (ooo_core.t4sm).
 
+### RTR as a PLA flow, and an overnight boot campaign (2026-12-19)
+
+**The campaign** (main d1ac695, RTL-only, lockstep against m68k_ref, one
+run at a time):
+
+| Run | Checked | IPC | Reached | Stop |
+|---|---|---|---|---|
+| Debian from reset (5 h) | 1.07B | 0.446 | initramfs, `Starting systemd-udevd` | the time limit |
+| Mac OS 2.75B (System start) | 18.66M | 0.069 | reference 2,768,662,595 | **RTR at 0x4abea: illegal instruction** |
+| Mac OS 50.3M (ROM) | 100.7M+ | 0.155 | the ROM's SCSI Manager | the time limit |
+| Mac OS 2.45B (SCSI scan) | 50.3M+ | 0.120 | the ROM's SCSI scan | the time limit |
+
+No mismatch in any run.  The one stop was a coverage gap: RTR had neither
+a PLA flow nor a millicode routine (it was still on uisa's millicode list,
+which RTD left on 2026-11-29).
+
+**RTR** (uisa `spec/flows.yaml`, next to RTD): `ld.16u.gd x28, 0(a7);
+ld.32.gd T, 2(a7); addi a7, a7, 6; wrccr x28; gjr T, 0`.  CCR takes X N Z
+V C from the stacked word's low byte, and the system byte is ignored, so
+RTR is unprivileged.  Both loads come before a7 changes, so a fault in
+either restarts cleanly.  The gjr's target is loaded from a7, so the RAS
+predicts it like RTS.  Five uops: one template of 5 rows (62,004 PLA
+opwords); `make pla-gen` regenerated the tables (on unchanged main, pla-gen
+reproduces the committed tables byte for byte).
+
+**Tests.** `rtr`: RTR with every CCR value (X included) and a system byte
+of 0xa7 in the stacked word; the RAS holds two returns; `ret_mis` 0.
+`jsr_full_bs`: JSR memory indirect with the base suppressed and no bd,
+`([,d1.w*4])` (the Mac ROM's interrupt dispatch), with an od, and
+post-indexed.  Mutant: the flow without `wrccr`: `rtr` fails, `CCR (X N Z
+V C) does not match : rtl a reference 1f`.  Directed and random 179 of 180
+(`fe68k_unit`, as before).  The Mac OS window from a q800sim checkpoint at
+2,768,600,000 (about 62K instructions before the RTR) runs clean to its
+30M-cycle limit, past it.
+
+**A frozen binary is not self-contained.**  The Makefile compiles the
+absolute paths of the build tree's ROM images into `ooo_core` (`PLA_MAP_HEX`
+and the others, read by `$readmemh` at start-up), while some tables are
+compiled in (`pla68k_frows_rom.sv`).  After `pla-gen` and a rebuild of the
+tree, an older binary reads the new images against its old compiled
+tables: run on the new images, the campaign's binary failed `jsr_full` and
+stopped on a `jsr ([,d2.w*4])` in the Mac ROM, neither of them real.  To
+re-run an old binary, rebuild its tree at its commit first.
+
 ### Later: a decoded-instruction cache (performance, after T)
 
 Intrater and Spillinger, "Performance Evaluation of a Decoded Instruction

@@ -129,10 +129,30 @@ What the counts say:
 3. Video scanout.
 4. SONIC on `dma_engine` + `dma_snoop_shim`; ADB events; ASC.
 
+## The AWS F2 shell (from its documents, 2026-12-18; not yet built or tested)
+
+From the aws-fpga f2 branch and the F2 HDK documents.  The ring model needs
+no DMA engine in the shell.
+
+| Need | F2 path | Notes |
+|---|---|---|
+| Card-to-host rings (the card writes host memory) | PCIM | 512-bit AXI4, physical addresses, full 64 B beats, INCR bursts, no 4 KB crossing.  An 8 us timeout disables PCIM until the AFI is reloaded.  The SDK cannot pin a host buffer or give its address: a small kernel module (`dma_alloc_coherent`) or hugepages plus pagemap.  IOMMU: unverified |
+| Doorbells, card registers | OCL: AppPF BAR0, 32-bit AXI-Lite | Host side `fpga_pci_poke` / `fpga_pci_peek` (`sdk/userspace/include/fpga_pci.h`) |
+| Host-to-card rings (host writes card memory) | PCIS: AppPF BAR4, 512-bit | 64 B beats only; write-combining needs our own mapping |
+| Guest RAM | DDR4, one 64 GB channel | AWS `sh_ddr` wrapper, a 512-bit AXI4 port at 250 MHz.  Also 16 GB HBM on 32 AXI3 channels; its monitor APB ports must be wired or AFI creation fails |
+| Interrupts to the host | 16 MSI-X sources (`cl_sh_apppf_irq_req`) | Needs a host kernel driver we write |
+| Clocks | `clk_main_a0` 250 MHz | Core clocks from the `AWS_CLK_GEN` recipes or our own MMCM |
+| Area | Small Shell: 88% of the VU47P to the CL (no DMA); XDMA Shell: 80% | ~120K LUTs is small here |
+| Simulation | The shell testbench on XSIM, VCS or Questa | Not Verilator |
+
+Erratum: Function Level Reset is broken on F2 (aws-fpga #811).  henry goes
+first as the pipeclean; its F2 CL wrapper is to be reused here.
+
 ## Open questions
 
-- What the AWS shell offers: card-initiated writes into host memory (step
-  1 depends on it), the doorbell path, and card DDR for guest RAM.
+- (The shell: answered above, from the documents only.)  Still open: the
+  host-buffer pinning (a kernel module or hugepages) and whether there is
+  an IOMMU in the way of PCIM's physical addresses.
 - Scanout snoop load: snooping every line of a 640x480x8 frame is about
   19K snoops a frame; at 60 Hz that is 1.2M a second, and the L2 serves a
   snoop only when idle.  If it costs the core, scan at 20-30 Hz, or skip
