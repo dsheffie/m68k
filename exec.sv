@@ -530,13 +530,10 @@ module exec(clk, m68k_mode,
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_ok, n_mem_sched_sd_ok;    /* store data in the l1d */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ret, n_mem_sched_ret;        /* store retired */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_cmt, n_mem_sched_cmt;        /* store commit issued */
-   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ep, n_mem_sched_ep;          /* slot epoch (per alloc) */
    blk_code_t r_mem_sched_blk[N_MEM_SCHED_ENTRIES-1:0];
    blk_code_t n_mem_sched_blk[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_blk_st[N_MEM_SCHED_ENTRIES-1:0];   /* LSU-owned block: stores waited on */
    logic [N_MEM_SCHED_ENTRIES-1:0] n_mem_sched_blk_st[N_MEM_SCHED_ENTRIES-1:0];
-   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ep_snap[N_MEM_SCHED_ENTRIES-1:0];  /* epochs at issue */
-   logic [N_MEM_SCHED_ENTRIES-1:0] n_mem_sched_ep_snap[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_matrix[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] n_mem_sched_matrix[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_entry_rdy, t_mem_elig, t_mem_strict, t_mem_pending, t_mem_st_live;
@@ -556,7 +553,7 @@ module exec(clk, m68k_mode,
    logic [`LG_MEM_SCHED_ENTRIES-1:0] r_mem_uq_lsu_idx;
    logic 	r_mem_uq_lsu_hold, r_mem_uq_commit, r_mem_uq_color;
    logic 	r_restart_color;
-   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_uq_older_st, r_mem_uq_older_ep;
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_uq_older_st;
    /* store data capture */
    logic 	t_sd_go, r_sd_go, r_sd_fp, r_sd_fp_hi, r_sd_zero, r_sd_std;
    /* SPARC std reads its two data registers through the one store-data port on
@@ -676,7 +673,6 @@ module exec(clk, m68k_mode,
 	r_mem_uq_kill <= t_mem_kill;
 	r_mem_uq_color <= r_restart_color;
 	r_mem_uq_older_st <= r_mem_sched_matrix[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] & t_mem_st_live;
-	r_mem_uq_older_ep <= r_mem_sched_ep;
      end
 
    always_ff@(posedge clk)
@@ -3594,12 +3590,10 @@ module exec(clk, m68k_mode,
 	n_mem_sched_sd_ok = r_mem_sched_sd_ok;
 	n_mem_sched_ret = r_mem_sched_ret | t_mem_st_retire;
 	n_mem_sched_cmt = r_mem_sched_cmt;
-	n_mem_sched_ep = r_mem_sched_ep;
 	for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
 	  begin
 	     n_mem_sched_blk[i] = t_blk_release[i] ? BLK_NONE : r_mem_sched_blk[i];
 	     n_mem_sched_blk_st[i] = r_mem_sched_blk_st[i] & ~t_mem_free_entry;
-	     n_mem_sched_ep_snap[i] = r_mem_sched_ep_snap[i];
 	     n_mem_sched_matrix[i] = t_mem_alloc_entry[i] ? t_mem_sched_mask_valid :
 				     (r_mem_sched_matrix[i] & ~t_mem_free_entry);
 	  end
@@ -3616,12 +3610,10 @@ module exec(clk, m68k_mode,
 	     n_mem_sched_mg[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_merge | (t_mem_uq.op == S_CASA) |
 										    (t_mem_uq_plain_store & t_mem_uq.u_src_valid);
 	     n_mem_sched_mv[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_move;
-	     n_mem_sched_ep[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = !r_mem_sched_ep[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
 	  end
 	if(t_mem_issue_addr)
 	  begin
 	     n_mem_sched_issued[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
-	     n_mem_sched_ep_snap[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = r_mem_sched_ep;
 	  end
 	if(t_mem_issue_cmt)
 	  begin
@@ -3640,9 +3632,10 @@ module exec(clk, m68k_mode,
 	     n_mem_sched_issued[mem_rsp_lsu_idx] = 1'b0;
 	     n_mem_sched_blk[mem_rsp_lsu_idx] = mem_blk_code;
 	     /* LSU-owned: the stores to wait on, minus any drained (or slot reused)
-	      * since the l1d compared */
+	      * since the l1d compared: the load's age-matrix row (a reused slot is
+	      * never older; a 1-bit epoch snapshot aliased after two reuses) */
 	     n_mem_sched_blk_st[mem_rsp_lsu_idx] = mem_blk_st & t_mem_st_live & ~t_mem_free_entry &
-						   ~(r_mem_sched_ep ^ r_mem_sched_ep_snap[mem_rsp_lsu_idx]);
+						   r_mem_sched_matrix[mem_rsp_lsu_idx];
 	  end
 	if(mem_wake_valid)
 	  begin
@@ -3722,12 +3715,10 @@ module exec(clk, m68k_mode,
 	     r_mem_sched_sd_ok <= 'd0;
 	     r_mem_sched_ret <= 'd0;
 	     r_mem_sched_cmt <= 'd0;
-	     r_mem_sched_ep <= 'd0;
 	     for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
 	       begin
 		  r_mem_sched_blk[i] <= BLK_NONE;
 		  r_mem_sched_blk_st[i] <= 'd0;
-		  r_mem_sched_ep_snap[i] <= 'd0;
 		  r_mem_sched_matrix[i] <= 'd0;
 	       end
 	  end
@@ -3746,12 +3737,10 @@ module exec(clk, m68k_mode,
 	     r_mem_sched_sd_ok <= n_mem_sched_sd_ok;
 	     r_mem_sched_ret <= n_mem_sched_ret;
 	     r_mem_sched_cmt <= n_mem_sched_cmt;
-	     r_mem_sched_ep <= n_mem_sched_ep;
 	     for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
 	       begin
 		  r_mem_sched_blk[i] <= n_mem_sched_blk[i];
 		  r_mem_sched_blk_st[i] <= n_mem_sched_blk_st[i];
-		  r_mem_sched_ep_snap[i] <= n_mem_sched_ep_snap[i];
 		  r_mem_sched_matrix[i] <= n_mem_sched_matrix[i];
 	       end
 	  end
@@ -3802,7 +3791,6 @@ module exec(clk, m68k_mode,
    always_comb
      begin
 	lsu_sb.live = t_mem_st_live;
-	lsu_sb.epoch = r_mem_sched_ep;
 	lsu_sb.data_ok = r_mem_sched_sd_ok;
 	for(integer j = 0; j < N_MEM_SCHED_ENTRIES; j = j + 1)
 	  begin
@@ -4056,7 +4044,6 @@ module exec(clk, m68k_mode,
 	t_mem_tail.commit = 1'b0;
 	t_mem_tail.restart_id = r_mem_uq_color;
 	t_mem_tail.lsu_older_st = r_mem_uq_older_st;
-	t_mem_tail.lsu_older_ep = r_mem_uq_older_ep;
 `ifdef VERILATOR
 	t_mem_tail.pc = mem_uq.pc;
 	t_mem_tail.uuid = {32'd0, r_cycle[31:0]};   /* r_cycle is now 64b; uuid keeps the low 32 */

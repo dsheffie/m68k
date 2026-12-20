@@ -246,7 +246,6 @@ typedef enum logic [2:0] {
  * its LSU slot, where a load's PA is known, and compares loads against it. */
 typedef struct packed {
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] live;     /* slot holds a plain store */
-   logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] epoch;    /* toggles at each slot allocation */
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] data_ok;  /* store data has landed in the l1d */
    /* matrix[j*N+k] = slot k is older than slot j (the LSU age matrix) */
    logic [(1<<(2*`LG_MEM_SCHED_ENTRIES))-1:0] matrix;
@@ -321,9 +320,8 @@ typedef struct packed {
     * (commits are never dead and are exempt) */
    logic 		       restart_id;
    /* SC/SCD commit: the reservation held at its address pass (write only if set) */
-   /* load: plain stores older than it at issue, with their slot epochs */
+   /* load: plain stores older than it at issue (the l1d also checks its age-matrix row) */
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] lsu_older_st;
-   logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] lsu_older_ep;
 `ifdef VERILATOR
    logic [63:0] 	       uuid;
 `endif

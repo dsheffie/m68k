@@ -1139,7 +1139,7 @@ endfunction
     * check, early ack) writes its PA/mask/op/cacheability here; its data arrives
     * separately from the LSU (lsu_sb.data_*).  The LSU owns liveness, age,
     * retirement and drain; a load compares against the slots its LSU entry saw as
-    * older stores at issue (lsu_older_st), still holding the same store (epoch). */
+    * older stores at issue (lsu_older_st) that its age-matrix row still marks older. */
    localparam N_LSU = 1 << `LG_MEM_SCHED_ENTRIES;
    logic [`PA_WIDTH-1:0] r_sb_pa[N_LSU-1:0];
    logic [`LG_L1D_NUM_SETS-1:0] r_sb_idx[N_LSU-1:0];   /* the store's L1D set (C2) */
@@ -1216,7 +1216,9 @@ endfunction
 	t_sb_y = 'd0;
 	for(integer j = 0; j < N_LSU; j = j + 1)
 	  begin
-	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & (lsu_sb.epoch[j] == r_req2.lsu_older_ep[j]);
+	     /* the load's age-matrix row: slot j's bit clears when j is freed and
+	      * is never set again by its reuse (a 1-bit epoch aliases after two) */
+	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & lsu_sb.matrix[r_req2.lsu_idx*N_LSU + j];
 	     /* byte overlap line by line: a line crosser (load or store) has bytes in
 	      * its line + 1 too (the _hi masks); two crossers that overlap in the
 	      * second line overlap in the first (both hold its last byte) */
