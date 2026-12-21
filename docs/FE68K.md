@@ -9817,6 +9817,203 @@ Dn, (An), (An)+, -(An), d16(An), abs.L.  Mutant: ABCD's flow on `addx`:
 2,778,200,000 runs clean past the ABCD to its 60M-cycle limit (12.1M
 instructions, reference 2,790,342,589).
 
+### Timing: where to cut the front end (plan, 2026-12-20)
+
+**Measured.** main 5a8abfb, the performance configuration, synthesized,
+placed and routed out of context against a 10 ns clock on
+xczu7ev-ffvc1156-2-e (zen5 /mnt/usb/m68k_synth/f2t; the F2's VU47P is not
+installed there; same UltraScale+ fabric and speed grade): 121.0K LUTs,
+38.2K flip-flops, 254.5 block RAM tiles, 4 UltraRAMs.  The worst path is
+38.5 ns (about 26 MHz), 138 logic levels.  The worst endpoint in each block:
+
+| Block | Worst path | Through |
+|---|---|---|
+| front end, to the predictor's read address | 38.5 ns | the decode window loop, then fetch68k's next lookup |
+| front end, to the next window (`r_al_win`) | 34.2 ns, 116 levels | the decode window loop alone |
+| back end (`exec`) | 20.1 ns, 30 levels | `int_uop` -> integer PRF -> the memory scheduler's `r_mem_sched_blk_st` |
+| D-cache | 16.3 ns, 21 levels | `r_req2` -> dirty / ATC -> `r_core_mem_rsp` |
+| L2 | 14.0 ns, 18 levels | data RAM -> `r_wr_data` |
+
+**The loop.**  The backward signals are few, and most of the take's
+conditions are already registered credits (`w_occ_free`, `w_hn`,
+`r_h2_own`, the busy and armed flags).  The 34 ns is one loop, one
+instruction a cycle:
+
+    r_al_win (+ the opword ROMs' registered answers)
+      -> gdec68k: length, known, PLA, route (the XSEL key, full-format
+         index words' displacements, the row walker's rdy / ok)     ~23 ns
+      -> the take (w_h2_take / w_stake / ...)
+      -> fetch68k stage A: the pop and the verify stage's resteer
+      -> n_dpc (rec68k's end or predicted target)
+      -> align68k over the popped queue -> w_al_win
+      -> cmap68k's L1 LUT ROM -> the L2 block RAM's address        ~11 ns
+    and, for the 38.5 ns path, on into fetch68k stage B's next lookup
+    (nlk_start / nlk_ghr -> the BTB, PHT and indirect tables' read
+    addresses), about 4 ns more.
+
+The take is decided from decode's own output (known, PLA, route, length,
+the walker's answer): the pattern "The 4-uop decode"'s timing lesson
+(FE68K_RTL.md) says to avoid, now one stage earlier.
+
+**Cut 1: fetch takes the pop a cycle late.**  fetch68k applies decode's
+pop and resteer (`dt_*`) from flops, as it already does the verify
+stage's (R3b `vf_*`).  The aligner no longer waits for the pop: it skips
+the queue's blocks that end at or before the decode pc (one compare per
+block, from the registered queue).  A block's slot comes back a cycle
+later (4 blocks, 64 bytes ahead), and a decode resteer reaches fetch a
+cycle later.  This takes fetch68k's lookup (about 4 ns) and the pop out of
+the loop and leaves the predictor's addresses fed from fetch's own flops.
+
+**Cut 2: a registered detected instruction.**  The ideal front end's
+"detected instruction" (fe68k-ideal-fe: the window, then detect, then PLA
+or millicode) becomes a register, or a 2-entry queue, between two stages:
+- **Detect (the only loop):** window -> length -> next decode pc -> align
+  -> the next window and the opword ROMs' addresses.  It advances on its
+  own length and a registered credit (room in the detected queue), never
+  on a take.  A predicted-taken branch's next pc is the block's own
+  prediction (`blk_t` taken / target, from fetch), not rec68k's.
+- **Classify and take (feed-forward):** known, PLA, route, the XSEL map,
+  full-format variants, the verify stage (rec68k), and the takes into the
+  PLA decode, the walker, the long-flow engine and millicode, all from the
+  registered record.  Its corrections (a resteer, a wrong length guess)
+  go back as registered restarts of detect, like R3b's.
+- **Rare lengths leave the loop.**  The loop uses the length ROM's length
+  with brief-format words only.  An opword the ROM marks as not fixed
+  (XSEL with `inc`, an indexed EA's index word, full-format words) stops
+  detect for a cycle or two while a sizer works from a registered copy of
+  the window (gdec68k's full-format logic, moved).  N8's counts put these
+  at a handful per window.
+- The rare next-pc sources (millicode exits, exception and interrupt
+  entries, the MA re-runs: `n_dpc`'s other arms) go through a register,
+  costing a cycle each.
+
+**Then the back end.**  With the front end cut, the back end's 20 ns path,
+through the integer register file into the memory scheduler's
+blocking-store bits, sets the clock.  It ends at the age-matrix logic
+5a8abfb changed; it is the first back-end target.  Rough goal: 50 MHz or
+better first, on the core's own clock (an MMCM on the F2), not the 250 MHz
+`clk_main_a0`.
+
+**Cost to measure, not assume.**  One more cycle between fetch and the core
+on every mispredict and restart, a decode resteer a cycle later, and a
+cycle or two on rare lengths.  Measure IPC on the the benchmarks and Linux / Mac OS
+windows before and after each cut.
+
+**Order.**  Cut 1, then Cut 2's detect / classify split, then the rare
+lengths out of the loop.  After each: directed and random tests, the
+checkpoint IPC, and the f2t run again, so each cut's timing gain and IPC
+cost are known separately.
+
+**The stage budget: no deeper than the D-TLB (dsheffie, 2026-12-20).**  The
+D-ATC's worst paths in the same routed design (atc040, outputs
+registered): into it, `exec`'s `mem_uq` -> the address add -> the CAM
+compare -> `ppn` / `cm`, 15.7 ns and 19 logic levels; out of it, `ppn` ->
+the tag compare -> `r_core_mem_rsp`, 15.7 ns and 21 levels.  So a front-end
+stage gets about 20 logic levels (about 15.5 ns here).  Levels travel
+better than nanoseconds: 85-87% of every path here is routing, from a
+placement made against hopeless 38 ns paths, so all of these shrink once
+the front end is cut.
+
+The front end's segments, register to register, against it:
+
+| Segment | Today | Against ~20 levels |
+|---|---|---|
+| fetch pc -> the predictor's read address | 8.2 ns, 15 levels | fits |
+| the block queue -> the predictor's address | 15.1 ns, 48 levels | over; Cut 1 removes it |
+| the window -> the row walker's flops | 8.1 ns, 17 | fits |
+| the decode pc -> the next window | 9.4 ns, 14 | fits |
+| the decode pc -> the opword ROM's address | 12.1 ns, 24 | at the budget |
+| the block queue -> the opword ROM's address | 13.8 ns, 34 | over in levels |
+| the window -> the decode pc (length, classify, take) | 27.7 ns, 93 | about 4.5 budgets |
+| the ROM's answer -> the decode pc | 25.7 ns, 77 | about 4 budgets |
+
+**What this means for the loop.**  The detect loop cannot be pipelined, so
+it must fit one budget: the ROM's registered answer -> the length -> the
+advance -> the align -> the next window and the next opword's ROM address.
+The align and ROM-address half alone is 14-24 levels today, which leaves
+the length part only a few levels: a mux of the length ROM's fixed length
+(brief-format words) and nothing else.  So in the loop:
+- the length is the ROM's, or the loop stops (`inc`, an index word,
+  full-format words: the sizer, a cycle or two);
+- the window advances by the length relative to itself (a shift by len,
+  merging the queue's next bytes), not by a full 32-bit decode pc, and
+  the pc's add is off the loop;
+- cmap68k's L1 LUT ROM (1,024 x 41) sits on the ROM-address leg; if that
+  leg stays over budget, read L1 for the next window's candidate opwords
+  from the current window (11 even offsets, 11 small LUT ROMs), so the
+  loop picks one with the length.  To measure first.
+
+**The stages, at that budget** (estimates from the segment depths; to be
+measured as each lands):
+
+| Stage | Work | Depth |
+|---|---|---|
+| F1 | fetch pc -> ITLB, L1I, BTB, PHT, indirect table reads | 15 levels today |
+| F2 | the lookup's answer -> the block into the queue | (fetch68k stage B) |
+| D0 detect | the loop above; writes the detected instruction | must fit 20 |
+| D1 classify | known, PLA, route, the XSEL map, full-format variants, rec68k's verify, from D0's registered record | about 1 budget |
+| D2 take | the takes against the registered credits; the PLA row address, the walker's start, the long-flow and millicode entries | about 1 budget |
+| D3 decode | dec68k: rows -> `uisa_uop` -> pack -> the core's `r_dq` (30 levels at the 4-uop decode's timing) | about 1.5: may need its own cut |
+
+That is two stages more than today between the window and the core:
+two more cycles on every mispredict and restart, to be measured on the
+the benchmarks, Linux and Mac OS windows.
+
+**D0 prototype: the loop fits (2026-12-20).**  `detect68k.sv` is the loop
+alone: the registered window and the opword ROM's answer -> the ROM's
+brief-format length (an index word with bit 8 set stops it; a sizer from a
+registered copy of the window gives the length two cycles later) -> the
+end, the block it ends in, a predicted-taken block's target -> three lines
+of fetch68k's queue and an 8-way shift -> the next opword -> cmap68k's L1
+LUT ROM -> L2's address.  It advances on a registered credit (`out_room`)
+and reports the blocks behind the head to fetch from a flop (`pop`).
+Synthesized, placed and routed alone (`detect68k_syn.sv`: its inputs from
+flops), xczu7ev-ffvc1156-2-e, 5 ns clock (zen5 /mnt/usb/m68k_synth/d0):
+1,772 LUTs, 1,227 flip-flops, 17.5 block RAM tiles (cmap68k's L2), worst
+path 5.7 ns and 15-16 logic levels, cmap68k's L2 read -> the length ->
+the next window -> L1 -> L2's address.  The D-TLB's paths are 19-21
+levels, so the loop is inside the budget with room for what the
+prototype leaves out: fault ends and odd pcs, the XSEL key map's read (or
+classify's), and the full design's longer routes.
+
+**D0 shadow (2026-12-20).**  Under Verilator, fe_cxx.sv runs detect68k
+with `SHADOW=1`: each cycle, one step from this front end's state (the
+window, its pc and bytes, gdec68k's ROM answer, the queue view it was
+aligned from), checked at every take whose next decode pc is the take's
+own: the length, the next pc, and the next window over the bytes both
+have.  A next pc that differs where rec68k's verify overrode the blocks'
+prediction (its direction, or a resteer to the decoded target) is counted,
+not an error: detect follows the blocks, and classify corrects.
+
+| Run | Takes checked | Sized slowly | Wrong (length / next pc / window) | Verify overrides |
+|---|---|---|---|---|
+| directed + random, 181 tests | 2,395,315 | 6,133 | 0 / 0 / 0 | 6,333 |
+| random, 3 x 24 seeds (unc+afault+misalign+cf, mmu+cf, unc+misalign) | 1,830,461 | 25,046 | 0 / 0 / 0 | 163,386 |
+| bench A | 8,724,663 | 410,433 (4.7%) | 0 / 0 / 0 | 25,898 |
+| bench B | 7,664,646 | 45,875 | 0 / 0 / 0 | 7,295 |
+| bench C | 9,351,093 | 174,752 (1.9%) | 0 / 0 / 0 | 39,512 |
+| bench D | 10,828,398 | 101,087 | 0 / 0 / 0 | 2,970 |
+| bench E | 10,917,625 | 67 | 0 / 0 / 0 | 4,072 |
+| bench F | 9,451,453 | 372,096 (3.9%) | 0 / 0 / 0 | 8,185 |
+| bench G | 8,982,848 | 10 | 0 / 0 / 0 | 7,060 |
+| bench H | 7,832,304 | 8,368 | 0 / 0 / 0 | 21,825 |
+
+(the benchmarks: one benchmark train window each, 15M cycles, ooo_core.d0sh; takes
+include wrong-path ones.)  The regression is unchanged (181 of 182,
+`fe68k_unit` as before) and the random campaigns pass.
+
+**Not "rare" lengths.**  "Sized slowly" (an index word with bit 8 set: a
+full-format word) is 4.7% of bench A's takes, 3.9% of bench F's and 1.9% of
+bench C's, not the handful the N8 counts suggested: compiled code indexes
+global arrays as `(bd.L, Xn)`.  At two cycles each that is worth
+measuring.  A cheaper form to try in the loop: one full-format word at
+the last brief word with no outer displacement, len = blen + BD SIZE
+(w[5:4]), a mux and a small add, against the loop's 4 spare levels.
+
+What the shadow does not check: detect's own sequencing (its head-block
+count, pops, the sizer's timing) runs only in the free-running prototype,
+which nothing drives yet.
+
 ### Later: a decoded-instruction cache (performance, after T)
 
 Intrater and Spillinger, "Performance Evaluation of a Decoded Instruction

@@ -2709,6 +2709,70 @@ module fe_cxx(clk,
 	r_rs_pc <= 32'(restart_pc);
 	r_rs_mc <= restart_mc;
      end
+`ifdef VERILATOR
+   /* D0 shadow (FE68K.md "Timing: where to cut the front end"): detect68k's
+    * step from this front end's state (the window, its pc, bytes, ROM
+    * answer and the queue it was aligned from), checked at each take whose
+    * next decode pc is the take's own: the length, the next pc (a
+    * difference where rec68k's verify overrode the blocks' prediction is
+    * counted, not an error: detect follows the blocks, classify corrects),
+    * and the next window over the bytes both have. */
+   logic [4:0] 	 w_d0_len, w_d0_n;
+   logic 	 w_d0_fast, w_d0_rsvd, w_d0_etk;
+   logic [31:0]  w_d0_npc;
+   logic [175:0] w_d0_win;
+   detect68k #(.BLK_W(543), .SHADOW(1)) d0(.clk(clk), .reset(reset), .qn(r_al_qn), .q({543'd0, r_al_blk}),
+					    .rs_v(1'b0), .rs_pc(32'd0), .out_room(1'b1), .out_v(), .out_pc(), .out_len(),
+					    .out_win(), .out_slow(), .out_rsvd(), .out_map(), .out_hb(), .pop(),
+					    .sh_pc(r_gd_pc2), .sh_win(r_al_win), .sh_n(r_al_n), .sh_map(w_gd_map),
+					    .dbg_len(w_d0_len), .dbg_fast(w_d0_fast), .dbg_rsvd(w_d0_rsvd), .dbg_etk(w_d0_etk),
+					    .dbg_npc(w_d0_npc), .dbg_win(w_d0_win), .dbg_n(w_d0_n));
+   longint d0_chk = 0, d0_slow = 0, d0_len_bad = 0, d0_pc_bad = 0, d0_vf = 0, d0_win_bad = 0, d0_n_more = 0;
+   always_ff@(posedge clk)
+     begin
+	if(!reset && m68k_mode && w_take && !r_rs_new && (r_dp_ev == 2'd0))
+	  begin
+	     automatic int m = (w_d0_n < w_al_n) ? int'(w_d0_n) : int'(w_al_n);
+	     automatic logic wok = 1'b1;
+	     d0_chk <= d0_chk + 1;
+	     if(!w_d0_fast) d0_slow <= d0_slow + 1;
+	     if(w_d0_len != w_gd_len)
+	       begin
+		  d0_len_bad <= d0_len_bad + 1;
+		  if(d0_len_bad < 10)
+		    $display("DETECT len pc %08x op %04x d0 %0d (fast %0d) fe %0d", r_gd_pc2, r_al_win[175:160], w_d0_len, w_d0_fast, w_gd_len);
+	       end
+	     else if(w_d0_npc != n_dpc)
+	       begin
+		  if((w_d0_etk != w_vf_pred) || w_vf_rs_v)   /* (verify's direction, or its target: a resteer) */
+		    d0_vf <= d0_vf + 1;
+		  else
+		    begin
+		       d0_pc_bad <= d0_pc_bad + 1;
+		       if(d0_pc_bad < 10)
+			 $display("DETECT npc pc %08x len %0d d0 %08x (etk %0d) fe %08x (pred %0d)", r_gd_pc2, w_gd_len, w_d0_npc, w_d0_etk, n_dpc, w_vf_pred);
+		    end
+	       end
+	     else
+	       begin
+		  for(int i = 0; i < 22; i++)
+		    if((i < m) && (w_d0_win[175 - 8 * i -: 8] != w_al_win[175 - 8 * i -: 8]))
+		      wok = 1'b0;
+		  if(w_d0_n > w_al_n)
+		    d0_n_more <= d0_n_more + 1;
+		  if(!wok)
+		    begin
+		       d0_win_bad <= d0_win_bad + 1;
+		       if(d0_win_bad < 10)
+			 $display("DETECT win pc %08x npc %08x d0 n %0d %x fe n %0d %x", r_gd_pc2, n_dpc, w_d0_n, w_d0_win, w_al_n, w_al_win);
+		    end
+	       end
+	  end
+     end
+   final
+     $display("DETECT SHADOW: %0d takes checked, %0d sized slowly; length %0d, next pc %0d, window %0d wrong; %0d verify overrides, %0d with more bytes than the front end",
+	      d0_chk, d0_slow, d0_len_bad, d0_pc_bad, d0_win_bad, d0_vf, d0_n_more);
+`endif
    rec68k rc(.blk(r_al_blk), .spec(r_al_spec), .win(r_al_win), .n0(r_al_n0), .n1(r_al_n1), .pc(r_gd_pc2), .len(w_gd_len),
 	     .route(w_gd_known ? w_gd_route : 2'd0), .pdcls(w_gd_cls2),   /* (an XSEL take: class 0, so its route does not matter here) */ .jr_jump(w_jr_jump),
 	     .op(w_rc_op), .w(w_rc_w), .npc(w_rc_npc), .rec_v(w_rc_rec_v), .rec_cls(w_rc_rec_cls),
