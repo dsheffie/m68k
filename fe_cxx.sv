@@ -2772,12 +2772,16 @@ module fe_cxx(clk,
    final
      $display("DETECT SHADOW: %0d takes checked, %0d sized slowly; length %0d, next pc %0d, window %0d wrong; %0d verify overrides, %0d with more bytes than the front end",
 	      d0_chk, d0_slow, d0_len_bad, d0_pc_bad, d0_win_bad, d0_vf, d0_n_more);
-   /* D0 free-running: detect68k as the front end will use it, at its own
-    * pace -- its own pops, credit and sizer stops -- over a copy of fetch's
-    * blocks (d1_blk, by a running block number), so that it may lag or lead
-    * the front end.  It is restarted only where classify will restart it: a
-    * next pc that is not the blocks' own.  What it detects is compared, in
-    * order, with what the front end took. */
+   /* ptr68k free-running, as the front end will use it, at its own pace --
+    * its own pops and credit -- over a copy of fetch's blocks (d1_blk, by a
+    * running block number), so that it may lag or lead the front end.  It is
+    * restarted only where the stages after it will restart it: a next pc that
+    * is not the blocks' own, or a prediction dropped (w_drop: the block
+    * changes under it).  What it detects is compared, in order, with what the
+    * front end took.  Two ways it can be left behind, counted apart: slow
+    * (the copies are full: the withheld credit), and stuck (nothing from it
+    * for 32 cycles, credit or not, with an instruction the front end took
+    * owed): a hang in the real front end, so an error. */
    localparam D1_NB = 32, D1_NI = 64;
    logic [542:0]  d1_blk[D1_NB-1:0];
    logic [31:0]   r_d1_ah, r_d1_at, r_d1_dh;      /* fetch's head and tail, detect's head */
@@ -2785,7 +2789,9 @@ module fe_cxx(clk,
    logic [2:0] 	  t_d1_qn;
    logic [4*543-1:0] t_d1_q;
    logic [1:0] 	  w_d1_pop;
-   logic 	  t_d1_sync, t_d1_lost, t_d1_room, w_d1_v, w_d1_slow;
+   logic 	  t_d1_sync, t_d1_lost, t_d1_stuck, t_d1_room, w_d1_v, w_d1_iv;
+   logic [1:0] 	  w_d1_why;
+   logic [5:0] 	  r_d1_idle;
    logic [31:0]   w_d1_pc;
    logic [4:0] 	  w_d1_len;
    logic [175:0]  w_d1_win;
@@ -2800,24 +2806,27 @@ module fe_cxx(clk,
    logic [31:0]   r_d1_few, r_d1_dtw, r_d1_rd;
    logic [15:0]   r_d1_lfsr;
    logic 	  t_d1_cmp, t_d1_same;
-   longint 	  d1_chk = 0, d1_bad = 0, d1_sync = 0, d1_lost = 0, d1_slow = 0, d1_lead = 0;
-   detect68k #(.BLK_W(543)) d1(.clk(clk), .reset(reset), .qn(t_d1_qn), .q(t_d1_q),
-			       .rs_v(t_d1_sync), .rs_pc(n_dpc), .out_room(t_d1_room), .out_v(w_d1_v), .out_pc(w_d1_pc),
-			       .out_len(w_d1_len), .out_win(w_d1_win), .out_slow(w_d1_slow), .out_rsvd(), .out_map(w_d1_map),
-			       .out_hb(), .pop(w_d1_pop), .sh_pc(32'd0), .sh_win(176'd0), .sh_n(5'd0), .sh_map('0),
-			       .dbg_len(), .dbg_fast(), .dbg_rsvd(), .dbg_etk(), .dbg_npc(), .dbg_win(), .dbg_n());
+   longint 	  d1_chk = 0, d1_bad = 0, d1_sync = 0, d1_lost = 0, d1_stuck = 0, d1_lead = 0, d1_lag = 0;
+   longint 	  d1_why[4] = '{0, 0, 0, 0};
+   ptr68k #(.BLK_W(543)) d1(.clk(clk), .reset(reset), .hd(r_d1_dh[1:0]), .qn(t_d1_qn), .q(t_d1_q),
+			    .rs_v(t_d1_sync), .rs_slot(t_d1_ah[1:0]), .rs_par(n_dpc[3:1]), .out_room(t_d1_room),
+			    .out_v(w_d1_v), .out_why(w_d1_why), .out_pc(w_d1_pc), .out_len(w_d1_len), .out_win(w_d1_win),
+			    .out_rsvd(), .out_map(w_d1_map), .pop(w_d1_pop));
    always_comb
      begin
 	t_d1_ah = r_d1_ah + {30'd0, 2'(f4.t_a_hd - f4.r_hd)};
 	t_d1_qn = ((r_d1_at - r_d1_dh) > 32'd4) ? 3'd4 : 3'(r_d1_at - r_d1_dh);
 	for(int i = 0; i < 4; i++)
 	  begin
-	     t_d1_q[543 * i +: 543] = d1_blk[5'(r_d1_dh + i)];
+	     /* (by the ring's physical slot: the block's number, mod 4) */
+	     t_d1_q[543 * i +: 543] = d1_blk[5'(r_d1_dh + {30'd0, 2'(2'(i) - r_d1_dh[1:0])})];
 	  end
 	/* (a credit held back one cycle in four) */
 	t_d1_room = ((r_d1_dtw - r_d1_rd) < 32'd6) && (r_d1_lfsr[1:0] != 2'd0);
 	t_d1_lost = ((r_d1_at - r_d1_dh) > (D1_NB - 8)) || ((r_d1_few - r_d1_rd) > (D1_NI - 4));
-	t_d1_sync = reset || !m68k_mode || w_f4_flush || t_d1_lost || ((t_dp_how != 3'd0) && (t_dp_how != 3'd5)) ||
+	t_d1_stuck = (r_d1_idle == 6'd32);
+	w_d1_iv = w_d1_v && (w_d1_why == 2'd0);
+	t_d1_sync = reset || !m68k_mode || w_f4_flush || w_drop || t_d1_lost || t_d1_stuck || ((t_dp_how != 3'd0) && (t_dp_how != 3'd5)) ||
 		    ((t_dp_how == 3'd5) && (w_vf_rs_v || (w_d0_npc != n_dpc)));
 	t_d1_cmp = (r_d1_few != r_d1_rd) && (r_d1_dtw != r_d1_rd);
 	t_d1_a = d1_fe[6'(r_d1_rd)];
@@ -2859,7 +2868,17 @@ module fe_cxx(clk,
 	  end
 	d1_sync <= d1_sync + (t_d1_sync ? 1 : 0);
 	d1_lost <= d1_lost + ((t_d1_lost && !reset && m68k_mode) ? 1 : 0);
-	d1_slow <= d1_slow + ((w_d1_v && w_d1_slow) ? 1 : 0);
+	d1_stuck <= d1_stuck + ((t_d1_stuck && !reset && m68k_mode) ? 1 : 0);
+	if(t_d1_stuck && (d1_stuck < 5))
+	  begin
+	     $display("DETECT stuck: owes pc %08x len %0d (dpc %08x)", t_d1_a.pc, t_d1_a.len, r_dpc);
+	  end
+	r_d1_idle <= (t_d1_sync || w_d1_v || (r_d1_dtw != r_d1_rd) || (r_d1_few == r_d1_rd)) ? 6'd0 : (r_d1_idle + 6'd1);
+	if(w_d1_v && !t_d1_sync)
+	  begin
+	     d1_why[w_d1_why] <= d1_why[w_d1_why] + 1;
+	  end
+	d1_lag <= d1_lag + (((r_d1_few != r_d1_rd) && (r_d1_dtw == r_d1_rd)) ? 1 : 0);
 	d1_lead <= d1_lead + ((r_d1_dtw > r_d1_few) ? 1 : 0);
 	if(t_d1_sync)
 	  begin
@@ -2874,7 +2893,7 @@ module fe_cxx(clk,
 		  d1_fe[6'(r_d1_few)] <= '{pc: r_gd_pc2, len: w_gd_len, win: r_al_win, map: w_gd_map};
 		  r_d1_few <= r_d1_few + 32'd1;
 	       end
-	     if(w_d1_v)
+	     if(w_d1_iv)
 	       begin
 		  d1_dt[6'(r_d1_dtw)] <= '{pc: w_d1_pc, len: w_d1_len, win: w_d1_win, map: w_d1_map};
 		  r_d1_dtw <= r_d1_dtw + 32'd1;
@@ -2883,8 +2902,8 @@ module fe_cxx(clk,
 	  end
      end // always_ff
    final
-     $display("DETECT RUN: %0d instructions checked, %0d wrong, %0d sized slowly; %0d restarts, %0d lost; ahead of the front end %0d cycles",
-	      d1_chk, d1_bad, d1_slow, d1_sync, d1_lost, d1_lead);
+     $display("DETECT RUN: %0d instructions checked, %0d wrong, %0d stuck; %0d restarts, %0d too slow; ahead %0d cycles, behind %0d; stops: %0d cut, %0d fault, %0d odd",
+	      d1_chk, d1_bad, d1_stuck, d1_sync, d1_lost, d1_lead, d1_lag, d1_why[1], d1_why[2], d1_why[3]);
 `endif
    rec68k rc(.blk(r_al_blk), .spec(r_al_spec), .win(r_al_win), .n0(r_al_n0), .n1(r_al_n1), .pc(r_gd_pc2), .len(w_gd_len),
 	     .route(w_gd_known ? w_gd_route : 2'd0), .pdcls(w_gd_cls2),   /* (an XSEL take: class 0, so its route does not matter here) */ .jr_jump(w_jr_jump),
