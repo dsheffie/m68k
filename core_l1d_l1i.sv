@@ -231,12 +231,9 @@ module core_l1d_l1i(clk,
    
    input logic [127:0] 			  mem_rsp_load_data;
 
-   /* henry_soc taps.  DEAD STUBS:
-    * henry_soc.sv reaches for FP/FCR retire taps, retiring-load VAs and the
-    * wild-fault latch, but no r9999 core implements them (they were added on the
-    * henry side and never plumbed through).  Nothing consumes them either -- the
-    * on-board driver reads none of these, and the AXI wrapper touches only wf_*.
-    * Tied to zero so the SoC elaborates; they READ ZERO, they are not measurements.
+   /* henry_soc taps.  The FP / FCR retire ports are the core's (core.sv).  The
+    * retiring loads' VAs are stubs: no core implements them, and they are tied
+    * to zero so the SoC elaborates (they READ ZERO, they are not measurements).
     * Implement them for real before trusting any register that shows them. */
    output logic [4:0] 			  retire_fp_reg_ptr;
    output logic [`FP_WIDTH-1:0]		  retire_fp_reg_data;
@@ -256,18 +253,6 @@ module core_l1d_l1i(clk,
    output logic [31:0] 			  wf_badv;
    output logic [31:0] 			  wf_stat;
 
-   assign retire_fp_reg_ptr        = 5'd0;
-   assign retire_fp_reg_data       = 'd0;
-   assign retire_fp_reg_valid      = 1'b0;
-   assign retire_fp_reg_two_ptr    = 5'd0;
-   assign retire_fp_reg_two_data   = 'd0;
-   assign retire_fp_reg_two_valid  = 1'b0;
-   assign retire_fcr_reg_ptr       = 5'd0;
-   assign retire_fcr_reg_data      = 'd0;
-   assign retire_fcr_reg_valid     = 1'b0;
-   assign retire_fcr_reg_two_ptr   = 5'd0;
-   assign retire_fcr_reg_two_data  = 'd0;
-   assign retire_fcr_reg_two_valid = 1'b0;
    assign retire_load_addr         = 32'd0;
    assign retire_load_addr_two     = 32'd0;
    assign wf_epc                   = 32'd0;
