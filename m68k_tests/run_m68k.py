@@ -122,6 +122,11 @@ ITLB_RE = (r"^M68K ITLB: (\d+) block translations hit, (\d+) untranslated \(ITT 
            r"(\d+) fetch faults")
 ITLB_KEYS = ["itlb_hits", "itlb_untranslated", "itlb_misses", "itlb_walks", "itlb_walk_faults", "itlb_fills",
              "itlb_flushes", "ifetch_holds", "ifetch_faults"]
+# the free-running length detector's line (fe_cxx.sv): what it compared with
+# the front end's takes, and its stops
+DET_RE = (r"^DETECT RUN: (\d+) instructions checked, (\d+) wrong, (\d+) stuck; .*"
+          r"stops: (\d+) cut, (\d+) fault, (\d+) odd")
+DET_KEYS = ["det_n", "det_wrong", "det_stuck", "det_cut", "det_fault", "det_odd"]
 MMU_KEYS = ["ref_walk_writes", "walk_sets", "atc_fills", "atc_bad", "atc_flushes", "walks", "um_checked", "um_bad",
             "um_stale"]
 
@@ -202,6 +207,16 @@ def check(name, img, want, maxcycle=50000000, expect=None):
                         r"\[RF-BANK\]|BWB CHECK|\[VALCHK\]|\[RDAGREE\]|\[ALU1[A-Z]+\]|^M68K CPUSH:", l)]
     if bad:
         return name, False, "rc %d: %s" % (rc, bad[0]), 0
+    # (the detector's counts are the RTL's: checked in every build)
+    det = {k: v for k, v in expect.items() if k in DET_KEYS}
+    expect = {k: v for k, v in expect.items() if k not in DET_KEYS}
+    m = re.search(DET_RE, text, re.M)
+    got = dict(zip(DET_KEYS, map(int, m.groups()))) if m else {}
+    if m:
+        det.update({"det_wrong": 0, "det_stuck": 0})
+    off = ["%s %s (expected %s)" % (k, got.get(k), v) for k, v in det.items() if not expect_ok(got.get(k), v)]
+    if off:
+        return name, False, "detector: " + ", ".join(off), 0
     # (W0: an RTL-only build has no C++ model, so none of its counts: the
     # retire check and the halt are the test)
     rtl_only = re.search(r"^M68K FE RTL-ONLY", text, re.M) is not None

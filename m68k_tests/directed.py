@@ -2870,6 +2870,36 @@ def t_unc_wrongpath():
     return exc_env(c)
 
 
+def t_fe_cut():
+    """a predicted-taken block that ends inside an instruction (ptr68k's cut
+    stop): MOVE.L #imm,D7 whose immediate's first word is a BRA.S, entered in
+    turn at that word -- so the predictor has a taken branch there -- and at
+    its opword, from each parcel of a line (the last ones cross into the
+    next).  The way to the opword is a divide chain, which holds up the takes
+    behind it, then 6-37 NOPs: where the takes have stopped just short of the
+    opword, the detector is ahead and meets the cut before the front end
+    drops the prediction"""
+    c = setup_regs() + [moveq(9, 4)]
+    for k in range(32):
+        c += [move("w", imm(15, "w"), Dn(5)), bra_l("ct%d" % k, "w"), Align(16), Label("ct%d" % k),
+              bit_i("btst", 0, Dn(5)), bcc("ne", "cm%d" % k, "w")]
+        c += [divu(imm(1, "w"), 4)] * 6 + [nop()] * (6 + k)
+        c += [[0x2e3c], Label("cm%d" % k), [0x6004, 0x1234], addq("l", 1, Dn(3)),
+              addq("l", 1, Dn(2)), dbcc("f", 5, "ct%d" % k)]
+    return c
+
+
+def t_fe_odd():
+    """fetch at an odd address, on the wrong path only (ptr68k's odd stop):
+    48 cold BNE.S, always taken, each behind a divide; the fall-through is a
+    BRA.S, a BRA.W or a JMP abs.L to an odd address"""
+    c = setup_regs() + [moveq(1, 3), moveq(9, 4)]
+    for k in range(48):
+        wrong = [[0x6001], [0x6000, 0x0021], [0x4ef9, 0x0001, 0x0101]][k % 3]
+        c += [divu(imm(1, "w"), 4), tst("l", Dn(3)), bcc("ne", "ow%d" % k), wrong, Label("ow%d" % k), addq("l", 1, Dn(2))]
+    return c
+
+
 # ---- B1 / B2: the Quadra 800 board (ooo_core --q800: an ELF through q800sim's
 # load_linux; directed.TESTS entries with "_q800": the ELF's code, the
 # options) ----
@@ -4462,6 +4492,8 @@ TESTS = {
                                           "_q800sim": {"re": r"T1 ticks=(\w+) X=(\w+)", "until": "DONE"}}),
     "q8_fp_restore": ("halt", t_q8_fp_restore, {"_q800": "fprestore", "_restore": RS_CKPT, "_console": r"DONE",
                                                   "_q800sim": {"re": r"((?: \w+)+)\r\nDONE", "until": "DONE"}}),
+    "fe_cut": ("halt", t_fe_cut, {"det_cut": (">=", 8)}),
+    "fe_odd": ("halt", t_fe_odd, {"det_odd": (">=", 8)}),
     "unc_wrongpath": ("halt", t_unc_wrongpath, {"reruns": 0, "dev_reads": 1, "dev_writes": 0, "mis": (">=", 8)}),
 }
 
