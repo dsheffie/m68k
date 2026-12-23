@@ -170,7 +170,8 @@ module detect68k #(parameter BLK_W = 543, parameter SHADOW = 0) (input logic clk
    logic [5:0] 	s_blen, s_soff, s_doff, s_len;
    logic [3:0] 	s_smore, s_dmore;
    logic [15:0] s_sw, s_dw;
-   logic 	s_mv, s_sx, s_dx, s_rsvd;
+   logic 	s_mv, s_sx, s_dx, s_rsvd, s_ok;
+   logic [4:0] 	r_sn;         /* the registered window's bytes */
    logic [175:0] r_swin, t_swin;
    logic [13:0] r_sild, t_sild;
    always_comb
@@ -190,6 +191,8 @@ module detect68k #(parameter BLK_W = 543, parameter SHADOW = 0) (input logic clk
 	s_dmore = s_dx ? ext_more(s_dw) : 4'd0;
 	s_len = s_blen + {2'd0, s_smore} + {2'd0, s_dmore};
 	s_rsvd = (s_sx && ext_rsvd(s_sw)) || (s_dx && ext_rsvd(s_dw)) || (s_len > 6'd22);
+	/* every word it read, and the instruction, are in the window */
+	s_ok = ((s_doff + 6'd2) <= {1'b0, r_sn}) && (s_rsvd || (s_len <= {1'b0, r_sn}));
      end
 
    /* ---- the end: which block, a predicted-taken one's target ---- */
@@ -198,7 +201,7 @@ module detect68k #(parameter BLK_W = 543, parameter SHADOW = 0) (input logic clk
    logic [1:0] 	t_eb;
    logic 	t_etk;
    logic [31:0] n_pc;
-   logic [1:0] 	n_hb;
+   logic [2:0] 	n_hb;         /* (4: the block after the queue's four) */
    always_comb
      begin
 	t_eoff = {2'd0, t_cpc[3:0]} + {1'b0, t_len};
@@ -207,16 +210,16 @@ module detect68k #(parameter BLK_W = 543, parameter SHADOW = 0) (input logic clk
 	/* ends at a predicted-taken block's end: the next is the next block, at its start */
 	t_etk = t_tk[t_eb] && ((t_eoff - {t_ej, 4'd0}) == {1'b0, t_fo[t_eb]});
 	n_pc = t_cpc;
-	n_hb = t_chb;
+	n_hb = {1'b0, t_chb};
 	if(rs_v && (SHADOW == 0))
 	  begin
 	     n_pc = rs_pc;
-	     n_hb = 2'd0;
+	     n_hb = 3'd0;
 	  end
 	else if(t_adv)
 	  begin
 	     n_pc = t_etk ? t_tgt[t_eb] : (t_cpc + {27'd0, t_len});
-	     n_hb = t_etk ? 2'(t_eb + 2'd1) : 2'(t_chb + 2'(t_eoff >> 4));
+	     n_hb = t_etk ? ({1'b0, t_eb} + 3'd1) : ({1'b0, t_chb} + 3'(t_eoff >> 4));
 	  end
      end
 
@@ -226,20 +229,25 @@ module detect68k #(parameter BLK_W = 543, parameter SHADOW = 0) (input logic clk
    logic [5:0] 	t_n0, t_n1, t_n2, t_nn;
    logic [4:0] 	n_n;
    logic 	t_ok0, t_ok1, t_ok2;
-   logic [1:0] 	t_h1, t_h2;
+   logic [2:0] 	t_h1, t_h2;
+   logic 	t_f0, t_f1, t_f2;   /* the three are in the queue, and filled */
    always_comb
      begin
-	t_h1 = n_hb + 2'd1;
-	t_h2 = n_hb + 2'd2;
-	t_cat = {t_ln[n_hb], t_ln[t_h1], t_ln[t_h2]};
+	t_h1 = n_hb + 3'd1;
+	t_h2 = n_hb + 3'd2;
+	t_f0 = !n_hb[2] && t_fl[n_hb[1:0]];
+	t_f1 = !t_h1[2] && t_fl[t_h1[1:0]];
+	t_f2 = !t_h2[2] && t_fl[t_h2[1:0]];
+	t_cat = {t_ln[n_hb[1:0]], t_ln[t_h1[1:0]], t_ln[t_h2[1:0]]};
 	t_sh = t_cat << (16 * n_pc[3:1]);
 	n_win = t_sh[383 -: 176];
-	t_ok0 = !n_pc[0] && t_fl[n_hb];
-	t_ok1 = t_ok0 && !t_tk[n_hb] && (t_fo[n_hb] == 5'd16) && t_fl[t_h1];
-	t_ok2 = t_ok1 && !t_tk[t_h1] && (t_fo[t_h1] == 5'd16) && t_fl[t_h2];
-	t_n0 = {1'b0, t_fo[n_hb]} - {2'd0, n_pc[3:0]};
-	t_n1 = {1'b0, t_fo[t_h1]};
-	t_n2 = {1'b0, t_fo[t_h2]};
+	/* (a restart's cycle still shows the old queue: no window) */
+	t_ok0 = !n_pc[0] && t_f0 && !(rs_v && (SHADOW == 0));
+	t_ok1 = t_ok0 && !t_tk[n_hb[1:0]] && (t_fo[n_hb[1:0]] == 5'd16) && t_f1;
+	t_ok2 = t_ok1 && !t_tk[t_h1[1:0]] && (t_fo[t_h1[1:0]] == 5'd16) && t_f2;
+	t_n0 = {1'b0, t_fo[n_hb[1:0]]} - {2'd0, n_pc[3:0]};
+	t_n1 = {1'b0, t_fo[t_h1[1:0]]};
+	t_n2 = {1'b0, t_fo[t_h2[1:0]]};
 	t_nn = (t_ok0 ? t_n0 : 6'd0) + (t_ok1 ? t_n1 : 6'd0) + (t_ok2 ? t_n2 : 6'd0);
 	n_n = (t_nn > 6'd22) ? 5'd22 : t_nn[4:0];
 	n_op = n_win[175:160];
@@ -264,14 +272,15 @@ module detect68k #(parameter BLK_W = 543, parameter SHADOW = 0) (input logic clk
 	      * the next cycle's queue is shifted by them */
 	     r_v <= rs_v || r_v;
 	     r_pc <= n_pc;
-	     r_hb <= rs_v ? 2'd0 : (n_hb - r_hb);
+	     r_hb <= rs_v ? 2'd0 : 2'(n_hb - {1'b0, r_hb});
 	     r_win <= n_win;
 	     r_n <= n_n;
 	     /* stop: start the sizer on this window; go two cycles later */
 	     r_stop <= !rs_v && !t_adv && r_v && !t_fast && !r_stop && !r_slen_v && (t_blen != 6'd0);
-	     r_slen_v <= !rs_v && !t_adv && r_stop;
+	     r_slen_v <= !rs_v && !t_adv && r_stop && s_ok;
 	  end
 	r_swin <= r_win;
+	r_sn <= r_n;
 	r_sild <= t_ild;
 	r_slen <= s_rsvd ? s_blen[4:0] : s_len[4:0];   /* (reserved: classify makes it an exception) */
 	r_srsvd <= s_rsvd;
