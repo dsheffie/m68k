@@ -34,12 +34,12 @@ SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv de
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
 	MAKE = make
-	VERILATOR_SRC = /home/dsheffie/local/share/verilator/include/verilated.cpp
-	VERILATOR_VCD = /home/dsheffie/local/share/verilator/include/verilated_vcd_c.cpp
-	VERILATOR_INC = /home/dsheffie/local/share/verilator/include
-	VERILATOR_DPI_INC = /home/dsheffie/local/share/verilator/include/vltstd/
-	VERILATOR = /home/dsheffie/local/bin/verilator
-	EXTRA_LD = -lcapstone -lboost_program_options  -lboost_serialization
+	VERILATOR_SRC = /home/dsheffie/local/verilator-5.052/share/verilator/include/verilated.cpp
+	VERILATOR_VCD = /home/dsheffie/local/verilator-5.052/share/verilator/include/verilated_vcd_c.cpp
+	VERILATOR_INC = /home/dsheffie/local/verilator-5.052/share/verilator/include
+	VERILATOR_DPI_INC = /home/dsheffie/local/verilator-5.052/share/verilator/include/vltstd/
+	VERILATOR = /home/dsheffie/local/verilator-5.052/bin/verilator
+	EXTRA_LD = -lcapstone -lboost_program_options  -lboost_serialization -latomic
 endif
 
 ifeq ($(UNAME_S),FreeBSD)
@@ -195,7 +195,7 @@ ild68k_map.hex mc68k_entry.hex mc68k_rom.hex pla68k_dvec.hex mc68k_sym.vh: gen_i
 
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE $(VFLAGS_EXTRA)
-	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
+	$(MAKE) CXX="$(CXX)" LINK="$(CXX)" OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
 
 $(Q8_SF_LIB):
 	$(MAKE) -C $(Q800SIM)/softfloat/build/Linux-x86_64-GCC
