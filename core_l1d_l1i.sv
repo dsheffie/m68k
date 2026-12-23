@@ -155,7 +155,7 @@ module core_l1d_l1i(clk,
    /* --m68k: PLA-only mode (dec68k.sv): no slow path; an instruction off the
     * fast path decodes as a stop (uop.vh UISA_TT_PLAONLY) */
    input logic pla_only;
-   /* ooo_core --m68k: the C++ 68k front end (fe_cxx.sv) feeds the core instead
+   /* ooo_core --m68k: the C++ 68k front end (fe.sv) feeds the core instead
     * of the l1i and fe_uisa (which then never restart: the l1i stays idle).
     * Held for the whole run; 0 leaves the uisa machine exactly as it was. */
    input logic m68k_mode;
@@ -182,8 +182,8 @@ module core_l1d_l1i(clk,
 
    logic [(`M_WIDTH-1):0] 	restart_pc;
    logic 			restart_valid;
-   logic 			restart_mc;   /* core.sv: the restart pc is a millicode address (fe_cxx only) */
-   logic 			restart_irq;  /* core.sv B5: the wake from STOPPED, the interrupt first (fe_cxx only) */
+   logic 			restart_mc;   /* core.sv: the restart pc is a millicode address (fe only) */
+   logic 			restart_irq;  /* core.sv B5: the wake from STOPPED, the interrupt first (fe only) */
    logic 			restart_ack;
    wire 			w_l1i_restart_ack, w_cxx_restart_ack;   /* the front ends' (m68k_mode mux) */
    logic [`LG_BPU_TBL_SZ-1:0] 	branch_bpu_idx;
@@ -429,14 +429,14 @@ module core_l1d_l1i(clk,
    /* per-line L1I invalidate (I-side CACHE ops), core <-> l1i only */
    wire 				  w_flush_line_req_l1i, w_l1i_flush_line_complete;
    /* the l1i's own flush completions.  In m68k mode the l1i is not the
-    * instruction source (fe_cxx's fetch port is; it holds no lines and is not
+    * instruction source (fe's fetch port is; it holds no lines and is not
     * coherent, FE68K.md S6) and stays IDLE, where it takes no flush: a
     * whole-L1I or per-line flush (cpush / cinv of the I-cache, millicode S4)
     * completes a cycle after its request (r_m68k_l1i_fl / _fline, always 0 in
     * uisa mode) */
    wire 				  w_l1i_flush_complete_raw, w_l1i_flush_line_complete_raw;
    /* S6: in m68k mode the I-side of a cpush / cinv goes to the 68k front
-    * end's L1I (fe_cxx.sv's invalidate port: op = the scope, address =
+    * end's L1I (fe.sv's invalidate port: op = the scope, address =
     * flush_cl_addr), and its ack completes the core's request: a line's as
     * the per-line completion, a page's or the whole cache's as the whole-L1I
     * one (the core asks for those with flush_req_l1i) */
@@ -849,7 +849,7 @@ module core_l1d_l1i(clk,
    logic [`M_WIDTH-1:0] w_be_exc_pc;
    logic [2:0] w_be_irq_level;
    /* W6: the I side's MMU (core.sv be_gsr_s / be_gsr_busy / be_iwalk_ok;
-    * fe_cxx.sv's walk request; the walker arbitration below) */
+    * fe.sv's walk request; the walker arbitration below) */
    logic w_be_gsr_s, w_be_gsr_busy, w_be_iwalk_ok;
    logic w_cxx_iwalk_req, w_cxx_iwalk_sup;
    logic [31:0] w_cxx_iwalk_va;
@@ -1028,7 +1028,7 @@ module core_l1d_l1i(clk,
 
    /* R10000 block op: the L2 has the L1I invalidate the block (l2.sv, l1i.sv) */
    wire w_l1i_blk_inv_req, w_l1i_blk_inv_done, w_l1i_blk_inv_line;
-   /* W2c: in m68k mode the L2's drop is done when fe_cxx's L1I has walked it */
+   /* W2c: in m68k mode the L2's drop is done when fe's L1I has walked it */
    wire w_uisa_blk_inv_done, w_cxx_drop_done;
    assign w_l1i_blk_inv_done = m68k_mode ? w_cxx_drop_done : w_uisa_blk_inv_done;
    wire [`PA_WIDTH-1:0] w_l1i_blk_inv_addr;
@@ -1129,7 +1129,7 @@ module core_l1d_l1i(clk,
    wire 			  w_tlb_busy;
    /* W2: the guest (68040) MMU CSRs and the ATC flush from exec.sv, for the
     * 68040 walker (W3, mmu040.sv), the l1d's guest D-ATC (W4: flushed by
-    * every pulse) and fe_cxx's I side (W6). */
+    * every pulse) and fe's I side (W6). */
    g_mmu_regs_t 		  w_g_mmu_regs;
    atc_flush_t 			  w_atc_flush;
 
@@ -1142,7 +1142,7 @@ module core_l1d_l1i(clk,
    wire 			  w_gwalk_rsp_wp, w_gwalk_rsp_m;
    wire 			  w_gwalk_req_look, w_gwalk_rsp_nohit;
    /* W6: the walker is shared by the l1d (D-ATC fills, walked probes) and
-    * the front end's ITLB (fe_cxx.sv).  One walk at a time: the I side is
+    * the front end's ITLB (fe.sv).  One walk at a time: the I side is
     * granted when the walker and the l1d are idle (no D walk pending or in
     * flight, no request this cycle), nothing older than the fetch is in the
     * core (be_iwalk_ok) and the l1d is drained (its walks' drain rule:
@@ -1310,7 +1310,7 @@ module core_l1d_l1i(clk,
 	       .tlb_busy(w_tlb_busy)
 	       );
 
-   /* FETCH-L2: the L2's L1I port is the uisa l1i's, or in m68k mode fe_cxx's
+   /* FETCH-L2: the L2's L1I port is the uisa l1i's, or in m68k mode fe's
     * fetch queue (whole-line cacheable MEM_LW fills; the l1i is idle then) */
    logic w_uisa_l1i_req_valid, w_uisa_l1i_req_cacheable;
    logic [15:0] w_uisa_l1i_req_mask;
@@ -1369,11 +1369,11 @@ module core_l1d_l1i(clk,
 	      );
 
    /* the front ends: fe_uisa (uisa: l1i instructions -> uops), or with
-    * m68k_mode fe_cxx (68k: the C++ front end through DPI).  The lanes and the
+    * m68k_mode fe (68k: the C++ front end through DPI).  The lanes and the
     * restart handshake are muxed; fe_uisa sees decode inactive and no
     * exceptions in m68k mode, so it never acks the (idle) l1i.  The core's
     * retired-branch report trains the l1i's predictor, or in m68k mode
-    * fe_cxx's (the l1i then sees none). */
+    * fe's (the l1i then sees none). */
    assign restart_ack = m68k_mode ? w_cxx_restart_ack : w_l1i_restart_ack;
    uop_t w_uisa_uop0, w_uisa_uop1;
    logic w_uisa_uop0_valid, w_uisa_uop1_valid, w_uisa_uop_pair, w_uisa_exc_pending;
@@ -1393,7 +1393,7 @@ module core_l1d_l1i(clk,
    /* the two-lane front end's acks (fe_uisa), from the queue's room (the rule
     * the core applied: lane 0 if it fits, and lane 1 with it when they are a
     * pair; lane 1 if it fits too), and the uops written; the 68k front end
-    * (fe_cxx) writes up to four itself */
+    * (fe) writes up to four itself */
    always_comb
      begin
 	w_be_dq_ack0 = w_fe_uop0_valid && (w_be_dq_free != '0) &&
@@ -1404,7 +1404,7 @@ module core_l1d_l1i(clk,
 	w_fe_push[1] = m68k_mode ? w_cxx_push[1] : w_fe_uop1;
      end
 
-   fe_cxx fe68 (
+   fe fe68 (
 	       .clk(clk),
 	       .reset(w_reset),
 	       .m68k_mode(m68k_mode),

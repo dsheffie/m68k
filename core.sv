@@ -271,7 +271,7 @@ module core(clk,
    output logic [`LG_L1I_NUM_SETS-1:0] flush_line_idx_l1i;
    /* with flush_req_l1i / flush_line_req_l1i: the I-side scope of a uisa
     * cpush / cinv (0 line, 1 page, 2 all; flush_cl_addr is its address),
-    * which the 68k front end's L1I (fe_cxx.sv) honours exactly; the uisa
+    * which the 68k front end's L1I (fe.sv) honours exactly; the uisa
     * l1i flushes a page as the whole cache.  2 for any other L1I flush */
    output logic [1:0] 		flush_l1i_scope;
    
@@ -373,7 +373,7 @@ module core(clk,
     * the front end learns the pc (be_exc_pc) for its uncached predictor and
     * the uncached routine */
    output logic be_exc_unc;
-   /* ooo_core --m68k (fe_cxx.sv, docs/FE68K.md S6).  m68k_mode: held for the
+   /* ooo_core --m68k (fe.sv, docs/FE68K.md S6).  m68k_mode: held for the
     * run; 0 leaves the uisa machine exactly as it was.  m68k_ipl: the 68k
     * interrupt priority level pins (0: none; top.cc's test source).
     * be_irq_level: the pending level when it is above the committed SR
@@ -384,7 +384,7 @@ module core(clk,
    input logic m68k_mode;
    input logic [2:0] m68k_ipl;
    output logic [2:0] be_irq_level;
-   /* W6, for the front end's ITLB (fe_cxx.sv): the committed S bit (gsr bit
+   /* W6, for the front end's ITLB (fe.sv): the committed S bit (gsr bit
     * 13, the privilege of instruction fetch: function code 6 / 2), and
     * be_gsr_busy while a gsr writer is allocated or in the ROB -- the
     * serializing writer restarts the front end before it retires, so guest
@@ -3453,7 +3453,7 @@ module core(clk,
 		    t_clr_dq = 1'b1;
 		    /* an injected ext_flush replaced the instruction at .pc: re-run it */
 		    n_restart_pc = is_xflush(t_rob_head.opcode) ? t_rob_head.pc : t_rob_head.target_pc;
-		    /* an xflush uop never has insn_end (fe_cxx.sv): it re-runs its uop */
+		    /* an xflush uop never has insn_end (fe.sv): it re-runs its uop */
 		    n_restart_mc = t_rob_head.mc & !t_rob_head.insn_end;
 		    n_restart_src_pc = t_rob_head.pc;
 		    n_restart_why = RST_WHY_CACHE_FLUSH;
@@ -4405,7 +4405,7 @@ module core(clk,
 		    begin
 		       t_rob_tail.faulted = 1'b1;
 		       t_rob_tail.is_ii = 1'b1;
-		       /* (W6: a 68k instruction-fetch fault -- fe_cxx.sv's fault
+		       /* (W6: a 68k instruction-fetch fault -- fe.sv's fault
 			* uop, mmu FT_GUEST -- carries the faulting word's VA in
 			* imm: the access-fault assist's address, as a data
 			* fault's VA in data) */
@@ -5914,7 +5914,7 @@ module core(clk,
      end
 `endif
    /* an m68k-mode exception taken at the ROB head (ARCH_FAULT): its pc, and
-    * how the front end re-runs it (fe_cxx.sv) */
+    * how the front end re-runs it (fe.sv) */
    logic r_exc_gflow, r_trap_umc;
    logic [1:0] r_exc_acc;
    logic [`M_WIDTH-1:0] r_trap_pc, r_trap_upc;

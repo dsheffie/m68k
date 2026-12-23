@@ -4,7 +4,7 @@
 
 /* decode_uisa: an instruction word -> its uops.  encoding -> fields and
  * attributes is the generated uisa_pkg::uisa_decode; fields -> uop is uisa_uop
- * (uisa_uop.sv), which a front end that delivers decoded fields (fe_cxx.sv) uses
+ * (uisa_uop.sv), which a front end that delivers decoded fields (fe.sv) uses
  * directly.  A uisa instruction is 4 bytes: its fall-through is pc + 4. */
 module decode_uisa(
 		   xflush,

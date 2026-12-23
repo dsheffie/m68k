@@ -3,7 +3,7 @@
  * the C++ model's geometry (fe68k.cc), which it replaces.  Fetch looks a
  * line up (lk_valid / lk_pa) and takes the answer (lk_hit / lk_data,
  * combinational from this cycle's state) at its next step.  The fill port
- * (fe_cxx.sv's fetch queue) installs a line when its answer comes, unless it
+ * (fe.sv's fetch queue) installs a line when its answer comes, unless it
  * is uncached (used once: r9999 / superdupersparc l1i.sv), an invalidate came
  * after it was requested (fill_install clear) or the walker is running.
  *

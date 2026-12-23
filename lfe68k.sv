@@ -1352,7 +1352,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 			      l.bpu = r_bpu;
 			   end
 			 /* (N9: at its slot -- the core uops before it -- so a two-slot
-			  * uop's second slot is free: fe_cxx.sv's fixed slots) */
+			  * uop's second slot is free: fe.sv's fixed slots) */
 			 n_pl[r_pcl[1:0]] = l;
 			 n_pn = r_pn + 3'd1;
 			 n_pcl = r_pcl + cu;

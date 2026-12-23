@@ -14,7 +14,7 @@
  `endif
 `endif
 
-/* fe_cxx: the 68k front end as a C++ model (fe68k.cc) behind DPI, with the
+/* fe: the 68k front end as a C++ model (fe68k.cc) behind DPI, with the
  * core-side interface of fe_uisa.sv (core.sv's fe_* / be_* port comment) and
  * the l1i's restart handshake.  docs/FE68K.md is the design.
  *
@@ -128,7 +128,7 @@
  * (be_gidx_valid / be_gidx / be_gidx_pc), matched to a millicode lane at
  * that pc.  S6: be_exc_req / be_exc_pc are the zero-divide assist's, the
  * rest of be_exc_* (the SPARC trap injection) unused. */
-module fe_cxx(clk,
+module fe(clk,
 	      reset,
 	      m68k_mode,
 	      no_fold,
@@ -5015,4 +5015,4 @@ module fe_cxx(clk,
      end
 `endif
 `endif
-endmodule // fe_cxx
+endmodule // fe

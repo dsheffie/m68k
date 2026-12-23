@@ -61,7 +61,7 @@ static uisa_iss::machine *g_iss = nullptr;
 static uint32_t g_rtl_r[64] = {0};
 
 /* --m68k (docs/FE68K.md): the core runs 68k code through the C++ front end
- * (fe_cxx.sv, fe68k.cc) instead of the l1i and fe_uisa.  The checker is then
+ * (fe.sv, fe68k.cc) instead of the l1i and fe_uisa.  The checker is then
  * q800sim's 68040 interpreter (m68k_ref.hh) on ss's memory, stepped once per
  * retired 68k instruction (a uop with insn_end); after each retirement slot
  * that ends one, d0-d7 / a0-a7 (arch registers 32..47) and the CCR are
@@ -525,7 +525,7 @@ static std::string m68k_pnr_probe(const uint32_t *rtl_r, uint32_t rtl_ccr_v) {
 static uint32_t g_rtl_csr[256] = {0};
 static bool g_rtl_csr_written[256] = {false};
 #ifdef FE_RTL_ONLY
-/* W0: the RTL's interrupt acknowledge this cycle (fe_cxx.sv fe68k_w0_irq):
+/* W0: the RTL's interrupt acknowledge this cycle (fe.sv fe68k_w0_irq):
  * the gexit at w0_irq_pc retiring now ends an interrupt entry at w0_irq_level */
 static int w0_irq_ack = 0, w0_irq_level = 0;
 static uint32_t w0_irq_pc = 0;
@@ -2296,7 +2296,7 @@ int main(int argc, char **argv) {
   /* S7 (docs/FE68K.md): base-update folding (uop.vh bdst), on in m68k mode
    * unless --no-fold, off in uisa mode unless --fold-uisa */
   /* (default on: the RTL folds only with +define+ENABLE_FOLD, machine.vh;
-   * fe_cxx.sv stops on a folded uop the RTL cannot take) */
+   * fe.sv stops on a folded uop the RTL cannot take) */
   bool no_fold = true, fold_uisa = false, no_pla_hand = false, pla_only = false;
   uint64_t xflush_every = 0;
   /* --m68k, S6: the test interrupt source (autovectored) */
@@ -2367,7 +2367,7 @@ int main(int argc, char **argv) {
       ("xflush-every", po::value<uint64_t>(&xflush_every)->default_value(0), "inject an external page writeback-invalidate every N cycles (0: never)")
       ("xflush-page", po::value<std::string>(&xflush_page), "the physical address of the page --xflush-every flushes")
       ("walk-um", po::value<bool>(&g_walk_um)->default_value(false), "test-only (W3): a walked probe sets U / M as an access's table walk would, in the RTL and the checker (--walk-um 1)")
-      ("m68k", po::bool_switch(&g_m68k), "run 68k code: the C++ 68k front end (fe_cxx.sv) feeds the core, q800sim's 68040 checks it")
+      ("m68k", po::bool_switch(&g_m68k), "run 68k code: the C++ 68k front end (fe.sv) feeds the core, q800sim's 68040 checks it")
       ("irq-every", po::value<uint64_t>(&m68k_irq_every)->default_value(0), "--m68k: raise an autovectored interrupt request once N 68k instructions have retired since the last was acknowledged (held until the core acknowledges it; 0: never)")
       ("irq-level", po::value<uint32_t>(&m68k_irq_level_opt)->default_value(4), "--m68k: the level of --irq-every's requests (1-7; 0: a different level 1-6 each time)")
       ("q800", po::bool_switch(&q800), "--m68k: the Quadra 800 board (q800sim's q800_t, m68k_board.hh): RAM and VRAM in the memory image, every other address a device access; boots --kernel (no -f)")

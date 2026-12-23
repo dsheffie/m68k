@@ -11,7 +11,7 @@
  *            the last, the instruction's pc on all, at most
  *            FE68K_FLOW_STORES stores in each); a clear inside it re-offers
  *            the current ICQ instruction; a restart inside it drops the rest
- * The harness is the fe_cxx.sv side: a FETCH_LAT fetch-port pipe over a
+ * The harness is the fe.sv side: a FETCH_LAT fetch-port pipe over a
  * memory image, the lanes the model offers (read after each tick) and the
  * acks it decides. */
 #include <map>

@@ -7,7 +7,7 @@
  * fields and the op's attributes: from the generated uisa_decode of an
  * encoding (decode_uisa.sv, the uisa front end), or from the generated
  * uisa_attrs(op) and the fields a front end delivers without an encoding
- * (fe_cxx.sv, the 68k front end).  uisa_pkg.sv is a copy of the uisa tree's
+ * (fe.sv, the 68k front end).  uisa_pkg.sv is a copy of the uisa tree's
  * build/; `make uisa-gen' refreshes it.
  *
  * Register specifiers are 6 bits and index the 64 integer arch registers
@@ -125,7 +125,7 @@
  * before its point of no return and changes architectural state only after
  * it (a fault before that point restarts the whole sequence). */
 module uisa_uop #(
-   /* the 68k field path (fe_cxx.sv): gjr is the guest indirect jump, to
+   /* the 68k field path (fe.sv): gjr is the guest indirect jump, to
     * rs1 + imm (68k code is 2-aligned, so not jalr's (rs1 + imm) & ~3).  The
     * uisa encoding path leaves it 0: a gjr there is illegal, as all guest
     * control flow (its target is a guest pc only the 68k front end has). */
@@ -167,7 +167,7 @@ module uisa_uop #(
    input logic [4:0]		gidx;
    /* the decoded fields and the op's attributes (uisa_pkg uisa_dec_t): from
     * uisa_decode (an encoding, decode_uisa.sv), or from uisa_attrs and
-    * fields a front end delivers (fe_cxx.sv) */
+    * fields a front end delivers (fe.sv) */
    input			uisa_dec_t dec;
    input logic [31:0]		raw_insn;   /* the fetched word (0: none), for the co-sim checker */
    input logic [`M_WIDTH-1:0]	pc;
@@ -181,7 +181,7 @@ module uisa_uop #(
     * (st.N.pre / .post) is ONE uop, the store with bdst = rd (= rs1) and
     * binc = imm (.post: address rs1, imm 0), instead of the store + addi
     * pair.  bwb / binc: a plain load or store from the 68k front end
-    * (fe_cxx.sv, a field-lane attribute) also updates its base: bdst = rs1,
+    * (fe.sv, a field-lane attribute) also updates its base: bdst = rs1,
     * binc.  The front end never sets bwb on a load whose rd is its rs1. */
    input logic			fold;
    input logic			bwb;
@@ -391,7 +391,7 @@ module uisa_uop #(
 	  end
 	else if(iacc_exc)
 	  begin
-	     /* (W6: a 68k fetch fault, FT_GUEST from fe_cxx.sv, keeps the
+	     /* (W6: a 68k fetch fault, FT_GUEST from fe.sv, keeps the
 	      * lane's imm in {jmp_imm, imm}: the faulting word's VA, core.sv's
 	      * fault address) */
 	     if(iacc_mmu.ft != FT_GUEST)

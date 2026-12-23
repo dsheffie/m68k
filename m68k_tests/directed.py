@@ -4373,7 +4373,7 @@ TESTS = {
     # reads and writes are compared with q800sim's at the end)
     "unc_ttr": ("halt", t_unc_ttr, {"reruns": (">=", 100), "dev_reads": (">=", 40)}),
     # (--crack 6, test-only: millicode words' guest loads and stores are two
-    # uops (fe_cxx.sv mc_crack), so the routines' accesses to noncachable
+    # uops (fe.sv mc_crack), so the routines' accesses to noncachable
     # memory -- the stack, MOVES, bitfields -- are flows: re-runs at a
     # millicode pc, serialized to the routine's end)
     "unc_ttr_mc": ("halt", t_unc_ttr, {"_args": "--crack 6", "reruns": (">=", 100), "reruns_mc": (">=", 20)}),

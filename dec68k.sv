@@ -26,7 +26,7 @@
  * register lines up with the decode register: the next cycle the taken
  * entry is expanded into lanes 0..1, and (more than two core uops) the cycle
  * after into lanes 2..3, the decode register and its rows held between (W2f:
- * the core allocates two a cycle); fe_cxx packs each half into the core's
+ * the core allocates two a cycle); fe packs each half into the core's
  * queue.  The ROM's rows are core form (pla68k_cf.vh): a PLA lane is one core
  * uop, its row's template with the instruction's registers, immediate, pc and
  * prediction filled in (pla_cfill), so a PLA entry has clen lanes, as does a
@@ -51,9 +51,9 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    input logic reset;
    input logic dq_clear;
    input logic restart_valid;
-   /* decode may write the core's queue (fe_cxx w_dec_ok) */
+   /* decode may write the core's queue (fe w_dec_ok) */
    input logic dec_ok;
-   /* an external flush op goes in place of the decode register (fe_cxx w_xflush0) */
+   /* an external flush op goes in place of the decode register (fe w_xflush0) */
    input logic xflush;
    input logic [`LG_DQ_ENTRIES:0] dq_free;
    /* PLA-only mode: there is no slow path.  An entry that is not a PLA record
@@ -70,7 +70,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    input logic hand_sys;          /* a front-end system piece: the reset sequence or a decode stop (PLA-only mode lets it through) */
    input pla_rec_t hand_rec;
    output logic [LG_NQ:0] free_entries;
-   /* H3: the free entries before this cycle's hand (fe_cxx.sv's take gates on it: free_entries depends on the take) */
+   /* H3: the free entries before this cycle's hand (fe.sv's take gates on it: free_entries depends on the take) */
    output logic [LG_NQ:0] occ_free;
    /* the decode register's half: written into the core's queue this cycle */
    output logic d_wr;

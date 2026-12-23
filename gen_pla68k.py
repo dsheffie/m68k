@@ -221,7 +221,7 @@ def main():
     # pla68k_imm.vh resolves IK 0-11 and the negate: no bitfield kind or offset
     for r in rows:
         assert (r[1] & 0x40) == 0 and (r[1] & 0x3F) <= 11, r
-    # no millicode call / ret (the decode-time return stack depth, fe_cxx.sv
+    # no millicode call / ret (the decode-time return stack depth, fe.sv
     # csp_fdelta, counts none in a core-form row)
     for r in rows:
         assert r[0] not in (opnum["UISA_CALL"], opnum["UISA_RET"]), r

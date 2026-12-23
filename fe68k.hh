@@ -1,4 +1,4 @@
-/* The C++ 68k front end (fe_cxx.sv's model): the harness side of it.  The
+/* The C++ 68k front end (fe.sv's model): the harness side of it.  The
  * DPI entry points (fe68k_tick, fe68k_out) are in fe68k.cc. */
 #ifndef __fe68k_hh__
 #define __fe68k_hh__
@@ -163,7 +163,7 @@ bool fp_entry(uint32_t mpc);
 void set_fold(bool on);
 /* PLA slice: hand eligible instructions to the sequencer as PLA records */
 void set_pla_hand(bool on);
-/* MA: top.cc --crack 2 / 4 cracks millicode guest accesses (fe_cxx.sv
+/* MA: top.cc --crack 2 / 4 cracks millicode guest accesses (fe.sv
  * mc_crack): the split pieces of a millicode word go four to an ICQ
  * instruction */
 void set_mc_crack(bool on);

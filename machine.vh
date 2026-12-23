@@ -184,7 +184,7 @@
 /* S7 base-update folding (uop.vh bdst, exec.sv w_bwb_*, rf4r2w wr2): off by
  * default for the same reason; +define+ENABLE_FOLD brings it back (with it
  * the front end folds unless --no-fold 1).  Without it the PRF has one write
- * port per bank and the front end never folds (fe_cxx.sv forces no_fold) */
+ * port per bank and the front end never folds (fe.sv forces no_fold) */
 //`define ENABLE_FOLD 1
 /* the PRF ALU bank's second write port (rf4r2w wr2) exists only with one of
  * them: Vivado infers a RAM per module, before constants cross module

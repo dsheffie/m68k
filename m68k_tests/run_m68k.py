@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the --m68k tests on ooo_core: the C++ 68k front end (fe_cxx.sv,
+"""Run the --m68k tests on ooo_core: the C++ 68k front end (fe.sv,
 fe68k.cc) feeding the core, checked against q800sim's 68040 (top.cc).
 
 usage: run_m68k.py [-j N] [--seeds A:B] [--n N] [--cf] [--no-mc] [--s4] [--s5] [--mmu] [--afault] [--itlb] [--no-directed] [--no-random]
@@ -122,7 +122,7 @@ ITLB_RE = (r"^M68K ITLB: (\d+) block translations hit, (\d+) untranslated \(ITT 
            r"(\d+) fetch faults")
 ITLB_KEYS = ["itlb_hits", "itlb_untranslated", "itlb_misses", "itlb_walks", "itlb_walk_faults", "itlb_fills",
              "itlb_flushes", "ifetch_holds", "ifetch_faults"]
-# the free-running length detector's line (fe_cxx.sv): what it compared with
+# the free-running length detector's line (fe.sv): what it compared with
 # the front end's takes, and its stops
 DET_RE = (r"^DETECT RUN: (\d+) instructions checked, (\d+) wrong, (\d+) stuck; .*"
           r"stops: (\d+) cut, (\d+) fault, (\d+) odd")

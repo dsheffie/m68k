@@ -3232,7 +3232,7 @@ module exec(clk, m68k_mode,
 `else
    /* the displacement: the full 32-bit immediate {jmp_imm, imm} (a uisa
     * encoding's is a sign-extended 12 bits; a 68k flow's from the front end,
-    * fe_cxx.sv, can be any 32-bit value: abs.L, d16 + k, ...) */
+    * fe.sv, can be any 32-bit value: abs.L, d16 + k, ...) */
    wire [`M_WIDTH-1:0] w_mem_off = {mem_uq.jmp_imm[15:0],mem_uq.imm};
 `endif
    wire [`M_WIDTH-1:0] w_agu = t_mem_srcA + w_mem_off;

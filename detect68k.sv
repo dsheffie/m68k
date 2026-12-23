@@ -45,7 +45,7 @@ module detect68k #(parameter BLK_W = 543, parameter SHADOW = 0) (input logic clk
 		 output pla_map_t 	  out_map,
 		 output logic [1:0] 	  out_hb,
 		 output logic [1:0] 	  pop,
-		 /* SHADOW (fe_cxx.sv, Verilator): one step from the real front
+		 /* SHADOW (fe.sv, Verilator): one step from the real front
 		  * end's state -- its window, decode pc, bytes and ROM answer,
 		  * with its head block first in q -- and what the step made */
 		 input logic [31:0] 	  sh_pc,

@@ -69,7 +69,7 @@ structure.
 
 | Slice | Content | Done when |
 |---|---|---|
-| S0 | `ooo_core --m68k`: `fe_cxx.sv` (DPI) replaces `l1i` + `fe_uisa`; the C++ front end fetches from `top.cc`'s memory; q800sim CPU linked as the checker; field-input decode path | a 68k NOP/MOVEQ loop retires and checks |
+| S0 | `ooo_core --m68k`: `fe.sv` (DPI) replaces `l1i` + `fe_uisa`; the C++ front end fetches from `top.cc`'s memory; q800sim CPU linked as the checker; field-input decode path | a 68k NOP/MOVEQ loop retires and checks |
 | S1 | Straight-line PLA flows (no guest control flow, no indexed modes, no millicode): MOVE, ALU, immediates, every non-indexed EA mode | random straight-line 68k streams check clean |
 | S2 | Guest control flow (`gbcc`, `gbnz`, `gjr`, `gpushr`, `gpcaddi`); C++ branch predictor; restart with mode | random streams with branches, BSR/JSR/RTS |
 | S3 | `PSEUDO_IDX` expansion (brief-format index modes); `FLOW_MAX` raised to 8 | indexed modes in random streams |
@@ -94,8 +94,8 @@ After milestone 1: the hardware table walker, then the Quadra 800 devices in
   memory pipe's displacement is now the whole 32-bit `{jmp_imm, imm}`: a 68k
   flow's immediates (abs.L, d16 + k) don't fit in 16 bits.
 - **`ooo_core --m68k`** (a run-time mux in `core_l1d_l1i.sv`, `m68k_mode`):
-  `fe_cxx.sv` feeds the core, and the l1i never sees a restart (it stays idle).
-  Every signal crossing the DPI boundary is listed in `fe_cxx.sv`.  The C++
+  `fe.sv` feeds the core, and the l1i never sees a restart (it stays idle).
+  Every signal crossing the DPI boundary is listed in `fe.sv`.  The C++
   model is `fe68k.cc`.  Its fetch port is fixed latency (`FETCH_LAT` = 4)
   through `top.cc`'s memory image, and it isn't coherent with stores (S6).
 - **Checker.** `top.cc` steps q800sim's 68040 (`m68k_ref.hh`) once per
@@ -151,7 +151,7 @@ sequence (4), RTS is `ld.32.gd x27, 0(a7)` + `addi a7, a7, 4` + `gjr x27, 0`
   A pushing flow that names x31 is out of scope (none does).
 - **`gjr` needed one decode case.**  `jalr` jumps to `(rs1 + imm) & ~3` (uisa
   code is 4-aligned); 68k code is 2-aligned.  `uisa_uop.sv` has a parameter
-  `GUEST_JR`: in `fe_cxx.sv`'s instances (1), a `gjr` field uop is a `U_BR`
+  `GUEST_JR`: in `fe.sv`'s instances (1), a `gjr` field uop is a `U_BR`
   (`BT_IND`) and `exec.sv` jumps to `rs1 + imm`.  The uisa encoding path
   keeps 0, so a `gjr` there is still illegal and uisa mode is unchanged.
 - **Branch class.**  The lowered ops' `br_type` is `BT_UNCOND` (`jal`),
@@ -164,11 +164,11 @@ sequence (4), RTS is `ld.32.gd x27, 0(a7)` + `addi a7, a7, 4` + `gjr x27, 0`
   DBcc with cc other than F (6 core uops), JMP/JSR through an index (S3),
   RTR/RTD (millicode, S4), MOVE to CCR (millicode).
 
-### Interface additions (`fe_cxx.sv`)
+### Interface additions (`fe.sv`)
 
 | Signal | Direction | Meaning |
 |---|---|---|
-| `branch_pc_valid`, `branch_pc`, `branch_target`, `took_branch`, `branch_type`, `branch_fault`, `branch_bpu_idx` | back end -> model | The core's retire-time branch report, as the l1i gets it in uisa mode (`core_l1d_l1i.sv` routes it to `fe_cxx`; the l1i sees none in m68k mode).  One branch a cycle; `branch_fault` = it mispredicted (a restart follows, in the same cycle or later). |
+| `branch_pc_valid`, `branch_pc`, `branch_target`, `took_branch`, `branch_type`, `branch_fault`, `branch_bpu_idx` | back end -> model | The core's retire-time branch report, as the l1i gets it in uisa mode (`core_l1d_l1i.sv` routes it to `fe`; the l1i sees none in m68k mode).  One branch a cycle; `branch_fault` = it mispredicted (a restart follows, in the same cycle or later). |
 | per lane `bpu` (`LG_BPU_TBL_SZ` bits) | model -> back end | The model's bpu table index for a branch uop: it rides in `uop_t.bpu_idx` to `branch_bpu_idx`. |
 | per lane `pred`, `ptgt` | model -> back end | Already there in S1, now driven: taken, and the target. |
 
@@ -540,7 +540,7 @@ Millicode runs on the core: the front end owns the millicode ROM, enters a
 routine with an entry sequence, fetches and decodes its words to fields, and
 leaves at `gexit`.  The core gained a per-uop mode bit and an
 instruction-end bit; the front end gained the decode-side return-stack depth
-and the rdg/wrg replay index (both RTL, in `fe_cxx.sv`, as in `fe_uisa.sv`).
+and the rdg/wrg replay index (both RTL, in `fe.sv`, as in `fe_uisa.sv`).
 
 ### Entry and exit (`fe68k.cc` `enter_mc` / `decode_mc`, `fe68k_mc.hh`)
 
@@ -611,7 +611,7 @@ ROB (`rob.vh`, mrob) to new retire outputs (`retire_insn_end`,
   target).  `gexit` is the only millicode uop whose target is 68k, and it is
   the only millicode uop with `insn_end`, so one bit more is not needed.  An
   xflush uop keeps its lane's `mc` and never has `insn_end`.  HALT resume and
-  trap entry restart with 0.  `core_l1d_l1i.sv` routes it to `fe_cxx`, which
+  trap entry restart with 0.  `core_l1d_l1i.sv` routes it to `fe`, which
   passes it to the model.
 - The four null-page debug triggers in `core.sv` (WILD-RESTART, NULL-PC and
   the null indirect targets) ignore millicode (the ROM is at 0).
@@ -631,7 +631,7 @@ ROB (`rob.vh`, mrob) to new retire outputs (`retire_insn_end`,
   redirect delivered them twice (a duplicated `ret` underflowed the return
   stack).  The model now takes a held restart once.
 
-### Return stack and rdg/wrg (`fe_cxx.sv`)
+### Return stack and rdg/wrg (`fe.sv`)
 
 - `r_dec_csp`, exactly `fe_uisa`'s: the depth after every core uop the
   decode queue takes (call +1, ret -1 on the core uop's `br_type`), reloaded
@@ -675,7 +675,7 @@ The reference's CACR is now set to the core's (`--cacr`, 0x80008000):
 The l1i stays IDLE in m68k mode, where it takes no flush, so a millicode
 `cpush` / `cinv` of the I-cache waited forever (CACHE_FLUSH).  In m68k mode a
 whole-L1I or per-line L1I flush now completes a cycle after its request
-(`core_l1d_l1i.sv` `r_m68k_l1i_fl` / `_fline`, 0 in uisa mode): fe_cxx's
+(`core_l1d_l1i.sv` `r_m68k_l1i_fl` / `_fline`, 0 in uisa mode): fe's
 fetch port holds no lines (it is still not coherent: S6).
 
 ### Scope (`fe68k_mc.hh`)
@@ -865,7 +865,7 @@ core gained one simulation checker (FLOW STORES) and no logic.
   boundary.
 - **Restarts.**  Every restart that can land between two chunks is at the
   68k instruction's pc with `mc` = 0: an xflush replaces the next ICQ
-  instruction (`fe_cxx.sv` `r_sof`) and restarts at its pc; a fault (S6, the
+  instruction (`fe.sv` `r_sof`) and restarts at its pc; a fault (S6, the
   table walker later) is taken by the ICQ at the macro pc.  A mispredict on
   an older branch flushes the whole long flow, retired or not, because a
   mispredict restarts at retirement.  So the front end always decodes the
@@ -1249,7 +1249,7 @@ Verilator-only checker hook) against `m68k_ref::ctl`.
   entry.  Decode checks every fetch prediction as before (class and
   direct target), so a wrong one is dropped ("bogus") and fetch resteered.
 - **The 68040's contract**: stores do not update the L1I.  The core's
-  I-side cpush / cinv requests reach the L1I through `fe_cxx.sv`'s
+  I-side cpush / cinv requests reach the L1I through `fe.sv`'s
   invalidate port (`ic_inv_req` with the scope and `flush_cl_addr`, latched;
   the ack completes the core's flush): line, page (exactly the page's lines;
   the uisa l1i flushes a page as the whole cache) and all.  An invalidate
@@ -1265,14 +1265,14 @@ Verilator-only checker hook) against `m68k_ref::ctl`.
   code (data writes only to the data regions), so random programs cannot run
   unflushed SMC; the directed SMC tests always CPUSH / CINV first.
 
-### The new boundary signals (`fe_cxx.sv`, documented there)
+### The new boundary signals (`fe.sv`, documented there)
 
 | Signal | Direction | Meaning |
 |---|---|---|
 | `be_exc_req`, `be_exc_pc` (existing) | back end -> front end | m68k mode: the zero-divide assist (the instruction at the pc trapped; the restart at it follows).  The model sees `be_exc_req` a cycle late (`r_exc_req`), when `be_exc_pc` has the pc |
 | `be_irq_level[2:0]` | back end -> front end | the pending interrupt level above the committed SR mask, 0 if none |
 | `irq_ack`, `irq_ack_level[2:0]` | front end -> interrupt source | the interrupt was taken (its routine retired) |
-| `ic_inv_req`, `ic_inv_op[1:0]`, `ic_inv_addr` | back end -> L1I | a cpush / cinv of the I-cache: a request pulse with its scope (0 line, 1 page, 2 all) and address, latched in `fe_cxx.sv` (`r_inv_*`) and held to the model until the ack |
+| `ic_inv_req`, `ic_inv_op[1:0]`, `ic_inv_addr` | back end -> L1I | a cpush / cinv of the I-cache: a request pulse with its scope (0 line, 1 page, 2 all) and address, latched in `fe.sv` (`r_inv_*`) and held to the model until the ack |
 | `ic_inv_ack` | L1I -> back end | the invalidate is done; it completes the core's L1I flush (`core_l1d_l1i.sv`: the per-line completion for a line, the whole-L1I one for a page or all), replacing S4's one-cycle stub |
 | `m68k_ipl[2:0]` (`core_l1d_l1i` / `core` input), `m68k_irq_ack*` (`core_l1d_l1i` outputs) | harness | the IPL pins and the acknowledge, for `top.cc`'s source |
 
@@ -1473,7 +1473,7 @@ divw entered), and the L1I (a store to code not seen until CINV of its line).
 - **Mine, during S6:** the assist cleared its flag before the routine's
   entry could go (a run shorter than 10 bytes): the instruction then decoded
   as its PLA flow again and trapped forever; `be_exc_pc` was read in the
-  cycle of `be_exc_req`, before the core latched it (`fe_cxx.sv` now delays
+  cycle of `be_exc_req`, before the core latched it (`fe.sv` now delays
   the request a cycle); the first interrupt source counted cycles, and a
   rate faster than a handler and its RTE starved the program (it counts
   instructions from the acknowledge now); the predecode check compared an
@@ -1626,7 +1626,7 @@ the update into the memory uop and computes it in the AGU.
     decode-time pairing of two uops the flows already contain.  New ISA
     forms would change the spec, assembler, ISS, flow tables and millicode
     for no gain to uisa code, which has no load writeback forms.
-- **Field interface** (`fe_cxx.sv`): per lane `FO_BWB = 15` (bit 16
+- **Field interface** (`fe.sv`): per lane `FO_BWB = 15` (bit 16
   valid, [15:0] binc), passed to `uisa_uop`'s `bwb` / `binc`.  New port
   `no_fold` (crack_mode bit 15, `top.cc --no-fold 1`): writeback stores crack
   again.  The model also stops folding (`fe68k::set_fold`).
@@ -2124,7 +2124,7 @@ written stays written.
 | W3 | `mmu040.sv`: the 68040 walker on `GNT_MMU` (the SRMMU is idle in m68k mode); l2.sv's `pte_set` learns descriptor kinds (never OR into an indirect pointer); probes of walked addresses move to the mem pipe | a uisa_test builds 4K/8K/indirect/WP/S tables and probes; MMUSR equals `mmu_translate`'s |
 | W4 | A guest D-ATC (forked from tlb.sv, ~16 entries, {S, VA[31:12]}) in the l1d's port-2 slot; exec.sv raises a translate request instead of the `GFAULT_WALK` stop; CM from the entry; U/M set by the walker (M speculatively in the first cut, mirrored to the checker) | directed tests with remapped, 8K, indirect and TTR-overlapped pages; generator seeds under an identity-mapped TC.E prologue |
 | W5 | The access-fault assist: an ATC/WP fault at the ROB head writes the fault CSRs (0x41-0x50) and enters `exception` with vector 2 (format 7) at the 68k pc, as the zero-divide assist does; the last non-millicode pc for faults inside routines | invalid, WP and S-only faults from PLA flows, MOVEM long flows, millicode; a handler that maps the page and RTEs |
-| W6 | The I side: the C++ front end owns an ITLB (ITT match itself), walks through a fe_cxx port to the shared walker, fetches by PA (the C++ L1I re-tagged by PA); a fetch fault becomes one fault uop at the faulting instruction | code in remapped pages; faults on an opword and on an extension word across a page |
+| W6 | The I side: the C++ front end owns an ITLB (ITT match itself), walks through a fe port to the shared walker, fetches by PA (the C++ L1I re-tagged by PA); a fetch fault becomes one fault uop at the faulting instruction | code in remapped pages; faults on an opword and on an extension word across a page |
 
 ### The Quadra 800 board (B slices)
 
@@ -2812,7 +2812,7 @@ bug).**
 
 **Front end / boundary.** `fe68k_tick` gains `exc_upc`. `exc_req` is now 1
 (the zero-divide assist), 2 (an access fault) or 3 (an access fault in
-millicode). `fe_cxx.sv` passes `be_exc_acc` / `be_exc_upc` (`core_l1d_l1i.sv`
+millicode). `fe.sv` passes `be_exc_acc` / `be_exc_upc` (`core_l1d_l1i.sv`
 wires them). The M68K BP line has a new part, "access faults: N entered, M in
 millicode, K double, F bitfield SIZE fixups", which `run_m68k.py` sums
 (`acc_faults`, `acc_faults_mc`, `acc_double`).
@@ -3066,7 +3066,7 @@ simply made. In uisa mode `GFAULT_FLOW` still halts (the uisa ISS's
   multi-uop guest access: frame stores, MOVES and the bitfield routines use
   one-uop `ld` / `st`, which wait for the ROB head and never trap. So a
   millicode re-run happens only under the new test-only `--crack 2` / `--crack
-  4` in m68k mode (`fe_cxx.sv` `mc_crack`: millicode words' guest loads and
+  4` in m68k mode (`fe.sv` `mc_crack`: millicode words' guest loads and
   stores become two uops; PLA uops are never cracked).
 - A later fault in the same instruction (W5's access fault, after the uncached
   access in program order) restarts the whole 68k instruction and makes the
@@ -3207,7 +3207,7 @@ Deviations from the plan:
   (`be_dec_active` in `ALLOC_FOR_SERIALIZE`); a cas flow must still fit.
 - Program order inside a re-run (`ser_order`) is an addition.
 - `--crack 2 / 4` now also affects millicode in m68k mode (test-only,
-  `fe_cxx.sv` `mc_crack`). The ROM has no multi-uop guest access, so
+  `fe.sv` `mc_crack`). The ROM has no multi-uop guest access, so
   millicode re-runs are otherwise unreachable.
 - Known gap: the zero-divide assist reads a device operand twice (below).
 
@@ -3946,7 +3946,7 @@ RTD like RTS. `make pla-gen` regenerated the PLA tables.
 **The pipetrace tag is 64 bits.** The from-reset Debian boot on 3a5a627
 reached systemd ("Welcome to Debian GNU/Linux trixie/sid!", 2.05B
 instructions in 9 h, no mismatch), then stopped in the 4-uop decode shadow
-(fe_cxx.sv FE_SHADOW): a lane equal to the model's in every field but
+(fe.sv FE_SHADOW): a lane equal to the model's in every field but
 `tag`, RTL 0, model 1. The model's tag counter wrapped at 2^32 uops and
 skipped 0 (its "not tagged" value), while the RTL tags a record's later uops
 `tag + step`, which wrapped to 0. The tag is a Verilator-only debug field,
@@ -4016,7 +4016,7 @@ stale.
   uncached (`FO_REQ_NC` 43). Its response fills the waiting uncached blocks
   with their bytes and predecode and is never installed. A bus error faults
   them (decode raises the fetch fault only if it reaches one).
-- fe_cxx.sv: the fetch queue carries the bit (`ifill_req_nc`), and the
+- fe.sv: the fetch queue carries the bit (`ifill_req_nc`), and the
   L2's `rsp_bad` comes back to the model as bit 4 of the response's tag.
   core_l1d_l1i.sv: `l1i_mem_req_cacheable = !ifill_req_nc` in m68k mode.
 - top.cc: an uncached 16-byte line read of device space is an instruction
@@ -4307,11 +4307,11 @@ unchanged (a misaligned access still halts there, as the uisa ISS's
   `insn_end` retires. `w_take_trap` excludes it.
 - A new port `be_exc_mis` (a pulse with the ARCH_FAULT, as `be_exc_req`;
   `be_exc_pc` is the restart pc, `be_exc_acc[1]` whether it is a millicode
-  pc) tells the front end; `fe_cxx.sv` hands the model `exc_req` 4 (68k pc)
+  pc) tells the front end; `fe.sv` hands the model `exc_req` 4 (68k pc)
   or 5 (millicode pc). `core_l1d_l1i.sv` wires it.
 - A new uop / ROB field `mis` (uop.vh): [3] a byte piece of a split access,
   [2] not the access's first byte, [1:0] the whole access's SSW SIZE. The
-  front end sets it (lanes: `FO_BWB` bits 20:17; `fe_cxx.sv r_l_mis`, on both
+  front end sets it (lanes: `FO_BWB` bits 20:17; `fe.sv r_l_mis`, on both
   core uops of a `--crack`ed millicode piece). The access-fault assist's SSW
   takes SIZE from it and sets MA (0x800) for a piece other than the first
   (`w_afault_size`, `w_afault_ma`).
@@ -4395,7 +4395,7 @@ unchanged (a misaligned access still halts there, as the uisa ISS's
 - **Millicode.** A misaligned word (one uop) becomes 4-10 uops, one or two
   ICQ instructions at the word's pc through the sequencer queue. A restart
   inside them is at the word's pc, which runs again whole. Under `--crack
-  2 / 4` (fe_cxx.sv `mc_crack` cracks millicode accesses into two core
+  2 / 4` (fe.sv `mc_crack` cracks millicode accesses into two core
   uops) they go four to an ICQ instruction (`fe68k::set_mc_crack`, from
   top.cc).
 - **Bitfields.** W5's SSW patch for a bitfield opword (q800sim's `bitfield()`
@@ -5217,7 +5217,7 @@ front end would have.
   a TC / TTR / URP / SRP write; q800sim flushes everything for every form).
 - *The ITTs* are matched in the front end (q800sim's `tt_match`). With TC.E
   clear and no ITT match, fetch is untranslated.
-- *What the front end sees* (new `fe_cxx.sv` ports): exec.sv's committed MMU
+- *What the front end sees* (new `fe.sv` ports): exec.sv's committed MMU
   CSRs (`g_mmu_regs`) and the `atc_flush` pulse; core.sv's committed S bit
   (`be_gsr_s`, which gives the fetch FC, 6 or 2); `be_gsr_busy` while a gsr
   writer is allocated or in the ROB; `be_iwalk_ok`.
@@ -5258,7 +5258,7 @@ front end would have.
     which fetches lazily.
   - Otherwise decode delivers one fault uop at the instruction, with FA = the
     pc for the opword, or the faulted page's first word for an extension
-    word. `fe_cxx.sv` makes it an II with mmu {fault, FT_GUEST, GFAULT_WALK,
+    word. `fe.sv` makes it an II with mmu {fault, FT_GUEST, GFAULT_WALK,
     at = the FC} and the VA in {jmp_imm, imm} (`uisa_uop.sv` keeps it). The
     ROB's data takes the VA, so core.sv's W5 assist writes the fault CSRs
     unchanged, with SSW SIZE word for an II: SSW = FC | 0x40 | RW | ATC,
@@ -5568,7 +5568,7 @@ colour.
 
 **The design.**
 - The front end's fills go through the L2's L1I port (core_l1d_l1i.sv: in
-  m68k mode fe_cxx drives it; the uisa l1i is idle there). fe_cxx queues the
+  m68k mode fe drives it; the uisa l1i is idle there). fe queues the
   model's line requests (16 entries) and sends them to the L2 one at a time,
   in order: a one-cycle request with the physical line address held until
   the answer, a whole-line cacheable MEM_LW. Each answer goes back to the
@@ -5831,7 +5831,7 @@ after, on the RTL.
 ### F1: the L1I in RTL
 
 The model's L1I answered a lookup in the cycle it was made. The RTL's
-(`l1i68k.sv`, in `fe_cxx.sv`) answers it the next cycle: fetch issues the
+(`l1i68k.sv`, in `fe.sv`) answers it the next cycle: fetch issues the
 lookup for a block, and completes the block (its bytes, its predecode, the
 predecode's predictions) when the answer comes. The next block's lookup goes
 out in that same tick, so fetch still makes one block a cycle; only the
@@ -5953,7 +5953,7 @@ reproduces the model:
 
 ### Status: F3a-F3c, the predictors in RTL (2026-11-29)
 
-`bp68k.sv` (in `fe_cxx.sv`) holds the 68k BTB and the line-keyed TAGE and
+`bp68k.sv` (in `fe.sv`) holds the 68k BTB and the line-keyed TAGE and
 answers the lookup in the cycle of the L1I's. The model's fetch takes its
 answer: the hit ways (each one a branch of the line ending past the block's
 start, its slot, class and target) and the 8 slots' directions. Retire
@@ -6032,7 +6032,7 @@ entries, the smallest:
 | Mac 2.75B | 0.2003 | 0.1998 | 0.2000 | 0.1999 |
 | Mac 3.0B | 0.2552 | 0.2551 | 0.2551 | 0.2552 |
 
-F4b: `fetch68k.sv` (in `fe_cxx.sv`) replays the model's fetch a cycle
+F4b: `fetch68k.sv` (in `fe.sv`) replays the model's fetch a cycle
 behind it. The model's tick emits its fetch commands and the levels decode
 owns as one packed vector (`fe68k_f4_cmds`), and keeps a snapshot of its
 fetch state at the end of the tick. The unit applies the tick at the next
@@ -6328,7 +6328,7 @@ at the new code. The stores that wrote it have retired too, but can still be
 draining into the L1D. The L1I misses, and the L2 takes the dirty line from
 the L1D, here with only the first of three stores in it. The RTL then ran
 `DC69 5E71` where the program had written `D280 4E75`. Before F5b the fill
-always lost the race. Fix: `fe_cxx`'s fetch queue sends a fill to the L2
+always lost the race. Fix: `fe`'s fetch queue sends a fill to the L2
 only when `l1d.sv`'s `gwalk_drained` holds, so every retired store has
 reached the L1D. This is the walker's drain rule.
 
@@ -6353,7 +6353,7 @@ reached the L1D. This is the walker's drain rule.
 A plain store's LSU entry is freed only when the L1D has written it
 (`exec.sv` `mem_st_done`, store misses included). So "no retired store
 still in the LSU" (`lsu_sb.retired_pending` clear) is exactly "every retired
-store is in the L1D". `core_l1d_l1i.sv` gives `fe_cxx` that, not
+store is in the L1D". `core_l1d_l1i.sv` gives `fe` that, not
 `gwalk_drained`, which also waited for every load miss.
 
 | Window | IPC, no gate (unsafe) | `gwalk_drained` (893cadc) | retired stores only |
@@ -6627,7 +6627,7 @@ it.  Steps:
 
 ### Status: D1, the decode pc in RTL (2026-11-30)
 
-- `fe_cxx.sv` gains the decode pc's register (`r_dpc`; `n_dpc` its next
+- `fe.sv` gains the decode pc's register (`r_dpc`; `n_dpc` its next
   value, the pc the aligner and the general decoder take this cycle).  Each
   cycle it moves as the model's last tick moved its `dpc`, sent with the
   tick's command (`fe68k_gd_cmd`: held, a take, or a set with the model's
@@ -6823,7 +6823,7 @@ tables as `MC_ENTRY` is.
   millicode (`r_gflow_68k`), `core.sv` drops it (`t_gflow_ser`).
 
 **Changes.**
-- `core.sv`, `core_l1d_l1i.sv`, `fe_cxx.sv`: `be_exc_unc` (B0 at a 68k pc),
+- `core.sv`, `core_l1d_l1i.sv`, `fe.sv`: `be_exc_unc` (B0 at a 68k pc),
   `exc_req` 6 to the model; `r_gflow_68k` / `t_gflow_ser`.
 - `fe68k.cc`: `unc_pred` (64 entries, trained, not yet read), the armed
   uncached assist, `unc_entry`; `FE68K_NO_UNC` (A/B), `FE68K_UNC_LO` /
@@ -7059,7 +7059,7 @@ as F4, G2 and R3 were.
 
 Of these, only the queue state is the model's.  The re-run arms come from the
 core's `be_exc_req` / `be_exc_mis` / `be_exc_unc` and `irq_level`, which
-`fe_cxx` already registers, so H2 keeps its own copies.
+`fe` already registers, so H2 keeps its own copies.
 
 The one design decision is ordering.  An RTL-taken record must reach the
 raw queue behind any model flow still in `q`.  The plan is the simple
@@ -7068,7 +7068,7 @@ rule: the RTL takes only when `q` and the sequencer queue are empty.  At one
 nearly every PLA take.  H2 measures it: PLA takes the model made with `q`
 non-empty, and cycles with an interrupt pending.  If the rule turns out to
 cost IPC, the fallback is a placeholder in `q` that `hand_over` hands as
-"the RTL's next record", from a small record FIFO in `fe_cxx`.  That keeps
+"the RTL's next record", from a small record FIFO in `fe`.  That keeps
 order with no gate.
 
 Later steps, not part of H:
@@ -7136,7 +7136,7 @@ verify -> `n_dpc` -> aligner -> decoder).  That loop is already deferred
 
 - **What the model sends.** Each tick, before its 68k decode, the model
   works out what it owns at the decode pc (`h2_own`, `H2_OWN_*`). It sends
-  that with the tick's command (`fe68k_gd_cmd` bits [45:39]); `fe_cxx.sv`
+  that with the tick's command (`fe68k_gd_cmd` bits [45:39]); `fe.sv`
   holds it in `r_h2_own`. The bits are:
   - a flow other than a PLA record not yet handed from its uop queue (in
     H3 PLA records do not enter that queue, so only another flow orders a
@@ -7147,7 +7147,7 @@ verify -> `n_dpc` -> aligner -> decoder).  That loop is already deferred
   - an assist or uncached re-run armed at the pc;
   - an MA re-run;
   - an interrupt taken at this boundary.
-- **The RTL's take** (`fe_cxx.sv` `w_h2_take`). All of these must hold:
+- **The RTL's take** (`fe.sv` `w_h2_take`). All of these must hold:
   - the general decoder answered and knows the instruction;
   - the pla bit is set;
   - `r_h2_own` is 0;
@@ -7219,7 +7219,7 @@ millicode entries are frequent (393K in the window).
 
 ### Status: H3, the hand-over in RTL (2026-12-02)
 
-The RTL now takes PLA records itself. `fe_cxx.sv`'s `w_take` (H2's take,
+The RTL now takes PLA records itself. `fe.sv`'s `w_take` (H2's take,
 authoritative) requires:
 - the general decoder knows the instruction and the length ROM's pla bit
   is set;
@@ -7318,7 +7318,7 @@ as H3 did PLA records:
     selection does not depend on the extension words and the routine is not
     RTE's (RTE's entry steers fetch to the exception return stack's
     prediction, which is the model's).
-  - `fe_cxx` takes a millicode-route instruction when:
+  - `fe` takes a millicode-route instruction when:
     - the decoder knows it, the entry is valid and nothing is the model's;
     - the window has the 10 bytes x2 / x3 need and no fault end;
     - two raw-queue entries are free and the model hands nothing;
@@ -7350,7 +7350,7 @@ as H3 did PLA records:
   - 1,258 opwords are valid; the length ROM is unchanged.
   - `ild68k_rom.sv`'s `mce68k_rom` is read beside the length ROM
     (`gdec68k` `out_mce_v` / `out_mce`).
-- **The take.** `fe_cxx.sv`'s `w_mtake` requires:
+- **The take.** `fe.sv`'s `w_mtake` requires:
   - the millicode route and a valid entry;
   - nothing at the pc is the model's;
   - 10 window bytes and no fault end (registered: `r_al_fault_end`);
@@ -7392,10 +7392,10 @@ as H3 did PLA records:
 ### E2: the routine's words from an RTL millicode ROM (plan, 2026-12-02)
 
 - `gen_ild68k` writes the millicode image (`fe68k_mc.hh` `MC_IMAGE`, 8,112
-  words) as `mc68k_rom.hex`: 8,192 words, read by `fe_cxx.sv`.
+  words) as `mc68k_rom.hex`: 8,192 words, read by `fe.sv`.
 - After each tick the model sends the routine pc its next tick decodes at
   (`FO_MPC_NEXT`; none outside a routine).
-- `fe_cxx` reads the word there and the one after it at that edge: decode
+- `fe` reads the word there and the one after it at that edge: decode
   takes up to two millicode words a tick (`DECODE_WIDTH`). It hands them to
   the model before the next tick (`fe68k_mc_words`).
 - `decode_mc` takes its word from the RTL's read when the address is one of
@@ -7411,7 +7411,7 @@ as H3 did PLA records:
 
 - `gen_ild68k` writes `mc68k_rom.hex` from `MC_IMAGE` (8,192 words; E3 adds
   bit 32).
-- `fe_cxx` reads it at each edge, at the routine pc the model's tick left
+- `fe` reads it at each edge, at the routine pc the model's tick left
   (`FO_MPC_NEXT`), two words, registered, for the next tick
   (`fe68k_mc_words`).
 - `decode_mc` takes the RTL's word after checking it against the image.
@@ -7445,7 +7445,7 @@ E3 moves the plain words:
   routine's own bits (`own_mc`): a queue entry not yet handed, a sequencer
   entry, no decode, an MA re-run, the switch latency, not in a routine.
   E2's read already gives the words at the routine pc the tick left.
-- **The RTL's take** (`fe_cxx` `w_e3_n`):
+- **The RTL's take** (`fe` `w_e3_n`):
   - when: `own_mc` is 0, the read is valid, word 0 is plain and there is
     a free raw-queue entry with no hand from the model;
   - word 1 too when it is plain and a second entry is free;
@@ -7468,7 +7468,7 @@ E3 moves the plain words:
 
 - **The plain bit.** `mc68k_rom.hex` bit 32 is `fe68k.cc` `mc_plain`: 5,415
   of the 8,112 words.
-- **The take.** `fe_cxx.sv`'s `w_e3_n` takes up to two plain words at the
+- **The take.** `fe.sv`'s `w_e3_n` takes up to two plain words at the
   read's pc. Each is a lane (`w_el`: `uisa_decode`'s fields, mc, eoi, the
   model's `mc_frec`, consecutive tags), one raw-queue entry each.
   - It requires: nothing of the routine the model's (`r_e3_own`, after the
@@ -7557,7 +7557,7 @@ The order:
     length ROM, at the same edge, and gives the entry (`out_mce_v` /
     `out_mce`) and the whole word (`out_map`).
   - H3's record takes its base / len from that read, not from
-    `fe_cxx`'s simulation copy (which stays, for the model's hand-over
+    `fe`'s simulation copy (which stays, for the model's hand-over
     check).
 - **The saving:** 64K x 16 bits, about 29 RAMB36.
 - **Checks.**
@@ -7623,7 +7623,7 @@ length words and 1,519 distinct values of the rest. Measured ways to cut it:
 - `gen_cmap68k.py` writes both levels from `pla68k_map.hex` (after gen_cf,
   in `make pla-gen`). It checks every opword's reconstruction before it
   writes.
-- `gdec68k` reads `cmap68k`. In simulation, `fe_cxx` compares every answer
+- `gdec68k` reads `cmap68k`. In simulation, `fe` compares every answer
   with the full map (FE CMAP, `$stop`).
 - Not tried yet:
   - an 8-entry block form with an asynchronous L1 of 8,192 entries (larger
@@ -7775,7 +7775,7 @@ is its own and the lookup is on time.
   indirect predictor's line key, not the BTB's, so an instance can be keyed
   as the model's `dirp_t` keys millicode (`^ 0x2aaa`). The 68k instance
   keeps KX = 0 and is unchanged.
-- **`fe_cxx` has a second instance, `mbp` (KX = 0x2aaa).** It holds
+- **`fe` has a second instance, `mbp` (KX = 0x2aaa).** It holds
   millicode's TAGE and BTB; its indirect predictor is unused.
   - The lookup out at an edge is for the line of `w_mrd_pc` (past this
     cycle's E3 take, else the read's pc), on the model's history of its
@@ -7814,7 +7814,7 @@ is its own and the lookup is on time.
   `jal`, 2 `call`, 3 `ret`, 4 a conditional, 5 `bx`, 0 anything else).
   Of the 8,192 words: 5,415 plain, 1,375 `jal`, 69 `call`, 95 `ret`,
   1,028 conditionals, 42 `bx`, 168 other.
-- **The take (`fe_cxx.sv` `w_m2_*`, E3's take extended).** A word is the
+- **The take (`fe.sv` `w_m2_*`, E3's take extended).** A word is the
   RTL's when it is plain, or a control word it predicts:
   - `jal` / `call`: the word's target;
   - `ret`: the RAS top;
@@ -7874,7 +7874,7 @@ is its own and the lookup is on time.
 
 Done before M3; M3 is the last piece.
 
-- **The history (`fe_cxx.sv` `r_mh` / `r_mhr`).** It reuses fetch68k's
+- **The history (`fe.sv` `r_mh` / `r_mhr`).** It reuses fetch68k's
   `hist_t` and its ops (`fe68k_blk.vh`).
   - The speculative history moves with each millicode control word as it
     reaches `dec68k`'s hand port, in hand-over order: first the model's
@@ -7922,7 +7922,7 @@ bench F 10,409 / 8,331), so M3 is what moves most jump tables to the RTL.
 
 ### Status: M3, the known registers in RTL (2026-12-03)
 
-The RTL keeps decode's known values itself (`fe_cxx.sv` `r_kf`, the model's
+The RTL keeps decode's known values itself (`fe.sv` `r_kf`, the model's
 `kfile`): one file of 64 values and a known mask. Each lane moves it as it
 reaches dec68k's hand port, in hand-over order: the model's handed lanes
 (PLA records aside), then the RTL's own E1 entry or E3 take. A routine's
@@ -7975,7 +7975,7 @@ synthesis would size a front end with holes. The other modules' DPI
 calls (`core.sv`, `exec.sv`, `l1d.sv`, `l2.sv`, `mmu040.sv`, ...) are logs,
 checks and checkpoint loads, which go under `ifdef VERILATOR`.
 
-What `fe_cxx.sv` still takes from the model (authoritative, not checks):
+What `fe.sv` still takes from the model (authoritative, not checks):
 
 | From the model | What it decides |
 |---|---|
@@ -8011,7 +8011,7 @@ before:
 
 ### Status: N1 and N2 (2026-12-03)
 
-- **N1, the bpu index.** `fe_cxx.sv` `r_bpu_cnt` counts the control uops
+- **N1, the bpu index.** `fe.sv` `r_bpu_cnt` counts the control uops
   as they reach the hand port: a model lane with a control op, a model PLA
   record whose length-ROM class is a branch, then the RTL's take. The
   RTL's takes use it (no `FO_BPU_NEXT`). The model's indices of uops a
@@ -8151,7 +8151,7 @@ resolves the bitfield immediate kinds (bfb, bfm1-4, bfr, bfi, and ik bit 6's
 byte offset). The SR moves, MOVES and MOVEC select by the S bit and run
 their user-state routine (`eff_flow`), CAS runs millicode: none is an RTL
 XSEL take. The length ROM marks most XSEL opwords inc (not known from the
-opword); `gdec68k` now reports that alone (`out_inc`), and `fe_cxx` takes
+opword); `gdec68k` now reports that alone (`out_inc`), and `fe` takes
 low68k's one-chunk variant as the decoder's answer (`w_gd_known2`, the PLA
 route, no branch), which the model's general-decoder check compares as it
 does the ROM's. The model leaves any XSEL variant that is a PLA flow of at
@@ -8214,7 +8214,7 @@ fall by at most 0.02% (bench B 7,854,645 -> 7,853,368; Mac 3.0B 11,129,555
 - `gen_ild68k` writes `pla68k_dvec.hex`: the vector decode raises for an
   opword (`decode_exc_vector`, the same for every extension word, else 0):
   10,027 illegal (4), 4,096 line A (10), 3,368 line F (11).
-- `fe_cxx.sv` `w_xtake`: an instruction the decoder knows as route out,
+- `fe.sv` `w_xtake`: an instruction the decoder knows as route out,
   class trap, with a vector: its 4 entry lanes (x1 = vector, x2 = x3 = gpc =
   pc; `enter_exc`), a record (with its vector) in the record queue, and the
   steer to the handler the vector-target cache predicts (`r_vtgt`, 256
@@ -8238,7 +8238,7 @@ instructions retired 11,128,674 -> 11,130,703 (+0.02%, the push fix).
 ### Status: N7b, the uncached re-run in RTL (2026-12-03)
 
 The core's uncached report (`be_exc_unc`) arms a re-run at its pc
-(`fe_cxx.sv` `r_unc_assist`, `r_unc_pc`); the restart there confirms it
+(`fe.sv` `r_unc_assist`, `r_unc_pc`); the restart there confirms it
 (`r_unc_armed`); the decode pc leaving it consumes it -- the model's
 `unc_assist` / `unc_armed`, in its tick's order (the restart, then the
 report). At that pc a MOVE with memory source and destination (`unc_entry`,
@@ -8253,7 +8253,7 @@ end, as E1) and follows (`fe68k_h3` kind 9). Mac 2.75B: the model's own
 
 ### N8's checklist: what the model still drives (2026-12-03)
 
-Every register `fe_cxx.sv` sets in its Verilator-only block (the DPI calls)
+Every register `fe.sv` sets in its Verilator-only block (the DPI calls)
 is what synthesis replaces with the LFSR stub today. The module instances
 (fetch68k, the L1I, ITLB, predictors, align / gdec / rec / trn, dec68k,
 low68k, lf68k) are already outside it. The registers, by kind:
@@ -8342,7 +8342,7 @@ A bitfield, DIVx.L or MOVE16 whose extension word picks no XSEL variant
 (a register offset or width, more than 4 bytes touched, a 64-bit dividend,
 MOVE16's line-F form) runs its default flow, a millicode routine -- which
 the entry ROM cannot know (the routine depends on the extension word).
-`low68k.sv` reports it (`xdef`, from the same selection), `fe_cxx` takes it
+`low68k.sv` reports it (`xdef`, from the same selection), `fe` takes it
 as the decoder's answer (`w_gd_known2`, the millicode route) and E1 enters
 it; the model's follow enters the routine (`MC_ENTRY`). With a full-format
 index word at pc + 4 the length ROM's inc entry is short, so that one stays
@@ -8368,7 +8368,7 @@ gfault's npc update no longer sits behind its vector update in one
 
 ### N8a: the routine pc in RTL (2026-12-03)
 
-The routine pc is the RTL's (`r_upc_v` / `r_upc`, fe_cxx.sv): an entry
+The routine pc is the RTL's (`r_upc_v` / `r_upc`, fe.sv): an entry
 the RTL takes (E1, the uncached move, a decode-raised exception, an
 interrupt) sets it to its routine's address (the entry ROM's, or
 `mc68k_sym.vh`: `MC_EP_EXC_A` / `IRQ_A` / `RTE_A` / `UNC_A`, and
@@ -8630,7 +8630,7 @@ structs (low68k's row ROMs are plain vectors, cast at the read).
 ### N8j: the first synthesis results and two fixes (2026-12-03)
 
 - Vivado (2024.2 and 2025.1 alike) crashed in its RAM inference
-  (`HARTHOptPrepRam::repReadAddrReg`) on fe_cxx; the other units alone
+  (`HARTHOptPrepRam::repReadAddrReg`) on fe; the other units alone
   synthesize. The suspect was the millicode ROM's two reads a cycle (the
   words at a and a + 1, one array): in hardware it is now two banks by word
   parity, each one synchronous read, the two words muxed after the bank
@@ -8645,10 +8645,10 @@ structs (low68k's row ROMs are plain vectors, cast at the read).
 - lf68k (MOVEM's one-cycle lowering, the 50-slot rank compaction) is 22K
   LUTs alone: the next candidate for a leaner (sequential) structure.
 
-### N8j: the crash's cause, and fe_cxx's size (2026-12-03)
+### N8j: the crash's cause, and fe's size (2026-12-03)
 
-- Banking the millicode ROM did not end the crash. Bisected (fe_cxx's
-  submodules as black boxes: it still crashed, so fe_cxx's own logic; then
+- Banking the millicode ROM did not end the crash. Bisected (fe's
+  submodules as black boxes: it still crashed, so fe's own logic; then
   its table lookups one at a time): the 1024-entry attribute table
   (`uisa_attrs`, through `op_cti` and `k_apply`'s `op_writes_rd`) read at
   `r_hand[f][k].op` -- the model's pieces, a 2-D array that in synthesis is
@@ -8658,7 +8658,7 @@ structs (low68k's row ROMs are plain vectors, cast at the read).
   constant zero in synthesis (no array of flops). Simulation is unchanged
   (the directed suite, three random batches and the 8 benchmark windows give the
   same results and instruction counts).
-- fe_cxx's own logic (its submodules black boxes) is 478K LUTs and 22K
+- fe's own logic (its submodules black boxes) is 478K LUTs and 22K
   flip-flops -- 6.8 times the xczu3eg's 70.5K LUTs. The known-register file
   (M3: `k_apply` over the 64 x 32 file, a chain of some 30 uops a cycle, two
   64-way reads and a 64-way write decode each) is about 99K of it (379K
@@ -8676,7 +8676,7 @@ Vivado 2025.1, xczu3eg-sbva484-1-e out of context, no clock constraint
 |---|---|---|---|---|
 | the device | 70,560 | 141,120 | 216 | 360 |
 | the whole design | 699,159 (991%) | 105,779 (75%) | 207 + 3 RAMB18 (97%) | 20 |
-| front end (fe_cxx and below) | 629,636 | 77,809 | 44 | 1 |
+| front end (fe and below) | 629,636 | 77,809 | 44 | 1 |
 | back end (core: rename, exec, FPU, register files) | 49,429 | 21,034 | 0 | 19 |
 | L1D, L1I, L2, MMU | 20,104 | 6,897 | 163 | 0 |
 
@@ -8684,14 +8684,14 @@ The front end is 90% of the design and nine times the device. Rebuilt
 hierarchy moves logic across module boundaries (a 2r1w RAM bank shows 27K
 LUTs; low68k has no line of its own), so the per-module split below the
 front end is approximate; the decoder (dec68k, 345K) and the predictors (bp68k
-63K, the millicode one 37K) absorb most of it. Measured apart: fe_cxx's own
+63K, the millicode one 37K) absorb most of it. Measured apart: fe's own
 logic 478K (the known-register file about 99K of it), low68k 73K, lf68k 22K,
 lfe68k 16K. The back end, around 50K LUTs, is the size of the RISC cores'.
 
 ### N9: shrinking the front end -- where the LUTs are, and the plan (2026-12-04)
 
 Where the 630K front-end LUTs are.  The rebuilt hierarchy's boxes say
-little: gdec68k's ROM box holds fe_cxx's logic, bp68k's RAM boxes hold
+little: gdec68k's ROM box holds fe's logic, bp68k's RAM boxes hold
 bp68k's.  Grouped instead by the register each LUT cell feeds (the
 checkpoint's cell names; LUT cells, before Vivado's pairing into the
 reported LUTs, 721K in all):
@@ -8762,7 +8762,7 @@ it does decoder 1's lanes 2..3 behind a short decoder 0).  A piece's span
 (a probe over the base suite and five random batches): low68k's pieces
 (66K, 52K of them with a lane behind), a millicode word (one lane), lfe68k
 (17).  So:
-- low68k's lanes are laid out at their slots in fe_cxx (w_ss: piece 0 in
+- low68k's lanes are laid out at their slots in fe (w_ss: piece 0 in
   slots 0..3, piece 1 in 4..7, by low68k's own two-slot count, is_wb), the
   select on its narrow outputs, before uisa_uop; this also ends the second
   piece's shift by p1;
@@ -8915,7 +8915,7 @@ them to 22, folded, and packed again to 16 lanes, all in one cycle, and
 lfe68k latched 40 entries in one cycle -- for a path that is a few hundred
 instructions a window.
 
-**Measured first** (a sim-only histogram in fe_cxx.sv, `FE N9H`, of the
+**Measured first** (a sim-only histogram in fe.sv, `FE N9H`, of the
 uops and PLA rows of each low68k take):
 
 | Window | one-cycle takes | of them more than 4 uops | engine takes (not MA) | MA re-runs |
@@ -8976,7 +8976,7 @@ behind port-flattening wrappers -- sv2v finishes neither):
 | | n9c | NI=6 (committed) | NI=8 |
 |---|---|---|---|
 | whole design LUTs | 295,132 | 262,468 | 271,387 |
-| front end (fe_cxx) | 225,945 | 195,244 | 204,386 |
+| front end (fe) | 225,945 | 195,244 | 204,386 |
 | lw68k | -- | 5,049 LUTs, 3,641 FFs, 6 RAMB36 | the same |
 | block RAM | 208.5 / 216 | 214.5 / 216 | 214.5 / 216 |
 
@@ -8987,7 +8987,7 @@ hands two pieces (up to 8 uops) a cycle; the 4-uop hand is next.
 
 ### The PLA-only bound (2026-12-06)
 
-How much of the design is there for what is not a PLA record?  `fe_cxx.sv`
+How much of the design is there for what is not a PLA record?  `fe.sv`
 takes a synthesis-only define, `PLA_ONLY`: low68k, lw68k, lf68k and lfe68k
 are not instantiated (their outputs tied to zero), every take but the PLA
 record's (`w_h2_take`) is zero, and the millicode, MA, access-fault assist
@@ -9004,11 +9004,11 @@ test); without the define the build is unchanged.
 | whole design LUTs | 262,468 | 129,594 (-51%) |
 | FFs | 79,268 | 51,832 |
 | block RAM | 214.5 | 205.5 |
-| front end (fe_cxx) | 195,244 | 60,114 |
+| front end (fe) | 195,244 | 60,114 |
 | gdec68k | 47,745 | 6,621 |
 | dec68k | 40,302 | 14,052 |
 | lf68k / lfe68k + lw68k / millicode predictor | 29,889 / 15,035 / 6,579 | -- |
-| fe_cxx's own logic (the known registers among it) | 10,883 | 835 |
+| fe's own logic (the known registers among it) | 10,883 | 835 |
 | fetch68k / bp68k / l1i68k | 13.1K / 9.7K / 16.4K | 10.3K / 9.5K / 16.4K |
 
 About 135K LUTs of the front end -- 70% of it -- serve the paths that are
@@ -9020,7 +9020,7 @@ hierarchy boxes, not an attribution by driven register; the totals hold.)
 PLA_ONLY synthesized with the hierarchy kept (`-flatten_hierarchy none`:
 the boxes are then the modules' own, unlike the rebuilt runs above), 129,649
 LUTs: the uisa core 49.7K (its own logic 18.9K, exec with the register file
-29.3K), the 68k front end 61.7K (l1i68k 18.0K, fetch68k 14.3K, fe_cxx's own
+29.3K), the 68k front end 61.7K (l1i68k 18.0K, fetch68k 14.3K, fe's own
 12.3K, bp68k 8.7K, dec68k 3.2K, trn68k 2.4K, rec68k 1.3K, gdec68k 0.4K with
 the opword ROM in 16.5 BRAM tiles), L1D 11.0K, L2 5.6K.  The general decoder
 is small; the rebuilt runs' 6.6K under its name was other logic.
@@ -9055,7 +9055,7 @@ pieces, its entry's 4 + 1 lanes).
 
 ### Status: W0, the front end's RTL alone (2026-12-12)
 
-`make` now builds the synthesis view in Verilator (`FE_RTL_ONLY`; fe_cxx.sv
+`make` now builds the synthesis view in Verilator (`FE_RTL_ONLY`; fe.sv
 `FE_MODEL` marks the model's regions, `make FE_MODEL=1` the old lockstep
 build): no `fe68k_tick`, no model pieces, fetch commands or decode-pc
 events, the millicode ROM in its two banks.  Retirement is checked against
@@ -9097,7 +9097,7 @@ remaining decisions never changed what the RTL did.
   hand one piece a cycle.
 - A take of two pieces -- a routine's entry (4 + 1 lanes), a patch's two
   word pairs, low68k's two -- hands its first and leaves the second in a
-  one-entry carry (fe_cxx r_cy_*), which goes the next cycle; while it is
+  one-entry carry (fe r_cy_*), which goes the next cycle; while it is
   full nothing takes (w_hn, where the model's hand stood).  A restart drops
   it with the raw queue.
 
@@ -9115,7 +9115,7 @@ a whole 40-uop flow.  Those are W2.
 
 The whole design synthesized with the hierarchy kept (`-flatten_hierarchy
 none`, zen5, out of context): 261,112 LUTs.  The front end 193.0K:
-fe_cxx's own logic 61.2K (12.3K of it in PLA_ONLY: about 49K is the slow
+fe's own logic 61.2K (12.3K of it in PLA_ONLY: about 49K is the slow
 paths' glue -- millicode, the known registers, the take muxes), low68k
 27.9K, lf68k 27.4K, l1i68k 18.0K, fetch68k 15.6K, lfe68k 9.5K, bp68k 8.7K,
 the millicode predictor 6.1K, lw68k 6.1K, dec68k 4.7K, trn68k 2.4K, rec68k
@@ -9151,9 +9151,9 @@ rows costs bench B 21% (0.508 -> 0.399: its MULx.L / DIVx.L variants are
 engine) and bench A 2%.  Smaller needs its rows read from a registered ROM
 (as dec68k's are), a pipeline stage, not a cap.
 
-### W2b: fe_cxx's own glue (2026-12-12)
+### W2b: fe's own glue (2026-12-12)
 
-fe_cxx's own 61.2K LUTs, by the signal each LUT drives (W1's checkpoint):
+fe's own 61.2K LUTs, by the signal each LUT drives (W1's checkpoint):
 the known registers (r_kf) 19.4K, the core's write port (fe_push: each
 lane's cs_fill, which the PLA path needs too) 11.2K, the hand lanes'
 decoders (hu) 6.7K, the millicode records (r_mrec_*, r_rh_*) about 10K,
@@ -9172,13 +9172,13 @@ the routine queue (r_rq_*) 4K.  Done:
   ports, eight of them the model's hand lanes, never written without it:
   outside FE_MODEL they have the one, and are LUT RAM.
 
-Whole design 261,112 -> 218,234 LUTs (with W2a; fe_cxx's own 61.2K ->
+Whole design 261,112 -> 218,234 LUTs (with W2a; fe's own 61.2K ->
 42.6K), 210.5 block RAM tiles.  The directed suite 178 of 179
 (fe68k_unit), the nine random batches 216 of 216, the 8 benchmark windows and
 Mac 3.0B / 2.75B the same instructions in the same cycles as W2a, none
 wrong: no prediction these windows make used what was dropped.
 
-Left in fe_cxx's own (42.6K): the known registers' word-group chain (a
+Left in fe's own (42.6K): the known registers' word-group chain (a
 millicode word's four lanes, 14K with the file), fe_push 12.7K, the
 carry's lanes 2.9K, the routine queue.  The front end's largest blocks are
 now low68k 27.9K (its six row reads), l1i68k 18.0K, fetch68k 15.6K,
@@ -9219,7 +9219,7 @@ RAM tiles.  The directed suite 178 of 179 (fe68k_unit), the nine random
 batches 216 of 216, the 8 benchmark windows none wrong, 0.1-0.5% more IPC than
 W2b (the L1I's drops: the L2 waits less for drop_done); Mac not re-run.
 
-Left of the same kind: fe_cxx's routine queue (r_rq_*, 2K flops: two or
+Left of the same kind: fe's routine queue (r_rq_*, 2K flops: two or
 three write ports to fold first).  Read in parallel, so flops by design
 until the handoff changes: lf68k's r_ul and lfe68k's r_in (the 40-wide
 MA handoff), r_kf, fetch68k's block queue.
@@ -9260,7 +9260,7 @@ the first row at or after base with its residue, and a rotate by the
 registered base[2:0] into q[0..5].  The hex files stay for lw68k.
 
 The read is now registered, so low68k gives rdy when the registered
-addresses equal the current base and xrow index; fe_cxx takes a lowering,
+addresses equal the current base and xrow index; fe takes a lowering,
 a walker start and a known/route only with rdy.  A changed base costs one
 cycle.  low68k 28.9K -> 10.1K LUTs (each ROM about 570 LUTs + 16 RAMB18),
 whole design 173.9K -> 151.3K, block RAM 250 of 312.  Directed 178 of 179
@@ -9269,7 +9269,7 @@ to 0.9% lower (bench A the most).
 
 ### W2f: two uops a cycle into the core (2026-12-13)
 
-fe_cxx's own 43.1K LUTs (w2n, by the signal each drives): fe_push 11.9K,
+fe's own 43.1K LUTs (w2n, by the signal each drives): fe_push 11.9K,
 the known registers (r_kf) 9.0K, the routine queue (r_rq_*) 4.9K, the hand
 lanes' decoders 3.2K, the carry 2.1K.  fe_push was four cs_fill copies and
 the pack of four lanes into four slots (slot 0 a 4:1 mux of 331-bit uops:
@@ -9282,11 +9282,11 @@ two.  Now:
   whole entry and takes the next entry only on the last half; an entry
   commits on its last half; an external flush op goes in only on a first
   half (a rewind returns to the entry).
-- fe_cxx: two cs_fill copies, a two-lane return-stack depth chain, a 2:1
+- fe: two cs_fill copies, a two-lane return-stack depth chain, a 2:1
   pack into two slots.
 - core.sv: fe_uop[2]; the decode queue banked two ways (tail / tail+1 and
   head / head+1 in different banks), not four.
-Whole design 151.3K -> 139.7K LUTs (fe_cxx's own 39.6K -> 31.4K, the core's
+Whole design 151.3K -> 139.7K LUTs (fe's own 39.6K -> 31.4K, the core's
 own 15.1K -> 12.4K, dec68k 3.1K -> 2.4K).  Directed 178 of 179
 (fe68k_unit), random 216 of 216, the 8 benchmark windows none wrong, IPC 0.05%
 bench D) to 1.1% (bench H) lower; Mac 3.0B 0.30% and 2.75B 0.01% fewer
@@ -9299,7 +9299,7 @@ ever known: W2b zeroed the others' writes, but Vivado cannot prove a
 register reset to 0 and only written 0 stays 0, so all 2,112 bits stayed
 (3,245 flip-flops with replication, about 97 LUTs a register).  The file
 now holds 32 entries: x1-x31 at their own index, x48 at 0 (kf_live, kf_i;
-x0 is the zero register).  Every read port is 32:1, not 64:1.  fe_cxx's own
+x0 is the zero register).  Every read port is 32:1, not 64:1.  fe's own
 31.4K -> 23.7K LUTs and 9,319 -> 8,252 flip-flops, whole design 139.7K ->
 132.1K.  Directed 178 of 179 (fe68k_unit), random 216 of 216, the 8 the benchmarks
 windows and Mac 3.0B / 2.75B the same instructions in the same cycles as
@@ -9322,7 +9322,7 @@ full (w_rq_full), and Verilator stops on an overflow.  The known-register
 file keeps those ten (KF_SET, kf_i maps each to a slot); a write to any
 other register leaves nothing known.  The model check (M3) compares the
 known mask within KF_SET, and the sum only when the model knows nothing
-outside it.  fe_cxx's own 23.7K -> 18.0K LUTs, whole design 132.1K ->
+outside it.  fe's own 23.7K -> 18.0K LUTs, whole design 132.1K ->
 126.5K, flip-flops 47.1K -> 44.7K.  Directed 178 of 179 (fe68k_unit), random
 216 of 216, the 8 benchmark windows and Mac 3.0B / 2.75B the same instructions
 in the same cycles as W2g: nothing a known value fed was lost.
@@ -9339,12 +9339,12 @@ two tables and the input, not the machine:
   write-back base), so the tables keep those 18; Verilator stops on a
   lookup outside them.  (Writing them one field a cycle into LUT RAM instead
   cost bench B 4.5%: its stats pass is hot.)
-- r_in, the 40-uop input latched at start (2.3K flip-flops) and fe_cxx's
+- r_in, the 40-uop input latched at start (2.3K flip-flops) and fe's
   40-wide mux into it (3.6K LUTs), though the copy pass (S_SPLIT) reads it
   one uop a cycle.  The engine now reads its input in place (in_ra / in_u,
   while in_busy): lf68k's MA flow from its LUT RAM (ul_ra / ul_rd: r_ul was
   2.3K flip-flops behind a 40-entry output), the walker's lanes (no walk
-  starts while in_busy), or the routine word latched in fe_cxx (r_es_w).
+  starts while in_busy), or the routine word latched in fe (r_es_w).
 lfe68k 9.6K -> 5.1K LUTs, whole design 126.5K -> 121.2K, flip-flops 44.7K
 -> 39.2K.  Directed 178 of 179 (fe68k_unit), random 216 of 216, the 8 the benchmarks
 windows and Mac 3.0B / 2.75B the same instructions in the same cycles as
@@ -9408,7 +9408,7 @@ and one signal between the front end and the core.
 |---|---|---|
 | fetch68k block queue + view | 4 x 543 bits, ~17.5K LUTs | 22-byte window |
 | dec68k raw queue | 4 entries | gone: a PLA instruction issues from the window on credits |
-| fe_cxx routine queue | 4 entries | gone: one routine at a time |
+| fe routine queue | 4 entries | gone: one routine at a time |
 | low68k | 10.1K LUTs | gone: its instructions are millicode (for now) |
 | lf68k `r_ul` and lanes | 40 uops, 4.4K LUTs | gone: MOVEM is millicode |
 | lfe68k `r_w` and tables | 192 uops, 5.1K LUTs | gone: the long flows are millicode |
@@ -9428,19 +9428,19 @@ count.
    routines for what is left); gdec68k's pla bit grows to match; low68k
    removed.  Tests and the benchmarks / Mac IPC against W3a.
 3. **MOVEM and the long flows -> millicode.**  lf68k and lfe68k removed (and
-   fe_cxx's glue into them: the es mux, r_es_w, the walker's in_busy hold).
+   fe's glue into them: the es mux, r_es_w, the walker's in_busy hold).
 4. **Credits.**  The core's return count and the front end's counter in
    place of be_dq_free; dec68k's raw queue and the routine queue removed.
    Check the loss of dec68k's 4 entries does not expose L1I misses or
    redirects it hid (the same IPC runs).
 5. **The window.**  fetch68k's block queue and view replaced by the 22-byte
    window feeding gdec68k directly.
-Each step keeps directed / random clean and reports LUTs (whole, fe_cxx)
+Each step keeps directed / random clean and reports LUTs (whole, fe)
 and IPC against the step before it.
 
 ### T1: what low68k takes, and what millicode would cost it (2026-12-14)
 
-Measured (a sim-only block in fe_cxx.sv, since removed; binaries
+Measured (a sim-only block in fe.sv, since removed; binaries
 ooo_core.t1b): every take's kind, the cycles from it to the next take
 (occupancy), to its first uop pushed (latency), and its uops; and each
 low68k take's opword.  The 8 benchmark windows (15M cycles) and Mac 3.0B /
@@ -9639,7 +9639,7 @@ map:
   from the input window's opword and first extension word).  On a hit for
   an inc opword with brief words only, the instruction is known, a PLA
   record, route PLA, class 0, at the length ROM's length (out_xpla,
-  out_xmap).  fe_cxx's take record (w_dt_map / w_dt_rec) takes its base,
+  out_xmap).  fe's take record (w_dt_map / w_dt_rec) takes its base,
   len and clen from the key map.  Nothing else changes: w_h2_take is the
   take, and low68k's own XSEL path sees out_pla and stands aside.
 - The fill: pla_xsub (pla68k_cf.vh) resolves selects 5 / 6 from the first
@@ -9685,7 +9685,7 @@ instruction's one indexed EA and its last extension words:
 - gdec68k out_fpla: a PLA opword with the ix bit, exactly one indexed EA,
   its word full-format with a .L index and I/IS 000, IS 0, at the last brief
   word's place (nothing after its displacements moves: rec.w and the rows'
-  ioffs stay the brief ones), the instruction at most 10 bytes.  fe_cxx's
+  ioffs stay the brief ones), the instruction at most 10 bytes.  fe's
   take record sets the base's bit 12.  fe68k.cc pla_low_shape accepts the
   same (H1).
 
@@ -9715,7 +9715,7 @@ against W3a: whole design 121,206 -> 121,724 LUTs (+0.4%), flip-flops
 39,236 -> 39,208, block RAM 250 -> 256.5 tiles of 312 (RAMB36 224 -> 230,
 RAMB18 52 -> 53).  dec68k 2,426 -> 3,337 LUTs (the field-lane selects and
 the generalized skip) and 13 -> 18 RAMB36 (the core-row ROM at 8,192 rows);
-gdec68k 391 -> 464; fe_cxx's own logic 16.5K -> 15.8K.  low68k is unchanged
+gdec68k 391 -> 464; fe's own logic 16.5K -> 15.8K.  low68k is unchanged
 at 10.1K: it takes fewer instructions but none of its logic is gone yet.
 Same 36 critical warnings as W3a (the core's FP retire ports tied off).
 
@@ -9976,7 +9976,7 @@ levels, so the loop is inside the budget with room for what the
 prototype leaves out: fault ends and odd pcs, the XSEL key map's read (or
 classify's), and the full design's longer routes.
 
-**D0 shadow (2026-12-20).**  Under Verilator, fe_cxx.sv runs detect68k
+**D0 shadow (2026-12-20).**  Under Verilator, fe.sv runs detect68k
 with `SHADOW=1`: each cycle, one step from this front end's state (the
 window, its pc and bytes, gdec68k's ROM answer, the queue view it was
 aligned from), checked at every take whose next decode pc is the take's

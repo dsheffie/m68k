@@ -84,7 +84,7 @@ struct low_uop {
   uint8_t rd, rs1, rs2;
   uint32_t imm;
   /* S7 (fold_bwb): a plain load / store that also writes rs1 + binc to rs1
-   * (the field lanes' bwb attribute, fe_cxx.sv FO_BWB; uop.vh bdst) */
+   * (the field lanes' bwb attribute, fe.sv FO_BWB; uop.vh bdst) */
   bool bwb = false;
   int16_t binc = 0;
   /* MA (split_mis): a byte piece of a split misaligned access (uop.vh mis:

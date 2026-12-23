@@ -1,7 +1,7 @@
-/* The C++ 68k front end: the model behind fe_cxx.sv (docs/FE68K.md).
+/* The C++ 68k front end: the model behind fe.sv (docs/FE68K.md).
  *
  * Clocked once a cycle by fe68k_tick with the signals a hardware front end
- * sees (fe_cxx.sv lists them); its outputs (fe68k_out) are registered there.
+ * sees (fe.sv lists them); its outputs (fe68k_out) are registered there.
  * It reaches memory only through the fetch port (request a 16-byte line,
  * the response comes back later with the same tag), and the back end only
  * through the lane acks, the queue clear, decode active / hold, the restart
@@ -113,7 +113,7 @@ namespace {
 const int FETCH_OUTSTANDING = 4;
 /* FETCH-L2: the fills in flight at the L2 port, of any stream (a redirected
  * one's stay until answered: the port answers in order), at most this many
- * (fe_cxx.sv's queue holds IFQ = 16) */
+ * (fe.sv's queue holds IFQ = 16) */
 const size_t FETCH_FILLS_MAX = 8;
 const uint32_t FETCH_AHEAD = 64;
 const int DECODE_WIDTH = 2;
@@ -169,11 +169,11 @@ struct fuop {
   bool mc_head = false;
   bool alloc = false;   /* N1: it took a bpu index (alloc_bpu): the hand-over's counter moves past it */
   /* N2b: on a routine's first uop (mc_head), its record's flags for the
-   * RTL's record queue: a STOP's, an SSW patch's (fe_cxx.sv r_rq_*) */
+   * RTL's record queue: a STOP's, an SSW patch's (fe.sv r_rq_*) */
   bool rec_stop = false, rec_fix = false;
   bool no_kf = false;   /* N5g: a MOVEM's uop: the known values (kfile) skip it */
   /* N7a: a routine's first uop: its record's vector (-1: none); set_vec, the
-   * uop lowers a gfault: the record's vector is this (fe_cxx.sv r_rq) */
+   * uop lowers a gfault: the record's vector is this (fe.sv r_rq) */
   int16_t rec_vec = -1;
   bool set_vec = false;
   uint64_t rid = 0;     /* N7g: the record a routine's first uop or a gfault's belongs to */
@@ -232,12 +232,12 @@ static inline size_t core_uops(const fuop &u) {
  * carry (decoder 0's capacity) */
 const size_t ENTRY_CORE_MAX = 4;
 
-/* S7: base-update folding (top.cc --no-fold turns it off; fe_cxx.sv no_fold
+/* S7: base-update folding (top.cc --no-fold turns it off; fe.sv no_fold
  * then cracks writeback stores again) */
 static bool g_fold = true;
 /* N9 step 2: low68k.sv lowers at most this many PLA rows in one cycle (NI) */
 static constexpr int LOW_NI = 6;
-/* MA: top.cc --crack 2 / 4 (fe_cxx.sv mc_crack: a millicode word's guest
+/* MA: top.cc --crack 2 / 4 (fe.sv mc_crack: a millicode word's guest
  * load or store becomes two core uops): a millicode word's split pieces are
  * then cut four to an ICQ instruction (at most 8 core uops, FLOW_MAX) */
 static uint32_t g_reset_sr = 0x2700;   /* B8: set_reset_sr */
@@ -593,7 +593,7 @@ static const char *const PD_NAMES[PD_NUM] = {"none", "bcc", "bra", "bsr", "jmp",
 					     "trapcc"};
 enum { PDR_PLA = 0, PDR_LONG, PDR_MC, PDR_OUT, PDR_NUM };
 /* H2 (FE68K.md "H"): what the model owns at the decode pc (fe68k_gd_cmd
- * bits [45:39], fe_cxx.sv r_h2_own): an entry not yet handed from its uop
+ * bits [45:39], fe.sv r_h2_own): an entry not yet handed from its uop
  * queue, a
  * long flow in its sequencer queue, millicode, no decode (not running, a
  * stop, a fetch fault out), an assist or uncached re-run armed at the pc,
@@ -643,7 +643,7 @@ struct fblock {
 /* ---- S6: the L1I ----
  * 4 KB, 4-way set associative, 16-byte lines (the 68040's organisation),
  * LRU; physically indexed and tagged (W6: by the ITLB's translation).  A line holds
- * its bytes and their predecode.  Filled over the fetch port (fe_cxx.sv,
+ * its bytes and their predecode.  Filled over the fetch port (fe.sv,
  * FETCH_LAT cycles) on a miss; a hit gives the line to fetch the cycle it is
  * looked up (decode sees it the next cycle).  Not coherent with stores (the
  * 68040's contract): CPUSH / CINV of the I-cache (the invalidate port)
@@ -1209,7 +1209,7 @@ struct model;
  * fall-through (gexit's predicted target), entry: the routine */
 struct mc_rec {
   /* N7g: the record's id, and its fields as the hand-over has them (the
-   * entry's first uop, a gfault's first uop: fe_cxx.sv's record queue). A
+   * entry's first uop, a gfault's first uop: fe.sv's record queue). A
    * restart into the routine takes these back: a gfault decode made and a
    * restart dropped unhanded must leave no trace (the RTL never saw it) */
   uint64_t rid = 0;
@@ -1243,7 +1243,7 @@ struct mc_rec {
  * words compute from known values with an immediate or x0): a bx through
  * one is resolved at decode (the dispatch tables on the opword), and a
  * gfaultr's vector and the pc an exception stacks are predicted from them.
- * One file, the RTL's (fe_cxx.sv r_kf), moved by each uop as it is handed
+ * One file, the RTL's (fe.sv r_kf), moved by each uop as it is handed
  * over (the model's lanes and the RTL's takes, PLA records aside): a
  * routine's first uop (mc_head) clears it; a write is known when it is an
  * addi / andi / ori / xori / slli / srli / lui or add of known operands (x0
@@ -1287,7 +1287,7 @@ struct kfile {
     k = kn ? (k | (1ull << u.rd)) : (k & ~(1ull << u.rd));
     x[u.rd] = kn ? v : 0;
   }
-  /* (the check's: fe_cxx.sv k_sum) */
+  /* (the check's: fe.sv k_sum) */
   uint32_t sum() const {
     uint32_t s = 0;
     for(int r = 0; r < 64; r++) {
@@ -1427,7 +1427,7 @@ struct model {
    * lanes.  Whole flows (eoi-delimited) go to it from q's front: q's first
    * `handed` uops have gone, at most two flows a cycle and no more than its
    * free flow slots (seq_free, fe68k_seq_in); a flow handed this cycle sits
-   * in fe_cxx's decode output register and reaches its slots at the next
+   * in fe's decode output register and reaches its slots at the next
    * edge.  4-uop decode: the sequencer is the raw instruction queue
    * (dec68k.sv), `handed` the uops in it; decode reports the field uops it
    * wrote into the core's queue each cycle (fe68k_tick ack0), which leave q,
@@ -1435,7 +1435,7 @@ struct model {
   size_t handed = 0;
   kfile khand;                      /* M3: the known values through the uops handed over */
   /* N1: the bpu index past the last control uop handed over (the RTL's
-   * counter, fe_cxx.sv r_bpu_cnt): a restart returns bpu_next to it (the
+   * counter, fe.sv r_bpu_cnt): a restart returns bpu_next to it (the
    * indices of uops it drops were never handed; nothing past it is in
    * flight) */
   int bpu_hand = 0;
@@ -1482,7 +1482,7 @@ struct model {
    * restart then discards */
   bool assist_armed = false;
   /* W5: the assist is the access-fault assist (exc_req 2 / 3: a guest
-   * access fault at the ROB head; fe_cxx.sv): decode enters the uisa
+   * access fault at the ROB head; fe.sv): decode enters the uisa
    * `exception` routine with vector 2 at assist_pc (x2 = x3 = the
    * instruction's pc) instead of decoding the instruction.  The back end
    * wrote the fault CSRs the routine builds the format 7 frame from.
@@ -1574,7 +1574,7 @@ struct model {
    * atc_flush pulse (any PFLUSH, a TC / TTR / URP / SRP write: q800sim
    * flushes everything for every form).  The ITTs are matched here (q800sim
    * tt_match); with TC.E clear and no ITT match fetch is untranslated.
-   * Fetch translates at the committed S (fe_cxx.sv be_gsr_s) and waits
+   * Fetch translates at the committed S (fe.sv be_gsr_s) and waits
    * while a gsr writer is in the core (be_gsr_busy), unless the line's
    * translation does not depend on S (s_free).  A miss asks the shared walker
    * (iw_req, held until iw ack) only for the block decode is stalled on
@@ -1651,7 +1651,7 @@ struct model {
     iw_drop |= iw_busy;
     ++g_stats.itlb_flushes;
   }
-  /* this cycle's MMU inputs (fe_cxx.sv fe68k_mmu, before tick) */
+  /* this cycle's MMU inputs (fe.sv fe68k_mmu, before tick) */
   void mmu_in(uint32_t tc, uint32_t itt0, uint32_t itt1, bool sup, bool gsr_busy, bool walk_ok, bool flush, bool ack,
 	      bool rsp_valid, bool rsp_fault, uint32_t rsp_mmusr, uint32_t rsp_pa) {
     if_out = false;   /* (F2: a fill is out for one tick) */
@@ -1713,7 +1713,7 @@ struct model {
       itlb_flush();
     }
   }
-  /* W6: the fetch-fault uop (fe_cxx.sv makes it an II with the guest
+  /* W6: the fetch-fault uop (fe.sv makes it an II with the guest
    * access-fault mmu fields): the 68k instruction at dpc needs a word on a
    * page whose walk faulted, at fa (dpc for the opword; the faulted page's
    * first word for an extension word).  The core's access-fault assist
@@ -2147,7 +2147,7 @@ struct model {
   bp_upd trn;
   std::deque<bp_upd> bp_q;
   uint64_t bp_tick = 0;
-  /* M1 (FE68K.md "M"): millicode's predictor in RTL (fe_cxx.sv mbp, a bp68k
+  /* M1 (FE68K.md "M"): millicode's predictor in RTL (fe.sv mbp, a bp68k
    * keyed apart): its training port (a retired millicode branch: mup, FO_MUP_*),
    * and the shadow's updates (mbp_q), applied as bp_q's.  The RTL's lookup of
    * last tick (fe68k_mbp_rsp): its line and history, its answer, and whether
@@ -2484,7 +2484,7 @@ struct model {
    * history of the tick that left it (blocks_prev / spec_prev: fetch68k
    * popped them for the take since) */
   bool leave_now = false, follow = false, leave_mc = false;
-  /* E2 (FE68K.md "E2"): the RTL millicode ROM's read for this tick (fe_cxx.sv,
+  /* E2 (FE68K.md "E2"): the RTL millicode ROM's read for this tick (fe.sv,
    * fe68k_mc_words): the two words from e2_a, at the routine pc the last
    * tick left (FO_MPC_NEXT) */
   bool e2_v = false;
@@ -2512,7 +2512,7 @@ struct model {
   /* M2: the RTL takes the routine word w (at the read's pc, or behind a
    * plain word prev): plain, or a control word it predicts -- a bx not on a
    * register the plain word before it writes (M3: on a known register, its
-   * table entry; else its BTB) (fe_cxx.sv w_e3_n) */
+   * table entry; else its BTB) (fe.sv w_e3_n) */
   kfile kview() const {
     kfile v = khand;
     for(size_t i = handed; i < q.size(); i++) {
@@ -2563,7 +2563,7 @@ struct model {
   bool gd_pc_v = false;
   uint32_t gd_pc = 0;
   /* D1 (FE68K.md "the decode pc"): what moved dpc this tick, for the RTL's
-   * decode-pc register (fe_cxx.sv r_dpc; fe68k_gd_cmd): its writes (the
+   * decode-pc register (fe.sv r_dpc; fe68k_gd_cmd): its writes (the
    * last one's kind), and the instructions decode took at the pc it was
    * given.  TAKE: dpc's one move is decode taking the instruction at the pc
    * the RTL decoded (its next pc is the verify stage's); SET: anything else
@@ -2658,7 +2658,7 @@ struct model {
     o |= not seqq.empty() ? H2_OWN_SEQ : 0;
     o |= in_mc ? H2_OWN_MC : 0;
     o |= (not running or stopped or ifault_out) ? H2_OWN_STOP : 0;
-    /* (N7b: the uncached re-run's arming is the RTL's too: fe_cxx.sv r_unc_armed) */
+    /* (N7b: the uncached re-run's arming is the RTL's too: fe.sv r_unc_armed) */
     /* (N8c: the assists are the RTL's takes, which hold every other take
      * at the assist's pc; FE68K_NO_N8C: the model's) */
     o |= (assist and assist_armed and dpc == assist_pc and n8c_off()) ? H2_OWN_ARM : 0;
@@ -2689,7 +2689,7 @@ struct model {
     if(assist and assist_acc and assist_armed and dpc == assist_pc) {
       dec_why = "access-fault assist";
       if(assist_double) {
-	/* N8l: the RTL's stop (fe_cxx.sv w_dtake; fe68k_h3 kind 20) */
+	/* N8l: the RTL's stop (fe.sv w_dtake; fe68k_h3 kind 20) */
 	if(not follow and not n8c_off() and getenv("FE68K_NO_N8L") == nullptr and n2d_free()) {
 	  leave_now = true;
 	  return false;
@@ -2750,7 +2750,7 @@ struct model {
       const bool ifetch_flt = run_fault_end and run.size() < bf_len;
       const bool bf_mem = ((aop & 0xf8c0) == 0xe8c0) and ((aop & 0x38) != 0) and not ea_upc and
 	not(full_ea and not assist_mc) and not ifetch_flt;
-      /* N8c: the RTL enters it (fe_cxx.sv w_atake): leave it, and follow the
+      /* N8c: the RTL enters it (fe.sv w_atake): leave it, and follow the
        * take (fe68k_h3 kind 12) */
       if(not follow and not n8c_off() and n2d_free()) {
 	leave_now = true;
@@ -2783,7 +2783,7 @@ struct model {
      * instructions (seqq) or after a stop */
     if(irq_level > 0 and not irq_hold) {
       dec_why = "interrupt";
-      /* N8b: the RTL takes it (fe_cxx.sv w_itake, next cycle): leave it, and
+      /* N8b: the RTL takes it (fe.sv w_itake, next cycle): leave it, and
        * follow the take (fe68k_h3 kind 10) */
       if(not follow and not n8b_off() and n2d_free()) {
 	leave_now = true;
@@ -2894,7 +2894,7 @@ struct model {
     }
     const uint32_t need = std::max(ilen + mc_full, fp_len(opword, rlen));
     if(run_fault_end and need > rlen) {
-      /* N8l: the RTL's fetch fault at an extension word (fe_cxx.sv w_fxtake; a
+      /* N8l: the RTL's fetch fault at an extension word (fe.sv w_fxtake; a
        * privilege-first opword's violation, w_pxtake): leave it, follow it
        * (fe68k_h3 kind 14, or 8) */
       if(not follow and getenv("FE68K_NO_N8L") == nullptr and n2d_free() and dvec == 0) {
@@ -2932,7 +2932,7 @@ struct model {
 	bytes_wait = true;
 	return false;   /* the rest is on its way */
       }
-      /* N8g: the RTL drops that prediction (fe_cxx.sv w_drop) */
+      /* N8g: the RTL drops that prediction (fe.sv w_drop) */
       if(not follow and not n8g_off() and n2d_free() and ild_known(opword0)) {
 	bytes_wait = true;
 	return false;
@@ -2978,7 +2978,7 @@ struct model {
       else if((opword & 0xffc0) == 0x4c40) {
 	entry = MC_ENTRY[opword];
       }
-      /* N8c: the RTL enters the routine (fe_cxx.sv w_ztake, E1's entry):
+      /* N8c: the RTL enters the routine (fe.sv w_ztake, E1's entry):
        * leave it, and follow the take (fe68k_h3 kind 11) */
       bool z_full = false;
       for(const idx_word &I : iw) {
@@ -3016,7 +3016,7 @@ struct model {
       static const uint32_t unc_hi = getenv("FE68K_UNC_HI") ? strtoul(getenv("FE68K_UNC_HI"), nullptr, 0) : ~0u;
       const int32_t entry = (dpc >= unc_lo and dpc <= unc_hi) ? unc_entry(opword) : -1;   /* (debug: a pc range) */
       if(entry >= 0 and f.kind == K_PLA and mc_scope(entry).why.empty()) {
-	/* N7b: the RTL enters the routine itself (fe_cxx.sv w_utake): leave it */
+	/* N7b: the RTL enters the routine itself (fe.sv w_utake): leave it */
 	bool unc_full = false;
 	for(const idx_word &I : iw) {
 	  unc_full |= I.full;
@@ -3047,7 +3047,7 @@ struct model {
       }
     }
     if(f.kind == K_MILLICODE) {
-      /* E1: a millicode instruction the RTL enters itself (fe_cxx.sv
+      /* E1: a millicode instruction the RTL enters itself (fe.sv
        * w_mtake, next cycle, with the same own bits): the entry ROM has its
        * routine, the window has x2 / x3's bytes and no fault end.  Leave it
        * (nothing has changed yet) and follow the take (fe68k_h3) */
@@ -3114,7 +3114,7 @@ struct model {
     const bool pla_s = pla_shape(opword, cov_cls, L, ilen);
     bool pla_rec = g_pla_hand and pla_s and not mis_mode;
     /* H3: a PLA record with nothing of the model's at the pc is the RTL's
-     * (fe_cxx.sv w_take, next cycle, with the same own bits): leave it
+     * (fe.sv w_take, next cycle, with the same own bits): leave it
      * (nothing has changed yet), and follow the RTL's take (fe68k_h3) */
     /* N2d (FE68K.md "Milestone 4"): and when all the model owns is its
      * queue (the RTL waits for the hand-over: the order) */
@@ -3127,7 +3127,7 @@ struct model {
     /* MA: the re-run of a misaligned access: every access split into byte
      * pieces, the flow cut again */
     int n_pieces = 0;
-    /* N8i: an MA re-run's flow is the RTL's long-flow engine's (fe_cxx.sv
+    /* N8i: an MA re-run's flow is the RTL's long-flow engine's (fe.sv
      * w_etake: low68k's lowering; MOVEM: lf68k's), its split's failure too:
      * leave it, and follow the take (fe68k_h3 kind 18) */
     if(mis_mode and not follow and not n8i_off() and not g_fold and n2d_free()) {
@@ -3180,7 +3180,7 @@ struct model {
     /* N5 (FE68K.md "N5"): a flow the RTL lowers itself (low68k.sv: a
      * K_PLA flow that is not a PLA record, one ICQ instruction handed as one
      * or two pieces -- hand_over's cut at 4 core uops) is the RTL's slow take
-     * (fe_cxx.sv w_stake, next cycle): leave it, and follow */
+     * (fe.sv w_stake, next cycle): leave it, and follow */
     {
       const bool full_iw = false;
       size_t cl = 0, c1 = 0, c2 = 0;
@@ -3200,7 +3200,7 @@ struct model {
       /* (N6a: MULx.L, whose route the general decoder knows from the opword;
        * the other families wait for N6b) */
       /* (N6: an XSEL opword's variant, a PLA flow of at most 7 uops: low68k
-       * resolves it when the length ROM does not, fe_cxx.sv w_gd_known2) */
+       * resolves it when the length ROM does not, fe.sv w_gd_known2) */
       bool any_full = false;
       for(const idx_word &I : iw) {
 	any_full |= I.full;
@@ -3528,7 +3528,7 @@ struct model {
       if(not took or q.size() == q0) {
 	h3_fail("the model's decode did not split that routine word");
       }
-      khand = kfile();   /* (the known values clear: fe_cxx.sv) */
+      khand = kfile();   /* (the known values clear: fe.sv) */
       for(size_t k = q0; k < q.size(); k++) {
 	q[k].no_kf = true;
 	q[k].frec = (q[k].frec < 0) ? mc_frec : q[k].frec;
@@ -3705,7 +3705,7 @@ struct model {
 	q.push_back(seqq.front());
 	seqq.pop_front();
       }
-      /* (the known values clear, and the flow's uops leave them: fe_cxx.sv) */
+      /* (the known values clear, and the flow's uops leave them: fe.sv) */
       khand = kfile();
       for(size_t k = q0; k < q.size(); k++) {
 	q[k].no_kf = true;
@@ -3721,7 +3721,7 @@ struct model {
 	seqq.pop_front();
       }
       for(size_t k = q0; k < q.size(); k++) {
-	q[k].no_kf = true;   /* (its uops leave the known values as they are: fe_cxx.sv) */
+	q[k].no_kf = true;   /* (its uops leave the known values as they are: fe.sv) */
       }
     }
     /* N5: the RTL's slow take: a flow the model lowers to one piece */
@@ -3788,7 +3788,7 @@ struct model {
 	bytes_wait = true;
 	return false;
       }
-      /* N8g: the RTL drops that prediction (fe_cxx.sv w_drop) */
+      /* N8g: the RTL drops that prediction (fe.sv w_drop) */
       if(not follow and not n8g_off() and n2d_free()) {
 	bytes_wait = true;
 	return false;
@@ -3957,7 +3957,7 @@ struct model {
     else {
       ++g_stats.e2_model;
     }
-    /* E3: a plain word is the RTL's (fe_cxx.sv w_e3_n, next cycle, at the
+    /* E3: a plain word is the RTL's (fe.sv w_e3_n, next cycle, at the
      * pc this tick leaves): leave it.  (Always safe: the RTL takes only at
      * the mpc the tick leaves, past anything decoded here) */
     /* (only with room in the raw queue: with none, decode runs ahead into
@@ -5127,7 +5127,7 @@ std::string bp_summary() {
 
 }  // namespace fe68k
 
-/* fe68k_out indices (fe_cxx.sv FO_*) */
+/* fe68k_out indices (fe.sv FO_*) */
 enum { FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5, FO_PC = 6, FO_NPC = 7,
        FO_EOI = 8, FO_PRED = 9, FO_PTGT = 10, FO_BPU = 11, FO_MC = 12, FO_END = 13, FO_TAG = 14, FO_BWB = 15, FO_TAG_HI = 24, FO_PAIR = 32, FO_RESTART_ACK = 33, FO_REQ_VALID = 34,
        FO_REQ_TAG = 35, FO_REQ_ADDR = 36, FO_IRQ_ACK = 37, FO_IRQ_ACK_LEVEL = 38, FO_INV_ACK = 39,
@@ -5139,7 +5139,7 @@ enum { FO_VALID = 0, FO_OP = 1, FO_RD = 2, FO_RS1 = 3, FO_RS2 = 4, FO_IMM = 5, F
        FO_MUP_GHR_LO = 68, FO_MUP_GHR_HI = 69, FO_MUP_TGT = 70, FO_MRAS_TOP = 71, FO_MXK_LO = 72, FO_MXK_HI = 73,
        FO_MH_TOSN = 74, FO_MXV = 75, FO_MREC = 76, FO_OWN_DEC = 77 };
 
-/* F1: the answer to last tick's L1I lookup (fe_cxx.sv's l1i68k, before
+/* F1: the answer to last tick's L1I lookup (fe.sv's l1i68k, before
  * fe68k_tick): hit, and the line's 4 words (big-endian, as a fill's) */
 extern "C" void fe68k_l1i_rsp(int hit, int w0, int w1, int w2, int w3, int evict, int inv_n, int drop_n, int tr, int pa) {
   fe68k::g_model.lk_rsp_tr = tr;
@@ -5238,7 +5238,7 @@ extern "C" int fe68k_pla_probe(int op, int fill) {
   return fe68k::pla_probe_at(lm, 0x10000) and not lm.beyond;
 }
 
-/* F3c: bp68k.sv's answer to last tick's lookup (fe_cxx.sv, before
+/* F3c: bp68k.sv's answer to last tick's lookup (fe.sv, before
  * fe68k_tick): the hit ways, their slots and classes (3 bits a way), their
  * targets, the 8 slots' directions */
 extern "C" void fe68k_bp_rsp(int hit, int slot, int cls, int t0, int t1, int t2, int t3, int dir, int itp, int itp_slot,
@@ -5302,12 +5302,12 @@ extern "C" void fe68k_bp_self() {
   m.bp_itp_tgt = itg;
 }
 
-/* FETCH-L2: an L1I drop from the L2 (fe_cxx.sv) */
+/* FETCH-L2: an L1I drop from the L2 (fe.sv) */
 extern "C" void fe68k_l2_drop(int addr, int line) {
   fe68k::g_model.l2_drop(static_cast<uint32_t>(addr), line != 0);
 }
 
-/* W6: this cycle's MMU inputs (fe_cxx.sv, before fe68k_tick) */
+/* W6: this cycle's MMU inputs (fe.sv, before fe68k_tick) */
 extern "C" int fe68k_mc_image(int i);
 /* N8h: the SSW patch's register fields: 0 the load's base (a7), 1 the
  * store's rd, 2 its rs2 (as decode_mc makes them from the ROM's words) */
@@ -5325,7 +5325,7 @@ extern "C" int fe68k_reset_info() {
   return static_cast<int>(fe68k::g_reset_sr | (fe68k::g_reset_stopped ? 0x10000u : 0u));
 }
 
-/* N8e: the RTL's walk request (fe_cxx.sv r_iw_*, the one the core sees this
+/* N8e: the RTL's walk request (fe.sv r_iw_*, the one the core sees this
  * cycle), before fe68k_mmu: the model's walk follows it */
 extern "C" void fe68k_iw_rtl(int req, int va, int sup) {
   fe68k::model &m = fe68k::g_model;
@@ -5532,9 +5532,9 @@ static int fuop_field(fe68k::fuop &u, int f) {
   }
 }
 
-/* R1: this cycle's free flow slots of the RTL uop sequencer (fe_cxx.sv, before
+/* R1: this cycle's free flow slots of the RTL uop sequencer (fe.sv, before
  * fe68k_tick) */
-/* N5g: lf68k (fe_cxx.sv) hands a MOVEM's pieces next cycle: decode holds */
+/* N5g: lf68k (fe.sv) hands a MOVEM's pieces next cycle: decode holds */
 /* N8i: low68k's lowering of the instruction at the decode pc is good (the
  * long-flow engine can take it), before fe68k_tick */
 extern "C" void fe68k_lw_lok(int lok, int pc) {
@@ -5609,7 +5609,7 @@ extern "C" int fe68k_hand(int f, int k, int field) {
   return fuop_field(g_model.q[g_model.hand_at[f] + static_cast<size_t>(k)], field);
 }
 
-/* 4-uop decode, the shadow reference (fe_cxx.sv FE_SHADOW): field `field` of
+/* 4-uop decode, the shadow reference (fe.sv FE_SHADOW): field `field` of
  * the l-th uop handed over and not yet written (q's), before this cycle's
  * fe68k_tick; a uop not handed reads as an idle one (eoi) */
 extern "C" int fe68k_qf(int l, int field) {
@@ -5924,7 +5924,7 @@ extern "C" void fe68k_gd_rsp(int v, int known, int full, int len, int route, int
   }
 }
 
-/* H2 (FE68K.md "H"): the RTL's take this cycle (fe_cxx.sv w_h2_take, after
+/* H2 (FE68K.md "H"): the RTL's take this cycle (fe.sv w_h2_take, after
  * fe68k_gd_rsp, before the tick) against the model's last tick, which
  * decoded the same instruction a cycle earlier.  terms: bit 0 the take, 1
  * the general decoder answered, 2 known, 3 the pla bit, 4 a decode pc, 5
@@ -5937,7 +5937,7 @@ extern "C" void fe68k_gd_rsp(int v, int known, int full, int len, int route, int
 extern "C" void fe68k_h2(int terms, int pc) {
   fe68k::model &m = fe68k::g_model;
   /* E3: a plain word the last tick left, not taken this cycle: the RTL's
-   * first reason (fe_cxx.sv terms 18-23) */
+   * first reason (fe.sv terms 18-23) */
   if(m.leave_e3 and not m.e3_took) {
     static const int order[6] = {23, 18, 22, 21, 20, 19};
     int k = 6;
@@ -6014,7 +6014,7 @@ extern "C" void fe68k_h2(int terms, int pc) {
   }
 }
 
-/* H3: the RTL took the PLA record at pc (fe_cxx.sv w_take, before
+/* H3: the RTL took the PLA record at pc (fe.sv w_take, before
  * fe68k_dp / fe68k_gd_rsp / fe68k_tick): the model follows it */
 extern "C" void fe68k_h3(int pc, int next, int bpu, int br, int tag_lo, int tag_hi, int kind) {
   fe68k::g_model.h3_follow(static_cast<uint32_t>(pc), static_cast<uint32_t>(next), bpu, br != 0,
@@ -6022,7 +6022,7 @@ extern "C" void fe68k_h3(int pc, int next, int bpu, int br, int tag_lo, int tag_
 			   kind);
 }
 
-/* E2: the RTL millicode ROM's read (fe_cxx.sv, before fe68k_tick): v, the
+/* E2: the RTL millicode ROM's read (fe.sv, before fe68k_tick): v, the
  * address read (the last tick's FO_MPC_NEXT), its word and the next */
 extern "C" void fe68k_mc_words(int v, int a, int w0, int w1) {
   fe68k::model &m = fe68k::g_model;
@@ -6193,7 +6193,7 @@ extern "C" void fe68k_trn_chk(int v, int flags, int cls, int end, int target, in
 /* R3b: this cycle's hand-over to the verify stage (before fe68k_tick): a
  * branch-path resteer fetch68k took from rec68k.sv, or fell back to decode's;
  * a branch note trn68k took from rec68k.sv, or from decode */
-/* D1: the RTL's decode pc (fe_cxx.sv w_dpc, before fe68k_tick) must be the
+/* D1: the RTL's decode pc (fe.sv w_dpc, before fe68k_tick) must be the
  * one the model gave after the last tick (gd_pc), where decode is in the 68k
  * stream; how: 0 held, 1 the verify stage's next pc, 2 a take the general
  * decoder did not know (the model's pc), 3 the model's pc (a set), 4 the

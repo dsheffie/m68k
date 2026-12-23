@@ -5,20 +5,20 @@ Status (2026-11-24): the raw instruction queue and the 4-uop decode
 expand PLA instructions from the PLA ROM; everything upstream (fetch, align,
 68k decode) and every flow that is not a fast PLA decode are still the C++
 model (`fe68k.cc`, `fe68k_scope.hh`, `fe68k_mc.hh`, about 4,800 lines, behind
-`fe_cxx.sv`). The plan is to replace the model one block at a time. The core
+`fe.sv`). The plan is to replace the model one block at a time. The core
 changed once, for the decode queue's 4-wide write (below).
 
 ## Why
 
 The core synthesizes (SPARC-free TINY, out of context, ZU3EG: 58,437 LUTs,
-82.8%) with the front end stubbed out: `fe_cxx.sv`'s non-Verilator branch
+82.8%) with the front end stubbed out: `fe.sv`'s non-Verilator branch
 drives the lanes from an LFSR. Nothing boots on an FPGA until the 68k front
 end is hardware. The budget is tight: about 12k LUTs remain on the part
 before routing headroom, for the whole front end and the SoC glue.
 
 ## The interface it must keep
 
-Everything the core sees crosses `fe_cxx.sv`. The RTL front end keeps that
+Everything the core sees crosses `fe.sv`. The RTL front end keeps that
 boundary; the decode-queue port is the one change (the 4-uop decode):
 
 | Direction | Signals | Meaning |
@@ -233,7 +233,7 @@ assert (`FE CSP`) checks it against `uisa_uop`.
 
 **Area** (tiny config, the C++ handover replaced by a stub, so `r_uop` is
 trimmed and the numbers are a lower bound): 79.1k LUTs on a 70.56k part
-(112%), 30.9k FFs, 37 BRAM. `fe_cxx` 15.3k, of which `dec68k` 11.4k. R1
+(112%), 30.9k FFs, 37 BRAM. `fe` 15.3k, of which `dec68k` 11.4k. R1
 with the same stub was already 71.5k, so the part was full before this
 design; the 4-uop decode adds about 7.6k.
 

@@ -20,7 +20,7 @@
  *            flows handed over the cycle before (the model cleared its queue)
  *
  * R1: the flow slots stand in for the flow sources.  The C++ model (fe68k.cc)
- * still decodes, and hands over up to two whole flows a cycle (hand_*: fe_cxx
+ * still decodes, and hands over up to two whole flows a cycle (hand_*: fe
  * registers them, the decode output register), no more than free_slots; R2-R4
  * replace the slots with the millicode ROM, the PLA templates and the
  * long-flow ROM behind this same pointer.  free_slots counts what this

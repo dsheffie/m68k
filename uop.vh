@@ -253,7 +253,7 @@ typedef enum logic [8:0]
  * (CM 10 / 11, or CACR.DE clear): no access is made and the instruction traps,
  * to be re-run by probe-guarded millicode -- not built: a stop (uop.vh eoi) */
 `define UISA_TT_GFLOW     8'he8
-/* PLA-only mode (fe_cxx.sv pla_only, top.cc --pla-only): an instruction that is
+/* PLA-only mode (fe.sv pla_only, top.cc --pla-only): an instruction that is
  * not a fast-path PLA record decodes as this stop instead of starting the slow
  * path (dec68k.sv) */
 `define UISA_TT_PLAONLY   8'he9
@@ -289,7 +289,7 @@ typedef enum logic [8:0]
 `define CRACK_PRE_LO   6
 `define CRACK_POST_LO 10
 /* crack_mode bits 14 / 15 (S7, top.cc --fold-uisa / --no-fold): base-update
- * folding (uop.vh bdst) is on in m68k mode (fe_cxx.sv) unless bit 15, and off
+ * folding (uop.vh bdst) is on in m68k mode (fe.sv) unless bit 15, and off
  * in uisa mode (decode_uisa.sv) unless bit 14 */
 `define CRACK_FOLD_UISA   14
 `define CRACK_NOFOLD_M68K 15
@@ -527,7 +527,7 @@ typedef struct packed {
     * non-speculative point while its instruction is uncommitted (l1d.sv's
     * FLOW SPLIT check; debug only in effect) */
    logic 		       flow_nf;
-   /* the 68k front end (fe_cxx.sv; docs/FE68K.md S4).  Both are 0 from the
+   /* the 68k front end (fe.sv; docs/FE68K.md S4).  Both are 0 from the
     * uisa front end.
     *   mc        this uop's pc and npc are millicode-ROM addresses (decision 5:
     *             the 68k and millicode address spaces overlap).  A restart

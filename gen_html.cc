@@ -133,7 +133,7 @@ int main(int argc, char *argv[]) {
 	ss << (k ? "," : "") << "{\"uuid\":\"" << rec.uuid << "\",\"pc\":\"" << hex << rec.pc << dec
 	   << "\",\"str\":" << js(rec.uop) << ",\"mc\":" << (rec.mc ? 1 : 0)
 	   << ",\"faulted\":" << (rec.faulted ? 1 : 0) << ",\"events\":{";
-	/* no fetch cycle is 0: the 68k front end's uops (fe_cxx.sv) carry none */
+	/* no fetch cycle is 0: the 68k front end's uops (fe.sv) carry none */
 	if(rec.fetch_cycle != 0) {
 	  ss << "\"" << rec.fetch_cycle << "\":\"F\",";
 	}

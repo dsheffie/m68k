@@ -6,7 +6,7 @@ DEV_OBJ = sun4m.o esp.o scsi.o lance.o tcx.o cg14.o
 OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o $(DEV_OBJ) disassemble.o helper.o sparse_mem.o ckpt.o
 
 # ooo_core --m68k (docs/FE68K.md): the C++ 68k front end (fe68k.cc, behind
-# fe_cxx.sv) takes its flows from the uisa tree's model (uisa_machine.cc and the
+# fe.sv) takes its flows from the uisa tree's model (uisa_machine.cc and the
 # generated tables in $(UISA_DIR)/build: run `make` there first), and the
 # checker is q800sim's 68040 interpreter, built from that tree with its
 # state_t / bus_t / ctx_t / ea_t renamed (they collide with this tree's names)
@@ -29,7 +29,7 @@ UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DF
 FE68K_OBJ = fe68k.o uisa_machine.o
 OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
 
-SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe_cxx.sv dec68k.sv low68k.sv low68k_fn.vh lw68k.sv lf68k.sv lf68k_ref.sv lfe68k.sv lfe68k_tab.vh pla68k_frows.hex pla68k_xidx.hex pla68k_xdir.hex pla68k_xrows.hex pla68k_dvec.hex mc68k_sym.vh fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows_v.hex pla68k_crows_x.vh pla68k_crix.sv pla68k_crix.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv fe68k_blk.vh gdec68k.sv align68k.sv detect68k.sv ptr68k.sv len68k.v rec68k.sv trn68k.sv mc68k_rom.hex cmap68k.sv pla68k_cmap_l1.hex pla68k_cmap_l2.hex machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv pla68k_frows_rom.sv pla68k_xrows_rom.sv rowbanks68k.py
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe.sv dec68k.sv low68k.sv low68k_fn.vh lw68k.sv lf68k.sv lf68k_ref.sv lfe68k.sv lfe68k_tab.vh pla68k_frows.hex pla68k_xidx.hex pla68k_xdir.hex pla68k_xrows.hex pla68k_dvec.hex mc68k_sym.vh fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows_v.hex pla68k_crows_x.vh pla68k_crix.sv pla68k_crix.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv fe68k_blk.vh gdec68k.sv align68k.sv detect68k.sv ptr68k.sv len68k.v rec68k.sv trn68k.sv mc68k_rom.hex cmap68k.sv pla68k_cmap_l1.hex pla68k_cmap_l2.hex machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv pla68k_frows_rom.sv pla68k_xrows_rom.sv rowbanks68k.py
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -94,7 +94,7 @@ endif
 # The 68k front end is its RTL alone (FE68K.md "W0"): the synthesis view in
 # Verilator, the C++ model (fe68k.cc) never ticked; retirement is checked
 # against m68k_ref.  FE_MODEL=1 builds the earlier lockstep simulation, the
-# model deciding beside the RTL through DPI (fe_cxx.sv FE_MODEL) -- it no
+# model deciding beside the RTL through DPI (fe.sv FE_MODEL) -- it no
 # longer agrees with the RTL's W0 paths (indexed MOVEM, full-format XSEL)
 ifneq ($(FE_MODEL),1)
 VFLAGS_EXTRA += +define+FE_RTL_ONLY
@@ -113,7 +113,7 @@ VFLAGS_EXTRA += +define+LG_L2ATC_ENTRIES=$(LG_L2ATC_ENTRIES)
 endif
 
 # R1 (docs/FE68K_RTL.md): the uop sequencer's lanes are checked against the
-# C++ model's every cycle (fe_cxx.sv FE_SHADOW); FE_SHADOW=0 turns it off
+# C++ model's every cycle (fe.sv FE_SHADOW); FE_SHADOW=0 turns it off
 ifneq ($(FE_SHADOW),0)
 VFLAGS_EXTRA += +define+FE_SHADOW
 endif

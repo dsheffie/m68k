@@ -3,7 +3,7 @@
 
 /* One field uop of the 68k front end (docs/FE68K_RTL.md): what a flow slot of
  * the uop sequencer (uop_seq.sv) holds and what a lane offers.  The fields are
- * fe68k.cc's fuop (fe_cxx.sv FO_*): uisa_uop.sv expands them into core uops.
+ * fe68k.cc's fuop (fe.sv FO_*): uisa_uop.sv expands them into core uops.
  * An idle lane is all zero but eoi. */
 typedef struct packed {
    logic       valid;
@@ -32,7 +32,7 @@ typedef struct packed {
 } fe_lane_t;
 
 /* a uop from decoded fields: the op's attributes (uisa_attrs) and the fields
- * (fe_cxx.sv's lanes; pla_tests/gen_cf.cc's core-row build) */
+ * (fe.sv's lanes; pla_tests/gen_cf.cc's core-row build) */
 function automatic uisa_pkg::uisa_dec_t fe_fields_dec(input uisa_pkg::uisa_op_t op, input logic [5:0] rd,
 						      input logic [5:0] rs1, input logic [5:0] rs2,
 						      input logic [31:0] imm);

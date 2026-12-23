@@ -135,10 +135,10 @@ endfunction
 /* A core slot: one core uop of a raw-queue entry, as decode writes it into
  * the core's queue (docs/FE68K_RTL.md "Core-form rows").  Every entry is core
  * slots: a PLA entry's are filled from its core rows at decode (pla_cfill); a
- * slow-path piece's (today the C++ model's, which fe_cxx.sv runs through
+ * slow-path piece's (today the C++ model's, which fe.sv runs through
  * uisa_uop as it hands them over -- the long-flow and millicode ROMs it
  * stands in for would hold them core form) are stored.  What only decode
- * knows is filled in there (fe_cxx.sv cs_fill), by pk:
+ * knows is filled in there (fe.sv cs_fill), by pk:
  *   1 call   the return-stack register 50 + csp, or the overflow stop
  *   2 ret    50 + csp - 1, or the underflow stop
  *   3 rdg / wrg (rdg set)  the replay with the guest register index, when
@@ -174,7 +174,7 @@ typedef struct packed {
 localparam logic [1:0] PK_NONE = 2'd0, PK_CALL = 2'd1, PK_RET = 2'd2, PK_GIDX = 2'd3;
 
 /* a decode stop (uisa_uop.sv): op II with the stop code tt, nothing read
- * or written; a call at depth 4 / a ret at depth 0 (fe_cxx.sv), and PLA-only
+ * or written; a call at depth 4 / a ret at depth 0 (fe.sv), and PLA-only
  * mode's stop (dec68k.sv) */
 function automatic uop_t cf_stop(input uop_t u, input uisa_pkg::uisa_op_t op, input logic [7:0] tt);
    uop_t x;
@@ -273,7 +273,7 @@ endfunction
 /* the core uop of a core row for an instruction (its record): plast, the row
  * belongs to the instruction's last field uop (it takes the prediction);
  * fstep, that field uop's step (the pipetrace tag).  The flow bits (eoi,
- * in_flow, ...) are the packer's (fe_cxx.sv set_flow). */
+ * in_flow, ...) are the packer's (fe.sv set_flow). */
 function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, input logic plast,
 				   input logic [2:0] fstep);
    pla_uop_t s;

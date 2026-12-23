@@ -2,7 +2,7 @@
  * pc, the block queue with each block's history checkpoint, the fill
  * tracking, the speculative history -- driving the lookups (itlb68k,
  * l1i68k, bp68k) and the fill requests.  Decode is the C++ model's
- * (fe68k.cc): it reads the queue (view_*, through fe_cxx.sv's
+ * (fe68k.cc): it reads the queue (view_*, through fe.sv's
  * fe68k_f4_view, before its tick) and drives the unit with commands (cmd,
  * fe68k_f4_cmds after its tick, registered): the invalidate, the retired
  * branch's history op, the restart, the levels decode owns (running,
@@ -52,7 +52,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		input logic [1:0]    vf_rs_hop,
 		input logic [1023:0] cmd,
 		/* H3 (FE68K.md "H"): the RTL's take of a PLA record this cycle
-		 * (fe_cxx.sv w_take), applied in stage A after the model's
+		 * (fe.sv w_take), applied in stage A after the model's
 		 * commands, as the model's decode applied its own: the verify
 		 * stage's resteer of block dt_bi at the instruction's end dt_end
 		 * (dt_rs_*), then the pop -- the blocks through dt_bi when it is
@@ -108,7 +108,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		output logic 	     nlk_valid,
 		output logic [31:0]  nlk_start,
 		output logic [47:0]  nlk_ghr,
-		/* the fill request (to fe_cxx.sv's fetch queue) */
+		/* the fill request (to fe.sv's fetch queue) */
 		output logic 	     req_valid,
 		output logic [3:0]   req_tag,
 		output logic [31:0]  req_addr,

@@ -7,7 +7,7 @@
 
 /* cf_probe: one field row of the PLA for one instruction, through the path
  * the field-form decode took (pla_sub, pla_resolve, fe_fields_dec,
- * uisa_uop as fe_cxx.sv instantiates it, no folding): the core uops, for
+ * uisa_uop as fe.sv instantiates it, no folding): the core uops, for
  * gen_cf.cc's core-row build.  Part 0 is uisa_uop's uop, part 1 its uop_wb
  * (a writeback store's base update: eoi0 clear).  t* are cf_strip(keep) of
  * each, p* the same with a BTB false hit's serialization (cf_pser); the
