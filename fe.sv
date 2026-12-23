@@ -1232,10 +1232,15 @@ module fe(clk,
    logic [1:0] 	 w_hl_n0;
    logic [1:0] 	 w_hn;
    logic [1:0] 	 w_pn;
-   logic [2:0] 	 w_plen[2], w_pclen[2];
-   fe_cslot_t 	 w_pslot[2][4];
-   logic 	 w_ppla[2], w_psys[2];
-   pla_rec_t 	 w_prec[2];
+   /* the hand register: the piece or record taken last cycle, before the
+    * uisa_uop decoders and dec68k (which writes it this cycle).  A take counts
+    * it as an entry (w_occ_free) */
+   logic [1:0] 	 r_hp_n;   /* 0 or 1 */
+   logic [2:0] 	 r_hp_len[1], r_hp_span[1], r_hp_clen[1];
+   logic 	 r_hp_pla[1], r_hp_sys[1];
+   pla_rec_t 	 r_hp_rec;
+   fe_lane_t 	 r_hp_l[1][4];
+   logic [2:0] 	 w_dec_occ;
    logic [2:0] 	 w_dhand_len[2];
    logic [2:0] 	 w_dhand_clen[2];
    logic 	 w_dhand_pla[2];
@@ -3283,10 +3288,12 @@ module fe(clk,
    /* the raw instruction queue and its decode register (dec68k.sv) */
    dec68k dec(.clk(clk), .reset(reset | !m68k_mode), .dq_clear(be_dq_clear), .restart_valid(restart_valid),
 	      .dec_ok(w_dec_ok), .xflush(w_xflush0), .dq_free(be_dq_free), .pla_only(pla_only),
-	      .hand_v(w_pn != 2'd0), .hand_len(w_plen[0]), .hand_clen(w_pclen[0]), .hand_uop(w_pslot[0]),
-	      .hand_pla(w_ppla[0]), .hand_sys(w_psys[0]), .hand_rec(w_prec[0]), .free_entries(w_seq_free),
-	      .occ_free(w_occ_free),
+	      .hand_v(r_hp_n != 2'd0), .hand_len(r_hp_len[0]), .hand_clen(w_hclen[0]), .hand_uop(w_hslot[0]),
+	      .hand_pla(r_hp_pla[0]), .hand_sys(r_hp_sys[0]), .hand_rec(r_hp_rec), .free_entries(w_seq_free),
+	      .occ_free(w_dec_occ),
 	      .d_wr(w_dwr), .d_half(w_dhalf), .d_slot(w_s), .d_lv(w_lv), .d_nfield(w_dnfield));
+
+   assign w_occ_free = w_dec_occ - {1'b0, r_hp_n};
 
    /* lane k's depth: the lanes before it (uisa_uop's rule: a call pushes
     * unless the stack is full, a return pops unless it is empty), so the four
@@ -3497,11 +3504,11 @@ module fe(clk,
      begin
 	for(int f = 0; f < 1; f++)   /* (W2b: piece 1 is checked as the carry's piece 0) */
 	  begin
-	     if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] &&
-		((w_hclen[f] == 3'd0) || (w_hclen[f] > 3'd4) || (w_hclen[f] > w_hl_clen[f])))
+	     if(m68k_mode && !reset && (2'(f) < r_hp_n) && !r_hp_pla[f] &&
+		((w_hclen[f] == 3'd0) || (w_hclen[f] > 3'd4) || (w_hclen[f] > r_hp_clen[f])))
 	       begin
 		  $display("FE SLOTS: piece %0d of %0d field uops is %0d core uops, the model's count %0d", f,
-			   w_hl_len[f], w_hclen[f], w_hl_clen[f]);
+			   r_hp_len[f], w_hclen[f], r_hp_clen[f]);
 		  $stop;
 	       end
 	     /* N9: the fixed slots -- the lanes present are the field uops, and
@@ -3510,28 +3517,28 @@ module fe(clk,
 		int np;
 		np = 0;
 		for(int k = 0; k < 4; k++)
-		  if((3'(k) < w_hl_span[f]) && w_hl[f][k].valid)
+		  if((3'(k) < r_hp_span[f]) && r_hp_l[f][k].valid)
 		    np = np + 1;
-		if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] && (np != int'(w_hl_len[f])))
+		if(m68k_mode && !reset && (2'(f) < r_hp_n) && !r_hp_pla[f] && (np != int'(r_hp_len[f])))
 		  begin
 		     $display("FE SLOTS: piece %0d has %0d lanes present in a span of %0d, %0d field uops", f, np,
-			      w_hl_span[f], w_hl_len[f]);
+			      r_hp_span[f], r_hp_len[f]);
 		     $stop;
 		  end
 	     end
 	     for(int k = 0; k < 4; k++)
 	       begin
-		  if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] && (3'(k) < w_hl_span[f]) && w_hl[f][k].valid &&
+		  if(m68k_mode && !reset && (2'(f) < r_hp_n) && !r_hp_pla[f] && (3'(k) < r_hp_span[f]) && r_hp_l[f][k].valid &&
 		     !t_hu[f][k].eoi && !t_hwb[f][k].eoi)
 		    begin
 		       $display("FE SLOTS: a three-uop crack (uop_c) in a handed piece");
 		       $stop;
 		    end
-		  if(m68k_mode && !reset && (2'(f) < w_hl_n) && !w_hl_pla[f] && (3'(k) < w_hl_span[f]) && w_hl[f][k].valid &&
-		     !t_hu[f][k].eoi && ((k == 3) || ((3'(k + 1) < w_hl_span[f]) && w_hl[f][(k < 3) ? k + 1 : 3].valid)))
+		  if(m68k_mode && !reset && (2'(f) < r_hp_n) && !r_hp_pla[f] && (3'(k) < r_hp_span[f]) && r_hp_l[f][k].valid &&
+		     !t_hu[f][k].eoi && ((k == 3) || ((3'(k + 1) < r_hp_span[f]) && r_hp_l[f][(k < 3) ? k + 1 : 3].valid)))
 		    begin
 		       $display("FE SLOTS: piece %0d lane %0d (op %0d) is two core slots and slot %0d is not free (span %0d)",
-				f, k, w_hl[f][k].op, k + 1, w_hl_span[f]);
+				f, k, r_hp_l[f][k].op, k + 1, r_hp_span[f]);
 		       $stop;
 		    end
 	       end
@@ -3551,18 +3558,18 @@ module fe(clk,
 	begin : hu
 	   localparam int F = g / 4, K = g % 4;
 	   uop_t u, wb, cc;
-	   assign t_hu[F][K] = with_frec(u, w_hl[F][K].frec);
-	   assign t_hwb[F][K] = with_frec(wb, w_hl[F][K].frec);
-	   assign t_hc[F][K] = with_frec(cc, w_hl[F][K].frec);
+	   assign t_hu[F][K] = with_frec(u, r_hp_l[F][K].frec);
+	   assign t_hwb[F][K] = with_frec(wb, r_hp_l[F][K].frec);
+	   assign t_hc[F][K] = with_frec(cc, r_hp_l[F][K].frec);
 	   uisa_uop #(.GUEST_JR(1)) c (.xflush(1'b0), .xflush_op(be_xflush_op),
-				       .iacc_exc(w_hl[F][K].ifault), .iacc_mmu(ifault_mmu(w_hl[F][K].isup)),
+				       .iacc_exc(r_hp_l[F][K].ifault), .iacc_mmu(ifault_mmu(r_hp_l[F][K].isup)),
 				       .gidx_valid(1'b0), .gidx(5'd0),
-				       .dec(fe_fields_dec(w_hl[F][K].op, w_hl[F][K].rd, w_hl[F][K].rs1, w_hl[F][K].rs2, w_hl[F][K].imm)),
-				       .raw_insn(w_hl[F][K].tag[31:0]),
-				       .pc(w_hl[F][K].pc), .npc(w_hl[F][K].npc), .pred(w_hl[F][K].pred),
-				       .pred_target(w_hl[F][K].ptgt), .bpu_idx(w_hl[F][K].bpu), .fold(!no_fold),
-				       .bwb(w_hl[F][K].bwb), .binc(w_hl[F][K].binc),
-				       .csp(3'd1), .crack(w_hl[F][K].mc ? mc_crack : 6'd0),
+				       .dec(fe_fields_dec(r_hp_l[F][K].op, r_hp_l[F][K].rd, r_hp_l[F][K].rs1, r_hp_l[F][K].rs2, r_hp_l[F][K].imm)),
+				       .raw_insn(r_hp_l[F][K].tag[31:0]),
+				       .pc(r_hp_l[F][K].pc), .npc(r_hp_l[F][K].npc), .pred(r_hp_l[F][K].pred),
+				       .pred_target(r_hp_l[F][K].ptgt), .bpu_idx(r_hp_l[F][K].bpu), .fold(!no_fold),
+				       .bwb(r_hp_l[F][K].bwb), .binc(r_hp_l[F][K].binc),
+				       .csp(3'd1), .crack(r_hp_l[F][K].mc ? mc_crack : 6'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 				       .fetch_cycle(64'd0),
 `endif
@@ -3596,8 +3603,8 @@ module fe(clk,
 	       w_hslot[f][k] = '0;
 	     for(int k = 0; k < 4; k++)
 	       begin
-		  l = w_hl[f][k];
-		  if((3'(k) < w_hl_span[f]) && l.valid && !w_hl_pla[f])
+		  l = r_hp_l[f][k];
+		  if((3'(k) < r_hp_span[f]) && l.valid && !r_hp_pla[f])
 		    begin
 		       d = fe_fields_dec(l.op, l.rd, l.rs1, l.rs2, l.imm);
 		       two = !t_hu[f][k].eoi;
@@ -3640,7 +3647,7 @@ module fe(clk,
 			 end
 		    end
 	       end
-	     w_hclen[f] = w_hl_pla[f] ? w_hl_clen[f] : cl;
+	     w_hclen[f] = r_hp_pla[f] ? r_hp_clen[f] : cl;
 	  end
      end
 
@@ -4188,7 +4195,7 @@ module fe(clk,
 	for(int f = 0; f < 2; f++)
 	  begin
 	     w_dhand_len[f] = w_hl_len[f];
-	     w_dhand_clen[f] = w_hclen[f];
+	     w_dhand_clen[f] = w_hl_clen[f];
 	     w_dhand_pla[f] = w_hl_pla[f];
 	     w_dhand_sys[f] = w_hl_sys[f];
 	     w_dhand_rec[f] = r_hand_rec[f];
@@ -4216,16 +4223,6 @@ module fe(clk,
 	n_cy_sys = r_cy_sys;
 	for(int k = 0; k < 4; k++)
 	  n_cy_l[k] = r_cy_l[k];
-	for(int f = 0; f < 2; f++)
-	  begin
-	     w_plen[f] = (f == 0) ? w_dhand_len[0] : 3'd0;
-	     w_pclen[f] = (f == 0) ? w_dhand_clen[0] : 3'd0;
-	     w_ppla[f] = (f == 0) && w_dhand_pla[0];
-	     w_psys[f] = (f == 0) && w_dhand_sys[0];
-	     w_prec[f] = (f == 0) ? w_dhand_rec[0] : '0;
-	     for(int k = 0; k < 4; k++)
-	       w_pslot[f][k] = (f == 0) ? w_hslot[0][k] : '0;
-	  end
 	if(!r_cy_v && (w_dhand_n == 2'd2))
 	  begin
 	     n_cy_v = 1'b1;
@@ -4250,6 +4247,18 @@ module fe(clk,
 	r_cy_sys <= n_cy_sys;
 	for(int k = 0; k < 4; k++)
 	  r_cy_l[k] <= n_cy_l[k];
+	/* the hand register (a restart drops it with the raw queue, as the carry) */
+	r_hp_n <= (reset || !m68k_mode || (restart_valid && !r_cy_rh)) ? 2'd0 : w_pn;
+	r_hp_len[0] <= w_dhand_len[0];
+	r_hp_span[0] <= w_hl_span[0];
+	r_hp_clen[0] <= w_dhand_clen[0];
+	r_hp_pla[0] <= w_dhand_pla[0];
+	r_hp_sys[0] <= w_dhand_sys[0];
+	r_hp_rec <= w_dhand_rec[0];
+	for(int k = 0; k < 4; k++)
+	  begin
+	     r_hp_l[0][k] <= w_hl[0][k];
+	  end
      end
 `ifdef VERILATOR
    always_ff@(posedge clk)

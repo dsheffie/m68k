@@ -9,13 +9,16 @@
  * stopped, the faulted page), and decode's pop / resteer / steer / push in
  * the order decode made them.
  *
- * A cycle's step has two stages.  A: last tick's commands, then this
+ * A cycle has two stages, side by side.  A: last tick's commands, then this
  * cycle's fill response -- the view decode reads at this edge is A's (its
  * commands applied, the block fetch makes at this edge not yet there).  B:
  * fetch -- the lookup issued last cycle completes its block with this
  * cycle's answers (the ITLB's, the L1I's, bp68k's), then the next lookup
- * goes out.  F4b checked the same logic as a replica of the model's fetch,
- * a cycle behind it.
+ * goes out.  B works from the registers, not from A's result: a command
+ * that moves the fetch pc or the history (t_kill) drops B's block, and the
+ * lookup goes out again.  A pop does not (the ring's tail does not move with
+ * it), and the restart's own early lookup completes from the restart's
+ * values (t_bs, t_bfpc).
  *
  * The next lookup goes out before this one's answer (FE68K.md "a fast
  * predictor and an overriding one"): a small table indexed by the lookup's
@@ -318,6 +321,12 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    hist_t 	 t_h;
    blk_t 	 t_b;
    logic 	 t_can, t_done, t_pending, t_hit, t_stop;
+   /* stage B's start: a command that drops its block, the ring's tail, the
+    * history and fetch pc (the registers', or the restart's) */
+   logic 	 t_kill;
+   logic [2:0] 	 t_slot;
+   hist_t 	 t_rsh, t_bs;
+   logic [31:0]  t_bfpc;
    logic [127:0] t_c;
    logic [3:0] 	 t_op;
    logic [2:0] 	 t_k;
@@ -372,6 +381,11 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	  end
 	t_h = r_spec;
 	t_b = '0;
+	t_kill = f_v && f_tag[4] && r_f[0].nc;   /* (an uncached fill's fault stops fetch) */
+	t_slot = r_hd + r_qn[2:0];
+	t_rsh = r_spec;
+	t_bs = r_spec;
+	t_bfpc = r_fpc;
 	t_can = 1'b0;
 	t_done = 1'b0;
 	t_pending = 1'b0;
@@ -468,6 +482,10 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		  t_e = t_c[63:32];
 		  t_tg = t_c[95:64];
 		  t_v = t_c[127:96];
+		  if((t_op == 4'd2) || (t_op == 4'd3) || (t_op == 4'd4))
+		    begin
+		       t_kill = 1'b1;
+		    end
 		  if(t_op == 4'd1)
 		    begin
 		       /* pop: the head blocks decode is done with */
@@ -582,6 +600,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		    end
 		  n_qn = 4'd0;
 		  n_hold = 1'b1;
+		  t_kill = 1'b1;
 	       end
 	     /* the retired branch's history */
 	     if(w_rh_v)
@@ -596,14 +615,19 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     /* the restart */
 	     if(w_rs)
 	       begin
-		  n_fr_head = n_fr_tail;
+		  /* (the ring and the records empty at their registered tails,
+		   * where stage B's block goes, whatever this cycle's commands did) */
+		  n_fr_tail = r_fr_tail;
+		  n_fr_head = r_fr_tail;
 		  n_fr_stale = 1'b1;
+		  n_hd = t_slot;
 		  n_qn = 4'd0;
-		  n_spec = n_ret;
+		  t_rsh = n_ret;
 		  if(w_rs_push)
 		    begin
-		       n_spec = h_push(n_spec, w_rs_pv);
+		       t_rsh = h_push(t_rsh, w_rs_pv);
 		    end
+		  n_spec = t_rsh;
 		  n_hold = 1'b0;
 		  n_tag = n_tag + 32'd1;
 		  n_out = 3'd0;
@@ -623,9 +647,11 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		  for(int i = 0; i < NQ; i++)
 		    begin
 		       /* (physical slot i: logical i - hd, unsigned) */
-		       t_rel = 3'(unsigned'(i)) - n_hd;
-		       if(({1'b0, t_rel} < n_qn) && !n_q[i].filled && !n_q[i].fault && (n_q[i].nc == n_f[0].nc) &&
-			  (n_q[i].pa == n_f[0].line))
+		       /* (the registered ring: a block popped or dropped this
+			* cycle may fill, it is written whole when it is next used) */
+		       t_rel = 3'(unsigned'(i)) - r_hd;
+		       if(({1'b0, t_rel} < r_qn) && !r_q[i].filled && !r_q[i].fault && (r_q[i].nc == r_f[0].nc) &&
+			  (r_q[i].pa == r_f[0].line))
 			 begin
 			    if(n_f[0].nc && f_tag[4])
 			      begin
@@ -658,31 +684,34 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	/* ---- stage B: fetch -- the last lookup's block, then the next lookup ---- */
 	if(cmd_v && w_running)
 	  begin
-	     t_can = !w_stopped && !n_hold && (n_fpc[31:4] != 28'hfffffff) &&
-		     ((n_qn == 4'd0) || !n_q[3'(n_hd + 3'(n_qn - 4'd1))].fault);
-	     if(r_lk && t_can && (r_lk_tag == n_tag) && (r_lk_start == n_fpc))
+	     t_bs = w_rs ? t_rsh : r_spec;
+	     t_bfpc = w_rs ? w_rs_pc : r_fpc;
+	     t_can = !w_stopped && (t_bfpc[31:4] != 28'hfffffff) &&
+		     (w_rs ? r_lk_rs : (!r_hold && !t_kill && (r_lk_tag == r_tag) &&
+					((r_qn == 4'd0) || !r_q[3'(t_slot - 3'd1)].fault)));
+	     if(r_lk && t_can && (r_lk_start == t_bfpc))
 	       begin
 		  t_b = '0;
 		  t_b.line = {r_lk_start[31:4], 4'd0};
 		  t_b.start = r_lk_start;
 		  t_b.fin = t_b.line + 32'd16;
-		  t_b.cghr = n_spec.ghr;
-		  t_b.ctos = n_spec.tos;
-		  t_b.cn = n_spec.n;
-		  t_b.ctop = n_spec.ras[n_spec.tos];
+		  t_b.cghr = t_bs.ghr;
+		  t_b.ctos = t_bs.tos;
+		  t_b.cn = t_bs.n;
+		  t_b.ctop = t_bs.ras[t_bs.tos];
 		  if(!a_tr[0])
 		    begin
 		       if(w_ifl_v && (w_ifl_s == r_lk_sup) && (w_ifl_vpn[19:0] == t_b.line[31:12]))
 			 begin
 			    /* a faulted block on the faulted page */
 			    t_b.fault = 1'b1;
-			    t_b.frec = n_fr_tail;
+			    t_b.frec = r_fr_tail;
 			    t_al_v = 1'b1;
-			    t_al_frec = n_fr_tail;
+			    t_al_frec = r_fr_tail;
 			    t_al_line = t_b.line;
 			    t_al_ghr = r_lk_ghr;
-			    n_fr_tail = n_fr_tail + 5'd1;
-			    n_q[3'(n_hd + 3'(n_qn))] = t_b;
+			    n_fr_tail = r_fr_tail + 5'd1;
+			    n_q[t_slot] = t_b;
 			    n_qn = n_qn + 3'd1;
 			    n_fpc = t_b.line + 32'd16;
 			    t_done = 1'b1;
@@ -706,13 +735,14 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       t_pending = 1'b0;
 		       for(int i = 0; i < NF; i++)
 			 begin
-			    if((4'(i) < n_fn) && (n_f[i].line == t_b.pa) && (n_f[i].epoch == n_epoch) &&
-			       (n_f[i].nc == t_b.nc))
+			    /* (not the one answered this cycle) */
+			    if((4'(i) < r_fn) && !(f_v && (i == 0)) && (r_f[i].line == t_b.pa) && (r_f[i].epoch == n_epoch) &&
+			       (r_f[i].nc == t_b.nc))
 			      begin
 				 t_pending = 1'b1;
 			      end
 			 end
-		       if(t_hit || t_pending || ((n_out < 3'(FETCH_OUTSTANDING)) && (n_fn < 4'(NF))))
+		       if(t_hit || t_pending || ((w_rs || (r_out < 3'(FETCH_OUTSTANDING))) && (r_fn < 4'(NF))))
 			 begin
 			    if(t_hit)
 			      begin
@@ -734,7 +764,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 			    for(int w = 0; w < 4; w++)
 			      begin
 				 t_wtk[w] = (a_bp_cls[3*w +: 3] == BC_COND) ? a_bp_dir[a_bp_slot[3*w +: 3]] : 1'b1;
-				 t_wtgt[w] = (a_bp_cls[3*w +: 3] == BC_RET) ? n_spec.ras[n_spec.tos] :
+				 t_wtgt[w] = (a_bp_cls[3*w +: 3] == BC_RET) ? t_bs.ras[t_bs.tos] :
 					     (a_itp_hit && (a_itp_slot == a_bp_slot[3*w +: 3]) &&
 					      (a_bp_cls[3*w +: 3] != BC_COND)) ? a_itp_tgt :
 					     a_bp_tgt[32*w +: 32];
@@ -785,7 +815,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 					end
 				   end
 			      end
-			    n_spec.ghr = (n_spec.ghr << t_ncond) | {47'd0, t_ltk};
+			    n_spec = t_bs;
+			    n_spec.ghr = (t_bs.ghr << t_ncond) | {47'd0, t_ltk};
 			    if(t_lcls == BC_CALL)
 			      begin
 				 n_spec = h_push(n_spec, t_lend);
@@ -807,13 +838,13 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 				 n_fn = n_fn + 4'd1;
 				 n_out = n_out + 3'd1;
 			      end
-			    t_b.frec = n_fr_tail;
+			    t_b.frec = r_fr_tail;
 			    t_al_v = 1'b1;
-			    t_al_frec = n_fr_tail;
+			    t_al_frec = r_fr_tail;
 			    t_al_line = t_b.line;
 			    t_al_ghr = r_lk_ghr;
-			    n_fr_tail = n_fr_tail + 5'd1;
-			    n_q[3'(n_hd + 3'(n_qn))] = t_b;
+			    n_fr_tail = r_fr_tail + 5'd1;
+			    n_q[t_slot] = t_b;
 			    n_qn = n_qn + 3'd1;
 			    t_done = 1'b1;
 			 end

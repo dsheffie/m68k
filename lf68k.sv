@@ -96,6 +96,10 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    function automatic uisa_op_t shadd(input logic [1:0] sh);
       shadd = (sh == 2'd0) ? UISA_ADD : (sh == 2'd1) ? UISA_SH1ADD : (sh == 2'd2) ? UISA_SH2ADD : UISA_SH3ADD;
    endfunction
+   /* k registers' bytes (a shift: a product here was built of DSPs) */
+   function automatic logic [31:0] kbytes(input logic [5:0] k, input logic four);
+      kbytes = four ? {24'd0, k, 2'b00} : {25'd0, k, 1'b0};
+   endfunction
    function automatic logic [4:0] pop16(input logic [15:0] m);
       pop16 = 5'd0;
       for(int i = 0; i < 16; i++)
@@ -462,24 +466,24 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 			    u.op = r_sz4 ? UISA_ST_32_GD : UISA_ST_16_GD;
 			    u.rd = ((r_mode == 3'd4) && (r == r_an)) ? 6'd29 : r;
 			    u.rs1 = r_b;
-			    u.imm = (r_mode == 3'd4) ? 32'd0 - 32'(k + 6'd1) * r_size : r_d + 32'(k) * r_size;
+			    u.imm = (r_mode == 3'd4) ? 32'd0 - kbytes(k + 6'd1, r_sz4) : r_d + kbytes(k, r_sz4);
 			 end
 		       else
 			 begin
 			    u.op = r_sz4 ? UISA_LD_32_GD : UISA_LD_16S_GD;
 			    u.rd = (r_fits && !r_via[i]) ? r : 6'd1 + k;
 			    u.rs1 = r_b;
-			    u.imm = r_d + 32'(k) * r_size;
+			    u.imm = r_d + kbytes(k, r_sz4);
 			 end
 		    end
 		    G_V1, G_V2: begin
 		       u.op = UISA_ADD; u.rd = r; u.rs1 = 6'd1 + k;
 		    end
 		    G_F: begin
-		       u.op = UISA_ADDI; u.rd = r_an; u.rs1 = r_an; u.imm = 32'd0 - 32'(r_nn) * r_size;
+		       u.op = UISA_ADDI; u.rd = r_an; u.rs1 = r_an; u.imm = 32'd0 - kbytes({1'b0, r_nn}, r_sz4);
 		    end
 		    G_U: begin
-		       u.op = UISA_ADDI; u.rd = r_an; u.rs1 = r_an; u.imm = 32'(r_nn) * r_size;
+		       u.op = UISA_ADDI; u.rd = r_an; u.rs1 = r_an; u.imm = kbytes({1'b0, r_nn}, r_sz4);
 		    end
 		    default: begin   /* G_N */
 		       u.op = UISA_ADDI;

@@ -51,7 +51,10 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
     * settles; the lowering takes three more, the field uops (r_f_*), the resolved flow (r_iv .. r_iw)
     * and its outputs (ok, lok, lmulti, n, p1, u_*, cls, direct) registered
     * (FE68K.md "Timing": the take does not wait on the lowering's logic).  They are this input's
-    * when rdy.  xsel .. xreg2 are not registered */
+    * when rdy.  A flow with a full-format index word takes one more (its scan
+    * is registered: r_scan).  xsel and xdef are the instruction's from its
+    * second cycle, clear in its first (the take does not wait on the variant's
+    * choice); xi .. xreg2 are not registered */
    input logic held;                     /* the next cycle's instruction is this one, with the same words */
    output logic rdy;
 
@@ -130,6 +133,12 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    logic [4:0] t_fo[2];
    int t_fb[2], t_fn, t_fextra;
    logic t_push, t_full, t_resv;
+   /* the scan's result, registered, and what the immediates use of it */
+   logic [4:0] r_so[2], w_fo[2];
+   logic [4:0] r_sb[2], w_fb[2];
+   logic [1:0] r_sn, w_fn;
+   logic [5:0] r_sextra, w_fextra;
+   logic r_sresv, r_scan, t_any;
    /* N6: the XSEL selection (uisa select_flow): the variant, its rows, the
     * extension word's registers */
    logic [9:0] t_xi;
@@ -221,13 +230,14 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
      end
    /* registered beside the row reads: the XSEL variant's choice (this
     * instruction's when r_same) */
-   logic r_x_sel, r_x_fit, r_same;
+   logic r_x_sel, r_x_fit, r_same, r_x_def, t_xdef;
    logic [3:0] r_x_len;
    logic [5:0] r_x_reg, r_x_reg2;
    always_ff@(posedge clk)
      begin
 	r_same <= held;
 	r_x_sel <= t_xsel;
+	r_x_def <= t_xdef;
 	r_x_fit <= t_fit;
 	r_x_len <= t_len;
 	r_x_reg <= t_xreg;
@@ -286,12 +296,10 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
      end
    always_comb
      begin
-	logic [4:0] a, pp;
-	logic [15:0] x, t_wa;
+	logic [4:0] a;
+	logic [15:0] x;
 	int nb;
-	t_wa = 16'd0;
 	a = 5'd0;
-	pp = 5'd0;
 	x = 16'd0;
 	nb = 0;
 	for(int i = 0; i < 10; i++)
@@ -299,7 +307,6 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	     t_words[16 * (i + 1) +: 16] = w[16 * i +: 16];
 	  end
 	t_words[15:0] = op;
-	t_full = 1'b0;
 	t_resv = 1'b0;
 	t_fn = 0;
 	t_fextra = 0;
@@ -331,12 +338,51 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		  t_fextra = t_fextra + ((nb < 0) ? 0 : nb);
 	       end
 	  end
+     end
+   /* a full-format word anywhere: the scan's result is used from a register,
+    * a cycle later (without one the scan finds nothing, and there is no wait) */
+   always_comb
+     begin
+	logic [15:0] xw;
+	xw = 16'd0;
+	t_any = 1'b0;
+	for(int k = 0; k < NI; k++)
+	  begin
+	     xw = word_at(5'(r_f_pu[k].ioff), {w, op});
+	     t_any = t_any || (r_f_idx[k] && xw[8]);
+	  end
+     end
+   always_ff@(posedge clk)
+     begin
+	r_scan <= r_f_v && held;
+	r_so[0] <= t_fo[0];
+	r_so[1] <= t_fo[1];
+	r_sb[0] <= 5'(t_fb[0]);
+	r_sb[1] <= 5'(t_fb[1]);
+	r_sn <= 2'(t_fn);
+	r_sextra <= 6'(t_fextra);
+	r_sresv <= t_resv;
+     end
+   assign w_fo[0] = r_so[0];
+   assign w_fo[1] = r_so[1];
+   assign w_fb[0] = r_sb[0];
+   assign w_fb[1] = r_sb[1];
+   assign w_fn = r_scan ? r_sn : 2'd0;
+   assign w_fextra = r_scan ? r_sextra : 6'd0;
+   assign t_full = r_scan && r_sresv;
+   always_comb
+     begin
+	logic [4:0] a, pp;
+	logic [15:0] t_wa;
+	t_wa = 16'd0;
+	a = 5'd0;
+	pp = 5'd0;
 	/* the immediates and index words (Machine::imm, read_idx) */
 	for(int k = 0; k < NI; k++)
 	  begin
-	     a = 5'(r_f_pu[k].ioff) + ((t_fn > 0) && (5'(r_f_pu[k].ioff) > t_fo[0]) ? 5'(t_fb[0]) : 5'd0) +
-		 ((t_fn > 1) && (5'(r_f_pu[k].ioff) > t_fo[1]) ? 5'(t_fb[1]) : 5'd0);
-	     t_ifull[k] = ((t_fn > 0) && (5'(r_f_pu[k].ioff) == t_fo[0])) || ((t_fn > 1) && (5'(r_f_pu[k].ioff) == t_fo[1]));
+	     a = 5'(r_f_pu[k].ioff) + ((w_fn > 2'd0) && (5'(r_f_pu[k].ioff) > w_fo[0]) ? w_fb[0] : 5'd0) +
+		 ((w_fn > 2'd1) && (5'(r_f_pu[k].ioff) > w_fo[1]) ? w_fb[1] : 5'd0);
+	     t_ifull[k] = ((w_fn > 2'd0) && (5'(r_f_pu[k].ioff) == w_fo[0])) || ((w_fn > 2'd1) && (5'(r_f_pu[k].ioff) == w_fo[1]));
 	     t_iw[k] = word_at(a, t_words);
 	     t_x[k] = r_f_pu[k].idx ? (6'd32 + {2'd0, t_iw[k][15], t_iw[k][14:12]}) : 6'd63;
 	     t_ifull[k] = t_ifull[k] && r_f_pu[k].idx;
@@ -378,7 +424,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		  t_imm[k] = 32'd0;
 	       end
 	     else if(((r_f_pu[k].ik[5:0] == 6'd2) || (r_f_pu[k].ik[5:0] == 6'd11)) &&
-		     (((t_fn > 0) && (5'(r_f_pu[k].ioff) == t_fo[0])) || ((t_fn > 1) && (5'(r_f_pu[k].ioff) == t_fo[1]))))
+		     (((w_fn > 2'd0) && (5'(r_f_pu[k].ioff) == w_fo[0])) || ((w_fn > 2'd1) && (5'(r_f_pu[k].ioff) == w_fo[1]))))
 	       begin
 		  t_imm[k] = ((r_f_pu[k].ik[5:0] == 6'd11) ? {27'd0, a} : 32'd0) + r_f_pu[k].imm;
 	       end
@@ -386,9 +432,9 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	       begin
 		  t_imm[k] = resolve_at(r_f_pu[k].ik, a, r_f_pu[k].imm, t_words);
 	       end
-	     if(!r_f_pu[k].idx && (t_op[k] == UISA_GPUSHR))
+	     if(!r_f_pu[k].idx && (r_f_op[k] == UISA_GPUSHR))
 	       begin
-		  t_imm[k] = t_imm[k] + 32'(t_fextra);
+		  t_imm[k] = t_imm[k] + {26'd0, w_fextra};
 	       end
 	     /* (a bitfield's byte offset: Machine::imm, ik bit 6, not on a constant) */
 	     if(!r_f_pu[k].idx && r_f_pu[k].ik[6] && (r_f_pu[k].ik[5:0] != 6'd0))
@@ -396,7 +442,6 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		  t_imm[k] = t_imm[k] + {30'd0, w[10:9]};
 	       end
 	  end
-	t_full = t_resv;
      end
    /* registered: the resolved input flow (its instruction stays: held) */
    logic r_iv[NI], r_idx[NI], r_ifull[NI];
@@ -408,7 +453,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    logic [3:0] r_len;
    always_ff@(posedge clk)
      begin
-	r_flow <= r_f_v && held;
+	r_flow <= r_f_v && held && (!t_any || r_scan);
 	r_push <= r_f_push;
 	r_full <= t_full;
 	r_fit <= r_x_fit;
@@ -843,11 +888,12 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	   t_p1 = 4'(k1);
 	   /* (one ICQ instruction: chunk_flow cuts a flow of more than FLOW_MAX
 	    * core uops or 6 stores, counted before the fold) */
-	   xsel = t_xsel;
+	   xsel = r_same && r_x_sel;
+	   xdef = r_same && r_x_def;
 	   xfull = (t_fn != 0);
 	   /* N7f: a bitfield, DIVx.L or MOVE16 that select_flow leaves on its
 	    * default flow (millicode) */
-	   xdef = (t_xi != 10'd0) && (((op[15:11] == 5'b11101) && (op[7:6] == 2'b11)) || ((op & 16'hffc0) == 16'h4c40) ||
+	   t_xdef = (t_xi != 10'd0) && (((op[15:11] == 5'b11101) && (op[7:6] == 2'b11)) || ((op & 16'hffc0) == 16'h4c40) ||
 				    ((op & 16'hfff8) == 16'hf620)) &&
 		  !(t_xv_ok && (t_xd[15:12] != 4'd0));   /* (W0: a full-format index word too: gdec68k sizes it) */
 	   t_ok = r_fit && (r_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !r_full && (t_nf >= 1) && (t_nf <= 8) && (c2 <= 4) &&

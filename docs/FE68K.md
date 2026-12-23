@@ -10079,6 +10079,31 @@ end (-1.2% with the predictor alone).  Worst paths left, routed: the window
 update (13.7), lf68k's cursor -> its piece (13.4), the millicode ROM -> dec
 (13.3); the back end and the D-cache start at about 12.2.
 
+**Built (2026-12-23): the third round, more stages.**
+1. A hand register (fe.sv `r_hp_*`) between decode's take and the uisa_uop
+   decoders and dec68k.  A take counts it as a queue entry (`w_occ_free`); a
+   restart drops it, a queue clear does not.
+2. fetch68k's stage B (the lookup's block) works beside stage A (decode's
+   update), from the registers: a resteer, a steer, a RAS push or an
+   invalidate drops the block and the lookup goes out again.  The restart's
+   early lookup takes the restart's values, so it loses no cycle.
+3. low68k: the full-format scan is registered, one more cycle for a flow
+   with a full-format index word only; `xsel` and `xdef` come from registers.
+4. lf68k: the register offsets are shifts (they were DSP products).
+
+Placed and routed as before: WNS -0.079 ns at 10 ns (17 endpoints), and
++0.009 (none) after a post-route `phys_opt_design -directive
+AggressiveExplore`: 100 MHz, with no margin, and the core alone (no SoC
+around it).  136.0K LUTs, 44.8K flip-flops, 278.5 block RAM tiles.  IPC over
+the 8 benchmark windows: -2.7% geomean against the uncut front end.  The nearest
+paths, before that pass: decode's update -> the fetch history (10.06), lf68k's cursor ->
+its piece (9.93), the millicode ROM -> low68k's `held` (9.91), low68k's
+scan (9.80).
+
+The back end was 12.2 ns in the second round's route; the same netlist with
+the front end's internal paths excluded from timing gave 10.5, so most of
+that excess was placement, not its logic.
+
 The FE_MODEL build (the C++ model in lockstep) disagreed before these cuts
 and does not follow them: its view of the queue is the same cycle's.
 
