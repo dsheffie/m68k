@@ -18,10 +18,10 @@
  * pieces of at most 4 core uops (fe68k.cc hand_over's greedy cut: p1
  * lanes, then the rest); index words brief or full (Machine::scan_full /
  * adj: a full word's displacements move the later extension words).
- * Anything else stays the model's.  Combinational (one cycle, as the
- * model's decode; timing deferred: the row reads are 7 ports here, the
- * fast path's ROM copies are 3 dual-port). */
-module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, xd, xreg, xreg2, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct, rdy);
+ * Anything else stays the model's.  Its answer is two cycles after the rows'
+ * (the row reads are 7 ports here, the fast path's ROM copies are 3
+ * dual-port). */
+module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, xd, xreg, xreg2, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct, held, rdy);
    input logic clk;
    input logic [15:0] op;
    input logic [159:0] w;                /* the words at pc + 2 .. pc + 21: w[15:0] at pc + 2 */
@@ -47,9 +47,12 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    output logic [15:0] u_binc[8];
    output logic [2:0] cls;               /* fe68k.cc BC_* of the last uop */
    output logic direct;
-   /* W2e: the row reads are registered (block ROM): the outputs are this
-    * input's when rdy -- the rows read at the last edge were at this base and
-    * this XSEL variant's (one cycle after they settle) */
+   /* W2e: the row reads are registered (block ROM), a cycle after the input
+    * settles; the lowering takes two more, the resolved flow (r_iv .. r_iw)
+    * and its outputs (ok, lok, lmulti, n, p1, u_*, cls, direct) registered
+    * (FE68K.md "Timing": the take does not wait on the lowering's logic).  They are this input's
+    * when rdy.  xsel .. xreg2 are not registered */
+   input logic held;                     /* the next cycle's instruction is this one, with the same words */
    output logic rdy;
 
    import uisa_pkg::*;
@@ -95,7 +98,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	r_rbase <= base;
 	r_xbase <= t_xd[PLA_ROW_A-1:0];
      end
-   assign rdy = (r_rbase == base) && (r_xbase == t_xd[PLA_ROW_A-1:0]);
+   wire w_rows = (r_rbase == base) && (r_xbase == t_xd[PLA_ROW_A-1:0]);
 
    function automatic logic fold_mem_ok(input uisa_op_t o, input logic bwb);
       uisa_dec_t a;
@@ -153,7 +156,8 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    int t_frank[NO];
    lslot_t t_o[NL];
    int t_nf, t_core, t_core0, t_nst;
-   logic t_bad2;
+   logic t_bad2, t_ok, t_lok, t_lmulti;
+   logic [3:0] t_p1;
 
    always_comb
      begin
@@ -215,6 +219,20 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	xreg = t_xreg;
 	xreg2 = t_xreg2;
      end
+   /* registered beside the row reads: the XSEL variant's choice (this
+    * instruction's when r_same) */
+   logic r_x_sel, r_x_fit, r_same;
+   logic [3:0] r_x_len;
+   logic [5:0] r_x_reg, r_x_reg2;
+   always_ff@(posedge clk)
+     begin
+	r_same <= held;
+	r_x_sel <= t_xsel;
+	r_x_fit <= t_fit;
+	r_x_len <= t_len;
+	r_x_reg <= t_xreg;
+	r_x_reg2 <= t_xreg2;
+     end
    /* the field uops: the full-format scan (Machine::scan_full, in flow
     * order), then each uop's immediate and index word at its adjusted offset */
    always_comb
@@ -247,13 +265,13 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	  begin
 	     t_pu[k] = '0;
 	     xr = xrow_t'(w_xrow[k]);
-	     if(t_xsel)
+	     if(r_x_sel)
 	       begin
 		  t_pu[k].idx = xr.idx;
 		  t_pu[k].op = xr.op;
-		  t_pu[k].rd = xreg_of(xr.rd_sel, xr.rd_c, op, t_xreg, t_xreg2);
-		  t_pu[k].rs1 = xreg_of(xr.rs1_sel, xr.rs1_c, op, t_xreg, t_xreg2);
-		  t_pu[k].rs2 = xreg_of(xr.rs2_sel, xr.rs2_c, op, t_xreg, t_xreg2);
+		  t_pu[k].rd = xreg_of(xr.rd_sel, xr.rd_c, op, r_x_reg, r_x_reg2);
+		  t_pu[k].rs1 = xreg_of(xr.rs1_sel, xr.rs1_c, op, r_x_reg, r_x_reg2);
+		  t_pu[k].rs2 = xreg_of(xr.rs2_sel, xr.rs2_c, op, r_x_reg, r_x_reg2);
 		  t_pu[k].ik = xr.ik;
 		  t_pu[k].ioff = xr.ioff;
 		  t_pu[k].imm = (xr.imm_sel == 4'd0) ? xr.imm_c : pla_imm(xr.imm_sel, 8'd0, op);
@@ -262,7 +280,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	       begin
 		  t_pu[k] = pla_sub(pla_row_t'(w_rrow[k]), op);
 	       end
-	     t_iv[k] = 4'(k) < t_len;
+	     t_iv[k] = 4'(k) < r_x_len;
 	     t_idx[k] = t_iv[k] && t_pu[k].idx;
 	     t_op[k] = t_iv[k] ? uisa_op_t'(t_pu[k].op) : UISA_ILLEGAL;
 	     t_rd[k] = t_pu[k].rd;
@@ -361,6 +379,37 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	  end
 	t_full = t_resv;
      end
+   /* registered: the resolved input flow (its instruction stays: held) */
+   logic r_iv[NI], r_idx[NI], r_ifull[NI];
+   uisa_op_t r_op[NI];
+   logic [5:0] r_rd[NI], r_rs1[NI], r_rs2[NI], r_x[NI];
+   logic [31:0] r_imm[NI], r_bd[NI], r_od[NI];
+   logic [15:0] r_iw[NI];
+   logic r_push, r_full, r_fit, r_flow;
+   logic [3:0] r_len;
+   always_ff@(posedge clk)
+     begin
+	r_flow <= w_rows && r_same && held;
+	r_push <= t_push;
+	r_full <= t_full;
+	r_fit <= r_x_fit;
+	r_len <= r_x_len;
+	for(int k = 0; k < NI; k++)
+	  begin
+	     r_iv[k] <= t_iv[k];
+	     r_idx[k] <= t_idx[k];
+	     r_ifull[k] <= t_ifull[k];
+	     r_op[k] <= t_op[k];
+	     r_rd[k] <= t_rd[k];
+	     r_rs1[k] <= t_rs1[k];
+	     r_rs2[k] <= t_rs2[k];
+	     r_x[k] <= t_x[k];
+	     r_imm[k] <= t_imm[k];
+	     r_bd[k] <= t_bd[k];
+	     r_od[k] <= t_od[k];
+	     r_iw[k] <= t_iw[k];
+	  end
+     end
    /* the scan: a gjr or idx through a register a gpcaddi of this flow set
     * (fold_src), a gjr through a register an ld from a7 loaded (from_sp);
     * the out-of-scope cases lower reports */
@@ -373,23 +422,23 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	     t_fsp[k] = 1'b0;
 	     for(int j = 0; j < NI; j++)
 	       begin
-		  if((j < k) && t_iv[k] && (t_idx[j] ? (t_rd[j] == t_rs1[k]) :
-					    (uisa_attrs(t_op[j]).writes_rd && (t_rd[j] == t_rs1[k]) && (t_rd[j] != 6'd0))))
+		  if((j < k) && r_iv[k] && (r_idx[j] ? (r_rd[j] == r_rs1[k]) :
+					    (uisa_attrs(r_op[j]).writes_rd && (r_rd[j] == r_rs1[k]) && (r_rd[j] != 6'd0))))
 		    begin
-		       t_fold[k] = (!t_idx[j] && (t_op[j] == UISA_GPCADDI)) ? j : -1;
-		       t_fsp[k] = !t_idx[j] && uisa_attrs(t_op[j]).is_load && !uisa_attrs(t_op[j]).is_store &&
-				  (t_rs1[j] == A7);
+		       t_fold[k] = (!r_idx[j] && (r_op[j] == UISA_GPCADDI)) ? j : -1;
+		       t_fsp[k] = !r_idx[j] && uisa_attrs(r_op[j]).is_load && !uisa_attrs(r_op[j]).is_store &&
+				  (r_rs1[j] == A7);
 		    end
 	       end
-	     if(!(t_idx[k] || (t_op[k] == UISA_GJR)))
+	     if(!(r_idx[k] || (r_op[k] == UISA_GJR)))
 	       begin
 		  t_fold[k] = -1;
 	       end
-	     if(t_iv[k] && t_push && ((t_rd[k] == TMP) || (t_rs1[k] == TMP) || (t_rs2[k] == TMP)))
+	     if(r_iv[k] && r_push && ((r_rd[k] == TMP) || (r_rs1[k] == TMP) || (r_rs2[k] == TMP)))
 	       begin
 		  t_bad0 = 1'b1;
 	       end
-	     if(t_iv[k] && !t_idx[k] && (uisa_attrs(t_op[k]).cti != 4'd0) && (4'(k) != t_len - 4'd1))
+	     if(r_iv[k] && !r_idx[k] && (uisa_attrs(r_op[k]).cti != 4'd0) && (4'(k) != r_len - 4'd1))
 	       begin
 		  t_bad0 = 1'b1;   /* a branch that is not the last uop */
 	       end
@@ -410,21 +459,21 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	       begin
 		  seen = 1'b0;
 		  stop = 1'b0;
-		  tr = t_rd[j];
-		  if(t_iv[k] && (t_fold[k] == j) && is_temp(tr))
+		  tr = r_rd[j];
+		  if(r_iv[k] && (t_fold[k] == j) && is_temp(tr))
 		    begin
 		       for(int i = 0; i < NI; i++)
 			 begin
-			    if((i > j) && t_iv[i] && !seen && !stop)
+			    if((i > j) && r_iv[i] && !seen && !stop)
 			      begin
 				 if(i == k)
 				   begin
-				      stop = f_writes(t_idx[i], t_op[i], t_rd[i], tr);
+				      stop = f_writes(r_idx[i], r_op[i], r_rd[i], tr);
 				   end
 				 else
 				   begin
-				      seen = f_reads(t_idx[i], t_op[i], t_rd[i], t_rs1[i], t_rs2[i], t_x[i], tr);
-				      stop = f_writes(t_idx[i], t_op[i], t_rd[i], tr);
+				      seen = f_reads(r_idx[i], r_op[i], r_rd[i], r_rs1[i], r_rs2[i], r_x[i], tr);
+				      stop = f_writes(r_idx[i], r_op[i], r_rd[i], tr);
 				   end
 			      end
 			 end
@@ -467,67 +516,67 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	       begin
 		  t_s[5 * k + m] = '0;
 	       end
-	     b = t_imm[k];
+	     b = r_imm[k];
 	     konst = (t_fold[k] >= 0);
-	     c = konst ? pc + t_imm[t_fold[k]] : 32'd0;
-	     lng = t_iw[k][11];
-	     sh = t_iw[k][10:9];
+	     c = konst ? pc + r_imm[t_fold[k]] : 32'd0;
+	     lng = r_iw[k][11];
+	     sh = r_iw[k][10:9];
 	     sa = (sh == 2'd0) ? UISA_ADD : (sh == 2'd1) ? UISA_SH1ADD : (sh == 2'd2) ? UISA_SH2ADD : UISA_SH3ADD;
-	     src = lng ? t_x[k] : t_rd[k];
-	     if(t_iv[k] && !t_drop[k])
+	     src = lng ? r_x[k] : r_rd[k];
+	     if(r_iv[k] && !t_drop[k])
 	       begin
-		  if(t_idx[k])
+		  if(r_idx[k])
 		    begin
 		       /* lower_idx: rd = (C | rs1) + Xn * scale, or a full word's forms */
 		       for(int i = 0; i < NI; i++)
 			 begin
-			    if((i > k) && t_idx[i] && (t_x[i] == t_rd[k]))
+			    if((i > k) && r_idx[i] && (r_x[i] == r_rd[k]))
 			      begin
 				 t_bad1 = 1'b1;
 			      end
 			 end
-		       fbs = t_ifull[k] && t_iw[k][7];
-		       fis = t_ifull[k] && t_iw[k][6];
-		       fiis = t_ifull[k] ? t_iw[k][2:0] : 3'd0;
+		       fbs = r_ifull[k] && r_iw[k][7];
+		       fis = r_ifull[k] && r_iw[k][6];
+		       fiis = r_ifull[k] ? r_iw[k][2:0] : 3'd0;
 		       if(fbs)
 			 begin
 			    konst = 1'b1;
 			    c = 32'd0;
 			 end
-		       if(!konst && (t_rd[k] == t_rs1[k]))
+		       if(!konst && (r_rd[k] == r_rs1[k]))
 			 begin
 			    t_bad1 = 1'b1;
 			 end
-		       cadd = (t_ifull[k] && (fiis == 3'd0)) ? t_bd[k] : 32'd0;
-		       if(!t_ifull[k] || (!fis && (fiis < 3'd4)))
+		       cadd = (r_ifull[k] && (fiis == 3'd0)) ? r_bd[k] : 32'd0;
+		       if(!r_ifull[k] || (!fis && (fiis < 3'd4)))
 			 begin
 			    /* base_plus_x(cadd), then (pre-indexed) the load */
 			    if(konst)
 			      begin
-				 t_s[5 * k] = '{v: !lng, op: UISA_SEXT16, rd: t_rd[k], rs1: t_x[k], rs2: 6'd0, imm: 32'd0,
+				 t_s[5 * k] = '{v: !lng, op: UISA_SEXT16, rd: r_rd[k], rs1: r_x[k], rs2: 6'd0, imm: 32'd0,
 						bwb: 1'b0, binc: 16'd0};
-				 t_s[5 * k + 1] = '{v: sh != 2'd0, op: UISA_SLLI, rd: t_rd[k], rs1: src, rs2: 6'd0,
+				 t_s[5 * k + 1] = '{v: sh != 2'd0, op: UISA_SLLI, rd: r_rd[k], rs1: src, rs2: 6'd0,
 						    imm: {30'd0, sh}, bwb: 1'b0, binc: 16'd0};
-				 t_s[5 * k + 2] = '{v: 1'b1, op: UISA_ADDI, rd: t_rd[k], rs1: (sh != 2'd0) ? t_rd[k] : src,
+				 t_s[5 * k + 2] = '{v: 1'b1, op: UISA_ADDI, rd: r_rd[k], rs1: (sh != 2'd0) ? r_rd[k] : src,
 						    rs2: 6'd0, imm: c + cadd, bwb: 1'b0, binc: 16'd0};
 			      end
 			    else
 			      begin
-				 t_s[5 * k] = '{v: !lng, op: UISA_SEXT16, rd: t_rd[k], rs1: t_x[k], rs2: 6'd0, imm: 32'd0,
+				 t_s[5 * k] = '{v: !lng, op: UISA_SEXT16, rd: r_rd[k], rs1: r_x[k], rs2: 6'd0, imm: 32'd0,
 						bwb: 1'b0, binc: 16'd0};
-				 t_s[5 * k + 1] = '{v: 1'b1, op: sa, rd: t_rd[k], rs1: t_rs1[k], rs2: src, imm: 32'd0,
+				 t_s[5 * k + 1] = '{v: 1'b1, op: sa, rd: r_rd[k], rs1: r_rs1[k], rs2: src, imm: 32'd0,
 						    bwb: 1'b0, binc: 16'd0};
-				 t_s[5 * k + 2] = '{v: cadd != 32'd0, op: UISA_ADDI, rd: t_rd[k], rs1: t_rd[k], rs2: 6'd0,
+				 t_s[5 * k + 2] = '{v: cadd != 32'd0, op: UISA_ADDI, rd: r_rd[k], rs1: r_rd[k], rs2: 6'd0,
 						    imm: cadd, bwb: 1'b0, binc: 16'd0};
 			      end
-			    t_s[5 * k + 3] = '{v: t_ifull[k] && (fiis != 3'd0), op: UISA_LD_32_GD, rd: t_rd[k], rs1: t_rd[k],
-					       rs2: 6'd0, imm: t_bd[k], bwb: 1'b0, binc: 16'd0};
+			    t_s[5 * k + 3] = '{v: r_ifull[k] && (fiis != 3'd0), op: UISA_LD_32_GD, rd: r_rd[k], rs1: r_rd[k],
+					       rs2: 6'd0, imm: r_bd[k], bwb: 1'b0, binc: 16'd0};
 			 end
 		       else if(fis)
 			 begin
 			    /* index suppressed: addi (no indirection) or ld */
-			    t_s[5 * k] = '{v: 1'b1, op: (fiis == 3'd0) ? UISA_ADDI : UISA_LD_32_GD, rd: t_rd[k],
-					   rs1: konst ? 6'd0 : t_rs1[k], rs2: 6'd0, imm: konst ? c + t_bd[k] : t_bd[k],
+			    t_s[5 * k] = '{v: 1'b1, op: (fiis == 3'd0) ? UISA_ADDI : UISA_LD_32_GD, rd: r_rd[k],
+					   rs1: konst ? 6'd0 : r_rs1[k], rs2: 6'd0, imm: konst ? c + r_bd[k] : r_bd[k],
 					   bwb: 1'b0, binc: 16'd0};
 			 end
 		       else
@@ -537,72 +586,72 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 			    ftmp = 6'd0;
 			    for(int r = 30; r >= 27; r--)
 			      begin
-				 tused = (6'(r) == t_rd[k]);
+				 tused = (6'(r) == r_rd[k]);
 				 for(int i = 0; i < NI; i++)
 				   begin
-				      tused = tused || (t_iv[i] && ((t_rd[i] == 6'(r)) || (t_rs1[i] == 6'(r)) ||
-								 (t_rs2[i] == 6'(r))));
+				      tused = tused || (r_iv[i] && ((r_rd[i] == 6'(r)) || (r_rs1[i] == 6'(r)) ||
+								 (r_rs2[i] == 6'(r))));
 				   end
 				 if(!tused)
 				   begin
 				      ftmp = 6'(r);
 				   end
 			      end
-			    if((!lng || (t_x[k] == t_rd[k])) && (ftmp == 6'd0))
+			    if((!lng || (r_x[k] == r_rd[k])) && (ftmp == 6'd0))
 			      begin
 				 t_bad1 = 1'b1;   /* no free temp */
 			      end
-			    t_s[5 * k] = '{v: t_x[k] == t_rd[k], op: lng ? UISA_ADDI : UISA_SEXT16, rd: ftmp, rs1: t_x[k],
+			    t_s[5 * k] = '{v: r_x[k] == r_rd[k], op: lng ? UISA_ADDI : UISA_SEXT16, rd: ftmp, rs1: r_x[k],
 					   rs2: 6'd0, imm: 32'd0, bwb: 1'b0, binc: 16'd0};
-			    t_s[5 * k + 1] = '{v: 1'b1, op: UISA_LD_32_GD, rd: t_rd[k], rs1: konst ? 6'd0 : t_rs1[k], rs2: 6'd0,
-					       imm: konst ? c + t_bd[k] : t_bd[k], bwb: 1'b0, binc: 16'd0};
-			    t_s[5 * k + 2] = '{v: !lng && (t_x[k] != t_rd[k]), op: UISA_SEXT16, rd: ftmp, rs1: t_x[k],
+			    t_s[5 * k + 1] = '{v: 1'b1, op: UISA_LD_32_GD, rd: r_rd[k], rs1: konst ? 6'd0 : r_rs1[k], rs2: 6'd0,
+					       imm: konst ? c + r_bd[k] : r_bd[k], bwb: 1'b0, binc: 16'd0};
+			    t_s[5 * k + 2] = '{v: !lng && (r_x[k] != r_rd[k]), op: UISA_SEXT16, rd: ftmp, rs1: r_x[k],
 					       rs2: 6'd0, imm: 32'd0, bwb: 1'b0, binc: 16'd0};
-			    t_s[5 * k + 3] = '{v: 1'b1, op: sa, rd: t_rd[k], rs1: t_rd[k],
-					       rs2: (lng && (t_x[k] != t_rd[k])) ? t_x[k] : ftmp, imm: 32'd0, bwb: 1'b0,
+			    t_s[5 * k + 3] = '{v: 1'b1, op: sa, rd: r_rd[k], rs1: r_rd[k],
+					       rs2: (lng && (r_x[k] != r_rd[k])) ? r_x[k] : ftmp, imm: 32'd0, bwb: 1'b0,
 					       binc: 16'd0};
 			 end
-		       t_s[5 * k + 4] = '{v: t_od[k] != 32'd0, op: UISA_ADDI, rd: t_rd[k], rs1: t_rd[k], rs2: 6'd0,
-					  imm: t_od[k], bwb: 1'b0, binc: 16'd0};
+		       t_s[5 * k + 4] = '{v: r_od[k] != 32'd0, op: UISA_ADDI, rd: r_rd[k], rs1: r_rd[k], rs2: 6'd0,
+					  imm: r_od[k], bwb: 1'b0, binc: 16'd0};
 		    end
-		  else if(t_op[k] == UISA_GPCADDI)
+		  else if(r_op[k] == UISA_GPCADDI)
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: UISA_ADDI, rd: t_rd[k], rs1: 6'd0, rs2: 6'd0, imm: pc + b, bwb: 1'b0,
+		       t_s[5 * k] = '{v: 1'b1, op: UISA_ADDI, rd: r_rd[k], rs1: 6'd0, rs2: 6'd0, imm: pc + b, bwb: 1'b0,
 				      binc: 16'd0};
 		    end
-		  else if(t_op[k] == UISA_GPUSHR)
+		  else if(r_op[k] == UISA_GPUSHR)
 		    begin
-		       t_bad1 = t_bad1 || (t_rd[k] != t_rs1[k]);
+		       t_bad1 = t_bad1 || (r_rd[k] != r_rs1[k]);
 		       t_s[5 * k] = '{v: 1'b1, op: UISA_ADDI, rd: TMP, rs1: 6'd0, rs2: 6'd0, imm: pc + b, bwb: 1'b0,
 				      binc: 16'd0};
-		       t_s[5 * k + 1] = '{v: 1'b1, op: UISA_ST_32_PRE_GD, rd: t_rs1[k], rs1: t_rs1[k], rs2: TMP,
+		       t_s[5 * k + 1] = '{v: 1'b1, op: UISA_ST_32_PRE_GD, rd: r_rs1[k], rs1: r_rs1[k], rs2: TMP,
 					  imm: 32'hfffffffc, bwb: 1'b0, binc: 16'd0};
 		    end
 		  /* (gen_pla68k.py's lowerer renamed the guest branches in the ROM:
 		   * gbcc.t is jal, gbz / gbnz b.eq / b.ne, gbcc.<c> bcc.<c>) */
-		  else if((t_op[k] == UISA_GBCC_T) || (t_op[k] == UISA_JAL))
+		  else if((r_op[k] == UISA_GBCC_T) || (r_op[k] == UISA_JAL))
 		    begin
 		       t_s[5 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
 		       t_cls = BC_UNCOND;
 		       t_direct = 1'b1;
 		    end
-		  else if((t_op[k] == UISA_GBZ) || (t_op[k] == UISA_GBNZ) || (t_op[k] == UISA_B_EQ) || (t_op[k] == UISA_B_NE))
+		  else if((r_op[k] == UISA_GBZ) || (r_op[k] == UISA_GBNZ) || (r_op[k] == UISA_B_EQ) || (r_op[k] == UISA_B_NE))
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: ((t_op[k] == UISA_GBNZ) || (t_op[k] == UISA_B_NE)) ? UISA_B_NE : UISA_B_EQ, rd: 6'd0, rs1: t_rs1[k],
+		       t_s[5 * k] = '{v: 1'b1, op: ((r_op[k] == UISA_GBNZ) || (r_op[k] == UISA_B_NE)) ? UISA_B_NE : UISA_B_EQ, rd: 6'd0, rs1: r_rs1[k],
 				      rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
 		       t_cls = BC_COND;
 		       t_direct = 1'b1;
 		    end
-		  else if(t_op[k] == UISA_GJR)
+		  else if(r_op[k] == UISA_GJR)
 		    begin
 		       if(konst)
 			 begin
-			    t_s[5 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: t_imm[t_fold[k]] + b,
+			    t_s[5 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: r_imm[t_fold[k]] + b,
 					   bwb: 1'b0, binc: 16'd0};
 			    t_cls = BC_UNCOND;
 			    t_direct = 1'b1;
 			 end
-		       else if(t_rs1[k] == 6'd0)
+		       else if(r_rs1[k] == 6'd0)
 			 begin
 			    t_s[5 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: b - pc, bwb: 1'b0,
 					   binc: 16'd0};
@@ -611,33 +660,33 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 			 end
 		       else
 			 begin
-			    t_s[5 * k] = '{v: 1'b1, op: UISA_GJR, rd: 6'd0, rs1: t_rs1[k], rs2: 6'd0, imm: b, bwb: 1'b0,
+			    t_s[5 * k] = '{v: 1'b1, op: UISA_GJR, rd: 6'd0, rs1: r_rs1[k], rs2: 6'd0, imm: b, bwb: 1'b0,
 					   binc: 16'd0};
 			    t_cls = t_fsp[k] ? BC_RET : BC_IND;
 			    t_direct = 1'b0;
 			 end
 		    end
-		  else if(((t_op[k] >= UISA_GBCC_T) && (t_op[k] <= UISA_GBCC_LE)) ||
-			  ((t_op[k] > UISA_BCC_T) && (t_op[k] <= uisa_op_t'(UISA_BCC_T + (UISA_GBCC_LE - UISA_GBCC_T)))))
+		  else if(((r_op[k] >= UISA_GBCC_T) && (r_op[k] <= UISA_GBCC_LE)) ||
+			  ((r_op[k] > UISA_BCC_T) && (r_op[k] <= uisa_op_t'(UISA_BCC_T + (UISA_GBCC_LE - UISA_GBCC_T)))))
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: (t_op[k] >= UISA_GBCC_T) ? uisa_op_t'(UISA_BCC_T + (t_op[k] - UISA_GBCC_T)) :
-				      t_op[k], rd: 6'd0, rs1: 6'd0,
+		       t_s[5 * k] = '{v: 1'b1, op: (r_op[k] >= UISA_GBCC_T) ? uisa_op_t'(UISA_BCC_T + (r_op[k] - UISA_GBCC_T)) :
+				      r_op[k], rd: 6'd0, rs1: 6'd0,
 				      rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
 		       t_cls = BC_COND;
 		       t_direct = 1'b1;
 		    end
-		  else if(uisa_attrs(t_op[k]).cti != 4'd0)
+		  else if(uisa_attrs(r_op[k]).cti != 4'd0)
 		    begin
 		       t_bad1 = 1'b1;   /* a uisa control transfer in a flow */
 		    end
 		  else
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: t_op[k], rd: t_rd[k], rs1: t_rs1[k], rs2: t_rs2[k], imm: b, bwb: 1'b0,
+		       t_s[5 * k] = '{v: 1'b1, op: r_op[k], rd: r_rd[k], rs1: r_rs1[k], rs2: r_rs2[k], imm: b, bwb: 1'b0,
 				      binc: 16'd0};
 		    end
 	       end
 	  end
-	if(t_push)
+	if(r_push)
 	  begin
 	     t_bad1 = t_bad1 || !((t_cls == BC_UNCOND) || (t_cls == BC_IND));
 	     t_cls = BC_CALL;
@@ -746,13 +795,6 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		       t_o[i] = t_f[j];
 		    end
 	       end
-	     u_op[i] = t_o[i].op;
-	     u_rd[i] = t_o[i].rd;
-	     u_rs1[i] = t_o[i].rs1;
-	     u_rs2[i] = t_o[i].rs2;
-	     u_imm[i] = t_o[i].imm;
-	     u_bwb[i] = t_o[i].bwb;
-	     u_binc[i] = t_o[i].binc;
 	  end
 	/* the pieces: hand_over's greedy cut at 4 core uops (p1 lanes, the
 	 * rest a second piece of at most 4) */
@@ -779,7 +821,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		       end
 		  end
 	     end
-	   p1 = 4'(k1);
+	   t_p1 = 4'(k1);
 	   /* (one ICQ instruction: chunk_flow cuts a flow of more than FLOW_MAX
 	    * core uops or 6 stores, counted before the fold) */
 	   xsel = t_xsel;
@@ -789,13 +831,55 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	   xdef = (t_xi != 10'd0) && (((op[15:11] == 5'b11101) && (op[7:6] == 2'b11)) || ((op & 16'hffc0) == 16'h4c40) ||
 				    ((op & 16'hfff8) == 16'hf620)) &&
 		  !(t_xv_ok && (t_xd[15:12] != 4'd0));   /* (W0: a full-format index word too: gdec68k sizes it) */
-	   ok = t_fit && (t_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !t_full && (t_nf >= 1) && (t_nf <= 8) && (c2 <= 4) &&
+	   t_ok = r_fit && (r_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !r_full && (t_nf >= 1) && (t_nf <= 8) && (c2 <= 4) &&
 		(t_core0 <= 8) && (t_nst <= 6) && (t_n <= NO);
-	   lmulti = (t_core0 > 8) || (t_nst > 6);
-	   lok = t_fit && (t_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !t_full && (t_nf >= 1) && (t_nf <= NL) && (t_n <= NO);
+	   t_lmulti = (t_core0 > 8) || (t_nst > 6);
+	   t_lok = r_fit && (r_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !r_full && (t_nf >= 1) && (t_nf <= NL) && (t_n <= NO);
 	end
-	n = 5'(t_nf);
-	cls = t_cls;
-	direct = t_direct;
      end
+   logic r_rdy, r_ok, r_lok, r_lmulti, r_direct;
+   logic [4:0] r_n;
+   logic [3:0] r_p1;
+   logic [2:0] r_cls;
+   uisa_op_t r_u_op[NL];
+   logic [5:0] r_u_rd[NL], r_u_rs1[NL], r_u_rs2[NL];
+   logic [31:0] r_u_imm[NL];
+   logic r_u_bwb[NL];
+   logic [15:0] r_u_binc[NL];
+   always_ff@(posedge clk)
+     begin
+	r_rdy <= r_flow && held;
+	r_ok <= t_ok;
+	r_lok <= t_lok;
+	r_lmulti <= t_lmulti;
+	r_n <= 5'(t_nf);
+	r_p1 <= t_p1;
+	r_cls <= t_cls;
+	r_direct <= t_direct;
+	for(int i = 0; i < NL; i++)
+	  begin
+	     r_u_op[i] <= t_o[i].op;
+	     r_u_rd[i] <= t_o[i].rd;
+	     r_u_rs1[i] <= t_o[i].rs1;
+	     r_u_rs2[i] <= t_o[i].rs2;
+	     r_u_imm[i] <= t_o[i].imm;
+	     r_u_bwb[i] <= t_o[i].bwb;
+	     r_u_binc[i] <= t_o[i].binc;
+	  end
+     end
+   assign rdy = r_rdy;
+   assign ok = r_ok;
+   assign lok = r_lok;
+   assign lmulti = r_lmulti;
+   assign n = r_n;
+   assign p1 = r_p1;
+   assign cls = r_cls;
+   assign direct = r_direct;
+   assign u_op = r_u_op;
+   assign u_rd = r_u_rd;
+   assign u_rs1 = r_u_rs1;
+   assign u_rs2 = r_u_rs2;
+   assign u_imm = r_u_imm;
+   assign u_bwb = r_u_bwb;
+   assign u_binc = r_u_binc;
 endmodule

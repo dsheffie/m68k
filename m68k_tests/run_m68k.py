@@ -122,11 +122,10 @@ ITLB_RE = (r"^M68K ITLB: (\d+) block translations hit, (\d+) untranslated \(ITT 
            r"(\d+) fetch faults")
 ITLB_KEYS = ["itlb_hits", "itlb_untranslated", "itlb_misses", "itlb_walks", "itlb_walk_faults", "itlb_fills",
              "itlb_flushes", "ifetch_holds", "ifetch_faults"]
-# the free-running length detector's line (fe.sv): what it compared with
-# the front end's takes, and its stops
-DET_RE = (r"^DETECT RUN: (\d+) instructions checked, (\d+) wrong, (\d+) stuck; .*"
-          r"stops: (\d+) cut, (\d+) fault, (\d+) odd")
-DET_KEYS = ["det_n", "det_wrong", "det_stuck", "det_cut", "det_fault", "det_odd"]
+# the read-ahead windows' line (fe.sv): the takes that had one, and the
+# length loop's stops (a wrong window is an "FE WINDOW FAIL")
+DET_RE = r"^FE WINDOW: takes (\d+) read ahead, .*stops: (\d+) cut, (\d+) fault, (\d+) odd"
+DET_KEYS = ["det_n", "det_cut", "det_fault", "det_odd"]
 MMU_KEYS = ["ref_walk_writes", "walk_sets", "atc_fills", "atc_bad", "atc_flushes", "walks", "um_checked", "um_bad",
             "um_stale"]
 
@@ -212,8 +211,6 @@ def check(name, img, want, maxcycle=50000000, expect=None):
     expect = {k: v for k, v in expect.items() if k not in DET_KEYS}
     m = re.search(DET_RE, text, re.M)
     got = dict(zip(DET_KEYS, map(int, m.groups()))) if m else {}
-    if m:
-        det.update({"det_wrong": 0, "det_stuck": 0})
     off = ["%s %s (expected %s)" % (k, got.get(k), v) for k, v in det.items() if not expect_ok(got.get(k), v)]
     if off:
         return name, False, "detector: " + ", ".join(off), 0

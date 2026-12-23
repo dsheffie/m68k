@@ -1252,7 +1252,7 @@ module fe(clk,
    logic 	 w_req_valid, w_req_nc;
    logic [3:0] 	 w_req_tag;
    logic [31:0]  w_req_addr;
-   logic [2:0] 	 w_f4_qn, r_al_qn;   /* (r_al_qn: the view's blocks, beside w_al_blk) */
+   logic [2:0] 	 w_f4_qn, r_al_qn;   /* (r_al_qn: the window's blocks, as it was read) */
    logic [4*543-1:0] w_f4_q;
    logic [310:0] w_f4_spec;
    logic [31:0]  w_f4_fpc;
@@ -2121,7 +2121,11 @@ module fe(clk,
     * decode pc: the first after a redirect, one ptr68k is late with, and
     * one held, whose later bytes may have come.
     *   t_chg    the decode pc went elsewhere, or a block in the queue
-    *            changed: no window next cycle, and ptr68k starts again then
+    *            changed: no window next cycle, and ptr68k starts again then;
+    *            by decode's own update (t_chg_dt), which fetch applies a
+    *            cycle later (Cut 1), a cycle later too (r_chg_dt)
+    *   t_dslot  the ring's slot of the decode pc: past the blocks the last
+    *            take ended.  Fetch's head gets there a cycle later
     *   r_owe    ptr68k's coming windows that are not wanted, the last one
     *            the decode pc's: read from the decode pc instead */
    typedef struct packed {
@@ -2132,23 +2136,35 @@ module fe(clk,
       logic [5:0]   n1;
       logic 	    taken_end;
       logic 	    fault_end;
+      logic [2:0]   slot;
+      logic [2:0]   qn;
    } win_t;
    win_t           r_wq[3:0], n_wq[3:0], w_pw, w_hw, w_dw, t_nw;
    logic [2:0] 	   r_wq_n, n_wq_n;
    logic [3:0] 	   r_owe, n_owe;
-   logic 	   r_chg, t_chg, t_adv, t_pw_v, t_hw_v, w_pt_v, w_pt_lag, w_pt_rs, w_pt_jp, w_pt_jp_ok;
-   logic [1:0] 	   w_rg_hd;
-   logic [2:0] 	   w_rg_qn;
-   logic [4*543-1:0] w_rg_q, t_rg_q;
+   logic 	   r_chg, r_chg_dt, t_chg_dt, r_ds_chk;
+   logic [2:0] 	   r_ds_slot, t_dslot, r_al_slot, t_didx;
+   logic [3:0] 	   t_dqa;
+   logic 	   t_chg, t_adv, t_held, t_pw_v, t_hw_v, w_pt_v, w_pt_lag, w_pt_rs, w_pt_jp, w_pt_jp_ok;
+   logic [2:0] 	   w_rg_hd;
+   logic [1:0] 	   w_pt_why;
+   logic [3:0] 	   w_rg_qn;
+   logic [8*543-1:0] w_rg_q;
+   logic [4*543-1:0] t_rg_q;
    logic [310:0]   w_rg_spec;
    ptr68k pt(.clk(clk), .reset(reset | !m68k_mode), .hd(w_rg_hd), .qn(w_rg_qn), .q(w_rg_q),
-	     .rs_v(w_pt_rs), .jp_v(w_pt_jp), .jp_ok(w_pt_jp_ok), .rs_slot(w_rg_hd), .rs_par(r_dpc[3:1]), .out_room(({2'd0, w_pt_v} + r_wq_n) < 3'd4),
-	     .out_v(w_pt_v), .out_why(), .out_pc(w_pw.pc), .out_len(), .out_win(w_pw.win), .out_rsvd(), .out_map(),
-	     .out_slot(), .out_n(w_pw.n), .out_n0(w_pw.n0), .out_n1(w_pw.n1), .out_taken_end(w_pw.taken_end),
+	     .rs_v(w_pt_rs), .jp_v(w_pt_jp), .jp_ok(w_pt_jp_ok), .rs_slot(t_dslot), .rs_par(r_dpc[3:1]), .out_room(({2'd0, w_pt_v} + r_wq_n) < 3'd4),
+	     .out_v(w_pt_v), .out_why(w_pt_why), .out_pc(w_pw.pc), .out_len(), .out_win(w_pw.win), .out_rsvd(), .out_map(),
+	     .out_slot(w_pw.slot), .out_qn(w_pw.qn), .out_n(w_pw.n), .out_n0(w_pw.n0), .out_n1(w_pw.n1), .out_taken_end(w_pw.taken_end),
 	     .out_fault_end(w_pw.fault_end), .lag(w_pt_lag));
-   align68k al(.qn(w_rg_qn), .q(t_rg_q), .pc_v(1'b1), .pc(r_dpc), .win(w_dw.win), .n(w_dw.n),
+   align68k al(.qn(w_dw.qn), .q(t_rg_q), .pc_v(1'b1), .pc(r_dpc), .win(w_dw.win), .n(w_dw.n),
 	       .n0(w_dw.n0), .n1(w_dw.n1), .taken_end(w_dw.taken_end), .fault_end(w_dw.fault_end));
    assign w_dw.pc = r_dpc;
+   assign w_dw.slot = t_dslot;
+   assign t_dqa = (w_rg_qn > {1'b0, t_didx}) ? (w_rg_qn - {1'b0, t_didx}) : 4'd0;
+   assign w_dw.qn = (t_dqa > 4'd4) ? 3'd4 : t_dqa[2:0];
+   assign t_dslot = r_chg ? w_rg_hd : (r_ds_slot + {1'b0, r_ds_chk && (w_rg_q[543 * r_ds_slot + 442 +: 32] <= r_dpc)});
+   assign t_didx = t_dslot - w_rg_hd;
    assign w_pt_rs = r_chg || w_pt_lag;
    /* ptr68k is behind the decode pc's instruction: past it in one jump */
    assign w_pt_jp = r_owe > (4'd1 + {3'd0, w_pt_v});
@@ -2156,24 +2172,28 @@ module fe(clk,
      begin
 	for(int i = 0; i < 4; i++)
 	  begin
-	     t_rg_q[543 * i +: 543] = w_rg_q[543 * 2'(w_rg_hd + 2'(i)) +: 543];
+	     t_rg_q[543 * i +: 543] = w_rg_q[543 * 3'(t_dslot + 3'(i)) +: 543];
 	  end
 	t_adv = (t_dp_how == 3'd5);
-	t_chg = !m68k_mode || w_f4_flush || w_drop || ((t_dp_how != 3'd0) && !t_adv) || (t_adv && w_vf_rs_v);
+	t_chg_dt = w_drop || (t_dp_how == 3'd6) || (t_dp_how == 3'd7) || (t_adv && w_vf_rs_v);
+	t_chg = !m68k_mode || w_f4_flush || t_chg_dt || ((t_dp_how != 3'd0) && !t_adv);
 	/* ptr68k's window, this cycle's or the queue's oldest */
 	t_pw_v = w_pt_v && (r_owe == 4'd0) && !w_pt_rs;
 	t_hw_v = ((r_wq_n != 3'd0) || t_pw_v) && !w_pt_rs;
 	w_hw = (r_wq_n != 3'd0) ? r_wq[0] : w_pw;
 	/* the next cycle's window */
 	t_nw = t_adv ? w_hw : w_dw;
-	if(t_chg || !r_gd_pc_v || (t_adv && !t_hw_v))
+	if(t_chg || r_chg_dt || !r_gd_pc_v || (t_adv && !t_hw_v))
 	  begin
+	     t_nw.qn = 3'd0;
 	     t_nw.n = 5'd0;
 	     t_nw.n0 = 6'd0;
 	     t_nw.n1 = 6'd0;
 	     t_nw.taken_end = 1'b0;
 	     t_nw.fault_end = 1'b0;
 	  end
+	/* the window stays, with no more bytes than it has */
+	t_held = !t_adv && !t_chg && !r_chg_dt && r_gd_pc_v && (t_nw.n == r_al_n);
 	n_owe = w_pt_rs ? 4'd1 : w_pt_jp ? {3'd0, !w_pt_jp_ok} : (r_owe - ((w_pt_v && (r_owe != 4'd0)) ? 4'd1 : 4'd0));
 	if(t_adv && !t_hw_v)
 	  begin
@@ -2199,13 +2219,22 @@ module fe(clk,
    assign w_al_n1 = t_nw.n1;
    assign w_al_taken_end = t_nw.taken_end;
    assign w_al_fault_end = t_nw.fault_end;
-   /* the window's blocks are the ring's first: a take's pop is in it with
-    * the take's own next window */
-   assign w_al_blk = t_rg_q[3*543-1:0];
+   /* the window's blocks, by its slot */
+   always_comb
+     begin
+	for(int i = 0; i < 3; i++)
+	  begin
+	     w_al_blk[543 * i +: 543] = w_rg_q[543 * 3'(r_al_slot + 3'(i)) +: 543];
+	  end
+     end
    assign w_al_spec = w_rg_spec;
    always_ff@(posedge clk)
      begin
-	r_chg <= reset || t_chg;
+	r_chg <= reset || (t_chg && !(t_chg_dt && !w_f4_flush && m68k_mode)) || r_chg_dt;
+	r_chg_dt <= !reset && t_chg_dt && !w_f4_flush;
+	r_ds_slot <= t_adv ? (r_al_slot + w_vf_bi + {1'b0, w_vf_pred}) : t_dslot;
+	r_ds_chk <= !reset && t_adv && !w_vf_pred;
+	r_al_slot <= t_nw.slot;
 	r_owe <= reset ? 4'd0 : n_owe;
 	r_wq_n <= reset ? 3'd0 : n_wq_n;
 	r_wq <= n_wq;
@@ -2215,7 +2244,7 @@ module fe(clk,
 	r_al_n1 <= w_al_n1;
 	r_al_fault_end <= w_al_fault_end;
 	r_al_taken_end <= w_al_taken_end;
-	r_al_qn <= (t_chg || !r_gd_pc_v || (t_adv && !t_hw_v)) ? 3'd0 : w_f4_qn;
+	r_al_qn <= t_nw.qn;
 	r_gd_pc2 <= n_dpc;
      end
    always_comb
@@ -2799,79 +2828,24 @@ module fe(clk,
 	r_rs_mc <= restart_mc;
      end
 `ifdef VERILATOR
-   /* D0 shadow (FE68K.md "Timing: where to cut the front end"): detect68k's
-    * step from this front end's state (the window, its pc, bytes, ROM
-    * answer and the queue it was aligned from), checked at each take whose
-    * next decode pc is the take's own: the length, the next pc (a
-    * difference where rec68k's verify overrode the blocks' prediction is
-    * counted, not an error: detect follows the blocks, classify corrects),
-    * and the next window over the bytes both have. */
-   logic [4:0] 	 w_d0_len, w_d0_n;
-   logic 	 w_d0_fast, w_d0_rsvd, w_d0_etk;
-   logic [31:0]  w_d0_npc;
-   logic [175:0] w_d0_win;
-   detect68k #(.BLK_W(543), .SHADOW(1)) d0(.clk(clk), .reset(reset), .qn(r_al_qn), .q({543'd0, w_al_blk}),
-					    .rs_v(1'b0), .rs_pc(32'd0), .out_room(1'b1), .out_v(), .out_pc(), .out_len(),
-					    .out_win(), .out_slow(), .out_rsvd(), .out_map(), .out_hb(), .pop(),
-					    .sh_pc(r_gd_pc2), .sh_win(r_al_win), .sh_n(r_al_n), .sh_map(w_gd_map),
-					    .dbg_len(w_d0_len), .dbg_fast(w_d0_fast), .dbg_rsvd(w_d0_rsvd), .dbg_etk(w_d0_etk),
-					    .dbg_npc(w_d0_npc), .dbg_win(w_d0_win), .dbg_n(w_d0_n));
-   longint d0_chk = 0, d0_slow = 0, d0_len_bad = 0, d0_pc_bad = 0, d0_vf = 0, d0_win_bad = 0, d0_n_more = 0;
-   always_ff@(posedge clk)
-     begin
-	if(!reset && m68k_mode && w_take && !r_rs_new && (r_dp_ev == 2'd0))
-	  begin
-	     automatic int m = (w_d0_n < w_al_n) ? int'(w_d0_n) : int'(w_al_n);
-	     automatic logic wok = 1'b1;
-	     d0_chk <= d0_chk + 1;
-	     if(!w_d0_fast) d0_slow <= d0_slow + 1;
-	     if(w_d0_len != w_gd_len)
-	       begin
-		  d0_len_bad <= d0_len_bad + 1;
-		  if(d0_len_bad < 10)
-		    $display("DETECT len pc %08x op %04x d0 %0d (fast %0d) fe %0d", r_gd_pc2, r_al_win[175:160], w_d0_len, w_d0_fast, w_gd_len);
-	       end
-	     else if(w_d0_npc != n_dpc)
-	       begin
-		  if((w_d0_etk != w_vf_pred) || w_vf_rs_v)   /* (verify's direction, or its target: a resteer) */
-		    d0_vf <= d0_vf + 1;
-		  else
-		    begin
-		       d0_pc_bad <= d0_pc_bad + 1;
-		       if(d0_pc_bad < 10)
-			 $display("DETECT npc pc %08x len %0d d0 %08x (etk %0d) fe %08x (pred %0d)", r_gd_pc2, w_gd_len, w_d0_npc, w_d0_etk, n_dpc, w_vf_pred);
-		    end
-	       end
-	     else
-	       begin
-		  for(int i = 0; i < 22; i++)
-		    if((i < m) && (w_d0_win[175 - 8 * i -: 8] != w_al_win[175 - 8 * i -: 8]))
-		      wok = 1'b0;
-		  if(w_d0_n > w_al_n)
-		    d0_n_more <= d0_n_more + 1;
-		  if(!wok)
-		    begin
-		       d0_win_bad <= d0_win_bad + 1;
-		       if(d0_win_bad < 10)
-			 $display("DETECT win pc %08x npc %08x d0 n %0d %x fe n %0d %x", r_gd_pc2, n_dpc, w_d0_n, w_d0_win, w_al_n, w_al_win);
-		    end
-	       end
-	  end
-     end
-   final
-     $display("DETECT SHADOW: %0d takes checked, %0d sized slowly; length %0d, next pc %0d, window %0d wrong; %0d verify overrides, %0d with more bytes than the front end",
-	      d0_chk, d0_slow, d0_len_bad, d0_pc_bad, d0_win_bad, d0_vf, d0_n_more);
-   /* the read-ahead window is the decode pc's instruction; how the windows came */
-   logic 	 r_ck_v, r_ck_hw;
-   logic [31:0]  r_ck_pc;
+   /* the read-ahead window is the decode pc's instruction, in the decode
+    * pc's block, and fetch's head gets to that block; how the windows came */
+   logic 	 r_ck_v, r_ck_hw, r_ck_hd;
    longint 	 wn_hw = 0, wn_dw = 0, wn_rs = 0, wn_lag = 0, wn_wait = 0;
+   longint 	 wn_why[4] = '{0, 0, 0, 0};
    always_ff@(posedge clk)
      begin
 	r_ck_v <= !reset && t_adv && t_hw_v && !t_chg;
-	r_ck_pc <= w_hw.pc;
-	if(!reset && r_ck_v && (r_ck_pc != r_dpc))
+	if(!reset && r_ck_v && ((r_gd_pc2 != r_dpc) || (r_al_slot != t_dslot)))
 	  begin
-	     $display("FE WINDOW FAIL: read ahead for pc %08x, the decode pc is %08x", r_ck_pc, r_dpc);
+	     $display("FE WINDOW FAIL: read ahead for pc %08x slot %0d, the decode pc is %08x slot %0d", r_gd_pc2, r_al_slot, r_dpc, t_dslot);
+	     $finish;
+	  end
+	/* (two cycles with no update of decode's: fetch has applied the last) */
+	r_ck_hd <= !reset && !t_adv && !t_chg && !r_chg_dt && r_gd_pc_v && (r_al_qn != 3'd0);
+	if(!reset && r_ck_hd && !r_ds_chk && r_gd_pc_v && (r_al_qn != 3'd0) && (t_dslot != w_rg_hd))
+	  begin
+	     $display("FE WINDOW FAIL: decode pc %08x is in slot %0d, fetch's head is %0d", r_dpc, t_dslot, w_rg_hd);
 	     $finish;
 	  end
 	r_ck_hw <= t_adv ? t_hw_v : (r_ck_hw && !t_chg);
@@ -2880,144 +2854,14 @@ module fe(clk,
 	wn_rs <= wn_rs + ((r_chg && !t_chg) ? 1 : 0);
 	wn_lag <= wn_lag + ((!r_chg && w_pt_rs) ? 1 : 0);
 	wn_wait <= wn_wait + ((t_adv && !t_hw_v && !t_chg) ? 1 : 0);
+	if(w_pt_v && !w_pt_rs)
+	  begin
+	     wn_why[w_pt_why] <= wn_why[w_pt_why] + 1;
+	  end
      end
    final
-     $display("FE WINDOW: takes %0d read ahead, %0d from the decode pc; %0d redirects, %0d catch-up restarts, %0d takes with nothing read ahead",
-	      wn_hw, wn_dw, wn_rs, wn_lag, wn_wait);
-   /* ptr68k free-running, as the front end will use it, at its own pace --
-    * its own pops and credit -- over a copy of fetch's blocks (d1_blk, by a
-    * running block number), so that it may lag or lead the front end.  It is
-    * restarted only where the stages after it will restart it: a next pc that
-    * is not the blocks' own, or a prediction dropped (w_drop: the block
-    * changes under it).  What it detects is compared, in order, with what the
-    * front end took.  Two ways it can be left behind, counted apart: slow
-    * (the copies are full: the withheld credit), and stuck (nothing from it
-    * for 32 cycles, credit or not, with an instruction the front end took
-    * owed): a hang in the real front end, so an error. */
-   localparam D1_NB = 32, D1_NI = 64;
-   logic [542:0]  d1_blk[D1_NB-1:0];
-   logic [31:0]   r_d1_ah, r_d1_at, r_d1_dh;      /* fetch's head and tail, detect's head */
-   logic [31:0]   t_d1_ah;
-   logic [2:0] 	  t_d1_qn;
-   logic [4*543-1:0] t_d1_q;
-   logic [1:0] 	  w_d1_pop, w_d1_slot;
-   logic 	  t_d1_sync, t_d1_lost, t_d1_stuck, t_d1_room, w_d1_v, w_d1_iv;
-   logic [1:0] 	  w_d1_why;
-   logic [5:0] 	  r_d1_idle;
-   logic [31:0]   w_d1_pc;
-   logic [4:0] 	  w_d1_len;
-   logic [175:0]  w_d1_win;
-   pla_map_t 	  w_d1_map;
-   typedef struct packed {
-      logic [31:0] pc;
-      logic [4:0]  len;
-      logic [175:0] win;
-      pla_map_t    map;
-   } d1_insn_t;
-   d1_insn_t      d1_fe[D1_NI-1:0], d1_dt[D1_NI-1:0], t_d1_a, t_d1_b;
-   logic [31:0]   r_d1_few, r_d1_dtw, r_d1_rd;
-   logic [15:0]   r_d1_lfsr;
-   logic 	  t_d1_cmp, t_d1_same;
-   longint 	  d1_chk = 0, d1_bad = 0, d1_sync = 0, d1_lost = 0, d1_stuck = 0, d1_lead = 0, d1_lag = 0;
-   longint 	  d1_why[4] = '{0, 0, 0, 0};
-   ptr68k #(.BLK_W(543)) d1(.clk(clk), .reset(reset), .hd(r_d1_dh[1:0]), .qn(t_d1_qn), .q(t_d1_q),
-			    .jp_v(1'b0), .jp_ok(), .rs_v(t_d1_sync), .rs_slot(t_d1_ah[1:0]), .rs_par(n_dpc[3:1]), .out_room(t_d1_room),
-			    .out_v(w_d1_v), .out_why(w_d1_why), .out_pc(w_d1_pc), .out_len(w_d1_len), .out_win(w_d1_win),
-			    .out_rsvd(), .out_map(w_d1_map), .out_slot(w_d1_slot), .out_n(), .out_n0(), .out_n1(),
-			    .out_taken_end(), .out_fault_end(), .lag());
-   always_comb
-     begin
-	t_d1_ah = r_d1_ah + {30'd0, 2'(f4.t_a_hd - f4.r_hd)};
-	t_d1_qn = ((r_d1_at - r_d1_dh) > 32'd4) ? 3'd4 : 3'(r_d1_at - r_d1_dh);
-	for(int i = 0; i < 4; i++)
-	  begin
-	     /* (by the ring's physical slot: the block's number, mod 4) */
-	     t_d1_q[543 * i +: 543] = d1_blk[5'(r_d1_dh + {30'd0, 2'(2'(i) - r_d1_dh[1:0])})];
-	  end
-	w_d1_pop = w_d1_v ? (w_d1_slot - r_d1_dh[1:0]) : 2'd0;
-	/* (a credit held back one cycle in four) */
-	t_d1_room = ((r_d1_dtw - r_d1_rd) < 32'd6) && (r_d1_lfsr[1:0] != 2'd0);
-	t_d1_lost = ((r_d1_at - r_d1_dh) > (D1_NB - 8)) || ((r_d1_few - r_d1_rd) > (D1_NI - 4));
-	t_d1_stuck = (r_d1_idle == 6'd32);
-	w_d1_iv = w_d1_v && (w_d1_why == 2'd0);
-	t_d1_sync = reset || !m68k_mode || w_f4_flush || w_drop || t_d1_lost || t_d1_stuck || ((t_dp_how != 3'd0) && (t_dp_how != 3'd5)) ||
-		    ((t_dp_how == 3'd5) && (w_vf_rs_v || (w_d0_npc != n_dpc)));
-	t_d1_cmp = (r_d1_few != r_d1_rd) && (r_d1_dtw != r_d1_rd);
-	t_d1_a = d1_fe[6'(r_d1_rd)];
-	t_d1_b = d1_dt[6'(r_d1_rd)];
-	t_d1_same = (t_d1_a.pc == t_d1_b.pc) && (t_d1_a.len == t_d1_b.len) && (t_d1_a.map == t_d1_b.map);
-	for(int i = 0; i < 22; i++)
-	  begin
-	     if((i < int'(t_d1_a.len)) && (t_d1_a.win[175 - 8 * i -: 8] != t_d1_b.win[175 - 8 * i -: 8]))
-	       begin
-		  t_d1_same = 1'b0;
-	       end
-	  end
-     end // always_comb
-   always_ff@(posedge clk)
-     begin
-	r_d1_lfsr <= reset ? 16'hace1 : {r_d1_lfsr[14:0], r_d1_lfsr[15] ^ r_d1_lfsr[13] ^ r_d1_lfsr[12] ^ r_d1_lfsr[10]};
-	r_d1_ah <= reset ? 32'd0 : t_d1_ah;
-	r_d1_at <= reset ? 32'd0 : (t_d1_ah + {29'd0, w_f4_qn});
-	r_d1_dh <= reset ? 32'd0 : t_d1_sync ? t_d1_ah : (r_d1_dh + {30'd0, w_d1_pop});
-	for(int i = 0; i < 4; i++)
-	  begin
-	     if(3'(i) < w_f4_qn)
-	       begin
-		  d1_blk[5'(t_d1_ah + i)] <= w_f4_q[543 * i +: 543];
-	       end
-	  end
-	if(t_d1_cmp)
-	  begin
-	     d1_chk <= d1_chk + 1;
-	     if(!t_d1_same)
-	       begin
-		  d1_bad <= d1_bad + 1;
-		  if(d1_bad < 10)
-		    begin
-		       $display("DETECT run pc %08x len %0d win %x, fe pc %08x len %0d win %x", t_d1_b.pc, t_d1_b.len, t_d1_b.win,
-				t_d1_a.pc, t_d1_a.len, t_d1_a.win);
-		    end
-	       end
-	  end
-	d1_sync <= d1_sync + (t_d1_sync ? 1 : 0);
-	d1_lost <= d1_lost + ((t_d1_lost && !reset && m68k_mode) ? 1 : 0);
-	d1_stuck <= d1_stuck + ((t_d1_stuck && !reset && m68k_mode) ? 1 : 0);
-	if(t_d1_stuck && (d1_stuck < 5))
-	  begin
-	     $display("DETECT stuck: owes pc %08x len %0d (dpc %08x)", t_d1_a.pc, t_d1_a.len, r_dpc);
-	  end
-	r_d1_idle <= (t_d1_sync || w_d1_v || (r_d1_dtw != r_d1_rd) || (r_d1_few == r_d1_rd)) ? 6'd0 : (r_d1_idle + 6'd1);
-	if(w_d1_v && !t_d1_sync)
-	  begin
-	     d1_why[w_d1_why] <= d1_why[w_d1_why] + 1;
-	  end
-	d1_lag <= d1_lag + (((r_d1_few != r_d1_rd) && (r_d1_dtw == r_d1_rd)) ? 1 : 0);
-	d1_lead <= d1_lead + ((r_d1_dtw > r_d1_few) ? 1 : 0);
-	if(t_d1_sync)
-	  begin
-	     r_d1_few <= 32'd0;
-	     r_d1_dtw <= 32'd0;
-	     r_d1_rd <= 32'd0;
-	  end
-	else
-	  begin
-	     if(w_take)
-	       begin
-		  d1_fe[6'(r_d1_few)] <= '{pc: r_gd_pc2, len: w_gd_len, win: r_al_win, map: w_gd_map};
-		  r_d1_few <= r_d1_few + 32'd1;
-	       end
-	     if(w_d1_iv)
-	       begin
-		  d1_dt[6'(r_d1_dtw)] <= '{pc: w_d1_pc, len: w_d1_len, win: w_d1_win, map: w_d1_map};
-		  r_d1_dtw <= r_d1_dtw + 32'd1;
-	       end
-	     r_d1_rd <= r_d1_rd + (t_d1_cmp ? 32'd1 : 32'd0);
-	  end
-     end // always_ff
-   final
-     $display("DETECT RUN: %0d instructions checked, %0d wrong, %0d stuck; %0d restarts, %0d too slow; ahead %0d cycles, behind %0d; stops: %0d cut, %0d fault, %0d odd",
-	      d1_chk, d1_bad, d1_stuck, d1_sync, d1_lost, d1_lead, d1_lag, d1_why[1], d1_why[2], d1_why[3]);
+     $display("FE WINDOW: takes %0d read ahead, %0d from the decode pc; %0d redirects, %0d catch-up restarts, %0d takes with nothing read ahead; stops: %0d cut, %0d fault, %0d odd",
+	      wn_hw, wn_dw, wn_rs, wn_lag, wn_wait, wn_why[1], wn_why[2], wn_why[3]);
 `endif
    rec68k rc(.blk(w_al_blk), .spec(w_al_spec), .win(r_al_win), .n0(r_al_n0), .n1(r_al_n1), .pc(r_gd_pc2), .len(w_gd_len),
 	     .route(w_gd_known ? w_gd_route : 2'd0), .pdcls(w_gd_cls2),   /* (an XSEL take: class 0, so its route does not matter here) */ .jr_jump(w_jr_jump),
@@ -3052,7 +2896,7 @@ module fe(clk,
 	w_gd_cls2 = w_gd_known ? w_gd_cls : 4'd0;
      end
 `ifndef PLA_ONLY
-   low68k lw(.clk(clk), .rdy(w_lw_rdy), .op(w_rc_op), .w(w_lw_w), .pc(r_gd_pc2), .base(w_gd_map.base), .len(w_gd_map.len), .no_fold(no_fold), .ok(w_lw_ok), .lok(w_lw_lok), .lmulti(w_lw_lmulti), .xsel(w_lw_xsel), .xfull(w_lw_xfull), .xdef(w_lw_xdef), .xi(w_lw_xi),
+   low68k lw(.clk(clk), .held(t_held), .rdy(w_lw_rdy), .op(w_rc_op), .w(w_lw_w), .pc(r_gd_pc2), .base(w_gd_map.base), .len(w_gd_map.len), .no_fold(no_fold), .ok(w_lw_ok), .lok(w_lw_lok), .lmulti(w_lw_lmulti), .xsel(w_lw_xsel), .xfull(w_lw_xfull), .xdef(w_lw_xdef), .xi(w_lw_xi),
 	      .xd(w_lw_xd), .xreg(w_lw_xreg), .xreg2(w_lw_xreg2),
 	      .n(w_lw_n), .p1(w_lw_p1), .u_op(w_lw_op), .u_rd(w_lw_rd), .u_rs1(w_lw_rs1), .u_rs2(w_lw_rs2), .u_imm(w_lw_imm),
 	      .u_bwb(w_lw_bwb), .u_binc(w_lw_binc), .cls(w_lw_cls), .direct(w_lw_direct));

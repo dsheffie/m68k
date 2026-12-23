@@ -10002,6 +10002,9 @@ not an error: detect follows the blocks, and classify corrects.
 include wrong-path ones.)  The regression is unchanged (181 of 182,
 `fe68k_unit` as before) and the random campaigns pass.
 
+(`detect68k` was the prototype only: ptr68k took its place in the front end
+and its files are gone; they are in the history at `abf84aa`.)
+
 **Not "rare" lengths.**  "Sized slowly" (an index word with bit 8 set: a
 full-format word) is 4.7% of bench A's takes, 3.9% of bench F's and 1.9% of
 bench C's, not the handful the N8 counts suggested: compiled code indexes
@@ -10010,9 +10013,52 @@ measuring.  A cheaper form to try in the loop: one full-format word at
 the last brief word with no outer displacement, len = blen + BD SIZE
 (w[5:4]), a mux and a small add, against the loop's 4 spare levels.
 
-What the shadow does not check: detect's own sequencing (its head-block
-count, pops, the sizer's timing) runs only in the free-running prototype,
-which nothing drives yet.
+**The cuts made (2026-12-23).**  In order:
+1. ptr68k's pointer loop (length -> align -> next pc) runs ahead of decode
+   and its windows wait in a 4-entry queue; a take's next window is the
+   queue's.  After a redirect, or when the queue is dry, the window is read
+   from the registered decode pc.
+2. Cut 1: fetch68k registers decode's update (the pop, the verify stage's
+   resteer, the RTL's commands) and applies it in the next cycle.  Decode
+   keeps its own ring slot (`t_dslot`) meanwhile.
+3. low68k: the XSEL choice, the resolved flow and the outputs are each
+   registered; its instruction is held at decode while it works.
+4. lf68k (MOVEM): the address setup and the flow's shape are registered, a
+   cycle before its first piece.
+5. fetch68k's ring is 8 blocks, 128 bytes ahead (was 4 and 64): with 4,
+   decode ran dry between a slot's release and its next block's window.
+
+| Build (xczu7ev-2, 10 ns clock) | Worst path | Levels |
+|---|---|---|
+| before, placed and routed | 38.5 ns, 26 MHz | 138 |
+| 1 to 4 less low68k's XSEL register, placed and routed | 17.6 ns, 57 MHz | 66 |
+| 1 to 5, synthesis estimate only | 13.6 ns | 52 |
+
+The routed build's worst path is the one low68k's XSEL register cuts; the
+next in it are 16.9 ns.  IPC over the 8 benchmark windows (15M cycles each):
+-0.9% geomean against the uncut front end; without the 8-block ring, -2.5%.
+
+What is left, from the synthesis estimate: low68k's row ROM -> its
+immediates (13.6 ns), the opword ROM -> dec (13.3), fetch's own stage ->
+the predictor's and the L1I's read (12.9).
+
+**Next: a fast predictor and an overriding one (dsheffie, 2026-12-22).**
+A single-cycle table indexed by the fetch pc picks the next fetch pc; the
+BTB / TAGE / indirect predictor takes several cycles and overrides it.
+Shadowed beside today's predictor (direct-mapped, 12-bit tag, an entry for
+each block that ends taken, 2M cycles a window), the table would have given
+another next pc than the predictor for this share of blocks:
+
+| Entries | bench A | bench B | bench C | bench D | bench E | bench F | bench G | bench H |
+|---|---|---|---|---|---|---|---|---|
+| 64 | 15% | 13% | 17% | 10% | 20% | 8% | 23% | 23% |
+| 128 | 13% | 10% | 15% | 9% | 14% | 6% | 17% | 17% |
+| 256 | 10% | 7% | 13% | 8% | 11% | 6% | 13% | 13% |
+| 512 | 8% | 5% | 11% | 8% | 10% | 5% | 10% | 9% |
+| 1024 | 7% | 4% | 9% | 8% | 10% | 5% | 9% | 7% |
+
+The FE_MODEL build (the C++ model in lockstep) disagreed before these cuts
+and does not follow them: its view of the queue is the same cycle's.
 
 ### Later: a decoded-instruction cache (performance, after T)
 

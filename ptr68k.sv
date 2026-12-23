@@ -26,7 +26,8 @@
  * A restart (rs_v) loads the pointer, and drops every sized slot: whatever
  * changes a block in the queue (a resteer) restarts the loop too.  A jump
  * (jp_v) keeps the sized slots: decode is ahead of the pointer, and the
- * pointer goes to the instruction after decode's (rs_slot, rs_par), or to
+ * pointer goes to the instruction after decode's (rs_slot, rs_par: decode's
+ * own place, which hd follows a cycle later), or to
  * decode's own when that is not sized yet (!jp_ok).
  *
  * Fetch gives a slot to a new block when decode is done with the old one (hd
@@ -44,13 +45,13 @@
 
 module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	      input logic 	       reset,
-	      input logic [1:0]        hd,
-	      input logic [2:0]        qn,
-	      input logic [4*BLK_W-1:0] q,
+	      input logic [2:0]        hd,
+	      input logic [3:0]        qn,
+	      input logic [8*BLK_W-1:0] q,
 	      input logic 	       rs_v,
 	      input logic 	       jp_v,
 	      output logic 	       jp_ok,
-	      input logic [1:0]        rs_slot,
+	      input logic [2:0]        rs_slot,
 	      input logic [2:0]        rs_par,
 	      input logic 	       out_room,
 	      output logic 	       out_v,
@@ -60,7 +61,8 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	      output logic [175:0]     out_win,
 	      output logic 	       out_rsvd,   /* a reserved index word: an exception */
 	      output 		       pla_map_t out_map,
-	      output logic [1:0]       out_slot,   /* the slot it starts in */
+	      output logic [2:0]       out_slot,   /* the slot it starts in */
+	      output logic [2:0]       out_qn,     /* the blocks there from it on */
 	      /* the window's bytes, as align68k's */
 	      output logic [4:0]       out_n,
 	      output logic [5:0]       out_n0,
@@ -90,26 +92,26 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
    typedef struct packed {
       logic 	   v;
       logic [1:0]  why;
-      logic [1:0]  ns;      /* the next instruction's slot ... */
+      logic [2:0]  ns;      /* the next instruction's slot ... */
       logic [2:0]  np;      /* ... and parcel */
       logic [3:0]  len;     /* parcels */
       logic 	   rsvd;
    } ent_t;
 
    /* ---- the ring, as seen this cycle ---- */
-   logic [31:0]  t_line[4];
-   logic [127:0] t_w[4];                       /* big-endian */
-   logic [3:0] 	 t_fo[4];                      /* the block's end, in parcels: 1..8 */
-   logic [2:0] 	 t_tp[4];                      /* its target's parcel */
-   logic [3:0] 	 t_tk, t_fl, t_ft, t_odd, t_cont;
-   logic [2:0] 	 t_idx[4];                     /* the slot's place from the head */
-   logic [BLK_W-1:0] t_b[4];
+   logic [31:0]  t_line[8];
+   logic [127:0] t_w[8];                       /* big-endian */
+   logic [3:0] 	 t_fo[8];                      /* the block's end, in parcels: 1..8 */
+   logic [2:0] 	 t_tp[8];                      /* its target's parcel */
+   logic [7:0] 	 t_tk, t_fl, t_ft, t_odd, t_cont;
+   logic [3:0] 	 t_idx[8];                     /* the slot's place from the head */
+   logic [BLK_W-1:0] t_b[8];
    always_comb
      begin
-	for(int s = 0; s < 4; s++)
+	for(int s = 0; s < 8; s++)
 	  begin
 	     t_b[s] = q[BLK_W * s +: BLK_W];
-	     t_idx[s] = {1'b0, 2'(2'(s) - hd)};
+	     t_idx[s] = {1'b0, 3'(3'(s) - hd)};
 	     t_line[s] = t_b[s][O_LINE + 31:O_LINE];
 	     t_w[s] = {t_b[s][O_W + 31:O_W], t_b[s][O_W + 63:O_W + 32], t_b[s][O_W + 95:O_W + 64], t_b[s][O_W + 127:O_W + 96]};
 	     t_fo[s] = {t_b[s][O_FIN + 3:O_FIN + 1] == 3'd0, t_b[s][O_FIN + 3:O_FIN + 1]};
@@ -123,33 +125,33 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
      end
 
    /* ---- which slot to size: the oldest that has more than it was sized with ---- */
-   logic [1:0] 	 r_p_slot;
-   logic [3:0] 	 r_dead, n_dead, r_gone, n_gone, r_left, t_left, t_popped, t_free;
-   logic [1:0] 	 r_hd, t_npop;
+   logic [2:0] 	 r_p_slot;
+   logic [7:0] 	 r_dead, n_dead, r_gone, n_gone, r_left, t_left, t_popped, t_free;
+   logic [2:0] 	 r_hd, t_npop;
    logic 	 r_hd_v;
-   logic [2:0] 	 r_cov[4], n_cov[4], t_cov[4];   /* {ends at a fault or odd, lines + 1} */
-   logic [3:0] 	 t_want;
+   logic [2:0] 	 r_cov[8], n_cov[8], t_cov[8];   /* {ends at a fault or odd, lines + 1} */
+   logic [7:0] 	 t_want;
    logic 	 t_l1_v;
-   logic [1:0] 	 t_l1_slot;
+   logic [2:0] 	 t_l1_slot;
    always_comb
      begin
 	/* the slots decode left at the last edge */
-	t_npop = r_hd_v ? (hd - r_hd) : 2'd0;
-	for(int s = 0; s < 4; s++)
+	t_npop = r_hd_v ? (hd - r_hd) : 3'd0;
+	for(int s = 0; s < 8; s++)
 	  begin
-	     t_popped[s] = 2'(2'(s) - r_hd) < t_npop;
+	     t_popped[s] = 3'(3'(s) - r_hd) < t_npop;
 	  end
      end
    always_comb
      begin
-	for(int s = 0; s < 4; s++)
+	for(int s = 0; s < 8; s++)
 	  begin
-	     automatic logic [1:0] s1, s2;
+	     automatic logic [2:0] s1, s2;
 	     automatic logic c0, c1, c2, i1, i2;
-	     s1 = 2'(s) + 2'd1;
-	     s2 = 2'(s) + 2'd2;
-	     i1 = t_idx[s] < 3'd3;    /* (the next slot is not the ring's head) */
-	     i2 = t_idx[s] < 3'd2;
+	     s1 = 3'(s) + 3'd1;
+	     s2 = 3'(s) + 3'd2;
+	     i1 = t_idx[s] < 4'd7;    /* (the next slot is not the ring's head) */
+	     i2 = t_idx[s] < 4'd6;
 	     c0 = t_fl[s] && !t_odd[s];
 	     c1 = c0 && t_cont[s] && i1 && t_fl[s1];
 	     c2 = c1 && t_cont[s1] && i2 && t_fl[s2];
@@ -157,18 +159,25 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	     t_cov[s][2] = t_odd[s] || t_ft[s] || (c0 && t_cont[s] && i1 && t_ft[s1]) || (c1 && t_cont[s1] && i2 && t_ft[s2]);
 	     t_want[s] = !r_dead[s] && !r_gone[s] && !t_popped[s] && (t_cov[s] != 3'd0) && (t_cov[s] != r_cov[s]);
 	  end
-	t_l1_slot = t_want[hd] ? hd : t_want[2'(hd + 2'd1)] ? (hd + 2'd1) : t_want[2'(hd + 2'd2)] ? (hd + 2'd2) : (hd + 2'd3);
-	t_l1_v = (t_want != 4'd0) && !rs_v;
+	t_l1_slot = hd;
+	for(int k = 7; k >= 0; k--)
+	  begin
+	     if(t_want[3'(hd + 3'(k))])
+	       begin
+		  t_l1_slot = hd + 3'(k);
+	       end
+	  end
+	t_l1_v = (t_want != 8'd0) && !rs_v;
      end
 
    /* ---- L1 ---- */
    logic [127:0] t_l1_w, t_l1_nw;
-   logic [1:0] 	 t_l1_s1, t_l1_s2;
+   logic [2:0] 	 t_l1_s1, t_l1_s2;
    logic [15:0]  t_op[8], t_x[16];
    logic [2:0] 	 w_l[8];
    logic [7:0] 	 w_ix, w_b6;
    logic [4:0] 	 t_l1_lim;
-   logic [1:0] 	 t_l1_last;
+   logic [2:0] 	 t_l1_last;
    always_comb
      begin
 	t_l1_s1 = t_l1_slot + 2'd1;
@@ -213,7 +222,8 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
    endgenerate
 
    logic 	 r1_v, r1_tk;
-   logic [1:0] 	 r1_slot, r1_last, r1_why;   /* r1_why: why nothing follows lim */
+   logic [2:0] 	 r1_slot, r1_last;
+   logic [1:0] 	 r1_why;   /* r1_why: why nothing follows lim */
    logic [4:0] 	 r1_lim;
    logic [2:0] 	 r1_tp;
    logic [2:0] 	 r1_l[8], r1_m[16];
@@ -277,27 +287,27 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
      end // always_comb
 
    /* ---- align: the loop ---- */
-   ent_t 	 r_t[4][8];
+   ent_t 	 r_t[8][8];
    ent_t 	 t_s, t_j;
    logic 	 r_run;
    logic [2:0] 	 r_p_par, n_p_par;
-   logic [1:0] 	 n_p_slot;
+   logic [2:0] 	 n_p_slot;
    logic 	 t_adv;
    assign t_s = r_t[r_p_slot][r_p_par];
    assign t_adv = r_run && t_s.v && out_room && !jp_v;
    assign t_j = r_t[rs_slot][rs_par];
    assign jp_ok = t_j.v && (t_j.why == WHY_NONE);
-   assign lag = r_run && ((r_gone[r_p_slot] && !t_s.v) || r_gone[hd] || ((r_gone & t_popped) != 4'd0));
+   assign lag = r_run && ((r_gone[r_p_slot] && !t_s.v) || r_gone[rs_slot] || t_popped[rs_slot] || ((r_gone & t_popped) != 8'd0));
    always_comb
      begin
 	n_p_slot = jp_v ? (jp_ok ? t_j.ns : rs_slot) : t_adv ? t_s.ns : r_p_slot;
 	n_p_par = jp_v ? (jp_ok ? t_j.np : rs_par) : t_adv ? t_s.np : r_p_par;
-	for(int s = 0; s < 4; s++)
+	for(int s = 0; s < 8; s++)
 	  begin
-	     t_left[s] = 2'(2'(s) - r_p_slot) < 2'(n_p_slot - r_p_slot);
+	     t_left[s] = 3'(3'(s) - r_p_slot) < 3'(n_p_slot - r_p_slot);
 	     t_free[s] = (r_dead[s] || t_left[s]) && (r_gone[s] || t_popped[s]);
-	     n_dead[s] = !reset && !rs_v && (r_dead[s] || t_left[s]) && !t_free[s];
-	     n_cov[s] = (reset || rs_v || t_free[s]) ? 3'd0 : (t_l1_v && (t_l1_slot == 2'(s))) ? t_cov[s] : r_cov[s];
+	     n_dead[s] = !reset && (rs_v ? (t_idx[s] < {1'b0, 3'(rs_slot - hd)}) : ((r_dead[s] || t_left[s]) && !t_free[s]));
+	     n_cov[s] = (reset || rs_v || t_free[s]) ? 3'd0 : (t_l1_v && (t_l1_slot == 3'(s))) ? t_cov[s] : r_cov[s];
 	     n_gone[s] = !reset && !rs_v && (r_gone[s] || t_popped[s]) && !t_free[s];
 	  end
      end
@@ -308,10 +318,10 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	r_p_par <= rs_v ? rs_par : n_p_par;
 	r_dead <= n_dead;
 	r_gone <= n_gone;
-	r_left <= (reset || rs_v) ? 4'd0 : t_left;
+	r_left <= (reset || rs_v) ? 8'd0 : t_left;
 	r_hd <= hd;
-	r_hd_v <= !reset && !rs_v;
-	for(int s = 0; s < 4; s++)
+	r_hd_v <= !reset;
+	for(int s = 0; s < 8; s++)
 	  begin
 	     r_cov[s] <= n_cov[s];
 	     for(int i = 0; i < 8; i++)
@@ -320,7 +330,7 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 		    begin
 		       r_t[s][i].v <= 1'b0;
 		    end
-		  else if(r1_v && (r1_slot == 2'(s)))
+		  else if(r1_v && (r1_slot == 3'(s)))
 		    begin
 		       r_t[s][i] <= t_n[i];
 		    end
@@ -332,6 +342,7 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
    logic [4*BLK_W-1:0] t_aq;
    logic [31:0]  t_apc;
    logic [2:0] 	 t_aqn;
+   logic [3:0] 	 t_aqa;
    logic [175:0] w_win;
    logic [4:0] 	 w_n;
    logic [5:0] 	 w_n0, w_n1;
@@ -342,9 +353,10 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	/* the ring from the instruction's block on */
 	for(int i = 0; i < 4; i++)
 	  begin
-	     t_aq[BLK_W * i +: BLK_W] = t_b[2'(r_p_slot + 2'(i))];
+	     t_aq[BLK_W * i +: BLK_W] = t_b[3'(r_p_slot + 3'(i))];
 	  end
-	t_aqn = (qn > t_idx[r_p_slot]) ? (qn - t_idx[r_p_slot]) : 3'd0;
+	t_aqa = (qn > t_idx[r_p_slot]) ? (qn - t_idx[r_p_slot]) : 4'd0;
+	t_aqn = (t_aqa > 4'd4) ? 3'd4 : t_aqa[2:0];
 	t_apc = {t_line[r_p_slot][31:4], r_p_par, t_odd[r_p_slot]};
 	t_rop = (w_win[175:160] == 16'h4e72) ? 16'h46fc : w_win[175:160];   /* STOP runs as MOVE #imm,SR */
      end
@@ -357,6 +369,7 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	out_why <= t_s.why;
 	out_pc <= t_apc;
 	out_slot <= r_p_slot;
+	out_qn <= t_aqn;
 	out_len <= {t_s.len, 1'b0};
 	out_rsvd <= t_s.rsvd;
 	out_win <= w_win;

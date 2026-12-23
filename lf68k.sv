@@ -27,7 +27,8 @@
  * simulation checks this one against uop by uop.
  *
  * take latches the instruction (opword, mask, EA words, pc / npc, the fetch
- * record, the first tag); busy holds until the last piece is handed.  An MA
+ * record, the first tag); its pieces start two cycles later; busy holds
+ * until the last piece is handed.  An MA
  * re-run's take (ma) instead writes the flow into ul, a uop a cycle, for the
  * long-flow engine (ma_rdy the cycle it is complete). */
 module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, tag, go, busy, busy_n, n_pieces, lanes, plen,
@@ -83,7 +84,7 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 
    /* the setup (A) and the addressing */
    mslot_t t_s[NX];
-   int t_x;
+   logic [2:0] t_x;
    logic [5:0] t_b, t_rd0, t_rd1, t_an;
    logic [31:0] t_d, t_size;
    logic t_to_regs, t_sz4;
@@ -256,7 +257,7 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	    (mode == 3'd5) ? {{16{r_e16[15]}}, r_e16} : 32'd0;
 	rd0 = ((mode == 3'd7) || bs) ? 6'd63 : an;
 	rd1 = (idx && !is) ? xr : 6'd63;
-	t_x = x;
+	t_x = 3'(x);
 	t_b = b;
 	t_d = d;
 	t_rd0 = rd0;
@@ -349,6 +350,42 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	  t_g0 = t_n;
      end
 
+   /* registered: the address setup and the shape, the cycle after a take
+    * (r_shape).  They are the latched instruction's, so they stay for the
+    * whole flow, and the pieces are not formed in their cycle */
+   mslot_t r_s[NX];
+   logic [2:0] r_x;
+   logic [5:0] r_b, r_an, r_n, r_s0, r_g0;
+   logic [31:0] r_d, r_size;
+   logic r_to_regs, r_sz4, r_self, r_fits, r_shape;
+   logic [2:0] r_mode;
+   logic [15:0] r_qm, r_q1, r_q2, r_via;
+   logic [4:0] r_nn;
+   logic [8:0] r_pres;
+   always_ff@(posedge clk)
+     begin
+	r_s <= t_s;
+	r_x <= t_x;
+	r_b <= t_b;
+	r_an <= t_an;
+	r_d <= t_d;
+	r_size <= t_size;
+	r_to_regs <= t_to_regs;
+	r_sz4 <= t_sz4;
+	r_mode <= t_mode;
+	r_qm <= t_qm;
+	r_q1 <= t_q1;
+	r_q2 <= t_q2;
+	r_via <= t_via;
+	r_nn <= t_nn;
+	r_self <= t_self;
+	r_fits <= t_fits;
+	r_n <= t_n;
+	r_s0 <= t_s0;
+	r_g0 <= t_g0;
+	r_pres <= t_pres;
+     end
+
    /* the first present segment from s, and its mask */
    function automatic logic [3:0] seg_from(input logic [3:0] s, input logic [8:0] pres);
       seg_from = G_DONE;
@@ -362,8 +399,8 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    endfunction
 
    /* the next up to 4 uops from the cursor; a chunk end closes the piece (an
-    * MA fill takes one a cycle).  The cycle after a take starts from the
-    * flow's first segment (r_init). */
+    * MA fill takes one a cycle).  The cycle after the shape's
+    * (r_shape) starts from the flow's first segment (r_init). */
    mslot_t t_u[4];
    logic t_end[4];
    logic [2:0] t_pn;
@@ -388,8 +425,8 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	int lim;
 	if(r_init)
 	  begin
-	     t_seg0 = seg_from(G_A, t_pres);
-	     t_rem0 = seg_mask(t_seg0, t_qm, t_q1, t_q2);
+	     t_seg0 = seg_from(G_A, r_pres);
+	     t_rem0 = seg_mask(t_seg0, r_qm, r_q1, r_q2);
 	     t_xi0 = 3'd0; t_j0 = 6'd0; t_cur0 = 4'd0; t_cst0 = 3'd0; t_first0 = 1'b1;
 	  end
 	else
@@ -404,45 +441,45 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	  begin
 	     t_u[l] = '0;
 	     t_end[l] = 1'b0;
-	     if((r_busy || r_fill) && (seg != G_DONE) && !closed && (l < lim))
+	     if((r_busy || r_fill) && !r_shape && (seg != G_DONE) && !closed && (l < lim))
 	       begin
 		  sg = seg;
 		  u = '0;
 		  u.v = 1'b1;
 		  i = ffs16(rem);
-		  k = {1'b0, pop16(t_qm & ((16'd1 << i) - 16'd1))};
-		  r = 6'd32 + ((t_mode == 3'd4) ? 6'(15 - i) : 6'(i));
+		  k = {1'b0, pop16(r_qm & ((16'd1 << i) - 16'd1))};
+		  r = 6'd32 + ((r_mode == 3'd4) ? 6'(15 - i) : 6'(i));
 		  case(sg)
 		    G_A: begin
-		       u = t_s[xi];
+		       u = r_s[xi];
 		    end
 		    G_S: begin
-		       u.op = UISA_ADDI; u.rd = 6'd29; u.rs1 = t_an; u.imm = 32'd0 - t_size;
+		       u.op = UISA_ADDI; u.rd = 6'd29; u.rs1 = r_an; u.imm = 32'd0 - r_size;
 		    end
 		    G_M: begin
-		       if(!t_to_regs)
+		       if(!r_to_regs)
 			 begin
-			    u.op = t_sz4 ? UISA_ST_32_GD : UISA_ST_16_GD;
-			    u.rd = ((t_mode == 3'd4) && (r == t_an)) ? 6'd29 : r;
-			    u.rs1 = t_b;
-			    u.imm = (t_mode == 3'd4) ? 32'd0 - 32'(k + 6'd1) * t_size : t_d + 32'(k) * t_size;
+			    u.op = r_sz4 ? UISA_ST_32_GD : UISA_ST_16_GD;
+			    u.rd = ((r_mode == 3'd4) && (r == r_an)) ? 6'd29 : r;
+			    u.rs1 = r_b;
+			    u.imm = (r_mode == 3'd4) ? 32'd0 - 32'(k + 6'd1) * r_size : r_d + 32'(k) * r_size;
 			 end
 		       else
 			 begin
-			    u.op = t_sz4 ? UISA_LD_32_GD : UISA_LD_16S_GD;
-			    u.rd = (t_fits && !t_via[i]) ? r : 6'd1 + k;
-			    u.rs1 = t_b;
-			    u.imm = t_d + 32'(k) * t_size;
+			    u.op = r_sz4 ? UISA_LD_32_GD : UISA_LD_16S_GD;
+			    u.rd = (r_fits && !r_via[i]) ? r : 6'd1 + k;
+			    u.rs1 = r_b;
+			    u.imm = r_d + 32'(k) * r_size;
 			 end
 		    end
 		    G_V1, G_V2: begin
 		       u.op = UISA_ADD; u.rd = r; u.rs1 = 6'd1 + k;
 		    end
 		    G_F: begin
-		       u.op = UISA_ADDI; u.rd = t_an; u.rs1 = t_an; u.imm = 32'd0 - 32'(t_nn) * t_size;
+		       u.op = UISA_ADDI; u.rd = r_an; u.rs1 = r_an; u.imm = 32'd0 - 32'(r_nn) * r_size;
 		    end
 		    G_U: begin
-		       u.op = UISA_ADDI; u.rd = t_an; u.rs1 = t_an; u.imm = 32'(t_nn) * t_size;
+		       u.op = UISA_ADDI; u.rd = r_an; u.rs1 = r_an; u.imm = 32'(r_nn) * r_size;
 		    end
 		    default: begin   /* G_N */
 		       u.op = UISA_ADDI;
@@ -452,10 +489,10 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 		  if(sg == G_A)
 		    begin
 		       xi = xi + 3'd1;
-		       if(int'(xi) == t_x)
+		       if(xi == r_x)
 			 begin
-			    seg = seg_from(G_S, t_pres);
-			    rem = seg_mask(seg, t_qm, t_q1, t_q2);
+			    seg = seg_from(G_S, r_pres);
+			    rem = seg_mask(seg, r_qm, r_q1, r_q2);
 			 end
 		    end
 		  else if((sg == G_M) || (sg == G_V1) || (sg == G_V2))
@@ -463,29 +500,29 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 		       rem[i] = 1'b0;
 		       if(rem == 16'd0)
 			 begin
-			    seg = seg_from(sg + 4'd1, t_pres);
-			    rem = seg_mask(seg, t_qm, t_q1, t_q2);
+			    seg = seg_from(sg + 4'd1, r_pres);
+			    rem = seg_mask(seg, r_qm, r_q1, r_q2);
 			 end
 		    end
 		  else
 		    begin
-		       seg = seg_from(sg + 4'd1, t_pres);
-		       rem = seg_mask(seg, t_qm, t_q1, t_q2);
+		       seg = seg_from(sg + 4'd1, r_pres);
+		       rem = seg_mask(seg, r_qm, r_q1, r_q2);
 		    end
 		  /* the chunk ends (chunk_flow's cut_at(s0)): the greedy chunks
 		   * before s0 (8 uops, 6 stores), the first ending before the
 		   * first guest write; s0 - 1 and the last end one */
-		  st = !t_to_regs && (sg == G_M);
+		  st = !r_to_regs && (sg == G_M);
 		  cur = cur + 4'd1;
 		  cst = cst + {2'd0, st};
 		  /* (the next uop is a store when it is M's, to memory) */
-		  stn = !t_to_regs && (j + 6'd1 >= 6'(t_x) + {5'd0, t_self}) &&
-			(j + 6'd1 < 6'(t_x) + {5'd0, t_self} + {1'b0, t_nn});
-		  c1 = first && (j + 6'd1 == t_g0);
+		  stn = !r_to_regs && (j + 6'd1 >= 6'(r_x) + {5'd0, r_self}) &&
+			(j + 6'd1 < 6'(r_x) + {5'd0, r_self} + {1'b0, r_nn});
+		  c1 = first && (j + 6'd1 == r_g0);
 		  c2 = (cur + 4'd1 > 4'd8) || ({1'b0, cst} + {3'd0, stn} > 4'd6);
-		  t_end[l] = (j == t_n - 6'd1) || ((t_s0 != 6'd0) && (j == t_s0 - 6'd1)) ||
-			     ((j + 6'd1 < t_s0) && (c1 || c2));
-		  if((j + 6'd1 < t_s0) && (c1 || c2))
+		  t_end[l] = (j == r_n - 6'd1) || ((r_s0 != 6'd0) && (j == r_s0 - 6'd1)) ||
+			     ((j + 6'd1 < r_s0) && (c1 || c2));
+		  if((j + 6'd1 < r_s0) && (c1 || c2))
 		    begin
 		       first = 1'b0;
 		       cur = 4'd0;
@@ -523,7 +560,7 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 		  lanes[0][l].npc = r_npc;
 		  lanes[0][l].ptgt = r_npc;
 		  lanes[0][l].eoi = t_end[l];
-		  lanes[0][l].iend = ((t_j0 + 6'(l)) == t_n - 6'd1);
+		  lanes[0][l].iend = ((t_j0 + 6'(l)) == r_n - 6'd1);
 		  lanes[0][l].frec = r_frec;
 		  lanes[0][l].tag = r_tag + 64'(t_j0) + 64'(l);
 	       end
@@ -533,28 +570,30 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
      end
 
    logic t_adv, t_last;
-   assign t_adv = r_fill || (r_busy && (go != 2'd0) && (t_pn != 3'd0));
+   assign t_adv = (r_fill && !r_shape) || (r_busy && (go != 2'd0) && (t_pn != 3'd0));
    assign t_last = (n_seg == G_DONE);
    assign busy = r_busy || r_fill || r_rdy;   /* (an MA take holds the decode until the engine starts) */
-   assign busy_n = !flush && (take || (r_busy && !(t_adv && t_last)) || (r_fill && !t_last));
+   assign busy_n = !flush && (take || (r_busy && !(t_adv && t_last)) || (r_fill && !(t_adv && t_last)));
    assign ma_rdy = r_rdy;
-   assign un = t_n;
+   assign un = r_n;
    assign ul_rd = r_ul[ul_ra];
 
    always_ff@(posedge clk)
      begin
-	r_rdy <= !reset && !flush && r_fill && t_last;
+	r_rdy <= !reset && !flush && t_adv && r_fill && t_last;
 	if(reset || flush)
 	  begin
 	     r_busy <= 1'b0;
 	     r_fill <= 1'b0;
 	     r_init <= 1'b0;
+	     r_shape <= 1'b0;
 	  end
 	else if(take)
 	  begin
 	     r_busy <= !ma;
 	     r_fill <= ma;
-	     r_init <= 1'b1;
+	     r_init <= 1'b0;
+	     r_shape <= 1'b1;
 	     r_op <= op;
 	     r_mask <= mask;
 	     r_e16 <= e16;
@@ -567,7 +606,8 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	  end
 	else
 	  begin
-	     r_init <= 1'b0;
+	     r_init <= r_shape;
+	     r_shape <= 1'b0;
 	     if(t_adv)
 	       begin
 		  r_seg <= n_seg; r_rem <= n_rem; r_xi <= n_xi; r_j <= n_j; r_cur <= n_cur; r_cst <= n_cst; r_first <= n_first;
@@ -604,9 +644,9 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 		 .n_pieces(w_rnp), .lanes(w_rlanes), .plen(w_rplen), .ma_rdy(w_rrdy), .ul(w_rul), .un(w_run), .uend(w_rend));
    always_ff@(posedge clk)
      begin
-	if(!reset && !flush && (r_busy || r_fill) && r_init && (t_n != w_run))
+	if(!reset && !flush && (r_busy || r_fill) && r_init && (r_n != w_run))
 	  begin
-	     $display("LF68K W2: op %04x mask %04x: %0d uops, the old unit %0d", r_op, r_mask, t_n, w_run);
+	     $display("LF68K W2: op %04x mask %04x: %0d uops, the old unit %0d", r_op, r_mask, r_n, w_run);
 	     $stop;
 	  end
 	for(int l = 0; l < 4; l++)
