@@ -574,7 +574,7 @@ module fe(clk,
    /* G2c: the record former's inputs (the decode stage's registers: the
     * pc, the window's first three blocks) and its record */
    logic [31:0]  r_gd_pc2;
-   logic [3*543-1:0] r_al_blk;
+   logic [3*543-1:0] w_al_blk;
    logic [15:0]  w_rc_op;
    logic [63:0]  w_rc_w;
    logic [31:0]  w_rc_npc, w_rc_rec_tgt, w_rc_dtgt;
@@ -582,7 +582,7 @@ module fe(clk,
    logic [2:0] 	 w_rc_rec_cls;
    /* R3: the verify stage's decision (rec68k), with stage A's history
     * registered beside the blocks */
-   logic [310:0] r_al_spec;
+   logic [310:0] w_al_spec;
    logic [2:0] 	 w_vf_cls;
    logic 	 w_vf_direct, w_vf_pred, w_vf_rs_v, w_vf_rs_tk, w_vf_rs_incl, w_vf_bogus;
    logic 	 w_vf_btb, w_vf_pht, w_vf_ind, w_vf_rts, w_jr_jump;
@@ -1252,7 +1252,7 @@ module fe(clk,
    logic 	 w_req_valid, w_req_nc;
    logic [3:0] 	 w_req_tag;
    logic [31:0]  w_req_addr;
-   logic [2:0] 	 w_f4_qn, r_al_qn;   /* (r_al_qn: the view's blocks, beside r_al_blk) */
+   logic [2:0] 	 w_f4_qn, r_al_qn;   /* (r_al_qn: the view's blocks, beside w_al_blk) */
    logic [4*543-1:0] w_f4_q;
    logic [310:0] w_f4_spec;
    logic [31:0]  w_f4_fpc;
@@ -2114,19 +2114,108 @@ module fe(clk,
 	      .up_v(w_tu_v), .up_cond(w_tu_cond), .up_took(w_tu_took), .up_btb(w_tu_btb), .up_ind(w_tu_ind),
 	      .up_mis(w_tu_mis), .up_cls(w_tu_cls), .up_end(w_tu_end), .up_target(w_tu_target), .up_ghr(w_tu_ghr));
    /* G2a: the general decoder, a shadow of the model's decode (fe68k_gd_rsp) */
-   align68k al(.qn(w_f4_qn), .q(w_f4_q), .pc_v(r_gd_pc_v), .pc(n_dpc), .win(w_al_win), .n(w_al_n),
-	       .n0(w_al_n0), .n1(w_al_n1), .taken_end(w_al_taken_end), .fault_end(w_al_fault_end));
+   /* the decode window (FE68K.md "Timing: where to cut the front end"): the
+    * instruction at the decode pc, registered (r_al_*).  The next one after
+    * a take is ptr68k's, read ahead (r_wq), so no pc, length or alignment is
+    * in the take's loop.  Otherwise it is read again from the registered
+    * decode pc: the first after a redirect, one ptr68k is late with, and
+    * one held, whose later bytes may have come.
+    *   t_chg    the decode pc went elsewhere, or a block in the queue
+    *            changed: no window next cycle, and ptr68k starts again then
+    *   r_owe    ptr68k's coming windows that are not wanted, the last one
+    *            the decode pc's: read from the decode pc instead */
+   typedef struct packed {
+      logic [31:0]  pc;
+      logic [175:0] win;
+      logic [4:0]   n;
+      logic [5:0]   n0;
+      logic [5:0]   n1;
+      logic 	    taken_end;
+      logic 	    fault_end;
+   } win_t;
+   win_t           r_wq[3:0], n_wq[3:0], w_pw, w_hw, w_dw, t_nw;
+   logic [2:0] 	   r_wq_n, n_wq_n;
+   logic [3:0] 	   r_owe, n_owe;
+   logic 	   r_chg, t_chg, t_adv, t_pw_v, t_hw_v, w_pt_v, w_pt_lag, w_pt_rs, w_pt_jp, w_pt_jp_ok;
+   logic [1:0] 	   w_rg_hd;
+   logic [2:0] 	   w_rg_qn;
+   logic [4*543-1:0] w_rg_q, t_rg_q;
+   logic [310:0]   w_rg_spec;
+   ptr68k pt(.clk(clk), .reset(reset | !m68k_mode), .hd(w_rg_hd), .qn(w_rg_qn), .q(w_rg_q),
+	     .rs_v(w_pt_rs), .jp_v(w_pt_jp), .jp_ok(w_pt_jp_ok), .rs_slot(w_rg_hd), .rs_par(r_dpc[3:1]), .out_room(({2'd0, w_pt_v} + r_wq_n) < 3'd4),
+	     .out_v(w_pt_v), .out_why(), .out_pc(w_pw.pc), .out_len(), .out_win(w_pw.win), .out_rsvd(), .out_map(),
+	     .out_slot(), .out_n(w_pw.n), .out_n0(w_pw.n0), .out_n1(w_pw.n1), .out_taken_end(w_pw.taken_end),
+	     .out_fault_end(w_pw.fault_end), .lag(w_pt_lag));
+   align68k al(.qn(w_rg_qn), .q(t_rg_q), .pc_v(1'b1), .pc(r_dpc), .win(w_dw.win), .n(w_dw.n),
+	       .n0(w_dw.n0), .n1(w_dw.n1), .taken_end(w_dw.taken_end), .fault_end(w_dw.fault_end));
+   assign w_dw.pc = r_dpc;
+   assign w_pt_rs = r_chg || w_pt_lag;
+   /* ptr68k is behind the decode pc's instruction: past it in one jump */
+   assign w_pt_jp = r_owe > (4'd1 + {3'd0, w_pt_v});
+   always_comb
+     begin
+	for(int i = 0; i < 4; i++)
+	  begin
+	     t_rg_q[543 * i +: 543] = w_rg_q[543 * 2'(w_rg_hd + 2'(i)) +: 543];
+	  end
+	t_adv = (t_dp_how == 3'd5);
+	t_chg = !m68k_mode || w_f4_flush || w_drop || ((t_dp_how != 3'd0) && !t_adv) || (t_adv && w_vf_rs_v);
+	/* ptr68k's window, this cycle's or the queue's oldest */
+	t_pw_v = w_pt_v && (r_owe == 4'd0) && !w_pt_rs;
+	t_hw_v = ((r_wq_n != 3'd0) || t_pw_v) && !w_pt_rs;
+	w_hw = (r_wq_n != 3'd0) ? r_wq[0] : w_pw;
+	/* the next cycle's window */
+	t_nw = t_adv ? w_hw : w_dw;
+	if(t_chg || !r_gd_pc_v || (t_adv && !t_hw_v))
+	  begin
+	     t_nw.n = 5'd0;
+	     t_nw.n0 = 6'd0;
+	     t_nw.n1 = 6'd0;
+	     t_nw.taken_end = 1'b0;
+	     t_nw.fault_end = 1'b0;
+	  end
+	n_owe = w_pt_rs ? 4'd1 : w_pt_jp ? {3'd0, !w_pt_jp_ok} : (r_owe - ((w_pt_v && (r_owe != 4'd0)) ? 4'd1 : 4'd0));
+	if(t_adv && !t_hw_v)
+	  begin
+	     n_owe = n_owe + 4'd1;
+	  end
+	/* the queue: this cycle's window in, the oldest out with a take */
+	n_wq_n = w_pt_rs ? 3'd0 : (r_wq_n + {2'd0, t_pw_v} - {2'd0, t_adv && t_hw_v});
+	for(int i = 0; i < 4; i++)
+	  begin
+	     n_wq[i] = (3'(i) < r_wq_n) ? r_wq[i] : w_pw;
+	  end
+	if(t_adv)
+	  begin
+	     for(int i = 0; i < 3; i++)
+	       begin
+		  n_wq[i] = (3'(i + 1) < r_wq_n) ? r_wq[i + 1] : w_pw;
+	       end
+	  end
+     end
+   assign w_al_win = t_nw.win;
+   assign w_al_n = t_nw.n;
+   assign w_al_n0 = t_nw.n0;
+   assign w_al_n1 = t_nw.n1;
+   assign w_al_taken_end = t_nw.taken_end;
+   assign w_al_fault_end = t_nw.fault_end;
+   /* the window's blocks are the ring's first: a take's pop is in it with
+    * the take's own next window */
+   assign w_al_blk = t_rg_q[3*543-1:0];
+   assign w_al_spec = w_rg_spec;
    always_ff@(posedge clk)
      begin
+	r_chg <= reset || t_chg;
+	r_owe <= reset ? 4'd0 : n_owe;
+	r_wq_n <= reset ? 3'd0 : n_wq_n;
+	r_wq <= n_wq;
 	r_al_win <= w_al_win;
 	r_al_n <= w_al_n;
 	r_al_n0 <= w_al_n0;
 	r_al_n1 <= w_al_n1;
 	r_al_fault_end <= w_al_fault_end;
 	r_al_taken_end <= w_al_taken_end;
-	r_al_blk <= w_f4_q[3*543-1:0];
-	r_al_qn <= w_f4_qn;
-	r_al_spec <= w_f4_spec;
+	r_al_qn <= (t_chg || !r_gd_pc_v || (t_adv && !t_hw_v)) ? 3'd0 : w_f4_qn;
 	r_gd_pc2 <= n_dpc;
      end
    always_comb
@@ -2624,7 +2713,7 @@ module fe(clk,
 	     n_upc_v = 1'b1;
 	     n_upc = t_uent;
 	     n_uarm = 2'd1;
-	     n_mc_frec = w_itake ? w_il[0].frec : {1'b1, r_al_blk[538 +: 5]};
+	     n_mc_frec = w_itake ? w_il[0].frec : {1'b1, w_al_blk[538 +: 5]};
 	  end
 	else if(w_wtake)
 	  begin
@@ -2721,7 +2810,7 @@ module fe(clk,
    logic 	 w_d0_fast, w_d0_rsvd, w_d0_etk;
    logic [31:0]  w_d0_npc;
    logic [175:0] w_d0_win;
-   detect68k #(.BLK_W(543), .SHADOW(1)) d0(.clk(clk), .reset(reset), .qn(r_al_qn), .q({543'd0, r_al_blk}),
+   detect68k #(.BLK_W(543), .SHADOW(1)) d0(.clk(clk), .reset(reset), .qn(r_al_qn), .q({543'd0, w_al_blk}),
 					    .rs_v(1'b0), .rs_pc(32'd0), .out_room(1'b1), .out_v(), .out_pc(), .out_len(),
 					    .out_win(), .out_slow(), .out_rsvd(), .out_map(), .out_hb(), .pop(),
 					    .sh_pc(r_gd_pc2), .sh_win(r_al_win), .sh_n(r_al_n), .sh_map(w_gd_map),
@@ -2772,6 +2861,29 @@ module fe(clk,
    final
      $display("DETECT SHADOW: %0d takes checked, %0d sized slowly; length %0d, next pc %0d, window %0d wrong; %0d verify overrides, %0d with more bytes than the front end",
 	      d0_chk, d0_slow, d0_len_bad, d0_pc_bad, d0_win_bad, d0_vf, d0_n_more);
+   /* the read-ahead window is the decode pc's instruction; how the windows came */
+   logic 	 r_ck_v, r_ck_hw;
+   logic [31:0]  r_ck_pc;
+   longint 	 wn_hw = 0, wn_dw = 0, wn_rs = 0, wn_lag = 0, wn_wait = 0;
+   always_ff@(posedge clk)
+     begin
+	r_ck_v <= !reset && t_adv && t_hw_v && !t_chg;
+	r_ck_pc <= w_hw.pc;
+	if(!reset && r_ck_v && (r_ck_pc != r_dpc))
+	  begin
+	     $display("FE WINDOW FAIL: read ahead for pc %08x, the decode pc is %08x", r_ck_pc, r_dpc);
+	     $finish;
+	  end
+	r_ck_hw <= t_adv ? t_hw_v : (r_ck_hw && !t_chg);
+	wn_hw <= wn_hw + ((t_adv && r_ck_hw) ? 1 : 0);
+	wn_dw <= wn_dw + ((t_adv && !r_ck_hw) ? 1 : 0);
+	wn_rs <= wn_rs + ((r_chg && !t_chg) ? 1 : 0);
+	wn_lag <= wn_lag + ((!r_chg && w_pt_rs) ? 1 : 0);
+	wn_wait <= wn_wait + ((t_adv && !t_hw_v && !t_chg) ? 1 : 0);
+     end
+   final
+     $display("FE WINDOW: takes %0d read ahead, %0d from the decode pc; %0d redirects, %0d catch-up restarts, %0d takes with nothing read ahead",
+	      wn_hw, wn_dw, wn_rs, wn_lag, wn_wait);
    /* ptr68k free-running, as the front end will use it, at its own pace --
     * its own pops and credit -- over a copy of fetch's blocks (d1_blk, by a
     * running block number), so that it may lag or lead the front end.  It is
@@ -2788,7 +2900,7 @@ module fe(clk,
    logic [31:0]   t_d1_ah;
    logic [2:0] 	  t_d1_qn;
    logic [4*543-1:0] t_d1_q;
-   logic [1:0] 	  w_d1_pop;
+   logic [1:0] 	  w_d1_pop, w_d1_slot;
    logic 	  t_d1_sync, t_d1_lost, t_d1_stuck, t_d1_room, w_d1_v, w_d1_iv;
    logic [1:0] 	  w_d1_why;
    logic [5:0] 	  r_d1_idle;
@@ -2809,9 +2921,10 @@ module fe(clk,
    longint 	  d1_chk = 0, d1_bad = 0, d1_sync = 0, d1_lost = 0, d1_stuck = 0, d1_lead = 0, d1_lag = 0;
    longint 	  d1_why[4] = '{0, 0, 0, 0};
    ptr68k #(.BLK_W(543)) d1(.clk(clk), .reset(reset), .hd(r_d1_dh[1:0]), .qn(t_d1_qn), .q(t_d1_q),
-			    .rs_v(t_d1_sync), .rs_slot(t_d1_ah[1:0]), .rs_par(n_dpc[3:1]), .out_room(t_d1_room),
+			    .jp_v(1'b0), .jp_ok(), .rs_v(t_d1_sync), .rs_slot(t_d1_ah[1:0]), .rs_par(n_dpc[3:1]), .out_room(t_d1_room),
 			    .out_v(w_d1_v), .out_why(w_d1_why), .out_pc(w_d1_pc), .out_len(w_d1_len), .out_win(w_d1_win),
-			    .out_rsvd(), .out_map(w_d1_map), .pop(w_d1_pop));
+			    .out_rsvd(), .out_map(w_d1_map), .out_slot(w_d1_slot), .out_n(), .out_n0(), .out_n1(),
+			    .out_taken_end(), .out_fault_end(), .lag());
    always_comb
      begin
 	t_d1_ah = r_d1_ah + {30'd0, 2'(f4.t_a_hd - f4.r_hd)};
@@ -2821,6 +2934,7 @@ module fe(clk,
 	     /* (by the ring's physical slot: the block's number, mod 4) */
 	     t_d1_q[543 * i +: 543] = d1_blk[5'(r_d1_dh + {30'd0, 2'(2'(i) - r_d1_dh[1:0])})];
 	  end
+	w_d1_pop = w_d1_v ? (w_d1_slot - r_d1_dh[1:0]) : 2'd0;
 	/* (a credit held back one cycle in four) */
 	t_d1_room = ((r_d1_dtw - r_d1_rd) < 32'd6) && (r_d1_lfsr[1:0] != 2'd0);
 	t_d1_lost = ((r_d1_at - r_d1_dh) > (D1_NB - 8)) || ((r_d1_few - r_d1_rd) > (D1_NI - 4));
@@ -2905,7 +3019,7 @@ module fe(clk,
      $display("DETECT RUN: %0d instructions checked, %0d wrong, %0d stuck; %0d restarts, %0d too slow; ahead %0d cycles, behind %0d; stops: %0d cut, %0d fault, %0d odd",
 	      d1_chk, d1_bad, d1_stuck, d1_sync, d1_lost, d1_lead, d1_lag, d1_why[1], d1_why[2], d1_why[3]);
 `endif
-   rec68k rc(.blk(r_al_blk), .spec(r_al_spec), .win(r_al_win), .n0(r_al_n0), .n1(r_al_n1), .pc(r_gd_pc2), .len(w_gd_len),
+   rec68k rc(.blk(w_al_blk), .spec(w_al_spec), .win(r_al_win), .n0(r_al_n0), .n1(r_al_n1), .pc(r_gd_pc2), .len(w_gd_len),
 	     .route(w_gd_known ? w_gd_route : 2'd0), .pdcls(w_gd_cls2),   /* (an XSEL take: class 0, so its route does not matter here) */ .jr_jump(w_jr_jump),
 	     .op(w_rc_op), .w(w_rc_w), .npc(w_rc_npc), .rec_v(w_rc_rec_v), .rec_cls(w_rc_rec_cls),
 	     .rec_tk(w_rc_rec_tk), .rec_tgt(w_rc_rec_tgt), .dtgt_v(w_rc_dtgt_v), .dtgt(w_rc_dtgt),
@@ -3180,6 +3294,7 @@ module fe(clk,
 	       .nlk_valid(w_nlk_valid), .nlk_start(w_nlk_start), .nlk_ghr(w_nlk_ghr),
 	       .req_valid(w_req_valid), .req_tag(w_req_tag), .req_addr(w_req_addr), .req_nc(w_req_nc),
 	       .view_qn(w_f4_qn), .view_q(w_f4_q), .view_spec(w_f4_spec), .view_fpc(w_f4_fpc),
+	       .ring_q(w_rg_q), .ring_hd(w_rg_hd), .ring_qn(w_rg_qn), .ring_spec(w_rg_spec),
 	       .ret_frec(m68k_mode ? retire_frec : 6'd0), .fr_ht(w_fr_ht), .fr_stall(w_fr_stall), .fr_bad(w_fr_bad),
 	       .vf_ok(w_vf_ok), .vf_end(w_rc_npc), .vf_rs_v(w_vf_rs_v), .vf_rs_tk(w_vf_rs_tk), .vf_rs_tgt(w_vf_rs_tgt),
 	       .vf_rs_incl(w_vf_rs_incl), .vf_rs_hop(w_vf_rs_hop), .vf_used(w_vf_used), .vf_fb(w_vf_fb),
@@ -3800,7 +3915,7 @@ module fe(clk,
 	     w_ml[k].npc = w_mnpc;
 	     w_ml[k].ptgt = w_mnpc;
 	     w_ml[k].eoi = (k == 4);
-	     w_ml[k].frec = {1'b1, r_al_blk[538 +: 5]};
+	     w_ml[k].frec = {1'b1, w_al_blk[538 +: 5]};
 	     w_ml[k].tag = r_next_tag + 64'(k);
 	  end
 	w_ml[0].imm = {16'd0, w_rc_op};
@@ -3821,7 +3936,7 @@ module fe(clk,
 	     w_xl[k].npc = r_gd_pc2;
 	     w_xl[k].ptgt = r_gd_pc2;
 	     w_xl[k].eoi = (k == 3);
-	     w_xl[k].frec = {1'b1, r_al_blk[538 +: 5]};
+	     w_xl[k].frec = {1'b1, w_al_blk[538 +: 5]};
 	     w_xl[k].tag = r_next_tag + 64'(k);
 	  end
 	/* N8h: the SSW patch's lanes (fe68k.cc decode_mc) */
@@ -3860,7 +3975,7 @@ module fe(clk,
 	w_sp.pc = r_gd_pc2;
 	w_sp.npc = r_gd_pc2;
 	w_sp.ptgt = r_gd_pc2;
-	w_sp.frec = (r_al_qn != 3'd0) ? {1'b1, r_al_blk[538 +: 5]} : 6'd0;
+	w_sp.frec = (r_al_qn != 3'd0) ? {1'b1, w_al_blk[538 +: 5]} : 6'd0;
 	if(w_rtake)
 	  begin
 	     w_sp.op = UISA_ADDI;
@@ -3913,7 +4028,7 @@ module fe(clk,
 	     w_il[k].ptgt = r_gd_pc2;
 	     w_il[k].eoi = (k == 2);
 	     /* (the record of the block at the decode pc, if any) */
-	     w_il[k].frec = (r_al_qn != 3'd0) ? {1'b1, r_al_blk[538 +: 5]} : 6'd0;
+	     w_il[k].frec = (r_al_qn != 3'd0) ? {1'b1, w_al_blk[538 +: 5]} : 6'd0;
 	     w_il[k].tag = r_next_tag + 64'(k);
 	  end
 	/* (its fetch commands: the steer, then line A's RAS push) */

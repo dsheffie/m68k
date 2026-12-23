@@ -118,6 +118,13 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		output logic [4*BLK_W-1:0] view_q,
 		output logic [310:0] view_spec,
 		output logic [31:0]  view_fpc,
+		/* the queue and history as registered: the ring by its
+		 * physical slots, its head, its blocks (the front end's
+		 * windows are read from these, not from stage A's) */
+		output logic [4*BLK_W-1:0] ring_q,
+		output logic [1:0]   ring_hd,
+		output logic [2:0]   ring_qn,
+		output logic [310:0] ring_spec,
 		/* last cycle's fetch, for the model's statistics and its ITLB walk
 		 * policy: {translation miss, a faulted block, untranslated, ITLB
 		 * hit, a fill requested, an L1I miss, an L1I hit, an uncached fill
@@ -804,6 +811,10 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 
    assign lk_valid = r_lk;
    assign lk_start = r_lk_start;
+   assign ring_q = {r_q[3], r_q[2], r_q[1], r_q[0]};
+   assign ring_hd = r_hd;
+   assign ring_qn = r_qn;
+   assign ring_spec = r_spec;
    assign lk_sup = r_lk_sup;
    assign lk_ghr = r_lk_ghr;
    assign nlk_valid = n_lk;
