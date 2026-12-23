@@ -41,7 +41,7 @@
  *            are not, and are not wanted)
  * When the loop cannot go on from a gone slot, or it is a whole ring behind
  * decode (lag), it needs a restart. */
-`include "pla68k.vh"
+`include "gdec68k.vh"
 
 module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	      input logic 	       reset,
@@ -60,7 +60,7 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	      output logic [4:0]       out_len,    /* bytes */
 	      output logic [175:0]     out_win,
 	      output logic 	       out_rsvd,   /* a reserved index word: an exception */
-	      output 		       pla_map_t out_map,
+	      output 		       gd_t out_gd,         /* gdec68k's answer for the window */
 	      output logic [2:0]       out_slot,   /* the slot it starts in */
 	      output logic [2:0]       out_qn,     /* the blocks there from it on */
 	      /* the window's bytes, as align68k's */
@@ -338,7 +338,7 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	  end
      end // always_ff
 
-   /* ---- W: the window, the pc, the opword ROM ---- */
+   /* ---- W: the window, the pc, the decoder's ROMs ---- */
    logic [4*BLK_W-1:0] t_aq;
    logic [31:0]  t_apc;
    logic [2:0] 	 t_aqn;
@@ -347,7 +347,6 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
    logic [4:0] 	 w_n;
    logic [5:0] 	 w_n0, w_n1;
    logic 	 w_te, w_fe;
-   logic [15:0]  t_rop;
    always_comb
      begin
 	/* the ring from the instruction's block on */
@@ -358,11 +357,10 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	t_aqa = (qn > t_idx[r_p_slot]) ? (qn - t_idx[r_p_slot]) : 4'd0;
 	t_aqn = (t_aqa > 4'd4) ? 3'd4 : t_aqa[2:0];
 	t_apc = {t_line[r_p_slot][31:4], r_p_par, t_odd[r_p_slot]};
-	t_rop = (w_win[175:160] == 16'h4e72) ? 16'h46fc : w_win[175:160];   /* STOP runs as MOVE #imm,SR */
      end
    align68k #(.BLK_W(BLK_W)) al(.qn(t_aqn), .q(t_aq), .pc_v(1'b1), .pc(t_apc), .win(w_win), .n(w_n), .n0(w_n0), .n1(w_n1),
 				.taken_end(w_te), .fault_end(w_fe));
-   cmap68k mrom(.clk(clk), .en(1'b1), .op(t_rop), .q(out_map));
+   gdec68k gd(.clk(clk), .reset(reset), .in_v(1'b1), .in_b(w_win), .in_n(w_n), .out(out_gd));
    always_ff@(posedge clk)
      begin
 	out_v <= !reset && !rs_v && t_adv;

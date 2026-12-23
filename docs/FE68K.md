@@ -10057,6 +10057,28 @@ another next pc than the predictor for this share of blocks:
 | 512 | 8% | 5% | 11% | 8% | 10% | 5% | 10% | 9% |
 | 1024 | 7% | 4% | 9% | 8% | 10% | 5% | 9% | 7% |
 
+**Built (2026-12-23): the second round.**
+1. The fast predictor: 512 entries, in fetch68k (`r_ft`), read at the lookup
+   out; it gives the next lookup's pc in the same cycle.  bp68k's answer
+   overrides it a cycle after its lookup (one cycle lost when they differ).
+   A lookup leaves before the block ahead of it is known, so bp68k is read
+   and trained with the history at the start of the block before.
+2. gdec68k runs ahead of the queue: ptr68k's windows carry its answer, and
+   decode starts from registered ones.  A window read from the decode pc
+   gets it a cycle later.  ptr68k's last owed window, the decode pc's, is
+   now used when it comes first.  This takes a second copy of the opword
+   and XSEL key ROMs (19 block RAM tiles).
+3. low68k: the field uops registered (one more stage).  lf68k: its pieces
+   registered (one more cycle to the first).
+
+Placed and routed (xczu7ev-2, 10 ns clock, with the 8-block ring): 13.9 ns,
+about 72 MHz, 42 levels; 136.7K LUTs, 43.9K flip-flops, 273.5 block RAM
+tiles.  IPC over the 8 benchmark windows: -2.0% geomean against the uncut front
+end (-1.2% with the predictor alone).  Worst paths left, routed: the window
+-> dec (13.9), the window -> low68k's immediates (13.8), the fetch ring's
+update (13.7), lf68k's cursor -> its piece (13.4), the millicode ROM -> dec
+(13.3); the back end and the D-cache start at about 12.2.
+
 The FE_MODEL build (the C++ model in lockstep) disagreed before these cuts
 and does not follow them: its view of the queue is the same cycle's.
 

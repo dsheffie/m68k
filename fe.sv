@@ -3,6 +3,7 @@
 `include "uop.vh"
 `include "fe_seq.vh"
 `include "pla68k_cf.vh"
+`include "gdec68k.vh"
 
 /* FE_MODEL: the C++ model (fe68k.cc) drives its decisions through DPI.
  * Verilator only, and not with +define+FE_RTL_ONLY, which simulates the
@@ -2127,7 +2128,10 @@ module fe(clk,
     *   t_dslot  the ring's slot of the decode pc: past the blocks the last
     *            take ended.  Fetch's head gets there a cycle later
     *   r_owe    ptr68k's coming windows that are not wanted, the last one
-    *            the decode pc's: read from the decode pc instead */
+    *            the decode pc's: that one is taken if it comes first, else
+    *            the window is read from the decode pc instead
+    * Each window comes with gdec68k's answer for it: the queue's from
+    * ptr68k, the decode pc's (r_dw) a cycle after its read. */
    typedef struct packed {
       logic [31:0]  pc;
       logic [175:0] win;
@@ -2138,8 +2142,11 @@ module fe(clk,
       logic 	    fault_end;
       logic [2:0]   slot;
       logic [2:0]   qn;
+      gd_t 	    gd;
    } win_t;
-   win_t           r_wq[3:0], n_wq[3:0], w_pw, w_hw, w_dw, t_nw;
+   win_t           r_wq[3:0], n_wq[3:0], w_pw, w_hw, w_dw, r_dw, t_dw, t_al, t_nw;
+   gd_t 	   w_dw_gd, r_al_gd;
+   logic 	   r_dw_v, t_own;
    logic [2:0] 	   r_wq_n, n_wq_n;
    logic [3:0] 	   r_owe, n_owe;
    logic 	   r_chg, r_chg_dt, t_chg_dt, r_ds_chk;
@@ -2154,11 +2161,13 @@ module fe(clk,
    logic [310:0]   w_rg_spec;
    ptr68k pt(.clk(clk), .reset(reset | !m68k_mode), .hd(w_rg_hd), .qn(w_rg_qn), .q(w_rg_q),
 	     .rs_v(w_pt_rs), .jp_v(w_pt_jp), .jp_ok(w_pt_jp_ok), .rs_slot(t_dslot), .rs_par(r_dpc[3:1]), .out_room(({2'd0, w_pt_v} + r_wq_n) < 3'd4),
-	     .out_v(w_pt_v), .out_why(w_pt_why), .out_pc(w_pw.pc), .out_len(), .out_win(w_pw.win), .out_rsvd(), .out_map(),
+	     .out_v(w_pt_v), .out_why(w_pt_why), .out_pc(w_pw.pc), .out_len(), .out_win(w_pw.win), .out_rsvd(), .out_gd(w_pw.gd),
 	     .out_slot(w_pw.slot), .out_qn(w_pw.qn), .out_n(w_pw.n), .out_n0(w_pw.n0), .out_n1(w_pw.n1), .out_taken_end(w_pw.taken_end),
 	     .out_fault_end(w_pw.fault_end), .lag(w_pt_lag));
    align68k al(.qn(w_dw.qn), .q(t_rg_q), .pc_v(1'b1), .pc(r_dpc), .win(w_dw.win), .n(w_dw.n),
 	       .n0(w_dw.n0), .n1(w_dw.n1), .taken_end(w_dw.taken_end), .fault_end(w_dw.fault_end));
+   gdec68k gd(.clk(clk), .reset(reset | !m68k_mode), .in_v(1'b1), .in_b(w_dw.win), .in_n(w_dw.n), .out(w_dw_gd));
+   assign w_dw.gd = '0;   /* (w_dw_gd, a cycle later) */
    assign w_dw.pc = r_dpc;
    assign w_dw.slot = t_dslot;
    assign t_dqa = (w_rg_qn > {1'b0, t_didx}) ? (w_rg_qn - {1'b0, t_didx}) : 4'd0;
@@ -2182,7 +2191,13 @@ module fe(clk,
 	t_hw_v = ((r_wq_n != 3'd0) || t_pw_v) && !w_pt_rs;
 	w_hw = (r_wq_n != 3'd0) ? r_wq[0] : w_pw;
 	/* the next cycle's window */
-	t_nw = t_adv ? w_hw : w_dw;
+	t_dw = r_dw;
+	t_dw.gd = w_dw_gd;
+	t_al = '{pc: r_gd_pc2, win: r_al_win, n: r_al_n, n0: r_al_n0, n1: r_al_n1, taken_end: r_al_taken_end,
+		 fault_end: r_al_fault_end, slot: r_al_slot, qn: r_al_qn, gd: r_al_gd};
+	/* (ptr68k's last owed window is the decode pc's) */
+	t_own = w_pt_v && (r_owe == 4'd1) && !w_pt_rs && !t_adv && (r_al_qn == 3'd0);
+	t_nw = t_adv ? w_hw : t_own ? w_pw : r_dw_v ? t_dw : t_al;
 	if(t_chg || r_chg_dt || !r_gd_pc_v || (t_adv && !t_hw_v))
 	  begin
 	     t_nw.qn = 3'd0;
@@ -2191,6 +2206,7 @@ module fe(clk,
 	     t_nw.n1 = 6'd0;
 	     t_nw.taken_end = 1'b0;
 	     t_nw.fault_end = 1'b0;
+	     t_nw.gd.v = 1'b0;
 	  end
 	/* the window stays, with no more bytes than it has */
 	t_held = !t_adv && !t_chg && !r_chg_dt && r_gd_pc_v && (t_nw.n == r_al_n);
@@ -2239,6 +2255,9 @@ module fe(clk,
 	r_wq_n <= reset ? 3'd0 : n_wq_n;
 	r_wq <= n_wq;
 	r_al_win <= w_al_win;
+	r_al_gd <= reset ? '0 : t_nw.gd;
+	r_dw <= w_dw;
+	r_dw_v <= !reset && !t_adv && !t_chg && !r_chg_dt && r_gd_pc_v;
 	r_al_n <= w_al_n;
 	r_al_n0 <= w_al_n0;
 	r_al_n1 <= w_al_n1;
@@ -2835,7 +2854,7 @@ module fe(clk,
    longint 	 wn_why[4] = '{0, 0, 0, 0};
    always_ff@(posedge clk)
      begin
-	r_ck_v <= !reset && t_adv && t_hw_v && !t_chg;
+	r_ck_v <= !reset && ((t_adv && t_hw_v) || t_own) && !t_chg && !r_chg_dt && r_gd_pc_v;
 	if(!reset && r_ck_v && ((r_gd_pc2 != r_dpc) || (r_al_slot != t_dslot)))
 	  begin
 	     $display("FE WINDOW FAIL: read ahead for pc %08x slot %0d, the decode pc is %08x slot %0d", r_gd_pc2, r_al_slot, r_dpc, t_dslot);
@@ -2848,7 +2867,7 @@ module fe(clk,
 	     $display("FE WINDOW FAIL: decode pc %08x is in slot %0d, fetch's head is %0d", r_dpc, t_dslot, w_rg_hd);
 	     $finish;
 	  end
-	r_ck_hw <= t_adv ? t_hw_v : (r_ck_hw && !t_chg);
+	r_ck_hw <= t_adv ? t_hw_v : ((r_ck_hw || t_own) && !t_chg);
 	wn_hw <= wn_hw + ((t_adv && r_ck_hw) ? 1 : 0);
 	wn_dw <= wn_dw + ((t_adv && !r_ck_hw) ? 1 : 0);
 	wn_rs <= wn_rs + ((r_chg && !t_chg) ? 1 : 0);
@@ -3122,10 +3141,23 @@ module fe(clk,
 	       end
 	  end
      end
-   gdec68k gd(.clk(clk), .reset(reset | !m68k_mode), .in_v(r_gd_pc_v), .in_b(w_al_win), .in_n(w_al_n),
-	      .out_v(w_gd_v), .out_known(w_gd_known), .out_full(w_gd_full), .out_len(w_gd_len), .out_route(w_gd_route), .out_cls(w_gd_cls), .out_pla(w_gd_pla), .out_inc(w_gd_inc), .out_fixed(w_gd_fixed), .out_blen(w_gd_blen),
-	      .out_map(w_gd_map), .out_mce_v(w_gd_mce_v), .out_mce(w_gd_mce),
-	      .out_xpla(w_gd_xpla), .out_xmap(w_gd_xmap), .out_fpla(w_gd_fpla));
+   /* the window's decode, registered with it */
+   assign w_gd_v = r_al_gd.v;
+   assign w_gd_known = r_al_gd.known;
+   assign w_gd_full = r_al_gd.full;
+   assign w_gd_len = r_al_gd.len;
+   assign w_gd_route = r_al_gd.route;
+   assign w_gd_cls = r_al_gd.cls;
+   assign w_gd_pla = r_al_gd.pla;
+   assign w_gd_inc = r_al_gd.inc;
+   assign w_gd_fixed = r_al_gd.fixed;
+   assign w_gd_blen = r_al_gd.blen;
+   assign w_gd_map = r_al_gd.map;
+   assign w_gd_mce_v = r_al_gd.mce_v;
+   assign w_gd_mce = r_al_gd.mce;
+   assign w_gd_xpla = r_al_gd.xpla;
+   assign w_gd_xmap = r_al_gd.xmap;
+   assign w_gd_fpla = r_al_gd.fpla;
    fetch68k f4(.clk(clk), .reset(reset), .cmd_v(m68k_mode & r_f4_v), .cmd(w_f4_cmd),
 	       .core_rs_v(m68k_mode & restart_valid), .core_rs_pc(32'(restart_pc)), .core_rs_mc(restart_mc),
 	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words),

@@ -18,31 +18,43 @@
  * source's follows the opword (its source's words come first), and its
  * destination's comes after the source's, full-format words included.
  * Whether a full-format word makes a PLA flow a long one is the flow
- * expansion's business (out_full: the shadow check takes them as one).
+ * expansion's business (out.full: the shadow check takes them as one).
  *
  * Timing: the window is registered and the ROM read at the same edge; the
- * answer (out_*) is combinational from those flops the next cycle.
+ * answer (out) is combinational from those flops the next cycle.
  *
- *   out_pla    H1: the ROM's pla bit -- the instruction is a PLA record
+ *   out.pla    H1: the ROM's pla bit -- the instruction is a PLA record
  *              (fe68k.cc pla_shape, for every extension word gen_ild68k
- *              probes; an indexed EA's never is), when out_known
- *   out_xpla   T3 (FE68K.md "T"): an XSEL opword whose variant is a PLA
+ *              probes; an indexed EA's never is), when out.known
+ *   out.xpla   T3 (FE68K.md "T"): an XSEL opword whose variant is a PLA
  *              record: its key (pla68k_xkey.vh, from the opword and the
  *              first extension word) has an entry in the XSEL key map
- *              (pla68k_xmap.hex, gen_cf: out_xmap {v, clen[19:16],
+ *              (pla68k_xmap.hex, gen_cf: out.xmap {v, clen[19:16],
  *              len[15:13], base[12:0]}, read with the length ROM).  It is
  *              then known, a PLA record of route PLA and class 0, its
  *              length the ROM's (the variant leaves it as it is)
- *   out_fpla   T4: a PLA opword whose one indexed EA has a full-format word
+ *   out.fpla   T4: a PLA opword whose one indexed EA has a full-format word
  *              with a .L index, without memory indirection or a suppressed
  *              index, its last extension words (nothing after its
  *              displacement moves), at most 10 bytes: the record is its
  *              template's full variant (gen_cf: at the core base + 4096, the
- *              same rows), and out_pla
- *   out_known  the length, route and class are this decoder's: clear for an
+ *              same rows), and out.pla
+ *   out.inc    N6b: not known only because the opword's flow depends on its
+ *              extension words, the length otherwise settled: an XSEL
+ *              opword low68k may resolve
+ *   out.fixed  N8g: the length ROM's length is the opword's whatever its
+ *              extension words (not inc), even with the window short of it
+ *   out.blen   N8k: the brief length (without full-format words'
+ *              displacements)
+ *   out.map    the opword's PLA map entry (pla68k_map.hex), read with the
+ *              length ROM: a PLA record's template (H3), and (E1) a
+ *              millicode opword whose routine the RTL enters itself
+ *              (out.mce_v: kind 3, clen[3]) and the routine's byte address
+ *              (out.mce: the word index in {len[0], base})
+ *   out.known  the length, route and class are this decoder's: clear for an
  *              opword the ROM does not know, a reserved full-format word, or
  *              a window too short for the extension words or the length */
-`include "pla68k.vh"
+`include "gdec68k.vh"
 `include "pla68k_xkey.vh"
 `ifndef PLA_XMAP_HEX
  `define PLA_XMAP_HEX "pla68k_xmap.hex"
@@ -53,33 +65,7 @@ module gdec68k(input logic clk,
 	       input logic 	   in_v,
 	       input logic [175:0] in_b,    /* big-endian: the opword in [175:160] */
 	       input logic [4:0]   in_n,    /* the window's valid bytes */
-	       output logic 	   out_v,
-	       output logic 	   out_known,
-	       output logic 	   out_full,
-	       output logic [4:0]  out_len,
-	       output logic [1:0]  out_route,
-	       output logic [3:0]  out_cls,
-	       output logic 	   out_pla,
-	       /* N6b: not known only because the opword's flow depends on its
-		* extension words (inc), the length otherwise settled: an XSEL
-		* opword low68k may resolve */
-	       output logic 	   out_inc,
-	       /* N8g: the length ROM's length is the opword's whatever its
-		* extension words (not inc), even with the window short of it */
-	       output logic 	   out_fixed,
-	       /* N8k: the brief length (without full-format words' displacements) */
-	       output logic [4:0]  out_blen,
-	       /* the opword's PLA map entry (pla68k_map.hex), read with the
-		* length ROM: a PLA record's template (H3), and (E1) a millicode
-		* opword whose routine the RTL enters itself (out_mce_v: kind
-		* 3, clen[3]) and the routine's byte address (out_mce: the word
-		* index in {len[0], base}) */
-	       output pla_map_t 	   out_map,
-	       output logic 	   out_mce_v,
-	       output logic [14:0] out_mce,
-	       output logic 	   out_xpla,
-	       output logic [20:0] out_xmap,
-	       output logic 	   out_fpla);
+	       output 		   gd_t out);
 
    logic 		   r_v;
    logic [175:0] 	   r_b;
@@ -97,9 +83,6 @@ module gdec68k(input logic clk,
    pla_map_t 		   w_map;
    cmap68k mrom(.clk(clk), .en(in_v), .op(t_rop), .q(w_map));
    assign w_q = w_map.ild;
-   assign out_map = w_map;
-   assign out_mce_v = (w_map.kind == 3'd3) && w_map.clen[3];
-   assign out_mce = {w_map.len[0], w_map.base, 2'b00};
 
    /* T3: the XSEL key map, read at the same edge by the opword and the
     * window's first extension word */
@@ -117,7 +100,6 @@ module gdec68k(input logic clk,
 	     r_xkv <= t_xk[11];
 	  end
      end
-   assign out_xmap = r_xq;
 
    always_ff@(posedge clk)
      begin
@@ -153,6 +135,11 @@ module gdec68k(input logic clk,
    always_comb
      begin
 	t_op = r_b[175:160];
+	out.map = w_map;
+	out.mce_v = (w_map.kind == 3'd3) && w_map.clen[3];
+	out.mce = {w_map.len[0], w_map.base, 2'b00};
+	out.xmap = r_xq;
+	out.v = r_v;
 	t_op = (t_op == 16'h4e72) ? 16'h46fc : t_op;
 	t_blen = {1'b0, w_q[11:7]};
 	t_inc = w_q[6];
@@ -178,22 +165,21 @@ module gdec68k(input logic clk,
 	t_full = (t_sx && t_sw[8]) || (t_dx && t_dw[8]);
 	/* (T3: an XSEL variant that is a PLA record, brief words only) */
 	t_xpla = r_xkv && r_xq[20] && t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_full;
-	out_xpla = t_xpla;
+	out.xpla = t_xpla;
 	/* (T4: a full-format word as a PLA record) */
 	t_fw = t_sx ? t_sw : t_dw;
 	t_fpla = w_q[13] && w_q[12] && !t_inc && (t_sx != t_dx) && t_fw[8] && t_fw[11] && !t_fw[6] && (t_fw[2:0] == 3'd0) &&
 		 !t_rsvd && ((t_sx ? t_soff : t_doff) == t_blen - 6'd2) && (t_len <= 6'd10);
-	out_fpla = t_fpla;
-	out_known = (!t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22)) || t_xpla;
-	out_fixed = !t_inc && (t_blen != 6'd0) && (t_len <= 6'd22);
-	out_blen = t_blen[4:0];
-	out_full = t_full;
-	out_len = t_len[4:0];
-	out_cls = (t_rsvd || t_xpla) ? 4'd0 : w_q[5:2];
-	out_route = t_rsvd ? 2'd3 : t_xpla ? 2'd0 : w_q[1:0];
-	out_pla = (w_q[13] && !t_rsvd && !t_full) || t_xpla || t_fpla;
-	out_inc = t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_xpla;
+	out.fpla = t_fpla;
+	out.known = (!t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22)) || t_xpla;
+	out.fixed = !t_inc && (t_blen != 6'd0) && (t_len <= 6'd22);
+	out.blen = t_blen[4:0];
+	out.full = t_full;
+	out.len = t_len[4:0];
+	out.cls = (t_rsvd || t_xpla) ? 4'd0 : w_q[5:2];
+	out.route = t_rsvd ? 2'd3 : t_xpla ? 2'd0 : w_q[1:0];
+	out.pla = (w_q[13] && !t_rsvd && !t_full) || t_xpla || t_fpla;
+	out.inc = t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_xpla;
      end
-   assign out_v = r_v;
 
 endmodule

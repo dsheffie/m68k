@@ -27,7 +27,7 @@
  * simulation checks this one against uop by uop.
  *
  * take latches the instruction (opword, mask, EA words, pc / npc, the fetch
- * record, the first tag); its pieces start two cycles later; busy holds
+ * record, the first tag); its pieces start three cycles later; busy holds
  * until the last piece is handed.  An MA
  * re-run's take (ma) instead writes the flow into ul, a uop a cycle, for the
  * long-flow engine (ma_rdy the cycle it is complete). */
@@ -538,42 +538,58 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
      end
 
    /* the piece */
+   fe_lane_t t_lanes[2][4], r_lanes[2][4];
+   logic [2:0] t_plen[2], r_plen[2];
+   logic r_pv;
+   logic t_adv, t_last;
    always_comb
      begin
 	for(int f = 0; f < 2; f++)
 	  begin
-	     plen[f] = 3'd0;
+	     t_plen[f] = 3'd0;
 	     for(int l = 0; l < 4; l++)
-	       lanes[f][l] = '0;
+	       t_lanes[f][l] = '0;
 	  end
 	for(int l = 0; l < 4; l++)
 	  begin
 	     if(r_busy && t_u[l].v)
 	       begin
-		  lanes[0][l].valid = 1'b1;
-		  lanes[0][l].op = t_u[l].op;
-		  lanes[0][l].rd = t_u[l].rd;
-		  lanes[0][l].rs1 = t_u[l].rs1;
-		  lanes[0][l].rs2 = t_u[l].rs2;
-		  lanes[0][l].imm = t_u[l].imm;
-		  lanes[0][l].pc = r_pc;
-		  lanes[0][l].npc = r_npc;
-		  lanes[0][l].ptgt = r_npc;
-		  lanes[0][l].eoi = t_end[l];
-		  lanes[0][l].iend = ((t_j0 + 6'(l)) == r_n - 6'd1);
-		  lanes[0][l].frec = r_frec;
-		  lanes[0][l].tag = r_tag + 64'(t_j0) + 64'(l);
+		  t_lanes[0][l].valid = 1'b1;
+		  t_lanes[0][l].op = t_u[l].op;
+		  t_lanes[0][l].rd = t_u[l].rd;
+		  t_lanes[0][l].rs1 = t_u[l].rs1;
+		  t_lanes[0][l].rs2 = t_u[l].rs2;
+		  t_lanes[0][l].imm = t_u[l].imm;
+		  t_lanes[0][l].pc = r_pc;
+		  t_lanes[0][l].npc = r_npc;
+		  t_lanes[0][l].ptgt = r_npc;
+		  t_lanes[0][l].eoi = t_end[l];
+		  t_lanes[0][l].iend = ((t_j0 + 6'(l)) == r_n - 6'd1);
+		  t_lanes[0][l].frec = r_frec;
+		  t_lanes[0][l].tag = r_tag + 64'(t_j0) + 64'(l);
 	       end
 	  end
-	plen[0] = r_busy ? t_pn : 3'd0;
-	n_pieces = (r_busy && (t_pn != 3'd0)) ? 2'd1 : 2'd0;
+	t_plen[0] = r_busy ? t_pn : 3'd0;
      end
+   /* registered: the piece the hand port sees; the next is formed as it goes */
+   always_ff@(posedge clk)
+     begin
+	r_pv <= !reset && !flush && ((r_busy && t_adv) || (r_pv && (go == 2'd0)));
+	if(t_adv)
+	  begin
+	     r_lanes <= t_lanes;
+	     r_plen <= t_plen;
+	  end
+     end
+   assign lanes = r_lanes;
+   assign plen = r_plen;
+   assign n_pieces = {1'b0, r_pv};
 
-   logic t_adv, t_last;
-   assign t_adv = (r_fill && !r_shape) || (r_busy && (go != 2'd0) && (t_pn != 3'd0));
+   assign t_adv = (r_fill && !r_shape) || (r_busy && (!r_pv || (go != 2'd0)) && (t_pn != 3'd0));
    assign t_last = (n_seg == G_DONE);
-   assign busy = r_busy || r_fill || r_rdy;   /* (an MA take holds the decode until the engine starts) */
-   assign busy_n = !flush && (take || (r_busy && !(t_adv && t_last)) || (r_fill && !(t_adv && t_last)));
+   assign busy = r_busy || r_fill || r_rdy || r_pv;   /* (an MA take holds the decode until the engine starts) */
+   assign busy_n = !flush && (take || (r_busy && !(t_adv && t_last)) || (r_fill && !(t_adv && t_last)) || (r_busy && t_adv) ||
+			       (r_pv && (go == 2'd0)));
    assign ma_rdy = r_rdy;
    assign un = r_n;
    assign ul_rd = r_ul[ul_ra];

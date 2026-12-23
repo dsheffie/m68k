@@ -17,9 +17,18 @@
  * goes out.  F4b checked the same logic as a replica of the model's fetch,
  * a cycle behind it.
  *
+ * The next lookup goes out before this one's answer (FE68K.md "a fast
+ * predictor and an overriding one"): a small table indexed by the lookup's
+ * pc (r_ft: the blocks that ended taken, their targets) gives the next pc in
+ * one cycle.  bp68k's answer overrides it: stage B makes the block and the
+ * fetch pc (r_fpc) from it, and a lookup that is not at r_fpc is dropped and
+ * goes out again from there, a cycle lost.  So a lookup leaves before the
+ * history of the block ahead of it is known: bp68k is read with the history
+ * at that block's start (r_pghr), and trained with the one it was read with.
+ *
  * Geometry: 8 blocks (fe68k.cc: 4), each a 16-byte line's bytes [start, end),
  * up to 4 predictions (the BTB's ways); 8 fills tracked, 4 of the current
- * fetch tag in flight; 128 bytes fetched ahead; an 8-entry RAS.
+ * fetch tag in flight; an 8-entry RAS.
  *
  * R1 (FE68K.md "fetch records"): each block is a fetch record, its index
  * (frec, with a wrap bit) given from an in-order table of NFR when fetch
@@ -154,7 +163,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		output logic 	     st_sup);
 
    localparam NQ = 8, NR = 4, NF = 8, RAS = 8, NFR = 16;
-   localparam FETCH_AHEAD = 128, FETCH_OUTSTANDING = 4;
+   localparam FETCH_OUTSTANDING = 4;
+   localparam LG_FT = 9, FTAG_W = 12;
    localparam BC_COND = 3'd1, BC_CALL = 3'd3, BC_RET = 3'd4;
 
    `include "fe68k_blk.vh"
@@ -231,6 +241,36 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	r_rx_cmd[0] <= reset ? 128'd0 : rx_cmd[0];
 	r_rx_cmd[1] <= reset ? 128'd0 : rx_cmd[1];
      end
+   /* the fast next-pc table, read at the lookup out */
+   typedef struct packed {
+      logic 		 v;
+      logic [FTAG_W-1:0] tag;
+      logic [31:0] 	 target;
+   } ft_t;
+   ft_t 	 r_ft[(1<<LG_FT)-1:0];
+   ft_t 	 t_ft, n_fw, r_fw;
+   logic [LG_FT-1:0] w_ft_ix, r_fw_ix;
+   logic [FTAG_W-1:0] w_ft_tag;
+   logic 	 n_fw_v, r_fw_v, t_ft_hit, t_chain, t_room, t_gsr, t_go;
+   logic [31:0]  t_ia;
+   /* the lookup out is the core's restart's: its fetch pc comes this cycle */
+   logic 	 r_lk_rs, n_lk_rs;
+   /* the history at the start of the block before r_fpc's */
+   logic [47:0]  r_pghr, n_pghr;
+   assign t_ft = r_ft[w_ft_ix];
+   assign t_ft_hit = t_ft.v && (t_ft.tag == w_ft_tag);
+   assign w_ft_ix = r_lk_start[LG_FT:1] ^ {4'd0, r_lk_start[15:11]};
+   assign w_ft_tag = r_lk_start[17:6] ^ {r_lk_start[23:18], r_lk_start[29:24]};
+   always_ff@(posedge clk)
+     begin
+	r_fw_v <= !reset && n_fw_v;
+	r_fw <= n_fw;
+	r_fw_ix <= w_ft_ix;
+	if(r_fw_v)
+	  begin
+	     r_ft[r_fw_ix] <= r_fw;
+	  end
+     end
    /* stage A's result */
    logic [3:0] 	 t_a_qn;
    logic [2:0] 	 t_a_hd;
@@ -277,7 +317,6 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 
    hist_t 	 t_h;
    blk_t 	 t_b;
-   logic [31:0]  t_ahead;
    logic 	 t_can, t_done, t_pending, t_hit, t_stop;
    logic [127:0] t_c;
    logic [3:0] 	 t_op;
@@ -306,6 +345,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	n_fr_tail = r_fr_tail;
 	n_fr_stale = r_fr_stale;
 	n_ret = r_ret;
+	n_pghr = r_pghr;
+	n_lk_rs = 1'b0;
 	n_lk = 1'b0;
 	n_lk_start = r_lk_start;
 	n_lk_tag = r_lk_tag;
@@ -331,7 +372,6 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	  end
 	t_h = r_spec;
 	t_b = '0;
-	t_ahead = 32'd0;
 	t_can = 1'b0;
 	t_done = 1'b0;
 	t_pending = 1'b0;
@@ -492,6 +532,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       n_qn = t_k + 3'd1;
 		       n_fr_tail = t_b.frec + 5'd1;
 		       n_spec = t_h;
+		       n_pghr = n_spec.ghr;
 		       n_tag = n_tag + 32'd1;
 		       n_out = 3'd0;
 		       n_fpc = t_rtk ? t_rtg : t_b.line + 32'd16;
@@ -508,6 +549,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       n_tag = n_tag + 32'd1;
 		       n_out = 3'd0;
 		       n_fpc = t_tg;
+		       n_pghr = n_spec.ghr;
 		    end
 		  else if(t_op == 4'd4)
 		    begin
@@ -566,6 +608,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		  n_tag = n_tag + 32'd1;
 		  n_out = 3'd0;
 		  n_fpc = w_rs_pc;
+		  n_pghr = n_spec.ghr;
 	       end
 	  end
 	/* ---- stage A: the fill response (in request order) ---- */
@@ -615,13 +658,6 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	/* ---- stage B: fetch -- the last lookup's block, then the next lookup ---- */
 	if(cmd_v && w_running)
 	  begin
-	     for(int i = 0; i < NQ; i++)
-	       begin
-		  if(4'(i) < n_qn)
-		    begin
-		       t_ahead = t_ahead + (n_q[3'(n_hd + 3'(i))].fin - n_q[3'(n_hd + 3'(i))].start);
-		    end
-	       end
 	     t_can = !w_stopped && !n_hold && (n_fpc[31:4] != 28'hfffffff) &&
 		     ((n_qn == 4'd0) || !n_q[3'(n_hd + 3'(n_qn - 4'd1))].fault);
 	     if(r_lk && t_can && (r_lk_tag == n_tag) && (r_lk_start == n_fpc))
@@ -644,7 +680,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 			    t_al_v = 1'b1;
 			    t_al_frec = n_fr_tail;
 			    t_al_line = t_b.line;
-			    t_al_ghr = t_b.cghr;
+			    t_al_ghr = r_lk_ghr;
 			    n_fr_tail = n_fr_tail + 5'd1;
 			    n_q[3'(n_hd + 3'(n_qn))] = t_b;
 			    n_qn = n_qn + 3'd1;
@@ -775,7 +811,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 			    t_al_v = 1'b1;
 			    t_al_frec = n_fr_tail;
 			    t_al_line = t_b.line;
-			    t_al_ghr = t_b.cghr;
+			    t_al_ghr = r_lk_ghr;
 			    n_fr_tail = n_fr_tail + 5'd1;
 			    n_q[3'(n_hd + 3'(n_qn))] = t_b;
 			    n_qn = n_qn + 3'd1;
@@ -784,26 +820,33 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		    end
 		  if(t_done)
 		    begin
-		       t_ahead = t_ahead + (t_b.fin - t_b.start);
+		       n_pghr = t_b.cghr;
 		    end
 	       end
-	     /* the next lookup (the gsr hold: S may change, and the line's
-	      * translation depends on it) */
-	     t_can = !w_stopped && !n_hold && (n_fpc[31:4] != 28'hfffffff) &&
-		     ((n_qn == 4'd0) || !n_q[3'(n_hd + 3'(n_qn - 4'd1))].fault);
-	     n_st[8] = t_can && (t_ahead < 32'(FETCH_AHEAD)) && (n_qn < 4'(NQ)) &&
-		       m_gsr_busy && !s_free({n_fpc[31:4], 4'd0}, m_tc, m_itt0, m_itt1);
-	     t_fr_stall = t_can && (t_ahead < 32'(FETCH_AHEAD)) && (n_qn < 4'(NQ)) &&
-			  ((n_fr_tail - n_fr_head) >= 5'(NFR));
-	     if(t_can && (t_ahead < 32'(FETCH_AHEAD)) && (n_qn < 4'(NQ)) && ((n_fr_tail - n_fr_head) < 5'(NFR)) &&
-		!(m_gsr_busy && !s_free({n_fpc[31:4], 4'd0}, m_tc, m_itt0, m_itt1)))
-	       begin
-		  n_lk = 1'b1;
-		  n_lk_start = n_fpc;
-		  n_lk_tag = n_tag;
-		  n_lk_sup = m_sup;
-		  n_lk_ghr = n_spec.ghr;
-	       end
+	  end
+	/* a block that ended taken goes in the table; one that did not takes
+	 * its entry out */
+	n_fw_v = t_done && (t_b.taken || t_ft_hit);
+	n_fw = '{v: t_b.taken, tag: w_ft_tag, target: t_b.target};
+
+	/* ---- the next lookup, from flops: after the one out when that is at
+	 * the fetch pc (or is a restart's), else at the fetch pc.  The one out
+	 * may take a block and a record (the gsr hold: S may change, and the
+	 * line's translation depends on it) ---- */
+	t_chain = r_lk && (r_lk_rs || ((r_lk_start == r_fpc) && (r_lk_tag == r_tag)));
+	t_ia = !t_chain ? r_fpc : t_ft_hit ? t_ft.target : {r_lk_start[31:4] + 28'd1, 4'd0};
+	t_room = (r_qn + {3'd0, r_lk}) < 4'(NQ);
+	t_gsr = m_gsr_busy && (t_chain || !s_free({r_fpc[31:4], 4'd0}, m_tc, m_itt0, m_itt1));
+	t_go = cmd_v && w_running && !w_stopped && (r_lk_rs || (!r_hold && t_room)) && (t_ia[31:4] != 28'hfffffff);
+	t_fr_stall = t_go && !r_lk_rs && (((r_fr_tail - r_fr_head) + {4'd0, r_lk}) >= 5'(NFR));
+	n_st[8] = t_go && t_gsr;
+	if(t_go && !t_fr_stall && !t_gsr)
+	  begin
+	     n_lk = 1'b1;
+	     n_lk_start = t_ia;
+	     n_lk_tag = t_chain ? r_lk_tag : r_tag;
+	     n_lk_sup = m_sup;
+	     n_lk_ghr = !t_chain ? r_pghr : r_lk_rs ? r_lk_ghr : r_spec.ghr;
 	  end
 	/* ---- the core's restart, in its cycle: its lookup goes out now.  The
 	 * restart itself is the model's command (it clears the queue, restores
@@ -823,6 +866,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		!(m_gsr_busy && !s_free({t_rs_pc[31:4], 4'd0}, m_tc, m_itt0, m_itt1)))
 	       begin
 		  n_lk = 1'b1;
+		  n_lk_rs = 1'b1;
 		  n_lk_start = t_rs_pc;
 		  n_lk_tag = n_tag + 32'd1;
 		  n_lk_sup = m_sup;
@@ -831,6 +875,18 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	  end
      end
 
+`ifdef VERILATOR
+   longint r_ft_blk = 0, r_ft_ovr = 0;
+   always_ff@(posedge clk)
+     begin
+	r_ft_blk <= r_ft_blk + (t_done ? 1 : 0);
+	r_ft_ovr <= r_ft_ovr + ((t_done && t_chain && (n_fpc != t_ia)) ? 1 : 0);
+     end
+   final
+     begin
+	$display("FE FAST: %0d blocks, the fast table overridden after %0d", r_ft_blk, r_ft_ovr);
+     end
+`endif
    assign lk_valid = r_lk;
    assign lk_start = r_lk_start;
    assign ring_q = {r_q[7], r_q[6], r_q[5], r_q[4], r_q[3], r_q[2], r_q[1], r_q[0]};
@@ -898,6 +954,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     r_spec <= '0;
 	     r_ret <= '0;
 	     r_lk <= 1'b0;
+	     r_lk_rs <= 1'b0;
+	     r_pghr <= '0;
 	     r_lk_start <= '0;
 	     r_lk_tag <= '0;
 	     r_lk_sup <= 1'b0;
@@ -935,6 +993,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     r_spec <= n_spec;
 	     r_ret <= n_ret;
 	     r_lk <= n_lk;
+	     r_lk_rs <= n_lk_rs;
+	     r_pghr <= n_pghr;
 	     r_lk_start <= n_lk_start;
 	     r_lk_tag <= n_lk_tag;
 	     r_lk_sup <= n_lk_sup;

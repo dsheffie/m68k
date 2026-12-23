@@ -18,7 +18,7 @@
  * pieces of at most 4 core uops (fe68k.cc hand_over's greedy cut: p1
  * lanes, then the rest); index words brief or full (Machine::scan_full /
  * adj: a full word's displacements move the later extension words).
- * Anything else stays the model's.  Its answer is two cycles after the rows'
+ * Anything else stays the model's.  Its answer is three cycles after the rows'
  * (the row reads are 7 ports here, the fast path's ROM copies are 3
  * dual-port). */
 module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, xd, xreg, xreg2, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct, held, rdy);
@@ -48,7 +48,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    output logic [2:0] cls;               /* fe68k.cc BC_* of the last uop */
    output logic direct;
    /* W2e: the row reads are registered (block ROM), a cycle after the input
-    * settles; the lowering takes two more, the resolved flow (r_iv .. r_iw)
+    * settles; the lowering takes three more, the field uops (r_f_*), the resolved flow (r_iv .. r_iw)
     * and its outputs (ok, lok, lmulti, n, p1, u_*, cls, direct) registered
     * (FE68K.md "Timing": the take does not wait on the lowering's logic).  They are this input's
     * when rdy.  xsel .. xreg2 are not registered */
@@ -237,30 +237,9 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
     * order), then each uop's immediate and index word at its adjusted offset */
    always_comb
      begin
-	logic [4:0] a, pp;
-	logic [15:0] x, t_wa;
-	int nb;
 	xrow_t xr;
 	xr = '0;
-	t_wa = 16'd0;
-	a = 5'd0;
-	pp = 5'd0;
-	x = 16'd0;
-	nb = 0;
-	for(int i = 0; i < 10; i++)
-	  begin
-	     t_words[16 * (i + 1) +: 16] = w[16 * i +: 16];
-	  end
-	t_words[15:0] = op;
 	t_push = 1'b0;
-	t_full = 1'b0;
-	t_resv = 1'b0;
-	t_fn = 0;
-	t_fextra = 0;
-	t_fo[0] = 5'd0;
-	t_fo[1] = 5'd0;
-	t_fb[0] = 0;
-	t_fb[1] = 0;
 	for(int k = 0; k < NI; k++)
 	  begin
 	     t_pu[k] = '0;
@@ -288,24 +267,64 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	     t_rs2[k] = t_pu[k].rs2;
 	     t_push = t_push || (t_iv[k] && !t_idx[k] && (t_op[k] == UISA_GPUSHR));
 	  end
+     end
+   /* registered: the field uops (their instruction stays: held) */
+   pla_uop_t r_f_pu[NI];
+   logic r_f_iv[NI], r_f_idx[NI], r_f_v, r_f_push;
+   uisa_op_t r_f_op[NI];
+   always_ff@(posedge clk)
+     begin
+	r_f_v <= w_rows && r_same && held;
+	r_f_push <= t_push;
+	for(int k = 0; k < NI; k++)
+	  begin
+	     r_f_pu[k] <= t_pu[k];
+	     r_f_iv[k] <= t_iv[k];
+	     r_f_idx[k] <= t_idx[k];
+	     r_f_op[k] <= t_op[k];
+	  end
+     end
+   always_comb
+     begin
+	logic [4:0] a, pp;
+	logic [15:0] x, t_wa;
+	int nb;
+	t_wa = 16'd0;
+	a = 5'd0;
+	pp = 5'd0;
+	x = 16'd0;
+	nb = 0;
+	for(int i = 0; i < 10; i++)
+	  begin
+	     t_words[16 * (i + 1) +: 16] = w[16 * i +: 16];
+	  end
+	t_words[15:0] = op;
+	t_full = 1'b0;
+	t_resv = 1'b0;
+	t_fn = 0;
+	t_fextra = 0;
+	t_fo[0] = 5'd0;
+	t_fo[1] = 5'd0;
+	t_fb[0] = 0;
+	t_fb[1] = 0;
 	/* scan_full */
 	for(int k = 0; k < NI; k++)
 	  begin
-	     a = 5'(t_pu[k].ioff) + ((t_fn > 0) && (5'(t_pu[k].ioff) > t_fo[0]) ? 5'(t_fb[0]) : 5'd0) +
-		 ((t_fn > 1) && (5'(t_pu[k].ioff) > t_fo[1]) ? 5'(t_fb[1]) : 5'd0);
+	     a = 5'(r_f_pu[k].ioff) + ((t_fn > 0) && (5'(r_f_pu[k].ioff) > t_fo[0]) ? 5'(t_fb[0]) : 5'd0) +
+		 ((t_fn > 1) && (5'(r_f_pu[k].ioff) > t_fo[1]) ? 5'(t_fb[1]) : 5'd0);
 	     x = word_at(a, t_words);
 	     nb = disp_bytes(x);
-	     if(t_idx[k] && (t_fn < 2) && x[8])
+	     if(r_f_idx[k] && (t_fn < 2) && x[8])
 	       begin
 		  t_resv = t_resv || (nb < 0);
 		  if(t_fn == 0)
 		    begin
-		       t_fo[0] = 5'(t_pu[k].ioff);
+		       t_fo[0] = 5'(r_f_pu[k].ioff);
 		       t_fb[0] = (nb < 0) ? 0 : nb;
 		    end
 		  else
 		    begin
-		       t_fo[1] = 5'(t_pu[k].ioff);
+		       t_fo[1] = 5'(r_f_pu[k].ioff);
 		       t_fb[1] = (nb < 0) ? 0 : nb;
 		    end
 		  t_fn = t_fn + 1;
@@ -315,12 +334,12 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	/* the immediates and index words (Machine::imm, read_idx) */
 	for(int k = 0; k < NI; k++)
 	  begin
-	     a = 5'(t_pu[k].ioff) + ((t_fn > 0) && (5'(t_pu[k].ioff) > t_fo[0]) ? 5'(t_fb[0]) : 5'd0) +
-		 ((t_fn > 1) && (5'(t_pu[k].ioff) > t_fo[1]) ? 5'(t_fb[1]) : 5'd0);
-	     t_ifull[k] = ((t_fn > 0) && (5'(t_pu[k].ioff) == t_fo[0])) || ((t_fn > 1) && (5'(t_pu[k].ioff) == t_fo[1]));
+	     a = 5'(r_f_pu[k].ioff) + ((t_fn > 0) && (5'(r_f_pu[k].ioff) > t_fo[0]) ? 5'(t_fb[0]) : 5'd0) +
+		 ((t_fn > 1) && (5'(r_f_pu[k].ioff) > t_fo[1]) ? 5'(t_fb[1]) : 5'd0);
+	     t_ifull[k] = ((t_fn > 0) && (5'(r_f_pu[k].ioff) == t_fo[0])) || ((t_fn > 1) && (5'(r_f_pu[k].ioff) == t_fo[1]));
 	     t_iw[k] = word_at(a, t_words);
-	     t_x[k] = t_pu[k].idx ? (6'd32 + {2'd0, t_iw[k][15], t_iw[k][14:12]}) : 6'd63;
-	     t_ifull[k] = t_ifull[k] && t_pu[k].idx;
+	     t_x[k] = r_f_pu[k].idx ? (6'd32 + {2'd0, t_iw[k][15], t_iw[k][14:12]}) : 6'd63;
+	     t_ifull[k] = t_ifull[k] && r_f_pu[k].idx;
 	     /* bd / od after a full word */
 	     pp = a + 5'd2;
 	     t_bd[k] = 32'd0;
@@ -354,25 +373,25 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		  t_od[k] = 32'd0;
 	       end
 	     /* (a full word's IK_D8 is in its EA: 0; IK_PC8 the word's offset) */
-	     if(t_pu[k].idx)
+	     if(r_f_pu[k].idx)
 	       begin
 		  t_imm[k] = 32'd0;
 	       end
-	     else if(((t_pu[k].ik[5:0] == 6'd2) || (t_pu[k].ik[5:0] == 6'd11)) &&
-		     (((t_fn > 0) && (5'(t_pu[k].ioff) == t_fo[0])) || ((t_fn > 1) && (5'(t_pu[k].ioff) == t_fo[1]))))
+	     else if(((r_f_pu[k].ik[5:0] == 6'd2) || (r_f_pu[k].ik[5:0] == 6'd11)) &&
+		     (((t_fn > 0) && (5'(r_f_pu[k].ioff) == t_fo[0])) || ((t_fn > 1) && (5'(r_f_pu[k].ioff) == t_fo[1]))))
 	       begin
-		  t_imm[k] = ((t_pu[k].ik[5:0] == 6'd11) ? {27'd0, a} : 32'd0) + t_pu[k].imm;
+		  t_imm[k] = ((r_f_pu[k].ik[5:0] == 6'd11) ? {27'd0, a} : 32'd0) + r_f_pu[k].imm;
 	       end
 	     else
 	       begin
-		  t_imm[k] = resolve_at(t_pu[k].ik, a, t_pu[k].imm, t_words);
+		  t_imm[k] = resolve_at(r_f_pu[k].ik, a, r_f_pu[k].imm, t_words);
 	       end
-	     if(!t_pu[k].idx && (t_op[k] == UISA_GPUSHR))
+	     if(!r_f_pu[k].idx && (t_op[k] == UISA_GPUSHR))
 	       begin
 		  t_imm[k] = t_imm[k] + 32'(t_fextra);
 	       end
 	     /* (a bitfield's byte offset: Machine::imm, ik bit 6, not on a constant) */
-	     if(!t_pu[k].idx && t_pu[k].ik[6] && (t_pu[k].ik[5:0] != 6'd0))
+	     if(!r_f_pu[k].idx && r_f_pu[k].ik[6] && (r_f_pu[k].ik[5:0] != 6'd0))
 	       begin
 		  t_imm[k] = t_imm[k] + {30'd0, w[10:9]};
 	       end
@@ -389,20 +408,20 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    logic [3:0] r_len;
    always_ff@(posedge clk)
      begin
-	r_flow <= w_rows && r_same && held;
-	r_push <= t_push;
+	r_flow <= r_f_v && held;
+	r_push <= r_f_push;
 	r_full <= t_full;
 	r_fit <= r_x_fit;
 	r_len <= r_x_len;
 	for(int k = 0; k < NI; k++)
 	  begin
-	     r_iv[k] <= t_iv[k];
-	     r_idx[k] <= t_idx[k];
+	     r_iv[k] <= r_f_iv[k];
+	     r_idx[k] <= r_f_idx[k];
 	     r_ifull[k] <= t_ifull[k];
-	     r_op[k] <= t_op[k];
-	     r_rd[k] <= t_rd[k];
-	     r_rs1[k] <= t_rs1[k];
-	     r_rs2[k] <= t_rs2[k];
+	     r_op[k] <= r_f_op[k];
+	     r_rd[k] <= r_f_pu[k].rd;
+	     r_rs1[k] <= r_f_pu[k].rs1;
+	     r_rs2[k] <= r_f_pu[k].rs2;
 	     r_x[k] <= t_x[k];
 	     r_imm[k] <= t_imm[k];
 	     r_bd[k] <= t_bd[k];
