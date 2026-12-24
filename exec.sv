@@ -24,6 +24,7 @@ module exec(clk, m68k_mode,
 	    bwb_rob,
 	    bwb_rob_data,
 	    gsr_s,
+	    rsto,
 	    reset,
 	    core_fcsr_we,
 	    core_fcsr_cause6,
@@ -102,6 +103,9 @@ module exec(clk, m68k_mode,
    /* the committed guest SR's S bit (core.sv r_gsr_s): the privilege of a .gd /
     * .gp access (every gsr write serializes, decode_uisa.sv) */
    input logic 	      gsr_s;
+   /* CSR 0x25 bit 0: the reset output (68040 RSTO), high for the 512 cycles of a
+    * RESET instruction (the uisa tree's millicode/system.s reset_insn) */
+   output logic	      rsto;
    /* S7: a folded base update was written (the value, for the co-sim's ROB copy) */
    output logic bwb_rob_valid;
    output logic [`LG_ROB_ENTRIES-1:0] bwb_rob;
@@ -2854,6 +2858,8 @@ module exec(clk, m68k_mode,
 	  end
      end
 `endif
+
+   assign rsto = r_csr[8'h25][0];
 
    /* W2: the guest MMU CSRs for the walker and the ATCs (none yet: W3, W4),
     * and the ATC flush: a tlbflush (uisa_uop.sv: a U_CSR that writes no CSR)

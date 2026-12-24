@@ -19,7 +19,8 @@ if [ "$2" = tb ]; then
 else
 rm -rf "$O/net"; mkdir -p "$O/net/v"; cd "$O/net"
 cp "$R"/*.sv "$R"/*.vh "$R"/*.hex "$R"/len68k.v .
-cp "$SYN"/{svs.txt,low68k_wrap.sv,lw68k_wrap.sv} "$SYN"/mc68k_rom_[eo].hex .
+cp "$SYN"/{svs.txt,low68k_wrap.sv,lw68k_wrap.sv} .
+grep -v '^//' mc68k_rom.hex | awk 'NR % 2 { print > "mc68k_rom_e.hex"; next } { print > "mc68k_rom_o.hex" }'
 sed "s/^module low68k(/module low68k_core(/" low68k.sv > low68k_core.sv
 sed "s/^module lw68k(/module lw68k_core(/" lw68k.sv > lw68k_core.sv
 for f in $(cat svs.txt); do

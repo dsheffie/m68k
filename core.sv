@@ -116,6 +116,7 @@ module core(clk,
 	    m68k_ipl,
 	    be_irq_level,
 	    be_gsr_s,
+	    rsto,
 	    be_gsr_busy,
 	    be_iwalk_ok,
 	    branch_pc,
@@ -393,6 +394,7 @@ module core(clk,
     * so an instruction-side table walk reads tables no unretired store can
     * still change (with the l1d's drain rule, core_l1d_l1i.sv) */
    output logic be_gsr_s;
+   output logic rsto;       /* the reset output (exec.sv) */
    output logic be_gsr_busy;
    output logic be_iwalk_ok;
    
@@ -6108,6 +6110,7 @@ module core(clk,
 	   .bwb_rob(w_bwb_rob),
 	   .bwb_rob_data(w_bwb_rob_data),
 	   .gsr_s(r_gsr_s),
+	   .rsto(rsto),
 	   .dbg_exec_snap(w_dbg_exec_snap),
 	   .clk(clk), 
 	   .reset(reset),

@@ -3373,6 +3373,25 @@ def t_q8_stop(bi=0):
 
 
 
+RST_W = 0x3020
+
+
+def t_q8_reset(bi=0):
+    """RESET: the reset output high for 512 cycles or more, twice, and nothing in
+    the processor changed (the checker compares every register, the flags and
+    the stores around it); then one in user state: a privilege violation with
+    no pulse, whose handler steps the stacked pc past it"""
+    h = {8: ["h_pv", [addq("l", 1, absw(PV_CNT)), addq("l", 2, d16(2, 7)), rte()]],
+         32: ["h_tr0", [move("w", imm(0x2700, "w"), ind(7)), rte()]]}
+    c = scc_init() + [clr("l", absw(PV_CNT)), move("l", imm(0x12345678, "l"), Dn(4)),
+                      move("l", Dn(4), absw(RST_W)), move_to_sr(imm(0x271f, "w")), [0x4e70],
+                      bcc("cc", "rs_bad"), move("l", absw(RST_W), Dn(5)), cmp("l", Dn(4), 5), bcc("ne", "rs_bad"),
+                      [0x4e70], movea("l", imm(0x6000, "l"), 3), move_to_usp(3), move_to_sr(imm(0x0000, "w")),
+                      [0x4e70], trap(0), bra_l("rs_ok", "w"), Label("rs_bad"), [0x4ad0], Label("rs_ok")]
+    c += puts("pv=") + [move("l", absw(PV_CNT), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
+
 def t_q8_stop_call(bi=0):
     """B5: Linux's idle loop (arch_cpu_idle: STOP #$2000; RTS, called with
     the mask at 7) woken by VIA1 T1, STOP_LOOPS times: the STOP's next
@@ -4433,6 +4452,8 @@ TESTS = {
                                             "stop_wakes": STOP_LOOPS + 1 - 20, "stop_resets": 1,
                                             "_q800sim": {"re": r"T1 ticks=(\w+) pv=(\w+) t1c=(\w+) t2=(\w+)",
                                                          "until": "DONE"}}),
+    "q8_reset": ("halt", t_q8_reset, {"_q800": "reset", "_console": r"pv=00000001", "rsto_n": 2, "rsto_short": 0,
+                                      "_q800sim": {"re": r"pv=(\w+)", "until": "DONE"}}),
     # B5: the idle loop's STOP; RTS (Linux's arch_cpu_idle), against q800sim
     "q8_stop_call": ("halt", t_q8_stop_call, {"_q800": "stopc", "_console": r"T1 ticks=00000028 sp=00008000",
                                               "irqs_taken": STOP_LOOPS, "stop_wakes": STOP_LOOPS,

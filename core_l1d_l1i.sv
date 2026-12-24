@@ -12,6 +12,7 @@ module core_l1d_l1i(clk,
 		    m68k_mode,
 		    m68k_ipl,
 		    m68k_irq_ack,
+		    m68k_rsto,
 		    m68k_irq_ack_level,
 		    bp_enable,
 		    fault_clear,
@@ -164,6 +165,9 @@ module core_l1d_l1i(clk,
     * interrupt's routine has retired: the source drops the request) */
    input logic [2:0] m68k_ipl;
    output logic m68k_irq_ack;
+   /* the 68040's RSTO (active high here): a RESET instruction holds it for 512
+    * cycles or more, to reset what is outside the processor */
+   output logic m68k_rsto;
    output logic [2:0] m68k_irq_ack_level;
    input logic bp_enable;
    input logic fault_clear;
@@ -1569,6 +1573,7 @@ module core_l1d_l1i(clk,
 	     .m68k_ipl(m68k_ipl),
 	     .be_irq_level(w_be_irq_level),
 	     .be_gsr_s(w_be_gsr_s),
+	     .rsto(m68k_rsto),
 	     .be_gsr_busy(w_be_gsr_busy),
 	     .be_iwalk_ok(w_be_iwalk_ok),
 	     .branch_pc(t_branch_pc),

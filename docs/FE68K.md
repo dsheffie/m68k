@@ -1294,7 +1294,7 @@ hold `r_gsr_wr_pend`; in uisa mode none of it moves (`m68k_mode` = 0).
 | line F, coprocessor id 0 and 4-7 | in (decode, vector 11, format 0, as q800sim) | |
 | line F, the FPU (1), cache / MMU (2), MOVE16 (3) opwords that trap | out | q800sim implements the whole FPU natively where a 68040 traps unimplemented operations to the FPSP (vector 11 with a format 4 frame, which `exception.s` does not build), and the core has no FPU |
 | MOVEM, illegal modes | in (decode, vector 4) | |
-| privilege violations | in (gfault 8 from every SR-dependent routine) | RESET has no routine: out (STOP: in since B5, as MOVE #imm,SR's routine) |
+| privilege violations | in (gfault 8 from every SR-dependent routine) | STOP: in since B5, as MOVE #imm,SR's routine; RESET: in, see "RESET" |
 | MOVEC with an unknown control register | out (stop) | gfault inside a call: the return stack is not empty |
 | RTE formats 0, 2, 3, 4, 7, format error | in | format 1 (throwaway) and continued traces: `brk` stops |
 | CHK, CHK2 | out | neither a flow nor a routine (they run natively in the uisa model only) |
@@ -10206,3 +10206,23 @@ own 68k decodes", "other decodes", "routine words the model decodes"):
 In hardware those are the remaining pieces of N8: indexed MOVEM (lf68k
 with lower_idx's base), the MA re-run of every PLA record's lowering, and
 the stop for a varying-length out-of-slice opword.
+
+### RESET (2026-12-23)
+
+`reset` (4e70) is privileged and changes nothing in the processor: a 68040
+drives its RSTO pin for 512 bus clocks, for whatever the board hangs on it.
+
+- **The routine**: `reset_insn` (the uisa tree's `millicode/system.s`). User
+  state takes the privilege violation. Otherwise a `cpush` that names no cache
+  waits for the older stores, `csrw` sets the new CSR `rsto` (0x25, bit 0), a
+  loop of 512 chained decrements runs, and a second `csrw` clears it. Both `csrw`s serialize,
+  so the pin never moves on a wrong path.
+- **The pin**: `core_l1d_l1i.sv` `m68k_rsto`, active high, the CSR bit itself.
+  It is high for 512 core cycles or more: the decrements
+  take at least a cycle each, and the exact length is the pipeline's.
+- **The test**: `q8_reset`, two in supervisor state and one in user state;
+  `top.cc` measures the pin (the `M68K RSTO` line).
+
+When a routine is added, `make uisa-gen`, the `gen_ild68k` tables *and*
+`make pla-gen` must all run: the PLA's opword map holds the routines' entry
+addresses (`gen_cf` folds `mc68k_entry.hex` into it).

@@ -111,6 +111,9 @@ MIS_KEYS = ["mis_reruns", "mis_reruns_mc", "mis_line", "mis_page", "mis_insns", 
 # B5: the Q800 RUN line's STOPs (reference steps left stopped) and idle warps
 STOP_RE = r"^M68K Q800 RUN: .*, (\d+) stops \((\d+) idle warps\)"
 STOP_KEYS = ["q8_stops", "q8_warps"]
+# RESET: the reset output's pulses (top.cc's M68K RSTO line)
+RSTO_RE = r"^M68K RSTO: (\d+) pulses, (\d+) short of 512, (\d+) to (\d+) cycles"
+RSTO_KEYS = ["rsto_n", "rsto_short", "rsto_min", "rsto_max"]
 FE_STOP_RE = r"stop: (\d+) decoded, (\d+) woken by an interrupt, (\d+) started stopped"
 FE_STOP_KEYS = ["stops_dec", "stop_wakes", "stop_resets"]
 # U1 / U2 (FE68K.md "Uncached instructions in millicode"): the front end's B0
@@ -146,7 +149,7 @@ def bp_counts(text):
         out.update(zip(LONG_KEYS, map(int, m.groups())))
     for rx, keys in ((EXC_RE, EXC_KEYS), (L1I_RE, L1I_KEYS), (IRQ_RE, IRQ_KEYS), (MMU_RE, MMU_KEYS),
                      (ACC_RE, ACC_KEYS), (UNC_RE, UNC_KEYS), (Q8_RE, Q8_KEYS), (MIS_RE, MIS_KEYS),
-                     (ITLB_RE, ITLB_KEYS), (STOP_RE, STOP_KEYS), (FE_STOP_RE, FE_STOP_KEYS),
+                     (ITLB_RE, ITLB_KEYS), (STOP_RE, STOP_KEYS), (RSTO_RE, RSTO_KEYS), (FE_STOP_RE, FE_STOP_KEYS),
                      (FE_UNC_RE, FE_UNC_KEYS)):
         m = re.search(rx, text, re.M)
         if m:

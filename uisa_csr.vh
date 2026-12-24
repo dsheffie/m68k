@@ -18,10 +18,11 @@ function automatic logic [31:0] uisa_csr_wmask(input logic [7:0] csr);
 	8'h21: uisa_csr_wmask = 32'h0ffffff8;  // fpsr
 	8'h23: uisa_csr_wmask = 32'h0000001f;  // fflags
 	8'h24: uisa_csr_wmask = 32'h00000001;  // fpused
+	8'h25: uisa_csr_wmask = 32'h00000001;  // rsto
 	default: uisa_csr_wmask = 32'hffffffff;
       endcase
    end
 endfunction // uisa_csr_wmask
 /* the CSRs that exist (bit i: CSR i) */
-localparam logic [255:0] UISA_CSR_IMPL = 256'h00000000000000000000000000000000000000000001ffff0000001f00007fff;
+localparam logic [255:0] UISA_CSR_IMPL = 256'h00000000000000000000000000000000000000000001ffff0000003f00007fff;
 `endif

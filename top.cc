@@ -2331,6 +2331,7 @@ int main(int argc, char **argv) {
   uint32_t cpi_prev_hs = 1;
   uint32_t cpi_prev_head_pc = 0;
   int64_t mem_reply_cycle = -1L;
+  uint64_t rsto_len = 0, rsto_n = 0, rsto_short = 0, rsto_min = 0, rsto_max = 0;
   try {
     po::options_description desc("Options");
     desc.add_options()
@@ -3897,6 +3898,18 @@ int main(int argc, char **argv) {
     inflight[tb->inflight & 31]++;
     max_inflight = std::max(max_inflight, static_cast<uint32_t>(tb->inflight));
 
+    /* the reset output (the RESET instruction): its pulses and their lengths */
+    if(tb->m68k_rsto) {
+      rsto_len++;
+    }
+    else if(rsto_len != 0) {
+      rsto_min = (rsto_n == 0) ? rsto_len : std::min(rsto_min, rsto_len);
+      rsto_max = std::max(rsto_max, rsto_len);
+      rsto_short += (rsto_len < 512);
+      rsto_n++;
+      rsto_len = 0;
+    }
+
     //negedge
     tb->mem_rsp_valid = 0;
     if(tb->mem_req_valid && (mem_reply_cycle == -1)) {
@@ -4077,6 +4090,7 @@ int main(int argc, char **argv) {
 	      << " device reads (" << g_m68k_dev_buserrs << " bus errors), " << g_m68k_dev_nwrites << " device writes, " << m68k_irq_taken << " interrupts taken, "
 	      << g_m68k_fp_insns << " FPU instructions, " << g_m68k_xpass << " line crossers in two l1d passes, "
 	      << g_m68k_stops << " stops (" << g_m68k_idle_warps << " idle warps)\n";
+    std::cout << "M68K RSTO: " << rsto_n << " pulses, " << rsto_short << " short of 512, " << rsto_min << " to " << rsto_max << " cycles\n";
     std::cout << "M68K Q800 DMA: " << g_m68k_dma_rd << " bytes read, " << g_m68k_dma_wr << " bytes written, "
 	      << g_snoops << " lines snooped, " << g_dma_lines.size() << " still queued, " << g_m68k_dma_hold
 	      << " device reads retried\n";
