@@ -714,6 +714,7 @@ module fe(clk,
    fe_lane_t 	 w_ml[5];
    fe_lane_t 	 w_hl[2][4];
    logic [2:0] 	 w_hl_len[2];
+   wire [4:0] 	 w_lw_n2 = w_lw_n - {1'b0, w_lw_p1};
    /* N9 (FE68K.md "N9"): the lane positions a piece spans: its lanes are at
     * the core slots they fill (lane k in slot k; a lane that is two core
     * slots -- a writeback store, a cracked access -- leaves slot k + 1 free
@@ -948,6 +949,10 @@ module fe(clk,
    logic [10:0] 	 r_rq[RQ_N];   /* {vector valid, vector[7:0], SSW patch, STOP} */
    logic [4:0] 	 r_rq_n, t_rq_n;
    logic [LG_RQ-1:0] r_rq_h;
+   /* the newest record's row: of the registers, and through this cycle's
+    * hand-over (the sums wrap at the queue's size) */
+   wire [LG_RQ-1:0] w_rq_rlast = r_rq_h + r_rq_n[LG_RQ-1:0] - LG_RQ'(1);
+   wire [LG_RQ-1:0] w_rq_last = r_rq_h + t_rq_n[LG_RQ-1:0] - LG_RQ'(1);
    logic 	 w_rq_full;
    logic [10:0] 	 t_rq_cur;
    logic 	 t_rq_sv;
@@ -1836,21 +1841,21 @@ module fe(clk,
    always_comb
      begin
 	t_rq_n = r_rq_n;
-	t_rq_cur = (r_rq_n != 5'd0) ? r_rq[LG_RQ'(r_rq_h + LG_RQ'(r_rq_n - 5'd1))] : 11'd0;
-	t_rq_curpc = (r_rq_n != 5'd0) ? r_rq_pc[LG_RQ'(r_rq_h + LG_RQ'(r_rq_n - 5'd1))] : 32'd0;
-	t_rq_curexc = (r_rq_n != 5'd0) && r_rq_exc[LG_RQ'(r_rq_h + LG_RQ'(r_rq_n - 5'd1))];
-	t_rq_currte = (r_rq_n != 5'd0) && r_rq_rte[LG_RQ'(r_rq_h + LG_RQ'(r_rq_n - 5'd1))];
-	t_rq_curers = (r_rq_n != 5'd0) ? r_rq_ers[LG_RQ'(r_rq_h + LG_RQ'(r_rq_n - 5'd1))] : 32'd0;
-	t_rq_curirq = (r_rq_n != 5'd0) ? r_rq_irq[LG_RQ'(r_rq_h + LG_RQ'(r_rq_n - 5'd1))] : 3'd0;
-	t_rq_curras = (r_rq_n != 5'd0) ? r_rq_ras[LG_RQ'(r_rq_h + LG_RQ'(r_rq_n - 5'd1))] : 32'd0;
-	t_rq_curfixo = (r_rq_n != 5'd0) && r_rq_fixo[LG_RQ'(r_rq_h + LG_RQ'(r_rq_n - 5'd1))];
+	t_rq_cur = (r_rq_n != 5'd0) ? r_rq[w_rq_rlast] : 11'd0;
+	t_rq_curpc = (r_rq_n != 5'd0) ? r_rq_pc[w_rq_rlast] : 32'd0;
+	t_rq_curexc = (r_rq_n != 5'd0) && r_rq_exc[w_rq_rlast];
+	t_rq_currte = (r_rq_n != 5'd0) && r_rq_rte[w_rq_rlast];
+	t_rq_curers = (r_rq_n != 5'd0) ? r_rq_ers[w_rq_rlast] : 32'd0;
+	t_rq_curirq = (r_rq_n != 5'd0) ? r_rq_irq[w_rq_rlast] : 3'd0;
+	t_rq_curras = (r_rq_n != 5'd0) ? r_rq_ras[w_rq_rlast] : 32'd0;
+	t_rq_curfixo = (r_rq_n != 5'd0) && r_rq_fixo[w_rq_rlast];
 	t_rq_sv = 1'b0;
 	t_rq_svi = '0;
 	t_rq_svv = 9'd0;
 	for(int f = 0; f < 2; f++)
 	  begin
 	     t_rq_push[f] = (2'(f) < r_hand_n) && !r_hand_pla[f] && r_hand_mch[f];
-	     t_rq_wi[f] = LG_RQ'(r_rq_h + LG_RQ'(t_rq_n));
+	     t_rq_wi[f] = r_rq_h + t_rq_n[LG_RQ-1:0];
 	     if(t_rq_push[f])
 	       begin
 		  t_rq_n = t_rq_n + 5'd1;
@@ -1872,7 +1877,7 @@ module fe(clk,
 	     if((2'(f) < r_hand_n) && !r_hand_pla[f] && r_hand_setv[f] && (t_rq_n != 5'd0))
 	       begin
 		  t_rq_sv = 1'b1;
-		  t_rq_svi = LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1));
+		  t_rq_svi = r_rq_h + t_rq_n[LG_RQ-1:0] - LG_RQ'(1);
 		  t_rq_svv = r_hand_mrf[f][10:2];
 		  t_rq_cur[10:2] = r_hand_mrf[f][10:2];
 	       end
@@ -1941,7 +1946,7 @@ module fe(clk,
      end
    always_comb
      begin
-	t_rq_wi2 = LG_RQ'(r_rq_h + LG_RQ'(t_rq_n));
+	t_rq_wi2 = r_rq_h + t_rq_n[LG_RQ-1:0];
 	n_rq_n = t_rq_n + 5'(w_mtake) + 5'(w_xtake) + 5'(w_itake);
 	n_rq_h = r_rq_h;
 	if(branch_pc_valid && branch_mc && (r_mrec_cls[branch_bpu_idx] == BC_EXIT) && (n_rq_n != 5'd0))
@@ -1960,7 +1965,7 @@ module fe(clk,
 		  t_rs_ras = r_hand_ras[f];
 	       end
 	     else if((2'(f) < r_hand_n) && !r_hand_pla[f] && r_hand_setn[f] && (t_rq_n != 5'd0) &&
-		     (LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1)) == n_rq_h))
+		     (w_rq_last == n_rq_h))
 	       begin
 		  t_rs_npc = r_hand_npc[f];
 	       end
@@ -2012,20 +2017,20 @@ module fe(clk,
 	       end
 	     else if((2'(f) < r_hand_n) && !r_hand_pla[f] && r_hand_setv[f] && r_hand_exc[f] && (t_rq_n != 5'd0))
 	       begin
-		  r_rq_exc[LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1))] <= 1'b1;
-		  r_rq_ers[LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1))] <= r_hand_ers[f];
+		  r_rq_exc[w_rq_last] <= 1'b1;
+		  r_rq_ers[w_rq_last] <= r_hand_ers[f];
 	       end
 	     /* (a gfault sets the vector, the stack role and the npc together) */
 	     if(!t_rq_push[f] && (2'(f) < r_hand_n) && !r_hand_pla[f] && r_hand_setn[f] && (t_rq_n != 5'd0))
 	       begin
-		  r_rq_npc[LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1))] <= r_hand_npc[f];
+		  r_rq_npc[w_rq_last] <= r_hand_npc[f];
 	       end
 	  end
 	if(w_gtake && (t_rq_n != 5'd0))
 	  begin
-	     r_rq_npc[LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1))] <= w_gtgt;
-	     r_rq_exc[LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1))] <= 1'b1;
-	     r_rq_ers[LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1))] <= kf_known(t_kf_hand, 6'd48) ? kf_val(t_kf_hand, 6'd48) : 32'd0;
+	     r_rq_npc[w_rq_last] <= w_gtgt;
+	     r_rq_exc[w_rq_last] <= 1'b1;
+	     r_rq_ers[w_rq_last] <= kf_known(t_kf_hand, 6'd48) ? kf_val(t_kf_hand, 6'd48) : 32'd0;
 	  end
 	/* N7e: a gexit's bpu record has its routine's stack role */
 	for(int i = MRW0; i < 9; i++)
@@ -2052,7 +2057,7 @@ module fe(clk,
 	r_rs_npc <= t_rs_npc;
 	if(w_gtake && (t_rq_n != 5'd0))
 	  begin
-	     r_rq[LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1))][10:2] <= {w_gvv, w_gvec};
+	     r_rq[w_rq_last][10:2] <= {w_gvv, w_gvec};
 	  end
 	if(t_rq_sv)
 	  begin
@@ -2084,7 +2089,7 @@ module fe(clk,
 	  end
 	if(w_ptake)
 	  begin
-	     r_rq_fixo[LG_RQ'(r_rq_h + LG_RQ'(t_rq_n - 5'd1))] <= 1'b1;
+	     r_rq_fixo[w_rq_last] <= 1'b1;
 	  end
 	if(n_rs_new && restart_mc)
 	  begin
@@ -4142,7 +4147,7 @@ module fe(clk,
 	     /* one piece, or two: hand_over's cut (p1 lanes, then the rest) */
 	     w_hl_n = w_lw_two ? 2'd2 : 2'd1;
 	     w_hl_len[0] = 3'(w_lw_p1);
-	     w_hl_len[1] = 3'(w_lw_n - {1'b0, w_lw_p1});
+	     w_hl_len[1] = w_lw_n2[2:0];
 	     w_hl_span[0] = w_ss_c[0];   /* (N9: low68k's lanes at their slots, w_ss) */
 	     w_hl_span[1] = w_ss_c[1];
 	     w_hl_clen[0] = 3'd4;   /* (the slots count) */

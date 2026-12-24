@@ -106,12 +106,16 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
    logic [7:0] 	 t_tk, t_fl, t_ft, t_odd, t_cont;
    logic [3:0] 	 t_idx[8];                     /* the slot's place from the head */
    logic [BLK_W-1:0] t_b[8];
+   /* slots, and distances around the ring (3 bits: they wrap) */
+   logic [2:0] t_from_hd[8], t_at_hd[8], t_from_p[8], t_aq_s[4], t_p_adv, t_rs_d;
    always_comb
      begin
+	logic [2:0] d;
 	for(int s = 0; s < 8; s++)
 	  begin
 	     t_b[s] = q[BLK_W * s +: BLK_W];
-	     t_idx[s] = {1'b0, 3'(3'(s) - hd)};
+	     d = 3'(s) - hd;
+	     t_idx[s] = {1'b0, d};
 	     t_line[s] = t_b[s][O_LINE + 31:O_LINE];
 	     t_w[s] = {t_b[s][O_W + 31:O_W], t_b[s][O_W + 63:O_W + 32], t_b[s][O_W + 95:O_W + 64], t_b[s][O_W + 127:O_W + 96]};
 	     t_fo[s] = {t_b[s][O_FIN + 3:O_FIN + 1] == 3'd0, t_b[s][O_FIN + 3:O_FIN + 1]};
@@ -139,7 +143,8 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	t_npop = r_hd_v ? (hd - r_hd) : 3'd0;
 	for(int s = 0; s < 8; s++)
 	  begin
-	     t_popped[s] = 3'(3'(s) - r_hd) < t_npop;
+	     t_from_hd[s] = 3'(s) - r_hd;
+	     t_popped[s] = t_from_hd[s] < t_npop;
 	  end
      end
    always_comb
@@ -162,9 +167,10 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	t_l1_slot = hd;
 	for(int k = 7; k >= 0; k--)
 	  begin
-	     if(t_want[3'(hd + 3'(k))])
+	     t_at_hd[k] = hd + 3'(k);
+	     if(t_want[t_at_hd[k]])
 	       begin
-		  t_l1_slot = hd + 3'(k);
+		  t_l1_slot = t_at_hd[k];
 	       end
 	  end
 	t_l1_v = (t_want != 8'd0) && !rs_v;
@@ -302,11 +308,14 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
      begin
 	n_p_slot = jp_v ? (jp_ok ? t_j.ns : rs_slot) : t_adv ? t_s.ns : r_p_slot;
 	n_p_par = jp_v ? (jp_ok ? t_j.np : rs_par) : t_adv ? t_s.np : r_p_par;
+	t_p_adv = n_p_slot - r_p_slot;
+	t_rs_d = rs_slot - hd;
 	for(int s = 0; s < 8; s++)
 	  begin
-	     t_left[s] = 3'(3'(s) - r_p_slot) < 3'(n_p_slot - r_p_slot);
+	     t_from_p[s] = 3'(s) - r_p_slot;
+	     t_left[s] = t_from_p[s] < t_p_adv;
 	     t_free[s] = (r_dead[s] || t_left[s]) && (r_gone[s] || t_popped[s]);
-	     n_dead[s] = !reset && (rs_v ? (t_idx[s] < {1'b0, 3'(rs_slot - hd)}) : ((r_dead[s] || t_left[s]) && !t_free[s]));
+	     n_dead[s] = !reset && (rs_v ? (t_idx[s] < {1'b0, t_rs_d}) : ((r_dead[s] || t_left[s]) && !t_free[s]));
 	     n_cov[s] = (reset || rs_v || t_free[s]) ? 3'd0 : (t_l1_v && (t_l1_slot == 3'(s))) ? t_cov[s] : r_cov[s];
 	     n_gone[s] = !reset && !rs_v && (r_gone[s] || t_popped[s]) && !t_free[s];
 	  end
@@ -352,7 +361,8 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	/* the ring from the instruction's block on */
 	for(int i = 0; i < 4; i++)
 	  begin
-	     t_aq[BLK_W * i +: BLK_W] = t_b[3'(r_p_slot + 3'(i))];
+	     t_aq_s[i] = r_p_slot + 3'(i);
+	     t_aq[BLK_W * i +: BLK_W] = t_b[t_aq_s[i]];
 	  end
 	t_aqa = (qn > t_idx[r_p_slot]) ? (qn - t_idx[r_p_slot]) : 4'd0;
 	t_aqn = (t_aqa > 4'd4) ? 3'd4 : t_aqa[2:0];

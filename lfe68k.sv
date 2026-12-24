@@ -111,7 +111,9 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
       fr_in = (x >= 6'd32) && (x < 6'd50);
    endfunction
    function automatic logic [4:0] fr_i(input logic [5:0] x);
-      fr_i = 5'(x - 6'd32);
+      logic [5:0] t;
+      t = x - 6'd32;
+      fr_i = t[4:0];
    endfunction
    function automatic logic [7:0] fr_rd(input logic [5:0] x);
       fr_rd = fr_in(x) ? r_fr[fr_i(x)] : 8'hff;
@@ -126,6 +128,13 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
    lfe_u_t r_ins_u, n_ins_u;
    /* the hand */
    logic [7:0] r_h, n_h;
+   wire [7:0] w_k_p1 = r_k + 8'd1;
+   wire [7:0] w_k_m1 = r_k - 8'd1;
+   wire [7:0] w_j_m1 = r_j - 8'd1;
+   wire [7:0] w_n_m1 = r_n - 8'd1;
+   wire [7:0] w_s_p1 = r_s + 8'd1;
+   wire [7:0] w_s_m1 = r_s - 8'd1;
+   wire [7:0] w_h_p1 = r_h + 8'd1;
 
    /* ---- per-uop helpers (fe68k_scope.hh) ---- */
    function automatic uisa_dec_t at(input lfe_u_t u);
@@ -204,9 +213,16 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
       logic signed [31:0] d, upd;
       logic ta, nz;
       logic [5:0] b, data, kk, tot;
+      logic [5:0] n6, nm1, n2m1, n3m3, sh;   /* n, n - 1, 2n - 1, 3(n - 1), n - 1 - kk */
+      logic [31:0] i32;
       lfe_u_t p;
       o = uisa_attrs(u.op);
       n = o.mem_bytes;
+      n6 = {1'b0, n};
+      nm1 = n6 - 6'd1;
+      n2m1 = {n, 1'b0} - 6'd1;
+      n3m3 = {nm1[4:0], 1'b0} + nm1;
+      i32 = 32'd0;
       sz = (n == 5'd2) ? 4'd2 : 4'd0;
       wbf = lfe_wb(u.op);
       d = $signed(u.imm);
@@ -220,6 +236,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
       p = '0;
       tot = 6'd0;   /* the far address's ADDI is never the last step */
       kk = k - (ta ? 6'd1 : 6'd0);
+      sh = nm1 - kk;
       if(ta && (k == 6'd0))
 	begin
 	   p.op = UISA_ADDI; p.rd = MIS_TA; p.rs1 = u.rs1; p.imm = (wbf == 2'd2) ? 32'd0 : u.imm;
@@ -231,14 +248,15 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 		p.op = uisa_op_t'(o.load_signed ? lfe_byte_s(u.op) : lfe_byte_u(u.op)); p.rd = MIS_T0; p.rs1 = b;
 		p.imm = 32'(d); p.mis = 4'd8 | sz;
 	     end
-	   else if(kk <= 6'(3 * (int'(n) - 1)))
+	   else if(kk <= n3m3)
 	     begin
 		logic [5:0] q, i;
 		q = (kk - 6'd1) % 6'd3;
 		i = (kk - 6'd1) / 6'd3 + 6'd1;
+		i32 = {26'd0, i};
 		if(q == 6'd0)
 		  begin
-		     p.op = uisa_op_t'(lfe_byte_u(u.op)); p.rd = MIS_T1; p.rs1 = b; p.imm = 32'(d + $signed({26'd0, i}));
+		     p.op = uisa_op_t'(lfe_byte_u(u.op)); p.rd = MIS_T1; p.rs1 = b; p.imm = d + i32;
 		     p.mis = 4'd8 | 4'd4 | sz;
 		  end
 		else if(q == 6'd1)
@@ -247,33 +265,34 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 		  end
 		else
 		  begin
-		     p.op = UISA_OR; p.rd = (i == 6'(int'(n) - 1)) ? u.rd : MIS_T0; p.rs1 = MIS_T0; p.rs2 = MIS_T1;
+		     p.op = UISA_OR; p.rd = (i == nm1) ? u.rd : MIS_T0; p.rs1 = MIS_T0; p.rs2 = MIS_T1;
 		  end
 	     end
 	   else
 	     begin
 		p.op = UISA_MOV_32; p.rs2 = u.rd;
 	     end
-	   tot = (ta ? 6'd1 : 6'd0) + 6'd1 + 6'(3 * (int'(n) - 1)) + (nz ? 6'd1 : 6'd0);
+	   tot = (ta ? 6'd1 : 6'd0) + 6'd1 + n3m3 + (nz ? 6'd1 : 6'd0);
 	end
       else
 	begin
-	   if(kk < 6'(int'(n) - 1))
+	   if(kk < nm1)
 	     begin
-		p.op = UISA_SRLI; p.rd = MIS_T0 + kk; p.rs1 = data; p.imm = 32'(8 * (int'(n) - 1 - int'(kk)));
+		p.op = UISA_SRLI; p.rd = MIS_T0 + kk; p.rs1 = data; p.imm = {23'd0, sh, 3'd0};
 	     end
-	   else if(kk < 6'(2 * int'(n) - 1))
+	   else if(kk < n2m1)
 	     begin
 		logic [5:0] i;
-		i = kk - 6'(int'(n) - 1);
-		p.op = uisa_op_t'(lfe_byte_u(u.op)); p.rd = (i < 6'(int'(n) - 1)) ? MIS_T0 + i : data; p.rs1 = b;
-		p.imm = 32'(d + $signed({26'd0, i})); p.mis = 4'd8 | ((i != 6'd0) ? 4'd4 : 4'd0) | sz;
+		i = kk - nm1;
+		i32 = {26'd0, i};
+		p.op = uisa_op_t'(lfe_byte_u(u.op)); p.rd = (i < nm1) ? MIS_T0 + i : data; p.rs1 = b;
+		p.imm = d + i32; p.mis = 4'd8 | ((i != 6'd0) ? 4'd4 : 4'd0) | sz;
 	     end
 	   else
 	     begin
 		p.op = UISA_ADDI; p.rd = u.rs1; p.rs1 = u.rs1; p.imm = 32'(upd);
 	     end
-	   tot = (ta ? 6'd1 : 6'd0) + 6'(2 * int'(n) - 1) + ((wbf != 2'd0) ? 6'd1 : 6'd0);
+	   tot = (ta ? 6'd1 : 6'd0) + n2m1 + ((wbf != 2'd0) ? 6'd1 : 6'd0);
 	end
       split_step = {(k + 6'd1 == tot), p};
    endfunction
@@ -289,10 +308,10 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 	case(r_st)
 	  S_SK_I, S_CH_P2I, S_CH_FR: t_ra = r_i;
 	  S_SK_SCAN, S_SK_DOK, S_SK_NF, S_REN, S_CH_FRCP, S_CH_FRW: t_ra = r_j;
-	  S_SK_MOVE, S_DEL: t_ra = 8'(r_k + 8'd1);
-	  S_INS: t_ra = 8'(r_k - 8'd1);
-	  S_LCS: t_ra = 8'(r_j - 8'd1);
-	  S_REN_E, S_CH_FR0: t_ra = 8'(r_n - 8'd1);
+	  S_SK_MOVE, S_DEL: t_ra = w_k_p1;
+	  S_INS: t_ra = w_k_m1;
+	  S_LCS: t_ra = w_j_m1;
+	  S_REN_E, S_CH_FR0: t_ra = w_n_m1;
 	  S_HAND: t_ra = r_h;
 	  default: t_ra = r_k;
 	endcase
@@ -733,7 +752,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 	  /* ---- erase at del_at: shift down ---- */
 	  S_DEL:
 	    begin
-	       if(8'(r_k + 8'd1) >= r_n)
+	       if(w_k_p1 >= r_n)
 		 begin
 		    n_n = r_n - 8'd1;
 		    n_st = r_ret;
@@ -793,7 +812,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 			 if(fr_in(fld[q]) && writes_r(w_k, fld[q]) && ((r_k == 8'd0) || (r_fw[fr_i(fld[q])] == 8'hff))) n_fw[fr_i(fld[q])] = r_k;
 		      end
 		    n_k = r_k + 8'd1;
-		    if(8'(r_k + 8'd1) >= r_n)
+		    if(w_k_p1 >= r_n)
 		      begin
 			 n_st = r_ret;
 		      end
@@ -804,7 +823,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 	       if((r_core <= 8'(FMAX)) && (r_nst <= 8'(FSTO)))
 		 begin
 		    n_end = '0;
-		    n_end[8'(r_n - 8'd1)] = 1'b1;
+		    n_end[w_n_m1] = 1'b1;
 		    n_h = 8'd0;
 		    n_st = S_HAND;
 		 end
@@ -889,7 +908,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 	       if((r_core <= 8'(FMAX)) && (r_nst <= 8'(FSTO)))
 		 begin
 		    n_end = '0;
-		    n_end[8'(r_n - 8'd1)] = 1'b1;
+		    n_end[w_n_m1] = 1'b1;
 		    n_why = 3'd3;   /* (one chunk after the cut: chunk_flow's P4) */
 		    n_st = S_CH_FINAL;
 		 end
@@ -925,9 +944,9 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 		      begin
 			 if(r_s > 8'd0)
 			   begin
-			      n_end[8'(r_s - 8'd1)] = 1'b1;
+			      n_end[w_s_m1] = 1'b1;
 			   end
-			 n_end[8'(r_n - 8'd1)] = 1'b1;
+			 n_end[w_n_m1] = 1'b1;
 		      end
 		    n_k = 8'd0;
 		    n_c = 8'd0;
@@ -947,14 +966,14 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 		      begin
 			 if(r_first && (r_k == r_g0))
 			   begin
-			      n_end[8'(r_k - 8'd1)] = 1'b1;
+			      n_end[w_k_m1] = 1'b1;
 			      n_first = 1'b0;
 			      cur = 8'd0;
 			      cst = 8'd0;
 			   end
 			 if((cur + {6'd0, lfe_core(w_k.op)} > 8'(FMAX)) || (cst + (op_is_store(w_k.op) ? 8'd1 : 8'd0) > 8'(FSTO)))
 			   begin
-			      n_end[8'(r_k - 8'd1)] = 1'b1;
+			      n_end[w_k_m1] = 1'b1;
 			      n_first = 1'b0;
 			      cur = 8'd0;
 			      cst = 8'd0;
@@ -974,7 +993,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 		    if(!r_flag)
 		      begin
 			 n_end = '0;
-			 n_end[8'(r_n - 8'd1)] = 1'b1;
+			 n_end[w_n_m1] = 1'b1;
 			 n_why = 3'd3;
 			 n_st = S_CH_FINAL;
 		      end
@@ -994,7 +1013,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 	    end
 	  S_C_NEXT:
 	    begin
-	       if(8'(r_s + 8'd1) < r_n)
+	       if(w_s_p1 < r_n)
 		 begin
 		    n_s = r_s + 8'd1;
 		    n_st = S_CH_CUTS;
@@ -1345,10 +1364,10 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 			 l.ptgt = r_npc;
 			 l.mc = r_mc;
 			 l.eoi = r_end[r_h];
-			 l.iend = !r_mc && (r_h == 8'(r_n - 8'd1));
+			 l.iend = !r_mc && (r_h == w_n_m1);
 			 l.frec = r_frec;
 			 l.tag = r_tag + 64'(r_h);
-			 if((r_h == 8'(r_n - 8'd1)) && (op_cti(w_rd.op) != 4'd0))
+			 if((r_h == w_n_m1) && (op_cti(w_rd.op) != 4'd0))
 			   begin
 			      l.pred = r_pred;
 			      l.ptgt = r_ptgt;
@@ -1360,7 +1379,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 			 n_pn = r_pn + 3'd1;
 			 n_pcl = r_pcl + cu;
 			 n_h = r_h + 8'd1;
-			 n_prdy = r_end[r_h] || (r_pn == 3'd3) || (8'(r_h + 8'd1) >= r_n);
+			 n_prdy = r_end[r_h] || (r_pn == 3'd3) || (w_h_p1 >= r_n);
 		      end
 		 end
 	    end

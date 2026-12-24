@@ -78,6 +78,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    output fe_cslot_t d_slot[2];  /* lane 2*d_half + j's core slot (u's flow bits are the packer's) */
    output logic d_lv[2];
    output logic [2:0] d_nfield;      /* field uops written, on the entry's last half (the model's pops) */
+   wire [2:0] w_hand_last = hand_clen - 3'd1;
 
    /* the queue */
    /* W2c: the entries' bodies are LUT RAM, written at the tail, read at the
@@ -213,7 +214,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    always_comb
      begin
 	logic [LG_NQ-1:0] e;
-	logic [2:0] n, fs;
+	logic [2:0] n, fs, t_nm1;
 	logic [2:0] t_fs[4];
 	logic [1:0] k;
 	logic lwb2, dv, wb2, cend;
@@ -225,7 +226,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	wb2 = 1'b0;
 	cend = 1'b0;
 	fs = 3'd0;
-	lwb2 = w_row[t_rk[2'(n - 3'd1)]].wb2;
+	t_nm1 = n - 3'd1;
+	lwb2 = w_row[t_rk[t_nm1[1:0]]].wb2;
 	for(int r = 0; r < 4; r++)
 	  begin
 	     /* (a writeback store's second row, and an idx's second and
@@ -367,7 +369,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	     n_sys[r_tail[LG_NQ-1:0]] = hand_sys;
 	     n_flen[r_tail[LG_NQ-1:0]] = hand_len;
 	     n_clen[r_tail[LG_NQ-1:0]] = hand_clen;
-	     n_eoi[r_tail[LG_NQ-1:0]] = hand_pla | hand_uop[2'(hand_clen - 3'd1)].eoi;
+	     n_eoi[r_tail[LG_NQ-1:0]] = hand_pla | hand_uop[w_hand_last[1:0]].eoi;
 	     n_tail = r_tail + 1'b1;
 	  end
      end

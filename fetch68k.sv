@@ -292,6 +292,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    logic [3:0] 	 t_a_qn;
    logic [2:0] 	 t_a_hd;
    logic [2:0] 	 t_p, t_rel;
+   logic [2:0] 	 t_js, t_is, t_slot_m1;   /* slots (3 bits: they wrap) */
    blk_t 	 t_a_q[NQ];
    hist_t 	 t_a_spec;
    logic [31:0]  t_a_fpc;
@@ -410,6 +411,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	t_b = '0;
 	t_kill = f_v && f_tag[4] && r_f[0].nc;   /* (an uncached fill's fault stops fetch) */
 	t_slot = r_hd + r_qn[2:0];
+	t_slot_m1 = t_slot - 3'd1;
 	t_rsh = r_spec;
 	t_bs = r_spec;
 	t_bfpc = r_fpc;
@@ -608,7 +610,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       t_k = 3'd0;
 		       for(int j = 0; j < 4; j++)
 			 begin
-			    if((3'(j) == t_k) && ({1'b0, t_k} < n_qn) && t_pf[3'(n_hd + 3'(j))])
+			    t_js = n_hd + 3'(j);
+			    if((3'(j) == t_k) && ({1'b0, t_k} < n_qn) && t_pf[t_js])
 			      begin
 				 t_k = t_k + 3'd1;
 			      end
@@ -703,7 +706,8 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	t_a_hd = n_hd;
 	for(int i = 0; i < NQ; i++)
 	  begin
-	     t_a_q[i] = n_q[3'(n_hd + 3'(i))];
+	     t_is = n_hd + 3'(i);
+	     t_a_q[i] = n_q[t_is];
 	  end
 	t_a_spec = n_spec;
 	t_a_fpc = n_fpc;
@@ -715,7 +719,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     t_bfpc = w_rs ? w_rs_pc : r_fpc;
 	     t_can = !w_stopped && (t_bfpc[31:4] != 28'hfffffff) &&
 		     (w_rs ? r_lk_rs : (!r_hold && !t_kill && (r_lk_tag == r_tag) &&
-					((r_qn == 4'd0) || !r_q[3'(t_slot - 3'd1)].fault)));
+					((r_qn == 4'd0) || !r_q[t_slot_m1].fault)));
 	     if(r_lk && t_can && (r_lk_start == t_bfpc))
 	       begin
 		  t_b = '0;

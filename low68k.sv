@@ -174,7 +174,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    always_comb
      begin
 	logic [4:0] bo, bw;
-	logic [5:0] bn;
+	logic [5:0] bn, t_bnm1;
 	t_e = w[15:0];
 	t_xi = xidx[op];
 	xi = t_xi;
@@ -185,6 +185,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	bo = t_e[10:6];
 	bw = t_e[4:0];
 	bn = (6'({3'd0, bo[2:0]}) + ((bw == 5'd0) ? 6'd32 : 6'(bw)) + 6'd7) >> 3;
+	t_bnm1 = bn - 6'd1;
 	if((op[15:11] == 5'b11101) && (op[7:6] == 2'b11) && !t_e[11] && !t_e[5])
 	  begin
 	     /* a bitfield, immediate offset and width: by the bytes it touches */
@@ -195,7 +196,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	       end
 	     else
 	       begin
-		  t_xv = ((bw == 5'd0) && (bo[2:0] == 3'd0)) ? 4'd4 : 4'(bn - 6'd1);
+		  t_xv = ((bw == 5'd0) && (bo[2:0] == 3'd0)) ? 4'd4 : t_bnm1[3:0];
 		  t_xv_ok = ((bw == 5'd0) && (bo[2:0] == 3'd0)) || (bn <= 6'd4);
 	       end
 	     t_xreg = 6'd32 + {3'd0, t_e[14:12]};

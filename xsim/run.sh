@@ -24,6 +24,8 @@ sed "s/^module low68k(/module low68k_core(/" low68k.sv > low68k_core.sv
 sed "s/^module lw68k(/module lw68k_core(/" lw68k.sv > lw68k_core.sv
 for f in $(cat svs.txt); do
   case $f in low68k.sv|uisa_gop.sv) continue ;; esac
+  # (up to 0.7 GB each)
+  while [ $(jobs -rp | wc -l) -ge 6 ]; do wait -n; done
   sv2v -D=FPGA -I. uisa_pkg.sv uisa_gop.sv "$f" > "v/${f%.sv}.v" &
 done
 wait

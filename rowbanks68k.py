@@ -46,9 +46,8 @@ def write_rom_module(path, module, values, ndigits, who, table):
         o.append("       default: r_b%d <= '0;" % b)
         o.append("     endcase")
         o.append("   assign w_b[%d] = r_b%d;" % (b, b))
-    o.append("   always_comb")
-    o.append("     for(int k = 0; k < %d; k++)" % NQ)
-    o.append("       q[k] = w_b[3'(r_lo + 3'(k))];")
+    o += ["   always_comb", "     begin", "\tlogic [2:0] s;", "\tfor(int k = 0; k < %d; k++)" % NQ, "\t  begin",
+          "\t     s = r_lo + 3'(k);   /* (wraps) */", "\t     q[k] = w_b[s];", "\t  end", "     end"]
     o.append("endmodule")
     with open(path, "w") as f:
         f.write("\n".join(o) + "\n")

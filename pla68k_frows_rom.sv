@@ -3700,6 +3700,12 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
      endcase
    assign w_b[7] = r_b7;
    always_comb
-     for(int k = 0; k < 6; k++)
-       q[k] = w_b[3'(r_lo + 3'(k))];
+     begin
+	logic [2:0] s;
+	for(int k = 0; k < 6; k++)
+	  begin
+	     s = r_lo + 3'(k);   /* (wraps) */
+	     q[k] = w_b[s];
+	  end
+     end
 endmodule
