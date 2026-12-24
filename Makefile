@@ -167,7 +167,7 @@ uisa_machine.o: $(UISA_DIR)/model/uisa_machine.cc $(UISA_DIR)/build/uisa_flows.i
 # zero-divide assist's divw)
 fe68k_mcsym.inc: $(UISA_DIR)/build/uisa_millicode.map
 	awk 'BEGIN { print "// generated from $(UISA_DIR)/build/uisa_millicode.map by the Makefile: do not edit" } \
-	     { if (!($$2 in s)) { s[$$2] = 1; printf "static const uint32_t MC_SYM_%s = 0x%s;\n", $$2, $$1 } }' $< > $@
+	     { if ($$2 !~ /[.]/ && !($$2 in s)) { s[$$2] = 1; printf "static const uint32_t MC_SYM_%s = 0x%s;\n", $$2, $$1 } }' $< > $@
 
 fe68k.o: fe68k.cc fe68k.hh fe68k_scope.hh fe68k_mc.hh fe68k_mcsym.inc machine.vh $(UISA_DIR)/build/uisa_millicode.inc
 	$(CXX) -MMD $(UISA_MODEL_FLAGS) -c $<
