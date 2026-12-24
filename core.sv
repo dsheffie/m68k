@@ -6271,6 +6271,24 @@ module core(clk,
      end
 `endif
 
+   /* W3 (FE68K.md "Milestone 2"): with TC.E set a probe may walk the
+    * 68040 tables, which only the l1d can (mmu040.sv): it goes to the LSU
+    * (exec.sv w_mp_*), its rd from the mem PRF pool.  TC is final here: a
+    * CSR write serializes, so nothing younger is allocated before it has
+    * executed.  With TC.E clear a probe stays in the ALU (exec.sv w_pr_*) */
+   function automatic uop_t probe_lsu(input uop_t u, input logic tce);
+      logic m;
+      m = (u.op == U_PROBE) & tce;
+      probe_lsu = u;
+      probe_lsu.is_int = u.is_int & !m;
+      probe_lsu.is_mem = u.is_mem | m;
+   endfunction
+   /* assigns, not in the block below: it reads t_clr_dq and t_alloc, which come
+    * from t_uop, and a default then an overwrite there loops forever in an
+    * event-driven simulator (XSIM) */
+   assign t_uop = probe_lsu(t_dq_rd[r_dq_head_ptr[0]], g_mmu_regs.tc[15]);
+   assign t_uop2 = probe_lsu(t_dq_rd[r_dq_next_head_ptr[0]], g_mmu_regs.tc[15]);
+
    always_comb
      begin
 	t_push_n = 3'd0;
@@ -6288,24 +6306,6 @@ module core(clk,
 	
 	n_dq_cnt = r_dq_cnt;
 		
-	t_uop = t_dq_rd[r_dq_head_ptr[0]];
-	t_uop2 = t_dq_rd[r_dq_next_head_ptr[0]];
-	/* W3 (FE68K.md "Milestone 2"): with TC.E set a probe may walk the
-	 * 68040 tables, which only the l1d can (mmu040.sv): it goes to the LSU
-	 * (exec.sv w_mp_*), its rd from the mem PRF pool.  TC is final here: a
-	 * CSR write serializes, so nothing younger is allocated before it has
-	 * executed.  With TC.E clear a probe stays in the ALU (exec.sv w_pr_*) */
-	if((t_uop.op == U_PROBE) && g_mmu_regs.tc[15])
-	  begin
-	     t_uop.is_int = 1'b0;
-	     t_uop.is_mem = 1'b1;
-	  end
-	if((t_uop2.op == U_PROBE) && g_mmu_regs.tc[15])
-	  begin
-	     t_uop2.is_int = 1'b0;
-	     t_uop2.is_mem = 1'b1;
-	  end
-	
 	for(integer k = 0; k < 2; k = k + 1)
 	  begin
 	     t_dq_push[k] = fe_uop[k];

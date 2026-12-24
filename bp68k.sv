@@ -94,6 +94,7 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
 
    /* ---- the flops: the reset sweep's row, the BTB's round-robin way ---- */
    logic [LG_BASE_L-1:0] r_init;
+   logic 		 r_reset;   /* reset a cycle ago: the sweep starts at row 0 */
    logic [1:0] 		  r_brr;
 
    /* the model's fold (dirp_t::fold): the len-bit history xored in w-bit chunks */
@@ -472,10 +473,15 @@ module bp68k #(parameter logic [27:0] KX = 28'd0)
    /* the training's stages; the reset sweep's row; the BTB's round robin */
    always_ff@(posedge clk)
      begin
+	r_reset <= reset;
 	if(reset)
 	  begin
 	     r_u1_v <= 1'b0;
-	     r_init <= r_init + 1'b1;
+	     r_init <= '0;
+	     if(r_reset)
+	       begin
+		  r_init <= r_init + 1'b1;
+	       end
 	     r_brr <= 2'd0;
 	  end
 	else

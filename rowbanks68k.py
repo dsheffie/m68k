@@ -34,7 +34,9 @@ def write_rom_module(path, module, values, ndigits, who, table):
     for b in range(NBANK):
         o.append("   /* bank %d: row %d + 8i at i, read at the row of a .. a + 7 in this bank */" % (b, b))
         o.append("   (* rom_style = \"block\" *) logic [W-1:0] r_b%d;" % b)
-        o.append("   wire [11:0] w_a%d = a + 12'(3'(3'd%d - a[2:0]));" % (b, b))
+        # two wires: XSIM 2025.1 drops the inner cast of 12'(3'(x - y))
+        o.append("   wire [2:0]  w_d%d = 3'd%d - a[2:0];" % (b, b))
+        o.append("   wire [11:0] w_a%d = a + {9'd0, w_d%d};" % (b, b))
         o.append("   always_ff@(posedge clk)")
         o.append("     case(w_a%d[11:3])" % b)
         for i in range(DEPTH // NBANK):

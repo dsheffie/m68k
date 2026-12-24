@@ -205,9 +205,12 @@ module l1d(clk,
    input logic 			     ser_order;
    input logic [`LG_ROB_ENTRIES-1:0] ser_first_ptr;
    /* rob_one_insn's "every uop of the one instruction is non-speculative",
-    * narrowed in a re-run to the oldest not done */
-   function automatic logic w_one_insn_ok(input logic [`LG_ROB_ENTRIES-1:0] p);
-      return rob_one_insn & (!ser_order | (p == ser_first_ptr));
+    * narrowed in a re-run to the oldest not done.  All it reads is an argument:
+    * an assign that calls it waits only on what the call names (XSIM held the
+    * old value when rob_one_insn rose) */
+   function automatic logic w_one_insn_ok(input logic [`LG_ROB_ENTRIES-1:0] p, input logic one, input logic ord,
+					  input logic [`LG_ROB_ENTRIES-1:0] first);
+      return one & (!ord | (p == first));
    endfunction
    input logic [(1<<`LG_ROB_ENTRIES)-1:0] head_insn_mask;   /* core.sv: the head instruction's ROB entries */
    
@@ -1522,7 +1525,7 @@ endfunction
    always_ff@(posedge clk)
      begin
 	if(!reset && (r_state == ACTIVE) && (n_state == INJECT_UNCACHE_LOAD) &&
-	   !(head_of_rob_ptr_valid && ((head_of_rob_ptr == r_req.rob_ptr) | w_one_insn_ok(r_req.rob_ptr))))
+	   !(head_of_rob_ptr_valid && ((head_of_rob_ptr == r_req.rob_ptr) | w_one_insn_ok(r_req.rob_ptr, rob_one_insn, ser_order, ser_first_ptr))))
 	  begin
 	     $display("[UCSPEC] cyc=%0d speculative uncached load pa=%x rob_ptr=%0d head=%0d",
 		      r_cycle, r_req.addr, r_req.rob_ptr, head_of_rob_ptr);
@@ -2500,10 +2503,10 @@ endfunction
 `endif
    /* the queued head op is non-speculative: at the ROB head, or everything left
     * is dead (drain) */
-   wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == t_mem_head.rob_ptr) | w_one_insn_ok(t_mem_head.rob_ptr)) : 1'b0) |
+   wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == t_mem_head.rob_ptr) | w_one_insn_ok(t_mem_head.rob_ptr, rob_one_insn, ser_order, ser_first_ptr)) : 1'b0) |
 			    drain_ds_complete;
    /* the port-2 op is non-speculative (same test as w_uncachable_req) */
-   wire	w_req2_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == r_req2.rob_ptr) | w_one_insn_ok(r_req2.rob_ptr)) : 1'b0) |
+   wire	w_req2_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == r_req2.rob_ptr) | w_one_insn_ok(r_req2.rob_ptr, rob_one_insn, ser_order, ser_first_ptr)) : 1'b0) |
 			 drain_ds_complete;
    /* CACHE hit ops are serializing (the LSU issues one only when it is the oldest
     * memory op and holds everything younger): admit it only when non-speculative,
@@ -2517,7 +2520,7 @@ endfunction
     * so nothing older can be queued behind them. */
    wire	w_uncachable_req = (core_mem_req_valid & (((core_mem_req.cached==1'b0) & !core_mem_req.lsu_hold) |
 						   w_fence_load | w_serialize_all | w_chop_req)) ?
-	(((head_of_rob_ptr_valid ? ((head_of_rob_ptr == core_mem_req.rob_ptr) | w_one_insn_ok(core_mem_req.rob_ptr)) : 1'b0) | drain_ds_complete)): 1'b1;
+	(((head_of_rob_ptr_valid ? ((head_of_rob_ptr == core_mem_req.rob_ptr) | w_one_insn_ok(core_mem_req.rob_ptr, rob_one_insn, ser_order, ser_first_ptr)) : 1'b0) | drain_ds_complete)): 1'b1;
 `ifdef VERILATOR
    /* FLOW SPLIT (uop.vh eoi): the non-speculative point is the plain ROB
     * head (or any uop of a serialized instruction, rob_one_insn), so an op that
@@ -3422,6 +3425,7 @@ endfunction
 	  INIT_CACHE:
 	    begin
 	       t_cache_idx = r_cache_idx + 'd1;
+	       t_mark_invalid = 1'b1;   /* every set, the last one included (as rv64core nu_l1d) */
 	       if(r_cache_idx == (L1D_NUM_SETS-1))
 		 begin
 		    //$display("flush done at cycle %d", r_cycle);
@@ -3430,7 +3434,6 @@ endfunction
 		 end
 	       else
 		 begin
-		    t_mark_invalid = 1'b1;
 		    t_cache_idx = r_cache_idx + 'd1;		    
 		 end
 	    end

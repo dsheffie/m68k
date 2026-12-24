@@ -253,6 +253,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    ft_t 	 r_ft[(1<<LG_FT)-1:0];
    ft_t 	 t_ft, n_fw, r_fw;
    logic [LG_FT-1:0] w_ft_ix, r_fw_ix;
+   logic 	 r_reset;   /* reset a cycle ago: the sweep starts at row 0 */
    logic [FTAG_W-1:0] w_ft_tag;
    logic 	 n_fw_v, r_fw_v, t_ft_hit, t_chain, t_room, t_gsr, t_go;
    logic [31:0]  t_ia;
@@ -266,9 +267,22 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    assign w_ft_tag = r_lk_start[17:6] ^ {r_lk_start[23:18], r_lk_start[29:24]};
    always_ff@(posedge clk)
      begin
-	r_fw_v <= !reset && n_fw_v;
-	r_fw <= n_fw;
-	r_fw_ix <= w_ft_ix;
+	/* reset sweeps zeros through the table, a row a cycle, as bp68k's does */
+	r_fw_v <= reset || n_fw_v;
+	r_fw <= reset ? '0 : n_fw;
+	r_reset <= reset;
+	if(!reset)
+	  begin
+	     r_fw_ix <= w_ft_ix;
+	  end
+	else if(r_reset)
+	  begin
+	     r_fw_ix <= r_fw_ix + 1'b1;
+	  end
+	else
+	  begin
+	     r_fw_ix <= '0;
+	  end
 	if(r_fw_v)
 	  begin
 	     r_ft[r_fw_ix] <= r_fw;
@@ -338,6 +352,12 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    logic [2:0] 	 t_ncond, t_lcls;
    logic 	 t_ltk;
    logic [31:0]  t_lend;
+   /* what the pop and the RTL take's steer (r_rx_cmd[0]) need of each ring
+    * slot, from the registers, before the pop says which slot is the head:
+    * the block is done by the pop's end (t_pf; t_pl: it would be, run to its
+    * line's end), its history at the steer's point (t_sum) */
+   logic [NQ-1:0] t_pf, t_pl;
+   hsum_t 	 t_sum[NQ];
 
    always_comb
      begin
@@ -380,6 +400,13 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     n_f[i] = r_f[i];
 	  end
 	t_h = r_spec;
+	for(int i = 0; i < NQ; i++)
+	  begin
+	     t_pl[i] = (r_q[i].line + 32'd16) <= r_dt_end;
+	     t_pf[i] = r_q[i].filled && !r_q[i].taken && (r_q[i].fin <= r_dt_end);
+	     t_sum[i] = h_sum(r_q[i], (r_rx_cmd[0][3:0] == 4'd3) ? r_rx_cmd[0][127:96] : r_rx_cmd[0][63:32],
+			      r_rx_cmd[0][3:0] == 4'd3);
+	  end
 	t_b = '0;
 	t_kill = f_v && f_tag[4] && r_f[0].nc;   /* (an uncached fill's fault stops fetch) */
 	t_slot = r_hd + r_qn[2:0];
@@ -523,7 +550,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 			 end
 		       t_p = n_hd + t_k;
 		       t_b = n_q[t_p];
-		       t_h = h_at(n_spec, t_b, t_e, t_rincl);
+		       t_h = (c == 8) ? h_do(n_spec, t_sum[t_p]) : h_at(n_spec, t_b, t_e, t_rincl);
 		       if(t_rhop == 2'd1)
 			 begin
 			    t_h = h_push(t_h, t_e);
@@ -547,6 +574,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       n_q[t_p].taken = t_b.taken;
 		       n_q[t_p].target = t_b.target;
 		       n_q[t_p].fin = t_b.fin;
+		       t_pf[t_p] = t_b.filled && !t_rtk && t_pl[t_p];
 		       n_qn = t_k + 3'd1;
 		       n_fr_tail = t_b.frec + 5'd1;
 		       n_spec = t_h;
@@ -560,7 +588,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       /* steer: every block goes, history = the decode point's (v: dpc) */
 		       if(n_qn != 4'd0)
 			 begin
-			    n_spec = h_at(n_spec, n_q[n_hd], t_v, 1'b1);
+			    n_spec = (c == 8) ? h_do(n_spec, t_sum[n_hd]) : h_at(n_spec, n_q[n_hd], t_v, 1'b1);
 			    n_fr_tail = n_q[n_hd].frec + 5'd1;
 			 end
 		       n_qn = 4'd0;
@@ -576,12 +604,11 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		  else if(t_op == 4'd5)
 		    begin
 		       /* H3: pop the head blocks filled, not ending taken, and
-			* ending by e (fe68k.cc pop_done) */
+			* ending by e (fe68k.cc pop_done; c is 7: t_pf) */
 		       t_k = 3'd0;
 		       for(int j = 0; j < 4; j++)
 			 begin
-			    if((3'(j) == t_k) && ({1'b0, t_k} < n_qn) && n_q[3'(n_hd + 3'(j))].filled &&
-			       !n_q[3'(n_hd + 3'(j))].taken && (n_q[3'(n_hd + 3'(j))].fin <= t_e))
+			    if((3'(j) == t_k) && ({1'b0, t_k} < n_qn) && t_pf[3'(n_hd + 3'(j))])
 			      begin
 				 t_k = t_k + 3'd1;
 			      end
@@ -907,6 +934,18 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
      end
 
 `ifdef VERILATOR
+   /* t_sum reads the ring before decode's own commands: a resteer cuts a
+    * block's records, so none comes with the RTL take's steer or cut, whose
+    * direction is not taken */
+   always_ff@(posedge clk)
+     begin
+	if(!reset && cmd_v && (((r_rx_cmd[0][3:0] == 4'd2) && (r_rx_cmd[0][12:8] != 5'd0)) ||
+			       ((r_rx_cmd[0][3:0] != 4'd0) && r_dt_v && r_dt_rs)))
+	  begin
+	     $display("FETCH68K: a resteer with the RTL take's command");
+	     $stop;
+	  end
+     end
    longint r_ft_blk = 0, r_ft_ovr = 0;
    always_ff@(posedge clk)
      begin

@@ -218,6 +218,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
       nz = o.writes_nzvc;
       data = (wbf != 2'd0) ? u.rs2 : u.rd;
       p = '0;
+      tot = 6'd0;   /* the far address's ADDI is never the last step */
       kk = k - (ta ? 6'd1 : 6'd0);
       if(ta && (k == 6'd0))
 	begin
@@ -784,10 +785,12 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 		    if(ov.reads_nzvc && (n_frn == 8'hff)) n_frn = r_k;
 		    if(ov.reads_x && (n_frx == 8'hff)) n_frx = r_k;
 		    fld[0] = w_k.rd; fld[1] = w_k.rs1; fld[2] = w_k.rs2;
+		    /* (the registered tables, all empty at the first uop: a register
+		     * named twice is written the same r_k twice) */
 		    for(int q = 0; q < 3; q++)
 		      begin
-			 if(fr_in(fld[q]) && reads_r(w_k, fld[q]) && (n_fr[fr_i(fld[q])] == 8'hff)) n_fr[fr_i(fld[q])] = r_k;
-			 if(fr_in(fld[q]) && writes_r(w_k, fld[q]) && (n_fw[fr_i(fld[q])] == 8'hff)) n_fw[fr_i(fld[q])] = r_k;
+			 if(fr_in(fld[q]) && reads_r(w_k, fld[q]) && ((r_k == 8'd0) || (r_fr[fr_i(fld[q])] == 8'hff))) n_fr[fr_i(fld[q])] = r_k;
+			 if(fr_in(fld[q]) && writes_r(w_k, fld[q]) && ((r_k == 8'd0) || (r_fw[fr_i(fld[q])] == 8'hff))) n_fw[fr_i(fld[q])] = r_k;
 		      end
 		    n_k = r_k + 8'd1;
 		    if(8'(r_k + 8'd1) >= r_n)

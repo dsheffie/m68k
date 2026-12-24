@@ -51,8 +51,8 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
     * settles; the lowering takes three more, the field uops (r_f_*), the resolved flow (r_iv .. r_iw)
     * and its outputs (ok, lok, lmulti, n, p1, u_*, cls, direct) registered
     * (FE68K.md "Timing": the take does not wait on the lowering's logic).  They are this input's
-    * when rdy.  A flow with a full-format index word takes one more (its scan
-    * is registered: r_scan).  xsel and xdef are the instruction's from its
+    * when rdy.  A flow with a full-format index word takes two more (its scan
+    * is registered, a word a cycle: r_scan1, r_scan).  xsel and xdef are the instruction's from its
     * second cycle, clear in its first (the take does not wait on the variant's
     * choice); xi .. xreg2 are not registered */
    input logic held;                     /* the next cycle's instruction is this one, with the same words */
@@ -130,15 +130,18 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    logic t_ifull[NI];
    logic [31:0] t_bd[NI], t_od[NI];
    logic [175:0] t_words;
-   logic [4:0] t_fo[2];
-   int t_fb[2], t_fn, t_fextra;
-   logic t_push, t_full, t_resv;
+   logic t_push, t_full;
    /* the scan's result, registered, and what the immediates use of it */
    logic [4:0] r_so[2], w_fo[2];
    logic [4:0] r_sb[2], w_fb[2];
    logic [1:0] r_sn, w_fn;
    logic [5:0] r_sextra, w_fextra;
-   logic r_sresv, r_scan, t_any;
+   logic r_sresv, r_scan, r_scan1, t_any;
+   /* the scan's first full word (t_any: there is one) and, a cycle later, its second */
+   logic [2:0] t_k0, r_k0;
+   logic [4:0] t_o0, t_o1, r_o0, r_b0;
+   int t_b0, t_b1;
+   logic t_two, r_any, r_rv0;
    /* N6: the XSEL selection (uisa select_flow): the variant, its rows, the
     * extension word's registers */
    logic [9:0] t_xi;
@@ -154,7 +157,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    logic t_bad0;
    /* the expansion: three slots per input uop, then packed (t_l, t_n) */
    lslot_t t_s[NS];
-   int t_rank[NS];
+   logic [4:0] t_rank[NS];
    lslot_t t_l[NO];
    int t_n;
    logic t_bad1;
@@ -294,74 +297,64 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	     r_f_op[k] <= t_op[k];
 	  end
      end
+   /* scan_full: the first full word sits at its own offset; the words after
+    * it move by its displacements' bytes, and there are at most two */
    always_comb
      begin
-	logic [4:0] a;
 	logic [15:0] x;
-	int nb;
-	a = 5'd0;
 	x = 16'd0;
-	nb = 0;
-	for(int i = 0; i < 10; i++)
+	t_words = {w, op};
+	t_any = 1'b0;
+	t_k0 = 3'd0;
+	t_o0 = 5'd0;
+	t_b0 = 0;
+	for(int k = NI - 1; k >= 0; k--)
 	  begin
-	     t_words[16 * (i + 1) +: 16] = w[16 * i +: 16];
-	  end
-	t_words[15:0] = op;
-	t_resv = 1'b0;
-	t_fn = 0;
-	t_fextra = 0;
-	t_fo[0] = 5'd0;
-	t_fo[1] = 5'd0;
-	t_fb[0] = 0;
-	t_fb[1] = 0;
-	/* scan_full */
-	for(int k = 0; k < NI; k++)
-	  begin
-	     a = 5'(r_f_pu[k].ioff) + ((t_fn > 0) && (5'(r_f_pu[k].ioff) > t_fo[0]) ? 5'(t_fb[0]) : 5'd0) +
-		 ((t_fn > 1) && (5'(r_f_pu[k].ioff) > t_fo[1]) ? 5'(t_fb[1]) : 5'd0);
-	     x = word_at(a, t_words);
-	     nb = disp_bytes(x);
-	     if(r_f_idx[k] && (t_fn < 2) && x[8])
+	     x = word_at(5'(r_f_pu[k].ioff), t_words);
+	     if(r_f_idx[k] && x[8])
 	       begin
-		  t_resv = t_resv || (nb < 0);
-		  if(t_fn == 0)
-		    begin
-		       t_fo[0] = 5'(r_f_pu[k].ioff);
-		       t_fb[0] = (nb < 0) ? 0 : nb;
-		    end
-		  else
-		    begin
-		       t_fo[1] = 5'(r_f_pu[k].ioff);
-		       t_fb[1] = (nb < 0) ? 0 : nb;
-		    end
-		  t_fn = t_fn + 1;
-		  t_fextra = t_fextra + ((nb < 0) ? 0 : nb);
+		  t_any = 1'b1;
+		  t_k0 = 3'(k);
+		  t_o0 = 5'(r_f_pu[k].ioff);
+		  t_b0 = disp_bytes(x);
 	       end
 	  end
      end
-   /* a full-format word anywhere: the scan's result is used from a register,
-    * a cycle later (without one the scan finds nothing, and there is no wait) */
    always_comb
      begin
-	logic [15:0] xw;
-	xw = 16'd0;
-	t_any = 1'b0;
-	for(int k = 0; k < NI; k++)
+	logic [15:0] x;
+	x = 16'd0;
+	t_two = 1'b0;
+	t_o1 = 5'd0;
+	t_b1 = 0;
+	for(int k = NI - 1; k >= 0; k--)
 	  begin
-	     xw = word_at(5'(r_f_pu[k].ioff), {w, op});
-	     t_any = t_any || (r_f_idx[k] && xw[8]);
+	     x = word_at(5'(r_f_pu[k].ioff) + ((5'(r_f_pu[k].ioff) > r_o0) ? r_b0 : 5'd0), t_words);
+	     if(r_any && (3'(k) > r_k0) && r_f_idx[k] && x[8])
+	       begin
+		  t_two = 1'b1;
+		  t_o1 = 5'(r_f_pu[k].ioff);
+		  t_b1 = disp_bytes(x);
+	       end
 	  end
      end
+   /* (without a full word the scan finds nothing, and there is no wait) */
    always_ff@(posedge clk)
      begin
-	r_scan <= r_f_v && held;
-	r_so[0] <= t_fo[0];
-	r_so[1] <= t_fo[1];
-	r_sb[0] <= 5'(t_fb[0]);
-	r_sb[1] <= 5'(t_fb[1]);
-	r_sn <= 2'(t_fn);
-	r_sextra <= 6'(t_fextra);
-	r_sresv <= t_resv;
+	r_scan1 <= r_f_v && held;
+	r_any <= t_any;
+	r_k0 <= t_k0;
+	r_o0 <= t_o0;
+	r_b0 <= (t_b0 < 0) ? 5'd0 : 5'(t_b0);
+	r_rv0 <= t_any && (t_b0 < 0);
+	r_scan <= r_scan1 && r_f_v && held;
+	r_so[0] <= r_o0;
+	r_so[1] <= t_o1;
+	r_sb[0] <= r_b0;
+	r_sb[1] <= (t_b1 < 0) ? 5'd0 : 5'(t_b1);
+	r_sn <= {t_two, r_any && !t_two};
+	r_sextra <= {1'b0, r_b0} + ((t_b1 < 0) ? 6'd0 : 6'(t_b1));
+	r_sresv <= r_rv0 || (t_two && (t_b1 < 0));
      end
    assign w_fo[0] = r_so[0];
    assign w_fo[1] = r_so[1];
@@ -759,20 +752,45 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    /* packed: slot s goes to its rank among the valid slots */
    always_comb
      begin
-	int r;
-	r = 0;
-	for(int s = 0; s < NS; s++)
+	logic [4:0] c[NI], b[NI];
+	logic [4:0] c01, c23, c45, c05;
+	/* each uop's slots, then the uops' starts (a tree, not a sum along the slots) */
+	for(int k = 0; k < NI; k++)
 	  begin
-	     t_rank[s] = r;
-	     r = r + (t_s[s].v ? 1 : 0);
+	     c[k] = 5'd0;
+	     for(int m = 0; m < 5; m++)
+	       begin
+		  c[k] = c[k] + {4'd0, t_s[5 * k + m].v};
+	       end
 	  end
-	t_n = r;
+	c01 = c[0] + c[1];
+	c23 = c[2] + c[3];
+	c45 = c[4] + c[5];
+	b[0] = 5'd0;
+	b[1] = c[0];
+	b[2] = c01;
+	b[3] = c01 + c[2];
+	b[4] = c01 + c23;
+	b[5] = b[4] + c[4];
+	c05 = b[4] + c45;
+	t_n = int'(c05);
+	for(int k = 0; k < NI; k++)
+	  begin
+	     for(int m = 0; m < 5; m++)
+	       begin
+		  t_rank[5 * k + m] = b[k];
+		  for(int q = 0; q < m; q++)
+		    begin
+		       t_rank[5 * k + m] = t_rank[5 * k + m] + {4'd0, t_s[5 * k + q].v};
+		    end
+	       end
+	  end
 	for(int i = 0; i < NO; i++)
 	  begin
 	     t_l[i] = '0;
 	     for(int s = 0; s < NS; s++)
 	       begin
-		  if(t_s[s].v && (t_rank[s] == i))
+		  if(t_s[s].v && (t_rank[s] == 5'(i)))
 		    begin
 		       t_l[i] = t_s[s];
 		    end
@@ -890,7 +908,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	    * core uops or 6 stores, counted before the fold) */
 	   xsel = r_same && r_x_sel;
 	   xdef = r_same && r_x_def;
-	   xfull = (t_fn != 0);
+	   xfull = t_any;
 	   /* N7f: a bitfield, DIVx.L or MOVE16 that select_flow leaves on its
 	    * default flow (millicode) */
 	   t_xdef = (t_xi != 10'd0) && (((op[15:11] == 5'b11101) && (op[7:6] == 2'b11)) || ((op & 16'hffc0) == 16'h4c40) ||

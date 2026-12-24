@@ -79,6 +79,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    logic [$bits(xrow_t)-1:0] r_pxrow;
    /* the rows */
    pla_uop_t r_pu[NI], n_pu[NI];
+   pla_uop_t r_pk;                       /* r_pu[r_k], for S_IMM */
    logic [15:0] r_iw[NI], n_iw[NI];
    logic [5:0] r_x[NI], n_x[NI];
    logic r_ifull[NI], n_ifull[NI];
@@ -420,11 +421,11 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	    end
 	  S_IMM:
 	    begin
-	       a = adj_off(r_pu[k].ioff, r_fn, r_fo[0], r_fb[0], r_fo[1], r_fb[1]);
-	       n_ifull[k] = r_pu[k].idx && (((r_fn > 2'd0) && (5'(r_pu[k].ioff) == r_fo[0])) ||
-					   ((r_fn > 2'd1) && (5'(r_pu[k].ioff) == r_fo[1])));
+	       a = adj_off(r_pk.ioff, r_fn, r_fo[0], r_fb[0], r_fo[1], r_fb[1]);
+	       n_ifull[k] = r_pk.idx && (((r_fn > 2'd0) && (5'(r_pk.ioff) == r_fo[0])) ||
+					   ((r_fn > 2'd1) && (5'(r_pk.ioff) == r_fo[1])));
 	       n_iw[k] = word_at(a, t_words);
-	       n_x[k] = r_pu[k].idx ? (6'd32 + {2'd0, n_iw[k][15], n_iw[k][14:12]}) : 6'd63;
+	       n_x[k] = r_pk.idx ? (6'd32 + {2'd0, n_iw[k][15], n_iw[k][14:12]}) : 6'd63;
 	       pp = a + 5'd2;
 	       n_bd[k] = 32'd0;
 	       n_od[k] = 32'd0;
@@ -456,24 +457,24 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 		    n_bd[k] = 32'd0;
 		    n_od[k] = 32'd0;
 		 end
-	       if(r_pu[k].idx)
+	       if(r_pk.idx)
 		 begin
 		    n_imm[k] = 32'd0;
 		 end
-	       else if(((r_pu[k].ik[5:0] == 6'd2) || (r_pu[k].ik[5:0] == 6'd11)) &&
-		       (((r_fn > 2'd0) && (5'(r_pu[k].ioff) == r_fo[0])) || ((r_fn > 2'd1) && (5'(r_pu[k].ioff) == r_fo[1]))))
+	       else if(((r_pk.ik[5:0] == 6'd2) || (r_pk.ik[5:0] == 6'd11)) &&
+		       (((r_fn > 2'd0) && (5'(r_pk.ioff) == r_fo[0])) || ((r_fn > 2'd1) && (5'(r_pk.ioff) == r_fo[1]))))
 		 begin
-		    n_imm[k] = ((r_pu[k].ik[5:0] == 6'd11) ? {27'd0, a} : 32'd0) + r_pu[k].imm;
+		    n_imm[k] = ((r_pk.ik[5:0] == 6'd11) ? {27'd0, a} : 32'd0) + r_pk.imm;
 		 end
 	       else
 		 begin
-		    n_imm[k] = resolve_at(r_pu[k].ik, a, r_pu[k].imm, t_words);
+		    n_imm[k] = resolve_at(r_pk.ik, a, r_pk.imm, t_words);
 		 end
-	       if(!r_pu[k].idx && (uisa_op_t'(r_pu[k].op) == UISA_GPUSHR))
+	       if(!r_pk.idx && (uisa_op_t'(r_pk.op) == UISA_GPUSHR))
 		 begin
 		    n_imm[k] = n_imm[k] + 32'(r_fextra);
 		 end
-	       if(!r_pu[k].idx && r_pu[k].ik[6] && (r_pu[k].ik[5:0] != 6'd0))
+	       if(!r_pk.idx && r_pk.ik[6] && (r_pk.ik[5:0] != 6'd0))
 		 begin
 		    n_imm[k] = n_imm[k] + {30'd0, r_w[10:9]};
 		 end
@@ -671,6 +672,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	r_bd <= n_bd;
 	r_od <= n_od;
 	r_imm <= n_imm;
+	r_pk <= n_pu[n_k];
 	r_fv <= n_fv;
 	r_fj <= n_fj;
 	r_fsp <= n_fsp;
@@ -691,4 +693,14 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	r_lok <= n_lok;
 	r_lmulti <= n_lmulti;
      end
+`ifdef VERILATOR
+   always_ff@(posedge clk)
+     begin
+	if(!reset && (r_st == S_IMM) && (r_pk != r_pu[r_k]))
+	  begin
+	     $display("lw68k: r_pk is not row %0d", r_k);
+	     $stop;
+	  end
+     end
+`endif
 endmodule

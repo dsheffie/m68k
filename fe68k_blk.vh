@@ -38,9 +38,13 @@
       h_shift.ghr = {h.ghr[46:0], t};
    endfunction
    function automatic hist_t h_push(input hist_t h, input logic [31:0] v);
+      /* the index in a variable of its own: sv2v flattens ras and would do the
+       * sum in 32 bits, so tos = 7 would not wrap to entry 0 */
+      logic [2:0] tos;
+      tos = h.tos + 3'd1;
       h_push = h;
-      h_push.tos = h.tos + 3'd1;
-      h_push.ras[h.tos + 3'd1] = v;
+      h_push.tos = tos;
+      h_push.ras[tos] = v;
       h_push.n = (h.n == 4'd8) ? h.n : h.n + 4'd1;
    endfunction
    function automatic hist_t h_pop(input hist_t h);
@@ -52,14 +56,6 @@
    function automatic hist_t h_apply(input hist_t h, input logic [2:0] cls, input logic tk, input logic [31:0] e);
       h_apply = (cls == BC_COND) ? h_shift(h, tk) : (cls == BC_CALL) ? h_push(h, e) : (cls == BC_RET) ? h_pop(h) : h;
    endfunction
-   /* a block's checkpoint over the history fetch has now (fe68k.cc ras_repair) */
-   function automatic hist_t h_repair(input hist_t cur, input blk_t b);
-      h_repair = cur;
-      h_repair.ghr = b.cghr;
-      h_repair.tos = b.ctos;
-      h_repair.n = b.cn;
-      h_repair.ras[b.ctos] = b.ctop;
-   endfunction
    function automatic logic [31:0] r_end(input blk_t b, input int i);
       r_end = b.line + {28'd0, b.rslot[i], 1'b0} + 32'd2;
    endfunction
@@ -70,13 +66,23 @@
     * conditional, in end order: the applied ones are a prefix, the history
     * is the checkpoint shifted by one zero per conditional (the last's
     * direction in bit 0) and at most one RAS op, the last record's -- the
-    * same history as applying them one by one, without the chain */
-   function automatic hist_t h_at(input hist_t cur, input blk_t b, input logic [31:0] e, input logic incl);
-      hist_t h;
+    * same history as applying them one by one, without the chain.
+    * A block's checkpoint goes over the history first (fe68k.cc ras_repair) */
+   /* (in two steps: what block b gives, h_sum, which does not read the
+    * history fetch has now, so fetch68k makes it for every block beside the
+    * pop that picks one; and that over the history, h_do) */
+   typedef struct packed {
+      logic [47:0] ghr;
+      logic [2:0]  tos;
+      logic [3:0]  n;
+      logic [31:0] top;      /* the checkpoint's stack top */
+      logic 	   push, pop;
+      logic [31:0] pv;       /* the push's value */
+   } hsum_t;
+   function automatic hsum_t h_sum(input blk_t b, input logic [31:0] e, input logic incl);
       logic [2:0] m, j, s;
       logic 	  lc;
       begin
-	 h = h_repair(cur, b);
 	 m = 3'd0;
 	 for(int i = 0; i < NR; i++)
 	   begin
@@ -88,18 +94,26 @@
 	 j = m - 3'd1;
 	 lc = (b.rcls[2'(j)] == BC_COND);
 	 s = lc ? m : j;
-	 if(m != 3'd0)
-	   begin
-	      h.ghr = (h.ghr << s) | {47'd0, lc && b.rtk[2'(j)]};
-	      if(b.rcls[2'(j)] == BC_CALL)
-		begin
-		   h = h_push(h, r_end(b, int'(j)));
-		end
-	      else if(b.rcls[2'(j)] == BC_RET)
-		begin
-		   h = h_pop(h);
-		end
-	   end
-	 h_at = h;
+	 h_sum.ghr = (m == 3'd0) ? b.cghr : ((b.cghr << s) | {47'd0, lc && b.rtk[2'(j)]});
+	 h_sum.tos = b.ctos;
+	 h_sum.n = b.cn;
+	 h_sum.top = b.ctop;
+	 h_sum.push = (m != 3'd0) && (b.rcls[2'(j)] == BC_CALL);
+	 h_sum.pop = (m != 3'd0) && (b.rcls[2'(j)] == BC_RET);
+	 h_sum.pv = r_end(b, int'(j));
       end
+   endfunction
+   function automatic hist_t h_do(input hist_t cur, input hsum_t s);
+      hist_t h;
+      begin
+	 h = cur;
+	 h.ghr = s.ghr;
+	 h.tos = s.tos;
+	 h.n = s.n;
+	 h.ras[s.tos] = s.top;
+	 h_do = s.push ? h_push(h, s.pv) : s.pop ? h_pop(h) : h;
+      end
+   endfunction
+   function automatic hist_t h_at(input hist_t cur, input blk_t b, input logic [31:0] e, input logic incl);
+      h_at = h_do(cur, h_sum(b, e, incl));
    endfunction

@@ -704,7 +704,7 @@ module fe(clk,
     * source and destination runs the unc_move routine (w_utake, E1's take
     * with that routine), anything else its own flow.  w_mtake is E1's or
     * this */
-   logic 	 w_e1take, w_utake, w_ucand, r_unc_assist, r_unc_armed;
+   logic 	 w_e1take, w_utake, w_ucand, r_unc_assist, r_unc_armed, r_unc_at;
    logic [31:0]  r_unc_pc;
    pla_map_t 	 w_gd_map;   /* the opword's PLA map entry, read with the length ROM (gdec68k) */
    logic 	 w_gd_fpla;   /* T4: a full-format index word's PLA record (gdec68k): its template's full variant */
@@ -1061,6 +1061,15 @@ module fe(clk,
    logic [LG_RQ-1:0] n_rq_h;
    logic 	 w_m2_gexit;
    logic [1:0] 	 w_m2_ok, w_m2_ctl, w_m2_pred, w_m2_cond;
+   /* a bx's known-register target (M3), made in the word's first cycle at the
+    * read and used in its second: the register file's read, the shift and
+    * the add are not in the take's cycle (a cycle per bx taken).  A gfault's
+    * vector and its handler (r_gf_*, N7c) the same way */
+   logic 	 r_bx_v, r_bx_kx, r_bx_pred, t_bx_kx, w_bx_rdy;
+   logic 	 r_gf_vv, r_gf_hit, r_gf_ne, t_gf_vv;
+   logic [7:0] 	 r_gf_vec, t_gf_vec;
+   logic [31:0]  r_gf_tgt;
+   logic [31:0]  r_bx_a, r_bx_tgt, t_bx_tgt;
    logic [31:0]  w_m2_tgt[2];
    logic 	 w_m2_gctl, w_m2_gpred, w_m2_gcond;
    logic [31:0]  w_m2_gtgt;
@@ -1388,19 +1397,13 @@ module fe(clk,
 	     logic [36:0] w;
 	     logic [31:0] pc, npc, bt;
 	     logic [2:0]  sl, cls;
-	     logic 	  bh, fresh, kx;
-	     logic [31:0] xv, xm;
+	     logic 	  bh, fresh;
 	     w = (k == 0) ? w_mcw0 : w_mcw1;
 	     pc = r_mcw_a + 32'(4 * k);
 	     npc = pc + 32'd4;
 	     cls = w[35:33];
 	     sl = {pc[3:2], 1'b1};
 	     fresh = r_mlk_v && (pc[31:4] == r_mlk_line[31:4]) && (r_mlk_ghr == t_mh_hand.ghr);
-	     /* M3: a bx on a known register: its table entry (exec.sv w_bx_target)
-	      * (W1: word 1 is never taken) */
-	     kx = (k == 0) && kf_known(t_kf_hand, w_ed[k].rs1);
-	     xm = (w_ed[k].imm[9:5] == 5'd0) ? 32'hffffffff : ~(32'hffffffff << w_ed[k].imm[9:5]);
-	     xv = npc + (((kf_val(t_kf_hand, w_ed[k].rs1) >> w_ed[k].imm[4:0]) & xm) << 2);
 	     bh = 1'b0;
 	     bt = npc;
 	     for(int x = 0; x < 4; x++)
@@ -1433,8 +1436,8 @@ module fe(clk,
 		 end
 	       3'd5:
 		 begin
-		    w_m2_pred[k] = kx ? (xv != npc) : (bh && (bt != npc));
-		    w_m2_tgt[k] = kx ? xv : bt;
+		    w_m2_pred[k] = r_bx_kx ? r_bx_pred : (bh && (bt != npc));
+		    w_m2_tgt[k] = r_bx_kx ? r_bx_tgt : bt;
 		 end
 	       3'd6, 3'd7:
 		 begin
@@ -1449,11 +1452,36 @@ module fe(clk,
 		  w_m2_pred[k] = 1'b1;
 		  w_m2_tgt[k] = MC_EP_EXC_A;
 	       end
-	     w_m2_ok[k] = ((k == 0) && w_mcw0[36] && (t_rq_n != 5'd0)) ||
+	     w_m2_ok[k] = ((k == 0) && w_mcw0[36] && (t_rq_n != 5'd0) && w_bx_rdy) ||
 			  w[32] || (cls == 3'd1) || (cls == 3'd2) || (cls == 3'd3) || ((cls == 3'd4) && fresh) ||
-			  ((cls == 3'd5) && (fresh || kx) && ((k == 0) || (w_ed[0].rd != w_ed[1].rs1))) ||
+			  ((cls == 3'd5) && (k == 0) && w_bx_rdy && (fresh || r_bx_kx)) ||
 			  ((cls[2:1] == 2'b11) && (t_rq_n != 5'd0) && !t_ppend);
 	  end
+     end
+   /* M3: a bx on a known register: its table entry (exec.sv w_bx_target), for
+    * the word's next cycle (W1: word 1 is never taken) */
+   always_comb
+     begin
+	logic [31:0] xm;
+	xm = (w_ed[0].imm[9:5] == 5'd0) ? 32'hffffffff : ~(32'hffffffff << w_ed[0].imm[9:5]);
+	t_bx_kx = kf_known(t_kf_hand, w_ed[0].rs1);
+	t_bx_tgt = ((kf_val(t_kf_hand, w_ed[0].rs1) >> w_ed[0].imm[4:0]) & xm) << 2;
+	t_gf_vv = (w_ed[0].op == UISA_GFAULT) || t_bx_kx;
+	t_gf_vec = (w_ed[0].op == UISA_GFAULT) ? w_ed[0].imm[7:0] : 8'(kf_val(t_kf_hand, w_ed[0].rs1));
+     end
+   assign w_bx_rdy = r_bx_v && (r_bx_a == r_mcw_a);
+   always_ff@(posedge clk)
+     begin
+	r_bx_v <= !reset && r_mcw_v;
+	r_bx_a <= r_mcw_a;
+	r_bx_kx <= t_bx_kx;
+	r_bx_tgt <= r_mcw_a + 32'd4 + t_bx_tgt;
+	r_bx_pred <= t_bx_tgt != 32'd0;
+	r_gf_vv <= t_gf_vv;
+	r_gf_vec <= t_gf_vec;
+	r_gf_hit <= t_gf_vv && r_vtgt_v[t_gf_vec];
+	r_gf_tgt <= r_vtgt[t_gf_vec];
+	r_gf_ne <= r_vtgt[t_gf_vec] != r_dpc;
      end
    /* the take's control word (its last word) */
    always_comb
@@ -2015,8 +2043,9 @@ module fe(clk,
 	r_ers_rt <= (reset || !m68k_mode) ? 3'd0 : n_ers_rt;
 	for(int i = 0; i < 8; i++)
 	  begin
-	     r_ers_s[i] <= n_ers_s[i];
-	     r_ers_r[i] <= n_ers_r[i];
+	     /* an RTE before any exception reads the stack's top: a miss, not an X */
+	     r_ers_s[i] <= reset ? 32'd0 : n_ers_s[i];
+	     r_ers_r[i] <= reset ? 32'd0 : n_ers_r[i];
 	  end
 	/* (a restart into a routine: the oldest record after this cycle's retire,
 	 * with this cycle's hand-over) */
@@ -2184,9 +2213,11 @@ module fe(clk,
    assign w_pt_jp = r_owe > (4'd1 + {3'd0, w_pt_v});
    always_comb
      begin
+	logic [2:0] s;
 	for(int i = 0; i < 4; i++)
 	  begin
-	     t_rg_q[543 * i +: 543] = w_rg_q[543 * 3'(t_dslot + 3'(i)) +: 543];
+	     s = t_dslot + 3'(i);   /* (wraps) */
+	     t_rg_q[543 * i +: 543] = w_rg_q[543 * s +: 543];
 	  end
 	t_adv = (t_dp_how == 3'd5);
 	t_chg_dt = w_drop || (t_dp_how == 3'd6) || (t_dp_how == 3'd7) || (t_adv && w_vf_rs_v);
@@ -2243,9 +2274,11 @@ module fe(clk,
    /* the window's blocks, by its slot */
    always_comb
      begin
+	logic [2:0] s;
 	for(int i = 0; i < 3; i++)
 	  begin
-	     w_al_blk[543 * i +: 543] = w_rg_q[543 * 3'(r_al_slot + 3'(i)) +: 543];
+	     s = r_al_slot + 3'(i);   /* (wraps) */
+	     w_al_blk[543 * i +: 543] = w_rg_q[543 * s +: 543];
 	  end
      end
    assign w_al_spec = w_rg_spec;
@@ -3196,9 +3229,10 @@ module fe(clk,
    assign n_inv_ack = m68k_mode && r_inv_valid && w_l1i_inv_done;
    /* N7b: the uncached re-run's arming (fe68k.cc unc_assist / unc_armed: a
     * restart, then the core's report, in the model's tick order), consumed
-    * when the decode pc leaves it */
+    * when the decode pc leaves it (r_unc_at: it was there last cycle) */
    always_ff@(posedge clk)
      begin
+	r_unc_at <= !reset && r_unc_armed && !r_exc_unc && !n_rs_new && (r_dpc == r_unc_pc);
 	if(reset || !m68k_mode)
 	  begin
 	     r_unc_assist <= 1'b0;
@@ -3216,7 +3250,7 @@ module fe(clk,
 	     r_unc_armed <= !restart_mc && (32'(restart_pc) == r_unc_pc);
 	     r_unc_assist <= !restart_mc && (32'(restart_pc) == r_unc_pc);
 	  end
-	else if(r_unc_armed && (r_dpc == r_unc_pc) && (n_dpc != r_dpc))
+	else if(r_unc_armed && r_unc_at && (r_dpc != r_unc_pc))
 	  begin
 	     r_unc_armed <= 1'b0;
 	     r_unc_assist <= 1'b0;
@@ -3714,7 +3748,9 @@ module fe(clk,
 	  end
 	else if(t_n != 3'd0)
 	  begin
-	     n_sof = fe_push[t_n[0] - 1'b1].eoi;
+	     /* no arithmetic in the index: sv2v flattens fe_push and does it in 32
+	      * bits, so a 1-bit t_n[0] - 1'b1 does not wrap to 1 */
+	     n_sof = (t_n == 3'd2) ? fe_push[1].eoi : fe_push[0].eoi;
 	  end
      end
 
@@ -3916,10 +3952,10 @@ module fe(clk,
 	  end
 	/* (its fetch commands: the steer, then line A's RAS push) */
 	/* N7c: the gfault's vector, its handler, its lanes */
-	w_gvv = (w_ed[0].op == UISA_GFAULT) || kf_known(t_kf_hand, w_ed[0].rs1);
-	w_gvec = (w_ed[0].op == UISA_GFAULT) ? w_ed[0].imm[7:0] : 8'(kf_val(t_kf_hand, w_ed[0].rs1));
-	w_gtgt = (w_gvv && r_vtgt_v[w_gvec]) ? r_vtgt[w_gvec] : r_dpc;
-	w_gsteer = w_gtake && (w_gtgt != r_dpc);
+	w_gvv = r_gf_vv;
+	w_gvec = r_gf_vec;
+	w_gtgt = r_gf_hit ? r_gf_tgt : r_dpc;
+	w_gsteer = w_gtake && r_gf_hit && r_gf_ne;
 	for(int k = 0; k < 4; k++)
 	  begin
 	     w_gl[k] = '0;

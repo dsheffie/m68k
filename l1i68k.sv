@@ -27,7 +27,8 @@
  *         the next: the line's one set, or its 128-byte block's 8 sets)
  * A drop that comes while the walker is busy waits in r_dp_*; drops go
  * before a waiting invalidate.  The LRU ranks stay flops (the lookup's touch
- * and the fill's install write different sets in a cycle).
+ * and the fill's install write different sets in a cycle).  The touch is made
+ * the cycle after its lookup (r_tch_*), before that cycle's install.
  */
 
 module l1i68k(input logic clk,
@@ -63,6 +64,10 @@ module l1i68k(input logic clk,
 
    /* LRU rank per way: 0 most recent, WAYS-1 the victim */
    logic [LG_WAYS-1:0] 	  r_rank[SETS][WAYS], n_rank[SETS][WAYS];
+   /* the last cycle's hit: its touch */
+   logic 		  r_tch_v;
+   logic [LG_SETS-1:0] 	  r_tch_set;
+   logic [LG_WAYS-1:0] 	  r_tch_way;
    logic [127:0] 	  w_rdata[WAYS];
    /* the line installed at the edge the lookup's data was read */
    logic 		  r_byp_v;
@@ -222,7 +227,7 @@ module l1i68k(input logic clk,
 	  end
      end
 
-   /* this cycle's next LRU state: the lookup's touch, then the fill's install
+   /* this cycle's next LRU state: the last lookup's touch, then the fill's install
     * (an invalid way, else the LRU one; a line already present -- a second
     * fill of it -- is rewritten in place) */
    always_comb
@@ -234,16 +239,16 @@ module l1i68k(input logic clk,
 		  n_rank[s][w] = r_rank[s][w];
 	       end
 	  end
-	if(lk_valid && t_lk_hit)
+	if(r_tch_v)
 	  begin
 	     for(int w = 0; w < WAYS; w++)
 	       begin
-		  if(r_rank[w_lk_set][w] < r_rank[w_lk_set][t_lk_way])
+		  if(r_rank[r_tch_set][w] < r_rank[r_tch_set][r_tch_way])
 		    begin
-		       n_rank[w_lk_set][w] = r_rank[w_lk_set][w] + 1'b1;
+		       n_rank[r_tch_set][w] = r_rank[r_tch_set][w] + 1'b1;
 		    end
 	       end
-	     n_rank[w_lk_set][t_lk_way] = '0;
+	     n_rank[r_tch_set][r_tch_way] = '0;
 	  end
 	/* the fill's way */
 	t_fill_have = 1'b0;
@@ -350,6 +355,9 @@ module l1i68k(input logic clk,
 	     r_inv_done <= r_wk_v && t_wk_last && (r_wk_kind == WK_INV);
 	     r_drop_done <= r_wk_v && t_wk_last && (r_wk_kind == WK_DROP);
 	  end
+	r_tch_v <= !reset && lk_valid && t_lk_hit;
+	r_tch_set <= w_lk_set;
+	r_tch_way <= t_lk_way;
 	r_wk_op <= n_wk_op;
 	r_wk_addr <= n_wk_addr;
 	r_wk_ln <= n_wk_ln;

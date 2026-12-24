@@ -9,7 +9,8 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
      r_lo <= a[2:0];
    /* bank 0: row 0 + 8i at i, read at the row of a .. a + 7 in this bank */
    (* rom_style = "block" *) logic [W-1:0] r_b0;
-   wire [11:0] w_a0 = a + 12'(3'(3'd0 - a[2:0]));
+   wire [2:0]  w_d0 = 3'd0 - a[2:0];
+   wire [11:0] w_a0 = a + {9'd0, w_d0};
    always_ff@(posedge clk)
      case(w_a0[11:3])
        9'd0: r_b0 <= W'(64'h0084000708000000);
@@ -479,7 +480,8 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
    assign w_b[0] = r_b0;
    /* bank 1: row 1 + 8i at i, read at the row of a .. a + 7 in this bank */
    (* rom_style = "block" *) logic [W-1:0] r_b1;
-   wire [11:0] w_a1 = a + 12'(3'(3'd1 - a[2:0]));
+   wire [2:0]  w_d1 = 3'd1 - a[2:0];
+   wire [11:0] w_a1 = a + {9'd0, w_d1};
    always_ff@(posedge clk)
      case(w_a1[11:3])
        9'd0: r_b1 <= W'(64'h01380006c80000ff);
@@ -901,7 +903,8 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
    assign w_b[1] = r_b1;
    /* bank 2: row 2 + 8i at i, read at the row of a .. a + 7 in this bank */
    (* rom_style = "block" *) logic [W-1:0] r_b2;
-   wire [11:0] w_a2 = a + 12'(3'(3'd2 - a[2:0]));
+   wire [2:0]  w_d2 = 3'd2 - a[2:0];
+   wire [11:0] w_a2 = a + {9'd0, w_d2};
    always_ff@(posedge clk)
      case(w_a2[11:3])
        9'd0: r_b2 <= W'(64'h00b80006c801b000);
@@ -1374,7 +1377,8 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
    assign w_b[2] = r_b2;
    /* bank 3: row 3 + 8i at i, read at the row of a .. a + 7 in this bank */
    (* rom_style = "block" *) logic [W-1:0] r_b3;
-   wire [11:0] w_a3 = a + 12'(3'(3'd3 - a[2:0]));
+   wire [2:0]  w_d3 = 3'd3 - a[2:0];
+   wire [11:0] w_a3 = a + {9'd0, w_d3};
    always_ff@(posedge clk)
      case(w_a3[11:3])
        9'd0: r_b3 <= W'(64'h009400100801b000);
@@ -1852,7 +1856,8 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
    assign w_b[3] = r_b3;
    /* bank 4: row 4 + 8i at i, read at the row of a .. a + 7 in this bank */
    (* rom_style = "block" *) logic [W-1:0] r_b4;
-   wire [11:0] w_a4 = a + 12'(3'(3'd4 - a[2:0]));
+   wire [2:0]  w_d4 = 3'd4 - a[2:0];
+   wire [11:0] w_a4 = a + {9'd0, w_d4};
    always_ff@(posedge clk)
      case(w_a4[11:3])
        9'd0: r_b4 <= W'(64'h00b800070001c000);
@@ -2319,7 +2324,8 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
    assign w_b[4] = r_b4;
    /* bank 5: row 5 + 8i at i, read at the row of a .. a + 7 in this bank */
    (* rom_style = "block" *) logic [W-1:0] r_b5;
-   wire [11:0] w_a5 = a + 12'(3'(3'd5 - a[2:0]));
+   wire [2:0]  w_d5 = 3'd5 - a[2:0];
+   wire [11:0] w_a5 = a + {9'd0, w_d5};
    always_ff@(posedge clk)
      case(w_a5[11:3])
        9'd0: r_b5 <= W'(64'h0178210003800000);
@@ -2748,7 +2754,8 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
    assign w_b[5] = r_b5;
    /* bank 6: row 6 + 8i at i, read at the row of a .. a + 7 in this bank */
    (* rom_style = "block" *) logic [W-1:0] r_b6;
-   wire [11:0] w_a6 = a + 12'(3'(3'd6 - a[2:0]));
+   wire [2:0]  w_d6 = 3'd6 - a[2:0];
+   wire [11:0] w_a6 = a + {9'd0, w_d6};
    always_ff@(posedge clk)
      case(w_a6[11:3])
        9'd0: r_b6 <= W'(64'h0084000708000000);
@@ -3217,7 +3224,8 @@ module pla68k_frows_rom #(parameter W = 64) (input logic clk, input logic [11:0]
    assign w_b[6] = r_b6;
    /* bank 7: row 7 + 8i at i, read at the row of a .. a + 7 in this bank */
    (* rom_style = "block" *) logic [W-1:0] r_b7;
-   wire [11:0] w_a7 = a + 12'(3'(3'd7 - a[2:0]));
+   wire [2:0]  w_d7 = 3'd7 - a[2:0];
+   wire [11:0] w_a7 = a + {9'd0, w_d7};
    always_ff@(posedge clk)
      case(w_a7[11:3])
        9'd0: r_b7 <= W'(64'h01380006c80000ff);

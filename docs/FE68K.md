@@ -10107,6 +10107,71 @@ that excess was placement, not its logic.
 The FE_MODEL build (the C++ model in lockstep) disagreed before these cuts
 and does not follow them: its view of the queue is the same cycle's.
 
+**Built (2026-12-23): the fourth round, margin.**
+1. fetch68k: a slot's history sum and its pop-done flags are computed from
+   the registers beside the pop (`t_sum`, `t_pf`, `t_pl`), not after it;
+   the repair is part of `h_do`.
+2. lf68k: the cursor's first segment is set in the shape cycle; the
+   remaining lanes are cleared by `rem & (rem - 1)`.
+3. fe.sv: a millicode `bx`'s target and a `gfault`'s vector and handler are
+   computed in the word's first cycle and used in its second.
+4. l1i68k: the LRU touch is applied a cycle later.
+5. low68k: the slots' ranks come from a tree, and the full-format scan takes
+   two registers (one more cycle, for a full-format index word only).
+6. lfe68k, lw68k: the register tables and the immediate row read registers.
+
+Placed and routed as before, straight from routing: WNS +0.147 ns at 10 ns,
+no failing endpoint.  IPC over the 8 benchmark windows: -2.8% geomean against the
+uncut front end (the third round: -2.7%).  With the XSIM fixes below: WNS
++0.265, hold +0.020, no failing endpoint.
+
+### The four-state check (XSIM; `xsim/`)
+
+`xsim/run.sh OUT` builds the core alone, from the synthesis netlist (sv2v,
+with the two natively read modules), behind a small memory, in XSIM and in
+Verilator; `OUT/one.sh IMG.hex` runs one program in both and compares the
+retire streams cycle by cycle, and reports an X on an output, in a retired
+register or in stored data.  `vcddiff.py` finds the first signal that
+differs, `wrapidx.py` and `hiddendep.py` scan for two of the causes below.
+
+Wrong on the FPGA too (Verilator reads the source, so it never saw them):
+- `fe_push[t_n[0] - 1'b1].eoi` (fe.sv): sv2v flattens the array and does the
+  index in 32 bits, so it does not wrap; after two uops the start-of-flow bit
+  came from outside the vector.  The same in `h_push`'s return stack index
+  (fe68k_blk.vh).  An index that relies on its wrap goes in a variable first.
+- `split_step` (lfe68k.sv) left `tot` unassigned for the far address's ADDI,
+  and "last step" compares with it: a don't-care to synthesis.
+
+**Not written here: a sum or difference inside a cast that widens, or that is
+widened after it.**  With 3-bit x and y (all tried, 2025.1):
+
+|                                 | Verilator, Vivado | sv2v          | XSIM                |
+|---------------------------------|-------------------|---------------|---------------------|
+| `12'(3'(x - y))`, `a + 3'(x - y)` | wraps at 3 bits | does not wrap | `assign`: does not  |
+| `12'(x + y)`, `int'(x + y)`     | does not wrap     | does not wrap | does not wrap       |
+
+sv2v drops a cast to the width its operands already have, so the first row is
+wrong on the FPGA and right in Verilator.  Write it out: zero- or
+sign-extend the operands into temporaries (`t_x = {9'd0, x}`), then add or
+subtract with both operands and the result at one width; a result that wraps
+goes in a variable of that width before it is extended.  `widened.py` lists
+both forms (from Verilator's tree); `run.sh` runs it.  The row ROMs' addresses
+were the first row, but Vivado reads those natively.
+
+Right on the FPGA, wrong or X in XSIM:
+- bp68k's reset sweep counted from an X; it starts at row 0 now, and
+  fetch68k's fast next-pc table is swept the same way.  **Reset must be held
+  2^11 cycles** for the sweeps to cover their tables.
+- The L1D's reset walk skipped the last set; the RTE return stack had no
+  reset; physical register 0 relied on the RAM's power-up 0.
+- `w_one_insn_ok` (l1d.sv) read signals that were not its arguments: an
+  `assign` that calls it is not re-evaluated when they change.
+- core.sv gave `t_uop` a default and then overwrote two bits (a probe with
+  TC.E set) in the block that reads `t_alloc`, which comes from `t_uop`: an
+  endless loop at one time in an event-driven simulator.  An `assign` now.
+- XSIM 2025.1 miscompiles some `if(c) v = ...;` without begin / end, which
+  sv2v makes: `run.sh` puts them back (kansas `f2/xsim_begin_end.py`).
+
 ### Later: a decoded-instruction cache (performance, after T)
 
 Intrater and Spillinger, "Performance Evaluation of a Decoded Instruction
