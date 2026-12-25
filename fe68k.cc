@@ -1506,7 +1506,8 @@ struct model {
    * misaligned access and restarts serialized at mis_pc, a millicode pc if
    * mis_mc).  mis_pending until that restart; then mis_mode: decode splits
    * every access of the 68k instruction into byte pieces (fe68k_scope.hh
-   * split_mis), until it delivers the instruction's last uop (insn_end).
+   * split_mis), until it delivers the instruction's last uop (insn_end); in
+   * a routine, the faulting word's access only.
    * A restart into the same routine keeps it; a restart to a 68k pc ends it.
    * mis_first: the next word decoded is the faulting one (a millicode
    * re-run restarts at it): a locked access there is the misaligned one */
@@ -4111,6 +4112,11 @@ struct model {
       g_stats.mc_uops += L.u.size();
       ++g_stats.mis_mc_words;
       g_stats.mis_pieces += static_cast<uint64_t>(np);
+      /* the faulting word only: the routine's later accesses go whole (a
+       * device register keeps its access size), and one that is misaligned
+       * too takes its own re-run */
+      ++g_stats.mis_insns;
+      mis_mode = false;
       mbp_nword = 2;
       mpc = npc;
       drain_seq();

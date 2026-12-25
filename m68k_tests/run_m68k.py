@@ -101,6 +101,7 @@ UNC_RE = (r"^M68K UNCACHED: (\d+) serialized re-runs \((\d+) in millicode\), tes
 Q8_RE = r"^M68K Q800: (\d+) device reads replayed, (\d+) device writes compared, reference at instruction \d+, (\d+) read bus errors"
 Q8_KEYS = ["q8_reads", "q8_writes", "q8_buserrs"]
 UNC_KEYS = ["reruns", "reruns_mc", "dev_reads", "dev_writes", "ref_dev_reads", "ref_dev_writes"]
+DEV_KEYS = ["dev_reads", "dev_writes"]
 # MA: misaligned-access re-runs (top.cc's M68K MISALIGN line)
 MIS_RE = (r"^M68K MISALIGN: (\d+) misaligned re-runs \((\d+) in millicode, (\d+) across a line, (\d+) across a page\), "
           r"(\d+) instructions split, (\d+) millicode words split, (\d+) byte pieces, (\d+) stops, (\d+) device accesses"
@@ -209,14 +210,17 @@ def check(name, img, want, maxcycle=50000000, expect=None):
                         r"\[RF-BANK\]|BWB CHECK|\[VALCHK\]|\[RDAGREE\]|\[ALU1[A-Z]+\]|^M68K CPUSH:", l)]
     if bad:
         return name, False, "rc %d: %s" % (rc, bad[0]), 0
-    # (the detector's counts are the RTL's: checked in every build)
-    det = {k: v for k, v in expect.items() if k in DET_KEYS}
-    expect = {k: v for k, v in expect.items() if k not in DET_KEYS}
+    # (the detector's counts and the test device's are the RTL's: checked in
+    # every build)
+    det = {k: v for k, v in expect.items() if k in DET_KEYS + DEV_KEYS}
+    expect = {k: v for k, v in expect.items() if k not in det}
     m = re.search(DET_RE, text, re.M)
     got = dict(zip(DET_KEYS, map(int, m.groups()))) if m else {}
+    m = re.search(UNC_RE, text, re.M)
+    got.update(zip(UNC_KEYS, map(int, m.groups())) if m else {})
     off = ["%s %s (expected %s)" % (k, got.get(k), v) for k, v in det.items() if not expect_ok(got.get(k), v)]
     if off:
-        return name, False, "detector: " + ", ".join(off), 0
+        return name, False, "RTL counts: " + ", ".join(off), 0
     # (W0: an RTL-only build has no C++ model, so none of its counts: the
     # retire check and the halt are the test)
     rtl_only = re.search(r"^M68K FE RTL-ONLY", text, re.M) is not None

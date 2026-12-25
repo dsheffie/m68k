@@ -753,7 +753,7 @@ module fe(clk,
     * engine (lfe68k).  The MA state (the model's mis_*): the core's report
     * arms it (r_mis_pend, its pc, in millicode), the restart there starts it
     * (r_mis_mode; r_mis_first: the next routine word is the faulting one),
-    * the 68k instruction's take or the routine's gexit ends it.  In MA mode
+    * the 68k instruction's take or the faulting word's ends it.  In MA mode
     * the instruction at the pc goes to the engine (w_etake: low68k's lowered
     * list; MOVEM: lf68k's, a cycle later, w_lf_rdy) to be split, as does a
     * routine word with a guest access (w_wtake); a flow of more than one
@@ -2751,8 +2751,12 @@ module fe(clk,
 		  n_mis_mode = 1'b0;
 	       end
 	  end
+	/* the faulting word only: the routine's later accesses go whole (a
+	 * device register keeps its access size), and one that is misaligned
+	 * too takes its own re-run */
 	if(w_wtake)
 	  begin
+	     n_mis_mode = 1'b0;
 	     n_mis_first = 1'b0;
 	  end
 	if(r_exc_mis)

@@ -2607,6 +2607,22 @@ def t_mis_unc():
     return exc_env(c)
 
 
+def t_mis_unc_one():
+    """a misaligned uncached access splits itself only: MOVE.L with one side
+    misaligned makes four byte pieces, and its aligned side stays one
+    longword access (a 32-bit device register written from a halfword-aligned
+    longword: the NeXT ROM's DMA set-up); both sides misaligned make eight"""
+    c = unc_ttr_on() + setup_regs()
+    c += [movea("l", imm(UNC_RAM + 2, "l"), 0), movea("l", imm(UNC_RAM + 0x400, "l"), 1)]
+    c += [move("l", Dn(1), d16(0x100, 1)), move("l", d16(0x100, 1), Dn(2))]
+    for k in range(4):
+        c += [move("l", ind(0), d16(4 * k, 1)), move("l", d16(4 * k, 1), d16(4 * k + 4, 0))]
+    c += [move("l", ind(0), d16(0x40, 0)), movea("l", imm(TDEV, "l"), 2)]
+    c += [move("l", ind(0), d16(0xc, 2)) for k in range(4)]
+    c += [moveq(0, 0), movec_to("d0", "dtt1")] + aregs()
+    return exc_env(c)
+
+
 def t_acc_wrongpath():
     """faults on the wrong path only: 48 distinct BNE.S, always taken, each
     run once (a cold predictor guesses some not taken), each behind a
@@ -4277,6 +4293,7 @@ TESTS = {
                                     "mis_reruns": (">=", 25), "mis_xpass": (">=", 60)}),
     "mis_xflush": ("halt", t_mis_basic, {"_args": "--xflush-every 13", "mis_xpass": (">=", 50)}),
     "mis_unc": ("halt", t_mis_unc, {"mis_reruns": (">=", 30), "reruns": (">=", 0)}),
+    "mis_unc_one": ("halt", t_mis_unc_one, {"dev_writes": 4, "mis_reruns": 14, "mis_pieces": 56}),
     "mis_cas": ("halt", t_mis_cas, {"mis_reruns": (">=", 3)}),
     "cas": ("halt", t_cas),
     "cas_fault": ("halt", t_cas_fault, {"acc_faults": (">=", 17)}),

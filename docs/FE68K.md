@@ -4685,7 +4685,14 @@ instance split at once) is the obvious next step if this matters.
 - Pieces are bytes, not the widest naturally aligned pieces: decode does not
   know the address. 10 uops for a longword load, 7 for a store. The cost
   above is the drain, not the uops.
-- Every access of a re-run instruction is split, aligned ones too.
+- Every access of an instruction re-run in the PLA flow is split, aligned
+  ones too. In a routine only the faulting word's access is split
+  (2026-12-24); the later ones go whole, and one that is misaligned too takes
+  its own re-run. Until then an aligned store to a 32-bit device register,
+  from a halfword-aligned uncached longword, went out as four byte writes
+  (the NeXT ROM's DMA set-up). Test: `mis_unc_one` (4 device writes; 16
+  before). Not covered: a cached page-crossing source copied to a device
+  register, re-run in the PLA flow, may still split the store.
 - A split MOVEM to memory through a memory-indirect EA (its pointer load
   before many byte stores) cannot be cut under P3 (a store before the last
   chunk in a flow that loads): out of the slice (the generator rejects it;
