@@ -468,6 +468,17 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	     r_iw[k] <= t_iw[k];
 	  end
      end
+   /* the uops' attributes, each in a variable first: Vivado 2025.1 builds the
+    * wrong logic for a field selected from a call (uisa_attrs(x).cti), without
+    * a warning.  low68k and lw68k reach it as SystemVerilog, not through sv2v */
+   uisa_dec_t t_at[NI];
+   always_comb
+     begin
+	for(int k = 0; k < NI; k++)
+	  begin
+	     t_at[k] = uisa_attrs(r_op[k]);
+	  end
+     end
    /* the scan: a gjr or idx through a register a gpcaddi of this flow set
     * (fold_src), a gjr through a register an ld from a7 loaded (from_sp);
     * the out-of-scope cases lower reports */
@@ -481,10 +492,10 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	     for(int j = 0; j < NI; j++)
 	       begin
 		  if((j < k) && r_iv[k] && (r_idx[j] ? (r_rd[j] == r_rs1[k]) :
-					    (uisa_attrs(r_op[j]).writes_rd && (r_rd[j] == r_rs1[k]) && (r_rd[j] != 6'd0))))
+					    (t_at[j].writes_rd && (r_rd[j] == r_rs1[k]) && (r_rd[j] != 6'd0))))
 		    begin
 		       t_fold[k] = (!r_idx[j] && (r_op[j] == UISA_GPCADDI)) ? j : -1;
-		       t_fsp[k] = !r_idx[j] && uisa_attrs(r_op[j]).is_load && !uisa_attrs(r_op[j]).is_store &&
+		       t_fsp[k] = !r_idx[j] && t_at[j].is_load && !t_at[j].is_store &&
 				  (r_rs1[j] == A7);
 		    end
 	       end
@@ -496,7 +507,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	       begin
 		  t_bad0 = 1'b1;
 	       end
-	     if(r_iv[k] && !r_idx[k] && (uisa_attrs(r_op[k]).cti != 4'd0) && (4'(k) != r_len - 4'd1))
+	     if(r_iv[k] && !r_idx[k] && (t_at[k].cti != 4'd0) && (4'(k) != r_len - 4'd1))
 	       begin
 		  t_bad0 = 1'b1;   /* a branch that is not the last uop */
 	       end
@@ -733,7 +744,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		       t_cls = BC_COND;
 		       t_direct = 1'b1;
 		    end
-		  else if(uisa_attrs(r_op[k]).cti != 4'd0)
+		  else if(t_at[k].cti != 4'd0)
 		    begin
 		       t_bad1 = 1'b1;   /* a uisa control transfer in a flow */
 		    end
@@ -748,6 +759,14 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	  begin
 	     t_bad1 = t_bad1 || !((t_cls == BC_UNCOND) || (t_cls == BC_IND));
 	     t_cls = BC_CALL;
+	  end
+     end
+   uisa_dec_t t_lat[NO];
+   always_comb
+     begin
+	for(int i = 0; i < NO; i++)
+	  begin
+	     t_lat[i] = uisa_attrs(t_l[i].op);
 	  end
      end
    /* packed: slot s goes to its rank among the valid slots */
@@ -811,7 +830,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	     if(t_l[i].v && !skip)
 	       begin
 		  if(!no_fold && (i + 1 < NO) && t_l[i + 1].v && fold_mem_ok(t_l[i].op, 1'b0) && fold_reg_ok(t_l[i].rs1) &&
-		     !(uisa_attrs(t_l[i].op).is_load && (t_l[i].rd == t_l[i].rs1)) && (t_l[i + 1].op == UISA_ADDI) &&
+		     !(t_lat[i].is_load && (t_l[i].rd == t_l[i].rs1)) && (t_l[i + 1].op == UISA_ADDI) &&
 		     (t_l[i + 1].rd == t_l[i].rs1) && (t_l[i + 1].rs1 == t_l[i].rs1) && fold_imm_ok(t_l[i + 1].imm))
 		    begin
 		       t_f[i] = t_l[i];
@@ -861,10 +880,10 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	       end
 	     if(t_l[i].v)
 	       begin
-		  t_bad2 = t_bad2 || (uisa_attrs(t_l[i].op).is_load && !uisa_attrs(t_l[i].op).is_store && stored);
-		  stored = stored || uisa_attrs(t_l[i].op).is_store;
+		  t_bad2 = t_bad2 || (t_lat[i].is_load && !t_lat[i].is_store && stored);
+		  stored = stored || t_lat[i].is_store;
 		  t_core0 = t_core0 + (is_wb(t_l[i].op) ? 2 : 1);
-		  t_nst = t_nst + (uisa_attrs(t_l[i].op).is_store ? 1 : 0);
+		  t_nst = t_nst + (t_lat[i].is_store ? 1 : 0);
 	       end
 	  end
 	t_nf = r;

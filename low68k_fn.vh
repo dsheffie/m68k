@@ -29,7 +29,9 @@
 		 (is_wb(o) && (rs2 == r)));
    endfunction
    function automatic logic f_writes(input logic idx, input uisa_op_t o, input logic [5:0] rd, input logic [5:0] r);
-      f_writes = idx ? (rd == r) : (uisa_attrs(o).writes_rd && (rd == r) && (r != 6'd0));
+      uisa_dec_t a;   /* (not uisa_attrs(o).writes_rd: low68k.sv t_at) */
+      a = uisa_attrs(o);
+      f_writes = idx ? (rd == r) : (a.writes_rd && (rd == r) && (r != 6'd0));
    endfunction
    function automatic logic is_temp(input logic [5:0] r);
       is_temp = (r >= 6'd27) && (r <= 6'd31);

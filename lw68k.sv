@@ -141,11 +141,13 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	logic [31:0] c, b, cadd;
 	logic [2:0] fiis;
 	uisa_op_t sa, opk;
+	uisa_dec_t opat;
 	pla_uop_t pk;
 	int k;
 	k = int'(r_k);
 	pk = r_pu[k];
 	opk = uisa_op_t'(pk.op);
+	opat = uisa_attrs(opk);
 	for(int m = 0; m < 5; m++)
 	  begin
 	     t_s[m] = '0;
@@ -293,7 +295,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 			     rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
 		  t_scls = BC_COND;
 	       end
-	     else if(uisa_attrs(opk).cti != 4'd0)
+	     else if(opat.cti != 4'd0)
 	       begin
 		  t_sbad = 1'b1;
 	       end
@@ -315,6 +317,15 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	  end
      end
 
+   /* (the rows' attributes: in a variable first, low68k.sv t_at) */
+   uisa_dec_t t_at[NI];
+   always_comb
+     begin
+	for(int i = 0; i < NI; i++)
+	  begin
+	     t_at[i] = uisa_attrs(uisa_op_t'(r_pu[i].op));
+	  end
+     end
    always_comb
      begin
 	logic [4:0] a, pp;
@@ -493,13 +504,13 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	       for(int j = 0; j < NI; j++)
 		 begin
 		    if((j < k) && (r_pu[j].idx ? (r_pu[j].rd == r_pu[k].rs1) :
-				   (uisa_attrs(uisa_op_t'(r_pu[j].op)).writes_rd && (r_pu[j].rd == r_pu[k].rs1) &&
+				   (t_at[j].writes_rd && (r_pu[j].rd == r_pu[k].rs1) &&
 				    (r_pu[j].rd != 6'd0))))
 		      begin
 			 n_fv[k] = !r_pu[j].idx && (uisa_op_t'(r_pu[j].op) == UISA_GPCADDI);
 			 n_fj[k] = 4'(j);
-			 n_fsp[k] = !r_pu[j].idx && uisa_attrs(uisa_op_t'(r_pu[j].op)).is_load &&
-				    !uisa_attrs(uisa_op_t'(r_pu[j].op)).is_store && (r_pu[j].rs1 == A7);
+			 n_fsp[k] = !r_pu[j].idx && t_at[j].is_load &&
+				    !t_at[j].is_store && (r_pu[j].rs1 == A7);
 		      end
 		 end
 	       if(!(r_pu[k].idx || (uisa_op_t'(r_pu[k].op) == UISA_GJR)))
@@ -510,7 +521,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 		 begin
 		    n_bad = 1'b1;
 		 end
-	       if(!r_pu[k].idx && (uisa_attrs(uisa_op_t'(r_pu[k].op)).cti != 4'd0) && (r_k != r_len - 4'd1))
+	       if(!r_pu[k].idx && (t_at[k].cti != 4'd0) && (r_k != r_len - 4'd1))
 		 begin
 		    n_bad = 1'b1;   /* a branch that is not the last uop */
 		 end
