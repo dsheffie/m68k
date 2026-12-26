@@ -644,6 +644,19 @@ def t_long_flows():
     return c
 
 
+def t_movep():
+    """MOVEP: both sizes, both ways, at even and odd addresses, with positive
+    and negative displacements, over a line; the bytes between keep their values,
+    and a word load keeps the register's high half"""
+    c = setup_regs() + aregs()
+    for k, (sz, d) in enumerate([("w", 0), ("l", 0), ("w", 1), ("l", 1), ("l", 13), ("w", -3), ("l", -8)]):
+        dn, an = k % 7, k % 4
+        c += [movep(sz, dn, d, an, True), move("l", d16(d & ~3, an), Dn(7)), movep(sz, (dn + 1) % 7, d, an, False),
+              move("l", Dn((dn + 1) % 7), Dn(7)), movep("l" if sz == "w" else "w", (dn + 2) % 7, d, an, False),
+              move("l", Dn((dn + 2) % 7), Dn(7))]
+    return c
+
+
 def t_dbcc_all():
     """DBcc with every condition (6 core uops for cc other than F), each under
     several NZVC values: a true condition exits at once, a false one counts
@@ -3675,6 +3688,30 @@ def t_q8_scsi_odd(bi=0):
     return q8_prog(c)
 
 
+def t_q8_scsi_odd1(bi=0):
+    """the Mac ROM's read into an odd address: READ(10) of block 3, its first byte by
+    a TRANSFER INFORMATION without DMA, then a DMA of 511 bytes: 510 through the
+    window, the interrupt, and only then the last byte, from the FIFO"""
+    subs = [Label("esp_wait"), esp_r(4, 7), bcc("pl", "esp_wait"), esp_r(5, 7), rts(),
+            Label("pst"), moveq(0, 3), move("w", absw(SCSI_ST), Dn(3)), bsr("puthex", "w"), rts()]
+    c = scc_init() + [bra_l("sc_go", "w")] + subs + [Label("sc_go"), movea("l", imm(ESP, "l"), 4),
+                                                    movea("l", imm(ESP_PDMA, "l"), 5), esp_w(3, 0x02)]
+    c += esp_cmd("sc_t", [0] * 6, None, False, SCSI_ST)
+    c += [esp_w(3, 0x01), esp_w(2, 0x80)] + [esp_w(2, b) for b in rw10(0x28, 3)]
+    c += [esp_w(4, 0), esp_w(3, 0x42), bsr("esp_wait", "w"), movea("l", imm(SCSI_BUF + 3, "l"), 3),
+          esp_w(3, 0x01), esp_w(3, 0x10), bsr("esp_wait", "w"), move("b", d16(2 * 16, 4), post(3)),
+          esp_w(0, 0xff), esp_w(1, 0x01), esp_w(3, 0x90), move("l", imm(126, "l"), Dn(2)),
+          Label("sc_o"), move("l", ind(5), post(3)), dbcc("f", 2, "sc_o"), move("w", ind(5), post(3)),
+          bsr("esp_wait", "w"), esp_r(7, 5), move("b", d16(2 * 16, 4), post(3))]
+    c += [esp_w(3, 0x11), bsr("esp_wait", "w"), esp_r(2, 6), move("b", Dn(6), absw(SCSI_ST)), esp_r(2, 6),
+          move("b", Dn(6), absw(SCSI_ST + 1)), esp_w(3, 0x12), bsr("esp_wait", "w")]
+    c += [movea("l", imm(SCSI_BUF + 3, "l"), 3), moveq(0, 4), move("l", imm(127, "l"), Dn(2)),
+          Label("bs_l"), shift_i("ro", True, "l", 1, 4), add("l", post(3), 4), dbcc("f", 2, "bs_l"),
+          move("l", Dn(4), Dn(3))]
+    c += puts("odd1 rd3=") + [bsr("puthex", "w")] + puts(" st=") + [bsr("pst", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c)
+
+
 # ---- B7: the SONIC's DMA (loopback: no network) ----
 SONIC = 0x5000a000                          # registers at SONIC + 4 * reg (the low half of a longword)
 SN_RRA, SN_RDA, SN_TDA, SN_TXB, SN_RXB = 0x5000, 0x5100, 0x5200, 0x5400, 0x6000
@@ -4340,6 +4377,7 @@ TESTS = {
     "idx_full": ("halt", t_idx_full),
     "jtab": ("halt", t_jtab),
     "long_flows": ("halt", t_long_flows),
+    "movep": ("halt", t_movep),
     "dbcc_all": ("halt", t_dbcc_all),
     "bitfield_mem": ("halt", t_bitfield_mem),
     "mc_ccr_sr": ("halt", t_mc_ccr_sr, {"mc_insns": (">=", 80)}),
@@ -4508,6 +4546,9 @@ TESTS = {
                                             "_console": r"odd rd3=%08X st=00000000\r" % scsi_sum(scsi_disk()[3 * 512:4 * 512]),
                                             "mis_reruns": 0, "mis_xpass": (">=", 32),
                                             "_q800sim": {"re": r"odd rd3=(\w+) st=(\w+)", "until": "DONE"}}),
+    "q8_scsi_odd1": ("halt", t_q8_scsi_odd1, {"_q800": "scsiodd1", "_disk": scsi_disk(),
+                                              "_console": r"odd1 rd3=%08X st=00000000\r" % scsi_sum(scsi_disk()[3 * 512:4 * 512]),
+                                              "_q800sim": {"re": r"odd1 rd3=(\w+) st=(\w+)", "until": "DONE"}}),
     # B7: the SONIC's DMA in loopback, against q800sim; with a snoop of the
     # RTL's caches skipped (--dma-skip 1: the first received line, cached
     # beforehand), the checker must catch the stale copy

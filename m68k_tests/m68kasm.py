@@ -192,6 +192,8 @@ def abcd_m(ay, ax): return [0xc108 | (ax << 9) | ay]        # ABCD -(Ay),-(Ax)
 def sbcd(ry, rx): return [0x8100 | (rx << 9) | ry]          # SBCD Dy,Dx
 def sbcd_m(ay, ax): return [0x8108 | (ax << 9) | ay]        # SBCD -(Ay),-(Ax)
 def nbcd(dst): return [0x4800 | ea6(dst)] + dst[2]          # NBCD <ea>
+def movep(size, dn, d, ay, to_mem):                          # MOVEP d(Ay),Dn / Dn,d(Ay)
+    return [0x0108 | (dn << 9) | (0x80 if to_mem else 0) | (0x40 if size == "l" else 0) | ay, d & 0xffff]
 def cmpm(size, ay, ax): return [0xb108 | (ax << 9) | (SIZES[size] << 6) | ay]
 def bf(op, ea, offset, width, dn=0):
     """bftst / bfextu / bfchg / bfexts / bfclr / bfffo / bfset / bfins <ea>{#offset:#width}
