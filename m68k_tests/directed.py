@@ -131,10 +131,10 @@ def t_misc():
 
 def t_not_in_slice():
     c = setup_regs()
-    # CMP2 has no routine (out); MOVE #imm,CCR (S4) and MOVEM (S5) are in
+    # FSIN is a brk (out); MOVE #imm,CCR (S4) and MOVEM (S5) are in
     # (TAS was the out-of-slice example until CAS put locked sequences in,
-    # MOVE16 until the mov16 uop)
-    return c + [moveq(1, 0), [0x44fc, 0x0004], [0x48e7, 0xc000], [0x04d0, 0x1000], moveq(2, 1)]
+    # MOVE16 until the mov16 uop, CMP2 until its routine)
+    return c + [moveq(1, 0), [0x44fc, 0x0004], [0x48e7, 0xc000], [0xf200, 0x000e], moveq(2, 1)]
 
 
 # ---- slice S2: guest control flow ----
@@ -655,6 +655,52 @@ def t_movep():
               move("l", Dn((dn + 1) % 7), Dn(7)), movep("l" if sz == "w" else "w", (dn + 2) % 7, d, an, False),
               move("l", Dn((dn + 2) % 7), Dn(7))]
     return c
+
+
+def t_pack():
+    """PACK / UNPK: registers (y = x too) and -(Ay),-(Ax) (y = x, a7's bytes by
+    2, operands over a line and a page, odd addresses), the flags kept"""
+    c = setup_regs()
+    for k, adj in enumerate([0, 0x3030, 0xffff, 0x0105, 0x8000]):
+        c += [move_to_ccr(imm(0x1f if k & 1 else 0x00, "w")), move("l", imm(0x12343739 + k * 0x1111, "l"), Dn(0)),
+              pack(0, 1, adj), unpk(0, 2, adj), unpk(1, 1, adj), pack(2, 2, adj),
+              move("l", Dn(1), Dn(7)), move("l", Dn(2), Dn(7))]
+    for off in (0x20, 0x21, 0x1010, 0x1001, 0x1002):
+        c += [movea("l", imm(BUF + off, "l"), 0), movea("l", imm(BUF + 0x2000 + off, "l"), 1),
+              move("l", imm(0x31323334, "l"), d16(-4, 0)),
+              pack(0, 1, 0x0001, True), pack(0, 1, 0, True), move("l", d16(-2, 1), Dn(3)),
+              movea("l", imm(BUF + off, "l"), 0), unpk(0, 1, 0x3030, True), unpk(0, 1, 0, True), move("l", ind(1), Dn(4)),
+              movea("l", imm(BUF + off, "l"), 2), pack(2, 2, 0, True), unpk(2, 2, 0x30, True), move("l", ind(2), Dn(5)),
+              move("l", An(2), Dn(6))]
+    c += [move("l", An(7), Dn(0)), movea("l", imm(BUF + 0x40, "l"), 0), pack(0, 7, 0, True), unpk(7, 0, 0x3030, True),
+          move("l", An(7), Dn(1)), move("l", ind(0), Dn(2)), movea("l", Dn(0), 7)]
+    return c
+
+
+def t_exc_chk():
+    """CHK.W / CHK.L and CHK2 / CMP2: in bounds, on a bound, below and above,
+    signed and wrapped bounds, Dn and An, through Dn, #imm, (An), (An)+ (the
+    update stands in a trap), -(An), d16(An), an index, (d16,PC), bounds over a
+    line and at odd addresses; format 2 frames (h_fmt2)"""
+    CB = BUF + 0x5ff0
+    c = []
+    for sz in "wl":
+        for k, (v, b) in enumerate([(5, 5), (0, 9), (6, 5), (-1, 5), (-1, -1), (3, -4), (0x7fff, 0x7ffe), (0x18000, 0x18001)]):
+            c += [move("l", imm(v & 0xffffffff, "l"), Dn(1)), move("l", imm(b & 0xffffffff, "l"), Dn(0)),
+                  move_to_ccr(imm(0x1f if k & 1 else 0x00, "w")), chk(sz, Dn(0), 1),
+                  move_to_ccr(imm(0x00 if k & 1 else 0x1f, "w")), chk(sz, imm(b, sz), 1)]
+            for ea, base in ((ind(0), 0), (post(0), 0), (pre(0), 4 if sz == "l" else 2), (d16(6, 0), -6), (idx(2, 0, "d5", True, 2), -2)):
+                c += [movea("l", imm(CB + base, "l"), 0), moveq(0, 5), move(sz, imm(b, sz), absl(CB)), chk(sz, ea, 1),
+                      move("l", An(0), Dn(4))]
+    for sz, n in (("b", 1), ("w", 2), ("l", 4)):
+        for off in (0, 15, 14, 1):
+            for lo, hi in ((3, 9), (-5, 5), (9, 3), (7, 7), (-128, 127)):
+                c += [movea("l", imm(CB + off, "l"), 0), move(sz, imm(lo, sz), ind(0)), move(sz, imm(hi, sz), d16(n, 0))]
+                for v in (lo, hi, lo - 1, hi + 1):
+                    c += [move("l", imm(v & 0xffffffff, "l"), Dn(1)), movea("l", Dn(1), 1), moveq(0, 5),
+                          move_to_ccr(imm(0x1f if v & 1 else 0x00, "w")), chk2(sz, ind(0), 1, False), chk2(sz, ind(0), 8 + 1, True),
+                          chk2(sz, d16(0, 0), 1, True), chk2(sz, idx(0, 0, "d5", True, 1), 8 + 1, False)]
+    return exc_env(c)
 
 
 def t_dbcc_all():
@@ -1487,6 +1533,10 @@ def t_exc_illegal():
         c += [[op], moveq(op & 0x7f, 1)]
     for op in (0xa000, 0xa123, 0xaffe, 0xf000, 0xf0ac, 0xf817, 0xfa90, 0xfe00):
         c += [[op], addq("l", 1, Dn(0))]
+    # (h_skip returns at a two-word one's second word: a NOP, or a code of the 68040's)
+    c += [[0x4849], [0x484f], [0x4e7a, 0x4e71], [0x4e7b, 0x4e71], addq("l", 1, Dn(0))]   # bkpt, movec with no such register
+    for dn, v in ((0, 0x01), (3, 0xa5), (7, 0x80)):
+        c += [[0x013c | (dn << 9), v], move_from_sr(Dn(5))]                    # btst dn,#imm
     c += [[0x48d8, 0x4e71], [0x4ca0, 0x4e71], addq("l", 1, Dn(0))]   # movem.l <list>,(a0)+ / -(a0),<list>
     return exc_env(c)
 
@@ -1543,6 +1593,151 @@ def t_exc_rte():
     c += push_frame(5, 0, "rte_bad", 0x2000) + [rte(), Label("rte_bad"), lea(d16(8, 7), 7), move("l", An(7), Dn(3))]
     c += [moveq(0, 2), divu(Dn(2), 1), trap(1), move("l", An(7), Dn(4))]
     return exc_env(c)
+
+
+def show_stacks():
+    """USP, ISP, MSP, SR and A7 through D7"""
+    c = []
+    for ctl in ("usp", "isp", "msp"):
+        c += [movec_from(ctl, "d7")]
+    return c + [move_from_sr(Dn(7)), move("l", An(7), Dn(7))]
+
+
+def t_exc_master():
+    """the master stack (M = 1): entered and left by every SR write (MOVE Dn /
+    #imm / (An), ORI, ANDI, EORI), traps on it (one frame, M kept), from user
+    state with M = 1 too, RTE to it, and RTE of hand-built throwaway frames
+    (format 1) that lead to a frame on the master or the interrupt stack"""
+    MSTK = BUF + 0x7000
+    c = [move("l", imm(MSTK, "l"), Dn(0)), movec_to("d0", "msp")]
+    for on, off in (([move("w", imm(0x3704, "w"), Dn(1)), move_to_sr(Dn(1))], [move("w", imm(0x2700, "w"), Dn(1)), move_to_sr(Dn(1))]),
+                    ([move_to_sr(imm(0x3011, "w"))], [move_to_sr(imm(0x2010, "w"))]),
+                    ([logic_sr("or", 0x1000)], [logic_sr("and", 0xefff)]),
+                    ([logic_sr("eor", 0x1000)], [logic_sr("eor", 0x1000)]),
+                    ([move("w", imm(0x3300, "w"), absw(CNT + 0x60)), move_to_sr(absw(CNT + 0x60))],
+                     [move("w", imm(0x2300, "w"), absw(CNT + 0x60)), move_to_sr(absw(CNT + 0x60))])):
+        c += on + [move("l", Dn(2), pre(7))] + show_stacks() + [trap(2), trapcc("t"), illegal(), move("l", post(7), Dn(3))]
+        c += show_stacks() + off + [move("l", Dn(3), pre(7)), trap(3), move("l", post(7), Dn(4))] + show_stacks()
+    # user state with M = 1: traps go to the master stack
+    c += [movea("l", imm(USTK, "l"), 6), move_to_usp(6), move_to_sr(imm(0x1004, "w")), move("l", Dn(1), pre(7)), trap(4),
+          move("l", post(7), Dn(2)), trap(15)] + show_stacks()
+    # RTE from the interrupt stack to the master stack and back
+    for i, (sr1, sr2, fmt) in enumerate(((0x3700, 0x2715, 0), (0x3300, 0x3000, 2), (0x2300, 0x3104, 0))):
+        c += [move_to_sr(imm(0x2700 | (sr1 & 0x1000), "w"))] + push_frame(fmt, 9, "xm_%d" % i, sr2, 0x1234567)
+        c += [move_to_sr(imm(0x2700, "w"))] + push_frame(1, 26, "xm_bad", sr1) + [rte(), Label("xm_%d" % i)] + show_stacks()
+    c += [move_to_sr(imm(0x2700, "w")), bra_l("xm_end", "w"), Label("xm_bad"), illegal(), Label("xm_end")]
+    return exc_env(c)
+
+
+def t_irq_master():
+    """interrupts with M = 1 (a frame on the master stack and a throwaway one
+    on the interrupt stack), in supervisor and in user state"""
+    def work(n, lab):
+        return [move("w", imm(n, "w"), Dn(6)), Label(lab), add("l", Dn(0), 1), move("l", Dn(1), pre(7)),
+                move("l", post(7), Dn(2)), dbcc("f", 6, lab)]
+    c = [move("l", imm(BUF + 0x7000, "l"), Dn(0)), movec_to("d0", "msp"), movea("l", imm(USTK, "l"), 6), move_to_usp(6),
+         move_to_sr(imm(0x3000, "w"))] + work(90, "ms") + show_stacks()
+    c += [move_to_sr(imm(0x1000, "w"))] + work(90, "mu") + [trap(15)] + show_stacks()
+    c += [move_to_sr(imm(0x2000, "w"))] + work(40, "is") + show_stacks()
+    return exc_env(c)
+
+
+def trace_body(p, user=False):
+    """code to trace, labels prefixed p: flows, routines, traps, a zero
+    divide, calls and returns, branches that mispredict"""
+    TB = BUF + 0x6800
+    c = [movea("l", imm(TB, "l"), 0), moveq(3, 1), move("l", Dn(1), post(0)), move("l", pre(0), Dn(2)), nop(),
+         addq("l", 5, ind(0)), bcc("t", p + "a"), moveq(1, 3), Label(p + "a"), bcc("eq", p + "b", "w"), Label(p + "b"),
+         bcc("ne", p + "c"), nop(), Label(p + "c")]
+    # calls and returns, a jump to the next instruction
+    c += [bsr(p + "s", "w"), jsr_pc(p + "s"), jmp_pc(p + "d"), Label(p + "s"), addq("l", 1, Dn(3)), rts(), Label(p + "d"),
+          bcc("t", p + "e", "w"), Label(p + "e")]
+    # traps (not traced), taken and not
+    c += [trap(1), trap(14), move_to_ccr(imm(0x02, "w")), trapv(), move_to_ccr(imm(0x00, "w")), trapv(), trapcc("t"), trapcc("f"),
+          illegal(), moveq(4, 1), moveq(9, 2), chk("w", Dn(1), 2), chk("w", Dn(2), 1),
+          moveq(0, 2), divu(Dn(2), 1), divl(Dn(2), 1, 4, False, True), moveq(7, 2), divu(Dn(2), 1)]
+    # routines: a bitfield on memory, CAS, an FPU branch taken and not
+    c += [bf("bfins", ind(0), 3, 30, 1), chk2("w", ind(0), 1, False), nop(), [0xf280, 0x0000]]
+    c += [cas("l", 1, 2, ind(0))]
+    # a loop of branches on xorshift bits
+    c += [move("l", imm(0x2545f491, "l"), Dn(0)), moveq(14, 4), Label(p + "l")] + xorshift(0, 5)
+    c += [bit_i("btst", 3, Dn(0)), bcc("eq", p + "m"), addq("l", 1, Dn(3)), Label(p + "m"), bit_i("btst", 9, Dn(0)),
+          bcc("ne", p + "n"), move_from_ccr(Dn(5)), Label(p + "n"), dbcc("f", 4, p + "l")]
+    if not user:
+        c += [move_to_usp(0), movec_from("usp", "d5"), movec_to("d5", "usp"), move_from_sr(Dn(5)), logic_sr("or", 0x0001),
+              pflush("a")]
+    return c
+
+
+def t_trace(stop=True):
+    """trace: T1 (every instruction), T0 (changes of flow and what
+    synchronizes the pipeline), T1 in user state, both bits; an instruction
+    that sets T is not traced, one that clears it is, one that took an
+    exception is not; a traced STOP does not stop.  h_trc adds the frame's
+    address and pc into d7, its SR in d6"""
+    c = []
+    for i, t in enumerate((0xa000, 0x6000, 0xe000)):
+        c += [move_to_sr(imm(t, "w"))] + trace_body("t%d" % i) + [move_to_sr(imm(0x2000, "w")), nop(), move("l", Dn(7), Dn(5))]
+        c += [logic_sr("or", t & 0xc000), moveq(1, 1), logic_sr("and", 0x3fff), moveq(2, 1)]
+        c += [move("w", imm(t, "w"), Dn(1)), move_to_sr(Dn(1)), nop(), moveq(1, 1), logic_sr("eor", t & 0xc000), nop()]
+    for i, t in enumerate((0x8000, 0x4000)):
+        c += [movea("l", imm(USTK, "l"), 6), move_to_usp(6), move_to_sr(imm(t, "w"))] + trace_body("u%d" % i, True)
+        c += [trap(15), move_to_sr(imm(0x2000, "w")), nop()]
+    if stop:
+        c += [move_to_sr(imm(0xa000, "w")), moveq(1, 1), [0x4e72, 0x2700], moveq(2, 1), move_to_sr(imm(0xa000, "w")),
+              [0x4e72, 0xa700], moveq(3, 1), move_to_sr(imm(0x2700, "w")), moveq(4, 1)]
+    # RTE of an access fault's frame with SSW.CT: a trace exception, the
+    # frame's EA its address; to supervisor, user and traced state; without CT
+    c += [movea("l", imm(USTK, "l"), 6), move_to_usp(6)]
+    for i, (sr, ssw) in enumerate(((0x2700, 0x2000), (0x2015, 0x0000), (0x0004, 0x2000), (0x2700, 0x2505), (0xa000, 0x2000))):
+        lab = "ct%d" % i
+        c += push_frame(0, 0, lab, sr) + [lea(d16(-52, 7), 7), move("l", d16(52, 7), ind(7)), move("l", d16(56, 7), d16(4, 7)),
+                                          move("w", imm(0x7008, "w"), d16(6, 7)), move("l", imm(0x12345678 + i, "l"), d16(8, 7)),
+                                          move("w", imm(ssw, "w"), d16(12, 7)), rte(), Label(lab), moveq(i, 1), nop(), trap(15),
+                                          move_to_sr(imm(0x2000, "w")), move("l", An(7), Dn(5))]
+    env = exc_env([], handlers={9: "h_trc"})
+    k = [i for i, x in enumerate(env) if isinstance(x, Label) and x.name == "start"][0]
+    h = [Label("h_trc"), add("l", d16(8, 7), 7), add("l", d16(2, 7), 7), move("w", ind(7), Dn(6)),
+         move("w", d16(6, 7), absw(CNT + 0x64)), addq("l", 1, absw(CNT + 0x68)), rte()]
+    return env[:k] + h + env[k:] + c
+
+
+def t_addr_error():
+    """address errors: every jump to an odd pc (vector 3, format 2: the
+    instruction's pc and the target less its low bit), conditional ones not
+    taken too, with nothing of the instruction done (A7, Dn, CCR); twice
+    each, and traced.  h_aerr returns to the address in a5"""
+    ODD = CNT + 0x70                    # a longword that holds an odd address
+    push = lambda v, sz: [move(sz, imm(v, sz), pre(7))]
+    pop = lambda n: [lea(d16(n, 7), 7)]
+    cases = [
+        ("bra", [], [0x6000, 0x0101], []), ("bral", [], [0x60ff, 0x0000, 0x0101], []), ("bras", [], [0x6011], []),
+        ("beq", [move_to_ccr(imm(0, "w"))], [0x6700, 0x0101], []), ("beqt", [move_to_ccr(imm(4, "w"))], [0x6700, 0xff01], []),
+        ("bsr", [], [0x6100, 0x0101], []), ("dbf", [moveq(3, 0)], [0x51c8, 0x0101], []), ("dbf0", [moveq(0, 0)], [0x51c8, 0x0101], []),
+        ("dbt", [moveq(3, 0)], [0x50c8, 0x0101], []), ("dbeq", [move_to_ccr(imm(4, "w"))], [0x57c8, 0x0101], []),
+        ("jmp", [], [0x4ed0], []), ("jmpd", [], [0x4ee8, 0x0010], []), ("jmpl", [], [0x4ef9, 0x0008, 0x0013], []),
+        ("jsr", [], [0x4e90], []), ("jsrd", [], [0x4ea8, 0xfff0], []),
+        ("jmpi", [], [0x4ef1, 0x0151], []), ("jsri", [], [0x4eb1, 0x0151], []),
+        ("rts", push(0x12345, "l"), [0x4e75], pop(4)), ("rtd", push(0x12347, "l"), [0x4e74, 0x0010], pop(4)),
+        ("rtr", push(0x12349, "l") + push(0x001f, "w"), [0x4e77], pop(6)),
+        ("rte0", push(0x0010, "w") + push(0x1234b, "l") + push(0x2015, "w"), [0x4e73], pop(8)),
+        ("rte2", push(0, "l") + push(0x2010, "w") + push(0x1234d, "l") + push(0x0015, "w"), [0x4e73], pop(12)),
+        ("fbt", [], [0xf28f, 0x0101], []), ("fbf", [], [0xf2c0, 0x0000, 0x0101], []),
+        ("fdbf", [moveq(3, 0)], [0xf248, 0x0000, 0x0101], []), ("fdbt", [moveq(3, 0)], [0xf248, 0x000f, 0x0101], [])]
+    c = [move("l", imm(0x81235, "l"), absl(ODD))]
+    for sr in (0x2000, 0xa000, 0x2000):
+        c += [move_to_sr(imm(sr, "w"))]
+        for name, setup, insn, post_ in cases:
+            lab = "ae_%s_%d" % (name, len(c))
+            c += [movea("l", imm(0x81001, "l"), 0), movea("l", imm(ODD, "l"), 1), lea_pc(lab, 5)] + setup
+            c += [insn, moveq(99, 3), Label(lab)] + post_ + [move_from_sr(Dn(4)), move("l", An(7), Dn(5)), move("l", Dn(0), Dn(6))]
+    c += [move_to_sr(imm(0x2000, "w"))]
+    env = exc_env([], handlers={3: "h_aerr", 9: "h_trc"})
+    k = [i for i, x in enumerate(env) if isinstance(x, Label) and x.name == "start"][0]
+    h = [Label("h_aerr"), move("l", d16(2, 7), Dn(1)), move("l", d16(8, 7), Dn(2)), move("w", d16(6, 7), Dn(3)),
+         move("l", An(5), d16(2, 7)), addq("l", 1, absw(CNT + 0x6c)), rte(),
+         Label("h_trc"), add("l", d16(8, 7), 7), add("l", d16(2, 7), 7), rte()]
+    return env[:k] + h + env[k:] + c
 
 
 def t_exc_mispredict():
@@ -3992,6 +4187,38 @@ def t_fp_basic():
 
 
 
+def t_fp_fullext():
+    """the FPU's memory forms with full-format index words: a base
+    displacement (word, long, null), base and index suppressed, memory
+    indirect pre- and post-indexed with outer displacements, An and PC
+    bases, long and scaled indexes: every format in and out, FMOVEM of data
+    and control registers, FScc, FSAVE / FRESTORE.  The longest are 14 bytes,
+    past the extension words an entry delivers"""
+    P, T = BUF + 0x700, BUF + 0x400                 # a pointer table; the operands
+    b = BUF + 0x100
+    eas = [fidx(2, 3, bd=T - b, xl=True), fidx(2, 3, bd=T - b, bdsz=32, scale=4), fidx(2, 3, bd=0),
+           fidx(2, None, bd=T - b + 8), fidx(0, 3, bd=T, bs=True, xl=True, scale=2), fidx(0, None, bd=T, bs=True),
+           fidx(2, 3, bd=P - b, mode="pre", od=0, scale=4), fidx(2, 3, bd=P - b, mode="pre", od=16, scale=4),
+           fidx(2, 3, bd=P - b, mode="post", od=-8, scale=8), fidx(2, 3, bd=P - b, mode="post", od=0x10, odsz=32, bdsz=32),
+           fidx(0, 3, bd=P, bs=True, mode="post", od=4, xl=True), fidx(0, None, bd=P + 4, bs=True, mode="pre", od=12, odsz=32)]
+    c = setup_regs() + fp_setup() + [movea("l", imm(b, "l"), 2), move("l", imm(0xffff0004, "l"), Dn(4))]
+    for k in range(6):
+        c += [move("l", imm(T + 16 * k, "l"), absl(P + 4 * k))]
+    for k in range(32):
+        c += [move("l", imm(0x3ff01234 + 0x00310007 * k, "l"), absl(T + 4 * k))]
+    for i, ea in enumerate(eas):
+        c += [moveq(4 if i % 2 else 8, 3), fmove_out("d", i % 8, ea), fmove_out("x", (i + 1) % 8, ea)]
+        for f in ("l", "s", "w", "d", "b", "x"):
+            c += [fmove_out(f, (i + 2) % 8, ea), fop_ea(FP_ADD, f, ea, (i + 3) % 8), fop_ea(FP_MOVE, f, ea, (i + 4) % 8)]
+        c += [fmovem_x(0xa1, True, ea), fmovem_x(0x46, False, ea), fmovem_ctl(["sr", "iar"], True, ea),
+              fmovem_ctl(["iar"], False, ea), fscc(2 + i, ea), fsave(ea), frestore(ea), addq("l", 1, Dn(5))]
+    # PC-relative sources: a table in the program, reached with bd and through a pointer
+    for i in range(4):
+        c += [moveq(4, 3), fop_ea(FP_MOVE, "d", fpcidx(3, bd=0x20 + 8 * i, bdsz=32 if i & 1 else 16), i),
+              fop_ea(FP_ADD, "s", fpcidx(None, bd=6 + i * 4, bdsz=32), i), addq("l", 1, Dn(6))]
+    return c
+
+
 def d2x(d):
     """a double's 80-bit image (q800sim from_d: a NaN keeps its payload)"""
     sg = 0x8000 if d >> 63 else 0
@@ -4304,6 +4531,7 @@ TESTS = {
     # FP1: the FPU
     "fp_nan": ("halt", t_fp_nan),
     "fp_basic": ("halt", t_fp_basic),
+    "fp_fullext": ("halt", t_fp_fullext),
     "fp_formats": ("halt", t_fp_formats),
     "fp_movem": ("halt", t_fp_movem),
     "fp_cond": ("halt", t_fp_cond),
@@ -4378,6 +4606,7 @@ TESTS = {
     "jtab": ("halt", t_jtab),
     "long_flows": ("halt", t_long_flows),
     "movep": ("halt", t_movep),
+    "pack": ("halt", t_pack),
     "dbcc_all": ("halt", t_dbcc_all),
     "bitfield_mem": ("halt", t_bitfield_mem),
     "mc_ccr_sr": ("halt", t_mc_ccr_sr, {"mc_insns": (">=", 80)}),
@@ -4409,10 +4638,21 @@ TESTS = {
     "long_idx": ("halt", t_long_idx, {"long_insns": (">=", 25)}),
     # (S6: a zero divide is an exception now; mc_div_zero ended at it, "not in slice", through S5)
     "exc_trap": ("halt", t_exc_trap, {"exc_gfault": (">=", 40)}),
+    "exc_chk": ("halt", t_exc_chk, {"exc_gfault": (">=", 100)}),
     "exc_zero_div": ("halt", t_exc_zero_div, {"assists": (">=", 3 * 9), "exc_gfault": (">=", 3 * 11)}),
     "exc_illegal": ("halt", t_exc_illegal, {"exc_decode": (">=", len(ILLEGAL_OPS) + 5 + 2)}),
     "exc_user": ("halt", t_exc_user),
     "exc_rte": ("halt", t_exc_rte),
+    "exc_master": ("halt", t_exc_master),
+    "addr_error": ("halt", t_addr_error),
+    "addr_error_irq": ("halt", t_addr_error, {"_args": "--irq-every 29 --irq-level 0"}),
+    "nmi_mask": ("halt", t_irq_mask, {"_args": "--irq-every 13 --irq-level 7"}),
+    "nmi_master": ("halt", t_irq_master, {"_args": "--irq-every 17 --irq-level 7"}),
+    "nmi_trace": ("halt", lambda: t_trace(False), {"_args": "--irq-every 19 --irq-level 7"}),
+    "nmi_addr_error": ("halt", t_addr_error, {"_args": "--irq-every 31 --irq-level 7"}),
+    "trace": ("halt", t_trace),
+    "trace_irq": ("halt", lambda: t_trace(False), {"_args": "--irq-every 23 --irq-level 0"}),
+    "irq_master": ("halt", t_irq_master, {"_args": "--irq-every 11 --irq-level 0"}),
     "exc_mispredict": ("halt", t_exc_mispredict, {"mc_restarts": (">=", 1), "mis": (">=", 20)}),
     "exc_xflush": ("halt", t_exc_mispredict, {"_args": "--xflush-every 31"}),
     "irq_mask": ("halt", t_irq_mask, {"_args": "--irq-every 20 --irq-level 3", "irqs_taken": (">=", 30)}),

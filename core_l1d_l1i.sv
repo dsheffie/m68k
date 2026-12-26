@@ -833,6 +833,9 @@ module core_l1d_l1i(clk,
    logic w_be_exc_req;
    logic [1:0] w_be_exc_acc;
    logic [`M_WIDTH-1:0] w_be_exc_upc;   /* W5: the access-fault assist (core.sv be_exc_acc) */
+   logic w_be_exc_aerr;   /* an address error */
+   logic w_be_exc_trc;   /* a trace exception (core.sv be_exc_trc) */
+   logic [31:0] w_be_exc_ipc;
    logic w_be_exc_unc;   /* U1: B0's re-run of a 68k instruction (core.sv be_exc_unc) */
    logic w_be_exc_mis;   /* MA: the misaligned-access re-run (core.sv be_exc_mis) */
    logic [`M_WIDTH-1:0] w_be_exc_pc;
@@ -1423,6 +1426,9 @@ module core_l1d_l1i(clk,
 	       .be_exc_upc(w_be_exc_upc),
 	       .be_exc_mis(w_be_exc_mis),
 	       .be_exc_unc(w_be_exc_unc),
+	       .be_exc_trc(w_be_exc_trc),
+	       .be_exc_aerr(w_be_exc_aerr),
+	       .be_exc_ipc(w_be_exc_ipc),
 	       .be_irq_level(w_be_irq_level),
 	       .irq_ack(m68k_irq_ack),
 	       .irq_ack_level(m68k_irq_ack_level),
@@ -1569,6 +1575,9 @@ module core_l1d_l1i(clk,
 	     .be_exc_upc(w_be_exc_upc),
 	     .be_exc_mis(w_be_exc_mis),
 	     .be_exc_unc(w_be_exc_unc),
+	     .be_exc_trc(w_be_exc_trc),
+	     .be_exc_aerr(w_be_exc_aerr),
+	     .be_exc_ipc(w_be_exc_ipc),
 	     .m68k_mode(m68k_mode),
 	     .m68k_ipl(m68k_ipl),
 	     .be_irq_level(w_be_irq_level),

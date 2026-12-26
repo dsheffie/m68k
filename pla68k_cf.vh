@@ -155,6 +155,8 @@ typedef struct packed {
    logic       eoi;
    logic       iend;
    logic       stop;   /* B5: uop.vh m68k_stop (a C++ piece's: fe68k.cc fuop.stop) */
+   logic       t0_trc;   /* uop.vh t0_trc, t0_br (a routine's gexit) */
+   logic       t0_br;
    logic       mc;
    logic [3:0] mis;
    logic [1:0] pk;

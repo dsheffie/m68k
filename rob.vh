@@ -55,6 +55,7 @@ typedef struct packed {
    logic 			 is_indirect;
    br_type_t 			 br_type;
    logic 			 take_br;
+   logic br_go;   /* a branch: its jump is made, even to the next pc (T0 trace; take_br: target != npc) */
    logic			 is_cache;   /* MIPS CACHE op (serializing flush) */
    cache_act_t		 cache_act;  /* what the CACHE op does at retire (machine.vh) */
    ucache_t		 ucache;     /* uisa cpush / cinv (CA_UISA) */
@@ -74,6 +75,7 @@ typedef struct packed {
    logic                         mc;          /* uop.vh mc: pc / npc are millicode addresses */
    logic                         insn_end;    /* uop.vh insn_end: ends its 68k instruction */
    logic                         m68k_stop;   /* uop.vh m68k_stop: B5, ends a STOP (core.sv STOPPED) */
+   logic t0_trc, t0_br;   /* uop.vh t0_trc, t0_br */
    logic [3:0]                   mis;         /* uop.vh mis: a misaligned access's byte piece */
 
    /* Low 8 bits of the free-running cycle counter, stamped when the uop COMPLETES
@@ -150,6 +152,7 @@ typedef struct packed {
    logic mc;          /* uop.vh mc */
    logic insn_end;    /* uop.vh insn_end */
    logic m68k_stop;   /* uop.vh m68k_stop */
+   logic t0_trc, t0_br;   /* uop.vh t0_trc, t0_br */
    logic [3:0] mis;   /* uop.vh mis */
    logic post_restart;
 `ifdef ENABLE_CYCLE_ACCOUNTING
@@ -170,6 +173,7 @@ typedef struct packed {
    logic is_bus_err;
    logic [(`M_WIDTH-1):0] target_pc;
    logic take_br;
+   logic br_go;   /* a branch: its jump is made, even to the next pc (T0 trace; take_br: target != npc) */
    logic [(`ROB_DATA_WIDTH-1):0] data;   /* machine.vh: M_WIDTH outside sim */
    logic [7:0] exec_cycle;
    logic [1:0] fwd_sel;
@@ -189,6 +193,7 @@ typedef struct packed {
    logic 		       faulted;
    logic [`M_WIDTH-1:0]        restart_pc;
    logic 		       take_br;
+   logic br_go;   /* a branch: its jump is made, even to the next pc (T0 trace; take_br: target != npc) */
    logic 		       is_ii;
    logic		       overflow;
    logic		       trap;

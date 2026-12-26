@@ -2759,7 +2759,9 @@ int main(int argc, char **argv) {
   int m68k_board_ipl_last = 0;
   uint64_t m68k_irq_dropped = 0;   /* B4: taken with the board's level below it by then */
   uint32_t m68k_ipl_seen = 0;   /* B4: the levels the board presented since the last acknowledge */
-  uint64_t m68k_irq_next = 0;
+  /* (level 7 is not masked: the first waits for the program to set its vector
+   * table up) */
+  uint64_t m68k_irq_next = (m68k_irq_level_opt == 7) ? 100 : 0;
   uint64_t m68k_irq_raised = 0, m68k_irq_acked = 0, m68k_irq_taken = 0;
   while(!Verilated::gotFinish() && (globals::cycle < max_cycle) && (insns_retired < (max_icnt + warmup))) {
     if(fb_every != 0 and globals::cycle % fb_every == 0) {
@@ -3282,7 +3284,8 @@ int main(int argc, char **argv) {
 	    g_ref->set_irq(0);
 	    m68k_board_step();
 	    ++m68k_irq_taken;
-	    if((g_ref->sr() & 0x2700) != (0x2000 | (irq_l << 8)) or (sr0 & 0x0700) >= (irq_l << 8)) {
+	    if((g_ref->sr() & 0x2700) != (0x2000 | (irq_l << 8)) or
+	       (irq_l != 7 and (sr0 & 0x0700) >= (irq_l << 8))) {
 	      std::cout << "M68K IRQ: the reference did not take the level " << irq_l << " interrupt the core took at "
 			<< std::hex << last_match_pc << " (SR " << sr0 << " -> " << g_ref->sr() << ")" << std::dec << "\n";
 	      incorrect = true;

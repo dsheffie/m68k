@@ -110,6 +110,9 @@ module core(clk,
 	    be_exc_pc,
 	    be_exc_acc,
 	    be_exc_upc,
+	    be_exc_trc,
+	    be_exc_aerr,
+	    be_exc_ipc,
 	    be_exc_mis,
 	    be_exc_unc,
 	    m68k_mode,
@@ -361,6 +364,13 @@ module core(clk,
     * millicode (the front end stops on a fault inside an exception or
     * interrupt routine: q800sim's double fault) */
    output logic [1:0] be_exc_acc;
+   /* a traced instruction (T1 / T0) has retired: enter vector 9 at be_exc_pc,
+    * the next pc; be_exc_ipc is the traced instruction's (r_tr_*).
+    * be_exc_aerr: an address error, vector 3 at be_exc_pc (the
+    * instruction's), be_exc_ipc its odd target less the low bit */
+   output logic be_exc_trc;
+   output logic be_exc_aerr;
+   output logic [31:0] be_exc_ipc;
    output logic [`M_WIDTH-1:0] be_exc_upc;   /* W5: the faulting uop's own pc (a millicode address if [1]) */
    /* MA (FE68K.md): a misaligned guest access reached the ROB head and the
     * core re-runs its ICQ instruction serialized (as B0's); a pulse with the
@@ -733,6 +743,8 @@ module core(clk,
       r.mc = e.mc;
       r.insn_end = e.insn_end;
       r.m68k_stop = e.m68k_stop;
+      r.t0_trc = e.t0_trc;
+      r.t0_br = e.t0_br;
       r.mis = e.mis;
       r.post_restart = e.post_restart;
 `ifdef ENABLE_CYCLE_ACCOUNTING
@@ -755,6 +767,7 @@ module core(clk,
       r.is_bus_err = e.is_bus_err;
       r.target_pc = e.target_pc;
       r.take_br = e.take_br;
+      r.br_go = e.br_go;
       r.data = e.data[`ROB_DATA_WIDTH-1:0];
       r.exec_cycle = e.exec_cycle;
       r.fwd_sel = e.fwd_sel;
@@ -812,6 +825,7 @@ module core(clk,
       r.is_indirect = m.is_indirect;
       r.br_type = m.br_type;
       r.take_br = c.take_br;
+      r.br_go = c.br_go;
       r.is_cache = m.is_cache;
       r.cache_act = m.cache_act;
       r.ucache = m.ucache;
@@ -825,6 +839,8 @@ module core(clk,
       r.mc = m.mc;
       r.insn_end = m.insn_end;
       r.m68k_stop = m.m68k_stop;
+      r.t0_trc = m.t0_trc;
+      r.t0_br = m.t0_br;
       r.mis = m.mis;
       r.exec_cycle = c.exec_cycle;
       r.fwd_sel = c.fwd_sel;
@@ -2431,6 +2447,7 @@ module core(clk,
     * gsr serializes (decode_uisa.sv), so no access is in flight across a change:
     * the ones older than the write have executed, the younger ones are allocated
     * after it retires.  (Reset: 0, user, as the register file's gsr.) */
+`include "mc68k_sym.vh"
    logic r_gsr_s;
    /* ooo_core --m68k (S6): the committed interrupt mask (gsr bits 10:8),
     * as r_gsr_s; at reset 7, the 68040's (the front end's reset sequence
@@ -2483,7 +2500,80 @@ module core(clk,
 	     r_gsr_wr_pend <= 1'b0;
 	  end
      end
-   assign be_irq_level = (m68k_mode && !r_gsr_wr_pend && !w_alloc_gsr && (m68k_ipl > r_gsr_i)) ? m68k_ipl : 3'd0;
+   /* Trace (T1 = gsr 15, T0 = gsr 14).  r_tr_t: the T bits when the current
+    * 68k instruction started, latched as the one before it ends, so an SR
+    * write or RTE that sets T is not traced and one that clears it is.  When
+    * a traced instruction's last uop retires, r_tr_pend is set; ACTIVE (or
+    * RAT, a STOP's) then squashes what is younger, restarts at the pc after
+    * it and tells the front end to enter vector 9 (be_exc_trc).  The
+    * exception and interrupt routines' own gsr write cancels it: an
+    * instruction that took an exception is not traced (68040; TRAP and CHK
+    * too).  Those routines are the millicode from MC_EP_EXC_A up to
+    * MC_SYM_TRAP_A (RTE is after it). */
+   logic [1:0]  r_gsr_t, n_gsr_t, r_tr_t, n_tr_t;
+   logic 	r_tr_pend, n_tr_pend, t_tr_clr, t_tr_hit, t_tr_exc, t_tr_br, t_tr_flow, r_tr_cas;
+   logic [31:0] r_tr_npc, r_tr_ipc, r_tr_fall, t_tr_npc;   /* r_tr_fall: a routine instruction's fall-through (its entry's npc) */
+   wire 	w_head_iend = t_retire & t_rob_head.eoi & t_rob_head.insn_end;
+   wire 	w_two_iend = t_retire_two & t_rob_next_head.eoi & t_rob_next_head.insn_end;
+   always_comb
+     begin
+	n_gsr_t = r_gsr_t;
+	t_tr_exc = 1'b0;
+	if(t_retire_two && t_rob_next_head.valid_dst && (t_rob_next_head.ldst == `LG_PRF_ENTRIES'(`UISA_GSR_REG)))
+	  begin
+	     n_gsr_t = t_rob_next_head.data[15:14];
+	  end
+	else if(t_retire && t_rob_head.valid_dst && (t_rob_head.ldst == `LG_PRF_ENTRIES'(`UISA_GSR_REG)))
+	  begin
+	     n_gsr_t = t_rob_head.data[15:14];
+	     t_tr_exc = t_rob_head.mc & (t_rob_head.pc[31:0] >= MC_EP_EXC_A) & (t_rob_head.pc[31:0] < MC_SYM_TRAP_A);
+	  end
+	/* (a traced instruction retires one uop at a time: the head's) */
+	t_tr_br = t_rob_head.is_br & (t_rob_head.br_type != BT_NOTBR);
+	t_tr_npc = t_tr_br ? t_rob_head.target_pc[31:0] : t_rob_head.npc[31:0];
+	/* a flow's branch: taken; a routine's: not to the pc after it; a cas; NOP */
+	t_tr_flow = t_rob_head.t0_trc | r_tr_cas | (!t_rob_head.mc & (t_rob_head.opcode == NOP)) | (!t_rob_head.mc & t_tr_br & t_rob_head.br_go) |
+		    (t_rob_head.t0_br & (t_tr_npc != r_tr_fall));
+	t_tr_hit = w_head_iend & (r_tr_t[1] | (r_tr_t[0] & t_tr_flow));
+	n_tr_t = (w_head_iend | w_two_iend) ? n_gsr_t : t_tr_exc ? 2'd0 : r_tr_t;
+	n_tr_pend = t_tr_hit ? m68k_mode : t_tr_clr ? 1'b0 : r_tr_pend;
+     end
+   always_ff@(posedge clk)
+     begin
+	r_gsr_t <= reset ? 2'd0 : n_gsr_t;
+	r_tr_t <= reset ? 2'd0 : n_tr_t;
+	r_tr_pend <= reset ? 1'b0 : n_tr_pend;
+	r_tr_cas <= (reset | w_head_iend | w_two_iend) ? 1'b0 : (r_tr_cas | (t_retire & (t_rob_head.opcode == S_CASA)));
+	if(t_retire & !t_rob_head.mc)
+	  begin
+	     r_tr_fall <= t_rob_head.npc[31:0];
+	  end
+	if(t_tr_hit)
+	  begin
+	     r_tr_npc <= t_tr_npc;
+	     r_tr_ipc <= t_rob_head.mc ? r_last_gpc[31:0] : t_rob_head.pc[31:0];
+	  end
+     end
+   /* Level 7 is not maskable, and edge-triggered: a change to 7 is held
+    * (r_nmi_pend) and offered whatever the mask, until the interrupt
+    * routine it enters writes its mask, 7 (its gsr write; the routine is
+    * after MC_EP_IRQ_A).  A level 7 that stays is offered again only by the
+    * mask's rule, below 7. */
+   logic r_nmi_pend, r_ipl7;
+   wire  w_nmi_taken = (t_retire & t_rob_head.valid_dst & (t_rob_head.ldst == `LG_PRF_ENTRIES'(`UISA_GSR_REG)) & t_rob_head.mc &
+			(t_rob_head.pc[31:0] >= MC_EP_IRQ_A) & (t_rob_head.pc[31:0] < MC_SYM_TRAP_A) &
+			(t_rob_head.data[10:8] == 3'd7)) |
+		       (t_retire_two & t_rob_next_head.valid_dst & (t_rob_next_head.ldst == `LG_PRF_ENTRIES'(`UISA_GSR_REG)) & t_rob_next_head.mc &
+			(t_rob_next_head.pc[31:0] >= MC_EP_IRQ_A) & (t_rob_next_head.pc[31:0] < MC_SYM_TRAP_A) &
+			(t_rob_next_head.data[10:8] == 3'd7));
+   always_ff@(posedge clk)
+     begin
+	r_ipl7 <= !reset & (m68k_ipl == 3'd7);
+	r_nmi_pend <= reset ? 1'b0 : ((m68k_ipl == 3'd7) & !r_ipl7) ? m68k_mode : (r_nmi_pend & !w_nmi_taken);
+     end
+   assign be_irq_level = (!m68k_mode | r_gsr_wr_pend | w_alloc_gsr) ? 3'd0 :
+			 r_nmi_pend ? 3'd7 :
+			 (m68k_ipl > r_gsr_i) ? m68k_ipl : 3'd0;
    assign be_gsr_s = r_gsr_s;
    assign be_gsr_busy = r_gsr_wr_pend | w_alloc_gsr;
    assign be_iwalk_ok = t_rob_empty & t_dq_empty & (r_state == ACTIVE);
@@ -2800,6 +2890,7 @@ module core(clk,
 	n_restart_mc = r_restart_mc;
 	n_restart_irq = 1'b0;
 	n_m68k_stop_pend = r_m68k_stop_pend;
+	t_tr_clr = 1'b0;
 	n_restart_src_pc = r_restart_src_pc;
 	n_restart_src_is_indirect = r_restart_src_is_indirect;
 	n_restart_why = r_restart_why;
@@ -2924,7 +3015,13 @@ module core(clk,
 	unique case (r_state)
 	  ACTIVE:
 	    begin
-	       if(t_can_retire_rob_head)
+	       if(r_tr_pend)
+		 begin
+		    /* a traced instruction has retired: nothing younger does */
+		    t_tr_clr = 1'b1;
+		    n_state = WRITE_EPC;
+		 end
+	       else if(t_can_retire_rob_head)
 		 begin
 		    //$display("t_rob_head.faulted = %b, pc =%x", 
 		    //t_rob_head.faulted, t_rob_head.pc);
@@ -3048,6 +3145,9 @@ module core(clk,
 		    t_retire_two = 1'b0;
 `else
 		    t_retire_two = !t_rob_next_empty
+				   /* trace: one at a time, from the instruction after
+				    * the SR write that sets T (r_gsr_t) on */
+				   & (r_tr_t == 2'd0) & (r_gsr_t == 2'd0)
 		    		   & !t_rob_head.faulted
 		    		   & !t_rob_next_head.faulted 				    
 				   /* B5: a STOP's uop retires alone, at the head (the
@@ -3180,7 +3280,14 @@ module core(clk,
 	       t_clr_dq = 1'b1;
 	       n_machine_clr = 1'b0;
 	       
-	       if(r_m68k_stop_pend)
+	       if(r_m68k_stop_pend & r_tr_pend)
+		 begin
+		    /* a traced STOP does not stop */
+		    t_tr_clr = 1'b1;
+		    n_m68k_stop_pend = 1'b0;
+		    n_state = WRITE_EPC;
+		 end
+	       else if(r_m68k_stop_pend)
 		 begin
 		    /* B5: the ROB, the decode queue and the RAT are clean (one
 		     * cycle of this state); wait for the interrupt */
@@ -3207,7 +3314,7 @@ module core(clk,
 		* The restart at the pc after the STOP takes the interrupt
 		* there first (restart_irq), which stacks that pc */
 	       n_got_restart_ack = 1'b0;
-	       if(m68k_ipl > r_gsr_i)
+	       if((m68k_ipl > r_gsr_i) | r_nmi_pend)
 		 begin
 		    n_restart_valid = 1'b1;
 		    n_restart_irq = 1'b1;
@@ -3536,7 +3643,7 @@ module core(clk,
 		* uop of a flow carries the instruction's pc) */
 	       n_epc = t_rob_head.pc;
 	       t_bump_rob_head = 1'b1;
-	       if(w_m68k_assist | w_m68k_afault | w_m68k_gflow | w_m68k_misal)
+	       if(w_m68k_assist | w_m68k_afault | w_m68k_gflow | w_m68k_misal | w_m68k_aerr)
 		 begin
 		    n_state = WRITE_EPC;
 		 end
@@ -4272,6 +4379,7 @@ module core(clk,
 	t_rob_tail.mmu = '0;
 	t_rob_tail.is_bus_err = 1'b0;
 	t_rob_tail.take_br = 1'b0;
+	t_rob_tail.br_go = 1'b0;
 	t_rob_tail.is_br = t_alloc_uop.is_br;
 	t_rob_tail.is_store = is_store(t_alloc_uop.op);
 
@@ -4286,6 +4394,8 @@ module core(clk,
 	t_rob_tail.mc = t_alloc_uop.mc;
 	t_rob_tail.insn_end = t_alloc_uop.insn_end;
 	t_rob_tail.m68k_stop = t_alloc_uop.m68k_stop;
+	t_rob_tail.t0_trc = t_alloc_uop.t0_trc;
+	t_rob_tail.t0_br = t_alloc_uop.t0_br;
 	t_rob_tail.mis = t_alloc_uop.mis;
 	
 	t_rob_next_tail.faulted  = 1'b0;
@@ -4336,6 +4446,7 @@ module core(clk,
 	t_rob_next_tail.mmu = '0;
 	t_rob_next_tail.is_bus_err = 1'b0;
 	t_rob_next_tail.take_br = 1'b0;
+	t_rob_next_tail.br_go = 1'b0;
 	t_rob_next_tail.is_br = t_alloc_uop2.is_br;	
 	t_rob_next_tail.is_store = is_store(t_alloc_uop2.op);
 	
@@ -4348,6 +4459,8 @@ module core(clk,
 	t_rob_next_tail.mc = t_alloc_uop2.mc;
 	t_rob_next_tail.insn_end = t_alloc_uop2.insn_end;
 	t_rob_next_tail.m68k_stop = t_alloc_uop2.m68k_stop;
+	t_rob_next_tail.t0_trc = t_alloc_uop2.t0_trc;
+	t_rob_next_tail.t0_br = t_alloc_uop2.t0_br;
 	t_rob_next_tail.mis = t_alloc_uop2.mis;
 
 `ifdef ENABLE_CYCLE_ACCOUNTING
@@ -5003,6 +5116,7 @@ module core(clk,
 		     r_rob_odd[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_1.restart_pc;
 		     r_rob_odd[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_1.is_ii;
 		     r_rob_odd[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_1.take_br;
+		     r_rob_odd[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].br_go <= t_complete_bundle_1.br_go;
 		     r_rob_odd[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].data <= t_complete_bundle_1.data[`ROB_DATA_WIDTH-1:0];
 		     r_rob_odd[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].overflow <= t_complete_bundle_1.overflow;
 		     r_rob_odd[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].trap <= t_complete_bundle_1.trap;
@@ -5022,6 +5136,7 @@ module core(clk,
 		     r_rob_even[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_1.restart_pc;
 		     r_rob_even[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_1.is_ii;
 		     r_rob_even[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_1.take_br;
+		     r_rob_even[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].br_go <= t_complete_bundle_1.br_go;
 		     r_rob_even[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].data <= t_complete_bundle_1.data[`ROB_DATA_WIDTH-1:0];
 		     r_rob_even[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].overflow <= t_complete_bundle_1.overflow;
 		     r_rob_even[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:1]].trap <= t_complete_bundle_1.trap;
@@ -5046,6 +5161,7 @@ module core(clk,
 		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_3.restart_pc;
 		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_3.is_ii;
 		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_3.take_br;
+		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].br_go <= t_complete_bundle_3.br_go;
 		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].data <= t_complete_bundle_3.data[`ROB_DATA_WIDTH-1:0];
 		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].overflow <= t_complete_bundle_3.overflow;
 		     r_rob_odd[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].trap <= t_complete_bundle_3.trap;
@@ -5065,6 +5181,7 @@ module core(clk,
 		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_3.restart_pc;
 		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_3.is_ii;
 		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_3.take_br;
+		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].br_go <= t_complete_bundle_3.br_go;
 		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].data <= t_complete_bundle_3.data[`ROB_DATA_WIDTH-1:0];
 		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].overflow <= t_complete_bundle_3.overflow;
 		     r_rob_even[t_complete_bundle_3.rob_ptr[`LG_ROB_ENTRIES-1:1]].trap <= t_complete_bundle_3.trap;
@@ -5090,6 +5207,7 @@ module core(clk,
 		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_2.restart_pc;
 		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_2.is_ii;
 		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_2.take_br;
+		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].br_go <= t_complete_bundle_2.br_go;
 `ifdef VERILATOR
 		     /* FP results reach the ROB only for the checker (machine.vh ROB_DATA_WIDTH) */
 		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].data <= t_complete_bundle_2.data;
@@ -5110,6 +5228,7 @@ module core(clk,
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_2.restart_pc;
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_2.is_ii;
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_2.take_br;
+		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].br_go <= t_complete_bundle_2.br_go;
 `ifdef VERILATOR
 		     /* FP results reach the ROB only for the checker (machine.vh ROB_DATA_WIDTH) */
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].data <= t_complete_bundle_2.data;
@@ -5824,6 +5943,13 @@ module core(clk,
 			((t_rob_head.mmu.fault & (t_rob_head.mmu.ft == FT_GUEST) &
 			  ((t_rob_head.mmu.level == GFAULT_WALK) | (t_rob_head.mmu.level == GFAULT_WP))) |
 			 (t_rob_head.is_bus_err & !t_rob_head.is_bad_addr));
+   /* An address error (vector 3): a 68k jump to an odd pc (exec.sv
+    * t_odd_tgt; its target in target_pc).  As an access fault: nothing of a
+    * flow commits, and a routine makes the jump before it changes anything
+    * (or an exception's handler is at an odd address); the core restarts at
+    * the instruction, where the front end enters `exception` with vector 3
+    * and the target less its low bit. */
+   wire w_m68k_aerr = (r_state == ARCH_FAULT) & m68k_mode & t_rob_head.trap & (w_trap_tt == `UISA_TT_GADDR);
    logic [`M_WIDTH-1:0] r_last_gpc;
    always_ff@(posedge clk)
      begin
@@ -5922,18 +6048,39 @@ module core(clk,
    logic [`M_WIDTH-1:0] r_trap_pc, r_trap_upc;
    always_ff@(posedge clk)
      begin
-	if(w_m68k_assist | w_m68k_afault | w_m68k_gflow | w_m68k_misal)
+	if(t_tr_clr)
+	  begin
+	     r_exc_gflow <= 1'b0;
+	     r_trap_umc <= 1'b0;
+	     r_trap_pc <= `M_WIDTH'(r_tr_npc);
+	     r_exc_acc <= 2'd0;
+	     r_trap_upc <= `M_WIDTH'(r_tr_npc);
+	  end
+	else if(w_m68k_assist | w_m68k_afault | w_m68k_gflow | w_m68k_misal | w_m68k_aerr)
 	  begin
 	     r_exc_gflow <= w_m68k_gflow | w_m68k_misal;
 	     r_trap_umc <= t_rob_head.mc;
-	     r_trap_pc <= w_m68k_afault ? w_afault_pc : t_rob_head.pc;
+	     r_trap_pc <= (w_m68k_afault | w_m68k_aerr) ? w_afault_pc : t_rob_head.pc;
 	     r_exc_acc <= {(w_m68k_afault | w_m68k_misal) & t_rob_head.mc, w_m68k_afault};
 	     r_trap_upc <= t_rob_head.pc;
 	  end
      end
    assign fault_tt = w_trap_tt;
    assign fault_pc = t_rob_head.pc[31:0];
-   assign be_exc_req = w_m68k_assist | w_m68k_afault;
+   logic r_exc_aerr;
+   logic [31:0] r_aerr_tgt;
+   always_ff@(posedge clk)
+     begin
+	r_exc_aerr <= (t_tr_clr | reset) ? 1'b0 : (w_m68k_aerr | r_exc_aerr);
+	if(w_m68k_aerr)
+	  begin
+	     r_aerr_tgt <= {t_rob_head.target_pc[31:1], 1'b0};
+	  end
+     end
+   assign be_exc_req = w_m68k_assist | w_m68k_afault | w_m68k_aerr | t_tr_clr;
+   assign be_exc_trc = t_tr_clr;
+   assign be_exc_aerr = w_m68k_aerr;
+   assign be_exc_ipc = r_exc_aerr ? r_aerr_tgt : r_tr_ipc;
    assign be_exc_pc = r_trap_pc;
    assign be_exc_acc = r_exc_acc;
    assign be_exc_upc = r_trap_upc;

@@ -4033,7 +4033,7 @@ struct model {
 	return false;
       }
       uint32_t lw = 0, sw = 0;
-      (void)mc_read(MC_BASE + MC_SYM_rte + 8, lw);        /* ld.16u.gd x10, 0(a7) */
+      (void)mc_read(MC_BASE + MC_SYM_rte_frame, lw);      /* ld.16u.gd x10, 0(a7) */
       (void)mc_read(MC_BASE + MC_SYM_exc_frame, sw);      /* st.16.gd x10, 0(a7) */
       dec_t ld = decode(lw), st = decode(sw);
       if(ld.op != UISA_LD_16U_GD or st.op != UISA_ST_16_GD or ld.rd != 10) {
@@ -5319,9 +5319,13 @@ extern "C" int fe68k_mc_image(int i);
  * store's rd, 2 its rs2 (as decode_mc makes them from the ROM's words) */
 extern "C" int fe68k_ssw_patch(int which) {
   uint32_t lw = 0, sw = 0;
-  lw = static_cast<uint32_t>(fe68k_mc_image(static_cast<int>((fe68k::MC_SYM_rte + 8) / 4)));
+  lw = static_cast<uint32_t>(fe68k_mc_image(static_cast<int>(fe68k::MC_SYM_rte_frame / 4)));
   sw = static_cast<uint32_t>(fe68k_mc_image(static_cast<int>(fe68k::MC_SYM_exc_frame / 4)));
   const uisa::dec_t ld = uisa::decode(lw), st = uisa::decode(sw);
+  if(ld.op != uisa::UISA_LD_16U_GD or ld.rd != 10 or st.op != uisa::UISA_ST_16_GD) {
+    std::cerr << "fe68k: the SSW patch's template words moved in the ROM\n";
+    abort();
+  }
   const bool st_rs2 = (st.rs2 == 10);
   return (which == 0) ? ld.rs1 : (which == 1) ? (st_rs2 ? st.rd : 5) : (st_rs2 ? 5 : st.rs2);
 }

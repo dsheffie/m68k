@@ -344,6 +344,8 @@ module exec(clk, m68k_mode,
    logic	t_trap;
    
    logic 	t_take_br;
+   logic 	t_odd_tgt;   /* a 68k jump to an odd pc */
+   logic 	t_br_go;   /* the jump is made, to the next pc too (rob.vh br_go) */
    logic 	t_mispred_br;
    logic 	t_alu_valid;
       
@@ -2655,6 +2657,7 @@ module exec(clk, m68k_mode,
 	complete_bundle_2.restart_pc <= 'd0;
 	complete_bundle_2.is_ii <= 1'b0;
 	complete_bundle_2.take_br <= 1'b0;
+	complete_bundle_2.br_go <= 1'b0;
 	complete_bundle_2.overflow <= 1'b0;
 	complete_bundle_2.trap <= 1'b0;
 	complete_bundle_2.fp_flags <= {w_fp_cmpl_denorm, w_fp_cmpl_fflags};
@@ -2996,6 +2999,8 @@ module exec(clk, m68k_mode,
 	t_wr_int_prf = 1'b0;
 	t_wr_fcsr = 1'b0;
 	t_take_br = 1'b0;
+	t_br_go = 1'b0;
+	t_odd_tgt = 1'b0;
 	t_mispred_br = 1'b0;
 	t_jaddr = {r_int_jmp_imm[9:0],int_uop.imm,2'd0};
 	t_alu_valid = 1'b0;
@@ -3109,6 +3114,7 @@ module exec(clk, m68k_mode,
 	       /* jal / jalr link pc + 4 (call is a jal, ret a jalr: decode_uisa.sv);
 		* a mispredict is a next pc other than the fetch's (pred_target: the
 		* BTB's / return stack's target, or pc + 4) */
+	       t_br_go = 1'b1;
 	       case(int_uop.uisa_op)
 		 uisa_pkg::UISA_JAL: t_pc = `M_WIDTH'(w_u_br_target);
 		 uisa_pkg::UISA_JALR: t_pc = `M_WIDTH'((t_srcA[31:0] + w_u_imm) & ~32'd3);
@@ -3116,14 +3122,30 @@ module exec(clk, m68k_mode,
 		 uisa_pkg::UISA_GJR: t_pc = `M_WIDTH'(t_srcA[31:0] + w_u_imm);
 		 uisa_pkg::UISA_BX: t_pc = `M_WIDTH'(w_bx_target);
 		 /* b.u / b.nu (cond 6 / 7): on the millicode predicate u */
-		 default: t_pc = (int_uop.u_src_valid ? (w_s_u ^ int_uop.cond[0]) :
-				  int_uop.flags_src_valid ? t_gop_cond :   /* bcc.<c>: a guest condition */
-				  u_br_taken(int_uop.cond, t_srcA[31:0], t_srcB[31:0])) ?
-				 `M_WIDTH'(w_u_br_target) : t_npc;
+		 default:
+		   begin
+		      t_br_go = int_uop.u_src_valid ? (w_s_u ^ int_uop.cond[0]) :
+				int_uop.flags_src_valid ? t_gop_cond :   /* bcc.<c>: a guest condition */
+				u_br_taken(int_uop.cond, t_srcA[31:0], t_srcB[31:0]);
+		      t_pc = t_br_go ? `M_WIDTH'(w_u_br_target) : t_npc;
+		   end
 	       endcase // case (int_uop.uisa_op)
+	       /* a 68k jump to an odd pc is an address error, a conditional one
+		* not taken too (the 68040): the assist of core.sv w_m68k_aerr,
+		* with the target in restart_pc */
+	       /* (bra / bsr are a jal here; millicode's own targets are words) */
+	       t_odd_tgt = (int_uop.uisa_op == uisa_pkg::UISA_GJR) ? t_pc[0] :
+			   ((int_uop.uisa_op == uisa_pkg::UISA_JALR) | (int_uop.uisa_op == uisa_pkg::UISA_BX)) ? 1'b0 :
+			   w_u_br_target[0];
+	       if(t_odd_tgt & (int_uop.uisa_op != uisa_pkg::UISA_GJR))
+		 begin
+		    t_pc = `M_WIDTH'(w_u_br_target);
+		 end
+	       t_trap = t_odd_tgt;
+	       t_fault = t_odd_tgt;
 	       t_take_br = (t_pc != t_npc);
 	       t_mispred_br = (t_pc != r_int_ptgt);
-	       t_result = t_npc;
+	       t_result = t_odd_tgt ? `M_WIDTH'(`UISA_TT_GADDR) : t_npc;
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
@@ -3331,6 +3353,7 @@ module exec(clk, m68k_mode,
 	complete_bundle_3.restart_pc <= alu1_uop.npc;
 	complete_bundle_3.is_ii <= 1'b0;
 	complete_bundle_3.take_br <= 1'b0;
+	complete_bundle_3.br_go <= 1'b0;
 	complete_bundle_3.overflow <= 1'b0;
 	complete_bundle_3.trap <= 1'b0;
 	complete_bundle_3.data <= `MEM_WIDTH'(t_a1_result);
@@ -4730,6 +4753,7 @@ module exec(clk, m68k_mode,
 	     complete_bundle_1.restart_pc <= 'd0;
 	     complete_bundle_1.is_ii <= 1'b0;
 	     complete_bundle_1.take_br <= 1'b0;
+	     complete_bundle_1.br_go <= 1'b0;
 	     complete_bundle_1.overflow <= 1'b0;
 	     complete_bundle_1.trap <= 1'b0;
 	     /* {Y, rd}: the core reports data[63:32] as Y (retire_y_data) */
@@ -4749,6 +4773,7 @@ module exec(clk, m68k_mode,
 	     complete_bundle_1.restart_pc <= t_pc;
 	     complete_bundle_1.is_ii <= t_unimp_op;
 	     complete_bundle_1.take_br <= t_take_br;
+	     complete_bundle_1.br_go <= t_br_go;
 	     complete_bundle_1.overflow <= t_overflow;
 	     complete_bundle_1.trap <= t_trap;	     
 	     complete_bundle_1.data <= `MEM_WIDTH'(t_result);

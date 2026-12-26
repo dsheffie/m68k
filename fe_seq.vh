@@ -29,6 +29,8 @@ typedef struct packed {
    logic       ifault;   /* W6: a fetch-fault uop, its FC's S */
    logic       isup;
    logic       stop;     /* B5: uop.vh m68k_stop (FO_BWB bit 23) */
+   logic       t0_trc;   /* uop.vh t0_trc, t0_br */
+   logic       t0_br;
 } fe_lane_t;
 
 /* a uop from decoded fields: the op's attributes (uisa_attrs) and the fields

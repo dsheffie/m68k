@@ -156,6 +156,9 @@ module fe(clk,
 	      be_exc_upc,
 	      be_exc_mis,
 	      be_exc_unc,
+	      be_exc_trc,
+	      be_exc_aerr,
+	      be_exc_ipc,
 	      /* S6: interrupts, and the L1I's invalidate port */
 	      be_irq_level,
 	      irq_ack,
@@ -252,6 +255,11 @@ module fe(clk,
    /* U1: B0's serialized re-run of the 68k instruction at be_exc_pc: exc_req
     * 6 to the model (its uncached predictor, and the uncached routine) */
    input logic 	      be_exc_unc;
+   /* a traced instruction retired: vector 9 at be_exc_pc (the next pc),
+    * with be_exc_ipc its own pc */
+   input logic 	      be_exc_trc;
+   input logic 	      be_exc_aerr;   /* an address error: vector 3 at be_exc_pc, be_exc_ipc the address */
+   input logic [31:0] be_exc_ipc;
    input logic [2:0]  be_irq_level;
    output logic	      irq_ack;
    output logic [2:0] irq_ack_level;
@@ -955,6 +963,24 @@ module fe(clk,
    wire [LG_RQ-1:0] w_rq_last = r_rq_h + t_rq_n[LG_RQ-1:0] - LG_RQ'(1);
    logic 	 w_rq_full;
    logic [10:0] 	 t_rq_cur;
+   /* the routine's instruction's uop.vh t0_trc, t0_br (T0 trace), by opword:
+    * always: the jumps, and what synchronizes the 68040's pipeline */
+   logic [1:0] 	 r_rq_t0[RQ_N], t_rq_curt0;
+   logic 	 w_t0_trc, w_t0_br;
+   always_comb
+     begin
+	w_t0_trc = ((w_rc_op & 16'hffc0) == 16'h46c0) ||   /* MOVE to SR */
+		   (w_rc_op == 16'h007c) || (w_rc_op == 16'h027c) || (w_rc_op == 16'h0a7c) ||
+		   ((w_rc_op & 16'hfff8) == 16'h4e60) || (w_rc_op == 16'h4e7b) ||   /* MOVE to USP, MOVEC to Rc */
+		   (((w_rc_op & 16'hf9c0) == 16'h08c0) && (w_rc_op[10:9] != 2'd0)) ||   /* CAS, CAS2 */
+		   (((w_rc_op & 16'hff00) == 16'h0e00) && (w_rc_op[7:6] != 2'd3)) ||   /* MOVES */
+		   ((w_rc_op & 16'hff00) == 16'hf400) || ((w_rc_op & 16'hffe0) == 16'hf500) ||
+		   ((w_rc_op & 16'hffd8) == 16'hf548) ||   /* CINV, CPUSH, PFLUSH, PTEST */
+		   (w_rc_op == 16'h4e73) || (w_rc_op == 16'h4e74) || (w_rc_op == 16'h4e75) || (w_rc_op == 16'h4e77) ||
+		   ((w_rc_op & 16'hff80) == 16'h4e80) || ((w_rc_op & 16'hfe00) == 16'h6000);   /* JSR, JMP, BRA, BSR */
+	w_t0_br = (((w_rc_op & 16'hf000) == 16'h6000) && !w_t0_trc) || ((w_rc_op & 16'hf0f8) == 16'h50c8) ||
+		  ((w_rc_op & 16'hff80) == 16'hf280) || ((w_rc_op & 16'hfff8) == 16'hf248);
+     end
    logic 	 t_rq_sv;
    logic [LG_RQ-1:0] t_rq_svi;
    logic [8:0] 	 t_rq_svv;
@@ -994,6 +1020,8 @@ module fe(clk,
     * SSW patch flag for a bitfield on memory, t_bfmem).  An access fault's
     * assist ends when the next gexit retires */
    logic 	 r_as, n_as, r_as_armed, n_as_armed, r_as_acc, n_as_acc, r_as_mc, n_as_mc, r_as_dbl, n_as_dbl;
+   logic 	 r_exc_aerr, r_as_aerr, n_as_aerr;   /* or an address error, vector 3 */
+   logic 	 r_exc_trc, r_as_trc, n_as_trc;   /* the assist is a trace exception (as an access fault's, vector 9) */
    logic [31:0]  r_as_pc, n_as_pc, r_as_upc, n_as_upc;
    logic 	 w_ashere, w_ztake, w_atake, w_dxtake, t_bfmem, t_await, r_al_taken_end;
    logic 	 w_dtake;   /* N8l: a double fault: the stop (fe68k.cc decode_one's assist_double) */
@@ -1842,6 +1870,7 @@ module fe(clk,
      begin
 	t_rq_n = r_rq_n;
 	t_rq_cur = (r_rq_n != 5'd0) ? r_rq[w_rq_rlast] : 11'd0;
+	t_rq_curt0 = (r_rq_n != 5'd0) ? r_rq_t0[w_rq_rlast] : 2'd0;
 	t_rq_curpc = (r_rq_n != 5'd0) ? r_rq_pc[w_rq_rlast] : 32'd0;
 	t_rq_curexc = (r_rq_n != 5'd0) && r_rq_exc[w_rq_rlast];
 	t_rq_currte = (r_rq_n != 5'd0) && r_rq_rte[w_rq_rlast];
@@ -1860,6 +1889,7 @@ module fe(clk,
 	       begin
 		  t_rq_n = t_rq_n + 5'd1;
 		  t_rq_cur = r_hand_mrf[f];
+		  t_rq_curt0 = 2'd0;
 		  t_rq_curpc = w_hand[f][0].pc;
 		  t_rq_curexc = r_hand_exc[f];
 		  t_rq_currte = r_hand_rte[f];
@@ -1999,6 +2029,7 @@ module fe(clk,
 	     r_rq_pc[t_rq_wi2] <= r_gd_pc2;
 	     r_rq_npc[t_rq_wi2] <= w_itake ? w_itgt : w_xtake ? w_xtgt : w_rte ? w_rtgt : w_mnpc;
 	     r_rq_exc[t_rq_wi2] <= w_xtake || w_itake;
+	     r_rq_t0[t_rq_wi2] <= w_mtake ? {w_t0_trc, w_t0_br} : 2'd0;
 	     r_rq_rte[t_rq_wi2] <= w_mtake && w_rte;
 	     r_rq_ers[t_rq_wi2] <= r_gd_pc2;
 	     r_rq_irq[t_rq_wi2] <= w_itake ? r_irq_lvl : 3'd0;
@@ -2069,7 +2100,7 @@ module fe(clk,
 	  end
 	if(w_xtake)
 	  begin
-	     r_rq[t_rq_wi2] <= {1'b1, w_xvec, w_atake && t_bfmem, 1'b0};
+	     r_rq[t_rq_wi2] <= {1'b1, w_xvec, w_atake && t_bfmem && !r_as_trc && !r_as_aerr, 1'b0};
 	  end
 	if(w_itake)
 	  begin
@@ -2441,7 +2472,7 @@ module fe(clk,
 	w_dxtake = 1'b0;
 `endif
 	/* N8c: the access fault's assist (its bytes: the SSW patch's verdict) */
-	w_atake = w_ashere && !w_rq_full && r_as_acc && !r_as_dbl && !t_await && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) &&
+	w_atake = w_ashere && !w_rq_full && r_as_acc && !r_as_dbl && (!t_await || r_as_trc || r_as_aerr) && (r_h2_own == 7'd0) && (w_occ_free != 3'd0) &&
 		  (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy;
 `ifdef PLA_ONLY
 	w_atake = 1'b0;
@@ -2455,7 +2486,7 @@ module fe(clk,
 `ifdef PLA_ONLY
 	w_dtake = 1'b0;
 `endif
-	w_xvec = w_atake ? 8'd2 : w_pxtake ? 8'd8 : dvec_rom[w_rc_op];
+	w_xvec = w_atake ? (r_as_trc ? 8'd9 : r_as_aerr ? 8'd3 : 8'd2) : w_pxtake ? 8'd8 : dvec_rom[w_rc_op];
 	w_xtgt = r_vtgt_v[w_xvec] ? r_vtgt[w_xvec] : r_gd_pc2;
 	w_xsteer = (w_xtgt != r_gd_pc2);
 	/* E1: a millicode instruction whose routine the entry ROM has, with
@@ -2569,6 +2600,8 @@ module fe(clk,
 `endif
 	r_as_pc <= n_as_pc;
 	r_as_acc <= n_as_acc;
+	r_as_trc <= n_as_trc;
+	r_as_aerr <= n_as_aerr;
 	r_as_mc <= n_as_mc;
 	r_as_dbl <= n_as_dbl;
 	r_as_upc <= n_as_upc;
@@ -2680,6 +2713,8 @@ module fe(clk,
 	n_as_pc = r_as_pc;
 	n_as_armed = r_as_armed;
 	n_as_acc = r_as_acc;
+	n_as_trc = r_as_trc;
+	n_as_aerr = r_as_aerr;
 	n_as_mc = r_as_mc;
 	n_as_dbl = r_as_dbl;
 	n_as_upc = r_as_upc;
@@ -2696,7 +2731,9 @@ module fe(clk,
 	     n_as = 1'b1;
 	     n_as_pc = 32'(be_exc_pc);
 	     n_as_armed = 1'b0;
-	     n_as_acc = be_exc_acc[0];
+	     n_as_acc = be_exc_acc[0] | r_exc_trc | r_exc_aerr;
+	     n_as_trc = r_exc_trc;
+	     n_as_aerr = r_exc_aerr;
 	     n_as_mc = be_exc_acc[0] && be_exc_acc[1];
 	     n_as_upc = 32'(be_exc_upc);
 	     n_as_dbl = be_exc_acc[0] && be_exc_acc[1] && (32'(be_exc_upc) >= MC_EP_EXC_A) && (32'(be_exc_upc) < MC_SYM_TRAP_A);
@@ -3279,6 +3316,8 @@ module fe(clk,
 	r_exc_req <= !reset & m68k_mode & be_exc_req;
 	r_exc_mis <= !reset & m68k_mode & be_exc_mis;
 	r_exc_unc <= !reset & m68k_mode & be_exc_unc;
+	r_exc_trc <= !reset & m68k_mode & be_exc_trc;
+	r_exc_aerr <= !reset & m68k_mode & be_exc_aerr;
 	if(reset | !m68k_mode)
 	  begin
 	     r_inv_valid <= 1'b0;
@@ -3500,6 +3539,8 @@ module fe(clk,
 	 x.mc = 1'b0;
 	 x.insn_end = 1'b0;
 	 x.m68k_stop = 1'b0;
+	 x.t0_trc = 1'b0;
+	 x.t0_br = 1'b0;
 	 x.mis = '0;
 	 cf_noflow = x;
       end
@@ -3656,6 +3697,8 @@ module fe(clk,
 		       w_hslot[f][k].eoi = two ? 1'b0 : l.eoi;
 		       w_hslot[f][k].iend = two ? 1'b0 : l.iend;
 		       w_hslot[f][k].stop = two ? 1'b0 : l.stop;
+		       w_hslot[f][k].t0_trc = two ? 1'b0 : l.t0_trc;
+		       w_hslot[f][k].t0_br = two ? 1'b0 : l.t0_br;
 		       w_hslot[f][k].mc = l.mc;
 		       w_hslot[f][k].mis = l.mis;
 		       w_hslot[f][k].pk = l.ifault ? PK_NONE :
@@ -3679,6 +3722,8 @@ module fe(clk,
 			    w_hslot[f][(k < 3) ? k + 1 : 3].eoi = l.eoi;
 			    w_hslot[f][(k < 3) ? k + 1 : 3].iend = l.iend;
 			    w_hslot[f][(k < 3) ? k + 1 : 3].stop = l.stop;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].t0_trc = l.t0_trc;
+			    w_hslot[f][(k < 3) ? k + 1 : 3].t0_br = l.t0_br;
 			    w_hslot[f][(k < 3) ? k + 1 : 3].mc = l.mc;
 			    w_hslot[f][(k < 3) ? k + 1 : 3].mis = l.mis;
 `ifdef VERILATOR
@@ -3740,6 +3785,8 @@ module fe(clk,
 		    begin
 		       fe_push[t_n[0]] = set_flow(t_core[k], t_first, w_s[k].eoi, w_s[k].mc, w_s[k].iend, w_s[k].stop);
 		       fe_push[t_n[0]].mis = w_s[k].mis;
+		       fe_push[t_n[0]].t0_trc = w_s[k].t0_trc;
+		       fe_push[t_n[0]].t0_br = w_s[k].t0_br;
 		       t_n = t_n + 3'd1;
 		       t_first = w_s[k].eoi;
 		    end
@@ -3859,7 +3906,7 @@ module fe(clk,
 	     w_xl[k].valid = 1'b1;
 	     w_xl[k].op = UISA_ADDI;
 	     w_xl[k].rd = (k == 3) ? 6'd48 : 6'(k + 1);
-	     w_xl[k].imm = (k == 0) ? {24'd0, w_xvec} : r_gd_pc2;
+	     w_xl[k].imm = (k == 0) ? {24'd0, w_xvec} : ((k == 2) && w_atake && (r_as_trc || r_as_aerr)) ? be_exc_ipc : r_gd_pc2;
 	     w_xl[k].pc = r_gd_pc2;
 	     w_xl[k].npc = r_gd_pc2;
 	     w_xl[k].ptgt = r_gd_pc2;
@@ -4029,6 +4076,8 @@ module fe(clk,
 		  w_el[k].imm = 32'd0;
 		  w_el[k].iend = 1'b1;
 		  w_el[k].stop = (k == 0 ? w_mcw0[33] : w_mcw1[33]) && t_rq_cur[0];
+		  w_el[k].t0_trc = t_rq_curt0[1];
+		  w_el[k].t0_br = t_rq_curt0[0];
 	       end
 	  end
 	w_hl_n = w_mtake ? 2'd2 : r_hand_n + w_e3_n;
@@ -4347,6 +4396,8 @@ module fe(clk,
 	 x.ifault = ((f15 >> 21) & 1) != 0;
 	 x.isup = ((f15 >> 22) & 1) != 0;
 	 x.stop = ((f15 >> 23) & 1) != 0;
+	 x.t0_trc = 1'b0;
+	 x.t0_br = 1'b0;
 	 fo_lane = x;
       end
    endfunction

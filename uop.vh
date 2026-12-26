@@ -247,6 +247,7 @@ typedef enum logic [8:0]
 /* guest-space translation (exec.sv mem pipe, w_g_*): the 68040 MMU's transparent
  * translation registers and TC.E.  The L1D reports them as an mmu fault with
  * ft FT_GUEST (rob.vh), level = GFAULT_*; core.sv w_trap_tt names them */
+`define UISA_TT_GADDR     8'hea   /* a guest jump to an odd pc: the address error (vector 3) */
 `define UISA_TT_GACCESS   8'he6   /* guest access fault: a write to a write-protected (TTR W) region */
 `define UISA_TT_GWALK     8'he7   /* guest MMU: TC.E set and no TTR matches -- the table walker is not built */
 /* a uop of a multi-uop instruction made a guest access that translates uncached
@@ -549,6 +550,12 @@ typedef struct packed {
     * the committed mask (core.sv), then restarts the front end at the next
     * pc with the interrupt first (restart_irq) */
    logic 		       m68k_stop;
+   /* trace on change of flow (T0, core.sv r_tr_*), on the uop with insn_end:
+    * t0_trc: the instruction is always traced; t0_br: it is if its target
+    * is not the pc after it (a branch that runs in millicode).  A PLA flow's
+    * branch needs neither */
+   logic 		       t0_trc;
+   logic 		       t0_br;
    /* MA (docs/FE68K.md, misaligned accesses): a byte piece of a split
     * misaligned access (the 68k front end's re-run, fe68k_scope.hh
     * split_mis).  [3] piece, [2] not the access's first byte (q800sim's SSW

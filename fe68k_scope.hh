@@ -1667,9 +1667,7 @@ static const int EXC_ENTRY_UOPS = 4;
  *     operation's category, MOVEM's included).  The cases below predate
  *     those flows and match nothing in current tables;
  *   - an opword the flow tables call illegal (K_ILLEGAL): the illegal
- *     instruction (4), format 0, the stacked pc the instruction's.  Except
- *     BTST Dn,#imm (0x013c | Dn << 9): the tables call it illegal, the 68040
- *     (and q800sim) execute it -- out of the slice, not an exception;
+ *     instruction (4), format 0, the stacked pc the instruction's;
  *   - a line-F opword with no millicode routine whose coprocessor id is not
  *     the FPU's (1), the cache / MMU ops' (2) or MOVE16's (3): the line-F
  *     emulator trap (11), format 0, as the 68040 (q800sim: lineF).  The FPU's
@@ -1690,9 +1688,6 @@ static inline int decode_exc_vector(int op, const uisa_model::Flow &f) {
     return static_cast<int>(f.uops[0].imm);
   }
   if(f.kind == K_ILLEGAL) {
-    if((w & 0xf1ff) == 0x013c) {
-      return 0;
-    }
     return 4;
   }
   if(f.kind == K_MILLICODE and f.mc_entry < 0 and (w >> 12) == 0xf) {

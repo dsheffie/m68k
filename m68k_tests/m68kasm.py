@@ -194,6 +194,11 @@ def sbcd_m(ay, ax): return [0x8108 | (ax << 9) | ay]        # SBCD -(Ay),-(Ax)
 def nbcd(dst): return [0x4800 | ea6(dst)] + dst[2]          # NBCD <ea>
 def movep(size, dn, d, ay, to_mem):                          # MOVEP d(Ay),Dn / Dn,d(Ay)
     return [0x0108 | (dn << 9) | (0x80 if to_mem else 0) | (0x40 if size == "l" else 0) | ay, d & 0xffff]
+def chk(size, src, dn): return [0x4100 | (dn << 9) | (0x80 if size == "w" else 0) | ea6(src)] + src[2]
+def chk2(size, src, rn, trap):                               # CHK2 / CMP2 <ea>,Rn; rn 0-7 Dn, 8-15 An
+    return [0x00c0 | ({"b": 0, "w": 1, "l": 2}[size] << 9) | ea6(src), (rn << 12) | (0x800 if trap else 0)] + src[2]
+def pack(ry, rx, adj, mem=False): return [0x8140 | (rx << 9) | (8 if mem else 0) | ry, adj & 0xffff]   # -(Ay),-(Ax)
+def unpk(ry, rx, adj, mem=False): return [0x8180 | (rx << 9) | (8 if mem else 0) | ry, adj & 0xffff]
 def cmpm(size, ay, ax): return [0xb108 | (ax << 9) | (SIZES[size] << 6) | ay]
 def bf(op, ea, offset, width, dn=0):
     """bftst / bfextu / bfchg / bfexts / bfclr / bfffo / bfset / bfins <ea>{#offset:#width}
