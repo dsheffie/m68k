@@ -17,7 +17,7 @@ function automatic logic [31:0] uisa_csr_wmask(input logic [7:0] csr);
 	8'h0b: uisa_csr_wmask = 32'hfffffe00;  // srp
 	8'h21: uisa_csr_wmask = 32'h0ffffff8;  // fpsr
 	8'h23: uisa_csr_wmask = 32'h0000001f;  // fflags
-	8'h24: uisa_csr_wmask = 32'h00000001;  // fpused
+	8'h24: uisa_csr_wmask = 32'h0000000f;  // fpused
 	8'h25: uisa_csr_wmask = 32'h00000001;  // rsto
 	default: uisa_csr_wmask = 32'hffffffff;
       endcase

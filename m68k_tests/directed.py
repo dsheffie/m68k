@@ -131,10 +131,11 @@ def t_misc():
 
 def t_not_in_slice():
     c = setup_regs()
-    # FSIN is a brk (out); MOVE #imm,CCR (S4) and MOVEM (S5) are in
+    # TAS with a reserved full-format index word is a brk (out; FSIN was until
+    # it trapped); MOVE #imm,CCR (S4) and MOVEM (S5) are in
     # (TAS was the out-of-slice example until CAS put locked sequences in,
     # MOVE16 until the mov16 uop, CMP2 until its routine)
-    return c + [moveq(1, 0), [0x44fc, 0x0004], [0x48e7, 0xc000], [0xf200, 0x000e], moveq(2, 1)]
+    return c + [moveq(1, 0), [0x44fc, 0x0004], [0x48e7, 0xc000], [0x4af0, 0x0114], moveq(2, 1)]
 
 
 # ---- slice S2: guest control flow ----
@@ -4489,9 +4490,124 @@ def t_fp_movem_round():
     return c
 
 
-def t_fp_transc():
-    """a transcendental (FSIN) is FP2's: out of the slice"""
-    return setup_regs() + fp_setup() + [fop_r(0x0e, 1, 2)]
+FP_UNIMP = [0x02, 0x06, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x19, 0x1c, 0x1d,
+            0x21, 0x25] + list(range(0x30, 0x38))   # the 68040 leaves these to software
+FP_UNDEF = [0x05, 0x07, 0x0b, 0x13, 0x17, 0x1b, 0x29, 0x2f, 0x39, 0x3b, 0x3f, 0x42, 0x46, 0x4e, 0x5f, 0x61, 0x65, 0x70, 0x7f]
+
+
+def fp_env(body):
+    """exc_env with the FPU's traps:
+      h_fp11   vector 11: a format 0 frame (an undefined form) as h_skip, past
+               the 4 bytes of a register form; format 2 (an unimplemented
+               operation): records the frame, saves the FPU's state as an OS's
+               switch would (FSAVE, FRESTORE), then as the handler does:
+               FSAVE, FMOVEM.X, an FP instruction, FSAVE (idle), its frame
+               dropped by FRESTORE of the idle one
+      h_fp55   vector 55, packed decimal: for a source the operand 1.5 goes in
+               the busy frame, marked $FE: FRESTORE computes; for a destination
+               (format 3) FSAVE's frame is dropped"""
+    env = exc_env([], handlers={11: "h_fp11", 55: "h_fp55"})
+    at = [i for i, x in enumerate(env) if isinstance(x, Label) and x.name == "start"][0]
+    h = [Label("h_fp11")] + frame_regs() + [btst_fmt(), bcc("ne", "h11_fmt2"), addq("w", 4, d16(4, 7)), rte()]
+    h += [Label("h11_fmt2")] + frame_regs(True)
+    h += [fsave(pre(7)), frestore(post(7)), fsave(pre(7)), fmovem_ctl(["sr", "iar"], True, absl(BUF + 0x7800)),
+          fmovem_x(0xff, True, absl(BUF + 0x7810)), fop_r(FP_MOVE, 7, 7), fsave(absl(BUF + 0x7900)), lea(d16(52, 7), 7),
+          fmovem_x(0xff, False, absl(BUF + 0x7810)), frestore(absl(BUF + 0x7900)), rte()]
+    h += [Label("h_fp55")] + frame_regs(True) + [btst_fmt(), bcc("ne", "h55_out")]
+    h += [fsave(pre(7)), frestore(post(7)), fsave(pre(7)), move("l", imm(0x3fff0000, "l"), d16(88, 7)),
+          move("l", imm(0xc0000000, "l"), d16(92, 7)), move("l", imm(0, "l"), d16(96, 7)),
+          move("b", imm(0xfe, "b"), d16(8, 7)), frestore(post(7)), rte()]
+    h += [Label("h55_out"), fsave(pre(7)), lea(d16(100, 7), 7), rte()]
+    return env[:at] + h + env[at:] + body
+
+
+def btst_fmt():
+    """Z clear for a frame of format 2 or 3 (its format / vector word)"""
+    return bit_i("btst", 5, d16(6, 7))
+
+
+def fp_state(k):
+    """the FPU's results where the checker's stores see them"""
+    return [fmovem_ctl(["cr", "sr", "iar"], True, absl(BUF + 0x7a00)), fmovem_x(0x80 >> (k % 8), True, absl(BUF + 0x7a10)),
+            fsave(absl(BUF + 0x7b00))]
+
+
+def t_fp_unimp(pre0=[]):
+    """the operations a 68040 leaves to software (vector 11, format 2): every
+    one from a register, and through every format and address mode; the
+    frame's PC, address and FPIAR, (An)+ / -(An) done, FSAVE's 52-byte frame
+    (tags, both operands, the command words), kept over FRESTORE and cleared by
+    the next FP instruction"""
+    b = BUF + 0x100
+    imgs = [(0x3fff, 1 << 63), (0, 0), (0x8000, 0), (0x7fff, 0), (0xffff, 0), (0x7fff, 0xc000000000000000), (0x4000, 0xc90fdaa22168c235),
+            (0x3c01, 0x8000000000000000), (0x0001, 0x8000000000000000), (0xbffe, 0xa000000000000000)]
+    c = pre0 + fp_setup()
+    for i, op in enumerate(FP_UNIMP):
+        c += [fop_r(op, i % 8, (i * 3 + 1) % 8)] + fp_state(i) + [fop_ea(op, "x", fpimm("x", imgs[i % len(imgs)]), i % 8)]
+    eas = [ind(1), post(1), pre(1), d16(0x20, 1), idx(4, 1, "d2", True, 4), absl(b + 0x30), fidx(1, 2, bd=0x40, xl=True),
+           fidx(1, None, bd=0x44, bdsz=32)]
+    for i, f in enumerate(("l", "s", "x", "w", "d", "b")):
+        for k, ea in enumerate(eas):
+            op = FP_UNIMP[(i * 8 + k) % len(FP_UNIMP)]
+            c += [movea("l", imm(b, "l"), 1), moveq(4, 2), fop_ea(op, f, ea, k), move("l", An(1), Dn(0))]
+        if f in "lswb":
+            c += [fop_ea(FP_UNIMP[i], f, Dn(i), i)]
+        c += [fop_ea(FP_UNIMP[i + 9], f, fpimm(f, {"x": (0x4002, 0xa << 60), "d": 0x4024000000000000, "s": 0x41200000}.get(f, 10)), i)]
+    return fp_env(c)
+
+
+def t_fp_trig():
+    """FSIN, FCOS, FTAN, FSINCOS of large operands: FSAVE's frame has them
+    reduced modulo 2 pi (|x| >= 32), other operations' unchanged"""
+    ms = [0x8000000000000000, 0xffffffffffffffff, 0xc90fdaa22168c235, 0xfb53d14aa9c2f2c4, 0x9a3b1f2c4d5e6f70]
+    c = fp_setup()
+    n = 0
+    for e in (4, 5, 6, 7, 10, 20, 31, 32, 33, 62, 63, 64, 65, 100, 126, 127, 128, 1000, 1023):
+        for m in ms:
+            op = (0x0e, 0x1d, 0x0f, 0x30, 0x37)[n % 5]
+            c += [fop_ea(op, "x", fpimm("x", ((0x8000 if n & 1 else 0) | (16383 + e), m)), n % 8)]
+            n += 1
+    for op in (0x10, 0x21, 0x0a):
+        c += [fop_ea(op, "x", fpimm("x", (16383 + 70, ms[2])), 1)]
+    return fp_env(c)
+
+
+def t_fp_packed(pre0=[]):
+    """packed decimal (vector 55): sources in memory and immediate with every
+    native operation (format 0, FSAVE's 100-byte frame, FRESTORE of the frame
+    with a converted operand computes), with an unimplemented one (vector 11);
+    destinations (format 3, its address)"""
+    P = (7, 4, [0x4001, 0x0001, 0x2345, 0x6789, 0x0123, 0x4567])
+    b = BUF + 0x100
+    c = pre0 + fp_setup()
+    for i, op in enumerate(FP_ARITH + FP_MONO + FP_ARITH_SD):
+        c += [fop_ea(op, "p", P, i % 8)] + fp_state(i)
+    eas = [ind(1), post(1), pre(1), d16(0x20, 1), idx(4, 1, "d2", True, 4), absl(b + 0x30), fidx(1, 2, bd=0x40, xl=True)]
+    for k, ea in enumerate(eas):
+        c += [movea("l", imm(b, "l"), 1), moveq(4, 2), fop_ea(FP_ADD, "p", ea, k), move("l", An(1), Dn(0)),
+              fop_ea(FP_UNIMP[k], "p", ea, k), move("l", An(1), Dn(0)), fmove_out("p", k, ea, 5), move("l", An(1), Dn(0)),
+              fmove_out(7, k, ea, 0x30), move("l", An(1), Dn(0))] + fp_state(k)
+    return fp_env(c)
+
+
+def t_fp_undef():
+    """undefined opmodes and forms are line F (format 0, the instruction's
+    PC) and leave the FPU as it was: a null state stays null; FRESTORE of a bad
+    frame is a format error; FPSR's quotient stands through native operations"""
+    b = BUF + 0x7c00
+    c = [move("l", imm(0, "l"), absl(b)), frestore(absl(b))]
+    for op in FP_UNDEF:
+        c += [fop_r(op, 1, 2), fsave(absl(b + 0x10))]
+    c += [fmove_out("d", 1, An(1)), fop_ea(FP_ADD, "l", An(2), 3), fsave(absl(b + 0x10))] + fp_setup()
+    for op in FP_UNDEF:
+        c += [fop_r(op, 1, 2)] + fp_state(2)
+    for i, op in enumerate(FP_ARITH + FP_MONO + FP_ARITH_SD):
+        c += [fmovem_ctl(["sr"], False, imm(0x0fa50000 ^ (i << 16), "l")), fop_r(op, i % 8, (i + 1) % 8)] + fp_state(i)
+    for w in (0x40000000, 0x41180000, 0x41610000, 0x01000000, 0xff600000):
+        c += [move("l", imm(w, "l"), absl(b)), movea("l", imm(b, "l"), 1)]
+        # (h_fmterr steps 2 bytes past the opword)
+        c += [frestore(ind(1)), lea(d16(0, 7), 7)] + [fsave(absl(b + 0x10))]
+    return fp_env(c)
 
 
 def t_fp_denorm():
@@ -4539,7 +4655,12 @@ TESTS = {
     "fp_fault": ("halt", t_fp_fault, {"acc_faults": (">=", 20), "acc_faults_mc": (">=", 20)}),
     "fp_fault8k": ("halt", lambda: t_fp_fault(True), {"acc_faults": (">=", 20)}),
     "fp_movem_round": ("halt", t_fp_movem_round),
-    "fp_transc": ("not in slice", t_fp_transc),
+    "fp_unimp": ("halt", t_fp_unimp, {"exc_gfault": (">=", 100)}),
+    "fp_trig": ("halt", t_fp_trig, {"exc_gfault": (">=", 98)}),
+    "fp_packed": ("halt", t_fp_packed, {"exc_gfault": (">=", 50)}),
+    "fp_unimp_irq": ("halt", lambda: t_fp_unimp([move_to_sr(imm(0x2000, "w"))]), {"_args": "--irq-every 41 --irq-level 0", "irqs_taken": (">=", 30)}),
+    "fp_packed_irq": ("halt", lambda: t_fp_packed([move_to_sr(imm(0x2000, "w"))]), {"_args": "--irq-every 41 --irq-level 0", "irqs_taken": (">=", 30)}),
+    "fp_undef": ("halt", t_fp_undef, {"exc_gfault": (">=", 40)}),
     "mis_fwd": ("halt", t_mis_fwd),
     "mis_cross": ("halt", t_mis_cross, {"mis_xpass": (">=", 120), "mis_reruns": 0}),
     "mis_mc": ("halt", t_mis_mc, {"mis_reruns_mc": (">=", 2), "mis_xpass": (">=", 2)}),   # (only page crossers re-run)

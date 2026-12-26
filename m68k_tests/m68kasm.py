@@ -472,8 +472,8 @@ def fop_ea(opm, fmt, ea, fpn):
 
 
 def fmove_out(fmt, fpn, ea, k=0):
-    """FMOVE FPn,<ea>.fmt (opclass 011)"""
-    return [0xf200 | ea6(ea), 0x6000 | (FP_FMT[fmt] << 10) | (fpn << 7) | (k & 0x7f)] + ea[2]
+    """FMOVE FPn,<ea>.fmt (opclass 011; fmt 7: packed, the k-factor in Dn)"""
+    return [0xf200 | ea6(ea), 0x6000 | (FP_FMT.get(fmt, fmt) << 10) | (fpn << 7) | (k & 0x7f)] + ea[2]
 
 
 def fmovecr(off, fpn): return [0xf200, 0x5c00 | (fpn << 7) | (off & 0x7f)]

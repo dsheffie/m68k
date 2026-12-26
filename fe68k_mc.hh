@@ -40,6 +40,7 @@
 #ifndef __fe68k_mc_hh__
 #define __fe68k_mc_hh__
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -143,6 +144,68 @@ struct mc_scope_t {
   std::map<uint32_t, std::set<int>> fault_depth;
 };
 
+/* for each ROM word, the registers whose known constant a later b.eq / b.ne
+ * against x0 may still test before they are written again (a return reaches
+ * every call's return): the only constants mc_scope_calc keeps.  Forgetting
+ * one is safe -- it takes both ways of the branch -- and keeping them all
+ * made more states than it could visit (fpd_gen, 2026-12-26) */
+static inline const std::vector<uint64_t> &mc_const_live() {
+  using namespace uisa;
+  static std::vector<uint64_t> live;
+  if(not live.empty()) {
+    return live;
+  }
+  std::vector<dec_t> ds;
+  uint32_t w;
+  for(uint32_t pc = MC_BASE; mc_read(pc, w); pc += 4) {
+    ds.push_back(decode(w));
+  }
+  const int n = static_cast<int>(ds.size());
+  live.assign(n, 0);
+  uint64_t rets = 0;   /* live at some call's return */
+  for(bool again = true; again;) {
+    again = false;
+    for(int i = n - 1; i >= 0; i--) {
+      const dec_t &d = ds[i];
+      const opinfo &o = OPS[d.op];
+      auto at = [&](int k) { return (k >= 0 and k < n) ? live[k] : 0; };
+      const int to = i + static_cast<int32_t>(d.imm) / 4;
+      uint64_t l = 0;
+      if(d.op == UISA_RET) {
+	l = rets;
+      }
+      else if(d.op == UISA_BX) {
+	for(int k = 0; k < (1 << std::min((d.imm >> 5) & 31, 8u)); k++) {
+	  l |= at(i + 1 + k);
+	}
+      }
+      else if(d.op == UISA_JAL) {
+	l = at(to);
+      }
+      else if(d.op != UISA_GEXIT and d.op != UISA_GFAULT and d.op != UISA_GFAULTR and d.op != UISA_BRK) {
+	l = at(i + 1);
+	if(d.op == UISA_CALL or o.cti == CTI_BRANCH) {
+	  l |= at(to);
+	}
+      }
+      if((o.writes_rd and !(o.fpregs & 1)) or d.op == UISA_WRG or d.op == UISA_RDG) {
+	l &= ~(1ull << d.rd);
+      }
+      if((d.op == UISA_B_EQ or d.op == UISA_B_NE) and d.rs2 == 0) {
+	l |= 1ull << d.rs1;
+      }
+      if(d.op == UISA_CALL) {
+	rets |= at(i + 1);
+      }
+      if(l != live[i]) {
+	live[i] = l;
+	again = true;
+      }
+    }
+  }
+  return live;
+}
+
 static inline mc_scope_t mc_scope_calc(int32_t entry) {
   using namespace uisa;
   mc_scope_t r;
@@ -196,7 +259,7 @@ static inline mc_scope_t mc_scope_calc(int32_t entry) {
     else {
       seen[k] = ws;
     }
-    if(++steps > 5000000) {   /* FP1: fpd_gen (4400 words of compiled C) needs ~1M */
+    if(++steps > 5000000) {   /* FP1: fpd_gen (5500 words, compiled C) needs ~0.2M */
       r.why = "millicode analysis did not converge";
       break;
     }
@@ -258,7 +321,17 @@ static inline mc_scope_t mc_scope_calc(int32_t entry) {
     if(d.op == UISA_WRG or d.op == UISA_RDG) {
       kc.erase(d.rd);
     }
-    auto go = [&](uint32_t pc, const std::vector<uint32_t> &stk) { work.push_back({key{pc, stk, kc}, nw}); };
+    auto go = [&](uint32_t pc, const std::vector<uint32_t> &stk) {
+      const std::vector<uint64_t> &live = mc_const_live();
+      const size_t i = (pc - MC_BASE) / 4;
+      std::map<int, uint32_t> lc;
+      for(const auto &c : kc) {
+	if(i < live.size() and ((live[i] >> c.first) & 1)) {
+	  lc.insert(c);
+	}
+      }
+      work.push_back({key{pc, stk, lc}, nw});
+    };
     if(d.op == UISA_GEXIT) {
       r.exits = true;
       if(not k.stk.empty()) {

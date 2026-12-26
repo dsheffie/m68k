@@ -4913,8 +4913,7 @@ void set_reset_sr(uint32_t sr) { g_reset_sr = sr & 0xff00u; }
 void set_reset_stopped(bool on) { g_reset_stopped = on; }
 /* FP1: a millicode entry that is the FPU's (millicode/fpd.c) */
 bool fp_entry(uint32_t mpc) {
-  return mpc == MC_SYM_fpd_gen or mpc == MC_SYM_fpd_cc or mpc == MC_SYM_fpd_bcc or mpc == MC_SYM_fpd_save or
-	 mpc == MC_SYM_fpd_restore;
+  return mpc == MC_SYM_fpd_gen or mpc == MC_SYM_fpd_cc or mpc == MC_SYM_fpd_bcc or mpc == MC_SYM_fpd_save;
 }
 bool fold_on() { return g_fold; }
 

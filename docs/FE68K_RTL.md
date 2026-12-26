@@ -106,7 +106,7 @@ boundary; the decode-queue port is the one change (the 4-uop decode):
 | Decoded by | decoder 0 or 1, whole, in one cycle | the slow path, from decoder 0 | the slow path, from decoder 0 |
 | Backpressure | none inside: the room is reserved before decode | whole pieces of ≤ 4 core uops | whole pieces of ≤ 4 core uops |
 | Restart inside | impossible (atomic) | back to row 0 (point-of-no-return rule) | resume at the uPC |
-| Source of truth | `spec/flows.yaml` | `fe68k_scope.hh` `chunk_flow`, `lower_movem` | uisa `millicode/` (7,934 words) |
+| Source of truth | `spec/flows.yaml` | `fe68k_scope.hh` `chunk_flow`, `lower_movem` | uisa `millicode/` (7,763 words) |
 
 - **PLA templates.** `spec/flows.yaml` already builds every flow from three
   parts: source and destination addressing-mode fragments, an op template
@@ -120,7 +120,7 @@ boundary; the decode-queue port is the one change (the 4-uop decode):
 - **Long-flow ROM.** A small ROM of rows with the chunk boundaries
   (`eoi`) as bits. MOVEM is one looping row over the register mask
   (find-first-set on the remaining mask), not 16 unrolled rows per form.
-- **Millicode ROM.** 7,934 32-bit words (about 8 BRAM36), decoded with the
+- **Millicode ROM.** 7,763 32-bit words (about 8 BRAM36), decoded with the
   generated uisa decoder (`uisa_pkg.sv`). The 5-uop entry sequence (x1 =
   opword, x2 / x3 = the next 8 bytes, x4 = pc + length, gpc = pc) and
   `gexit` (a predicted `gjr x48`) as today. `MC_ENTRY` (opword → routine,

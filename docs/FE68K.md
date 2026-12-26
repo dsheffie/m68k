@@ -1292,7 +1292,7 @@ hold `r_gsr_wr_pend`; in uisa mode none of it moves (`m68k_mode` = 0).
 | ILLEGAL, the opwords the tables call illegal | in (decode / illegal_insn) | except BTST Dn,#imm (0x013c \| Dn << 9): the tables call it illegal, the 68040 and q800sim run it (a uisa table bug: out, not an exception) |
 | line A | in (line_a, gfault 10) | |
 | line F, coprocessor id 0 and 4-7 | in (decode, vector 11, format 0, as q800sim) | |
-| line F, the FPU (1), cache / MMU (2), MOVE16 (3) opwords that trap | out | q800sim implements the whole FPU natively where a 68040 traps unimplemented operations to the FPSP (vector 11 with a format 4 frame, which `exception.s` does not build), and the core has no FPU |
+| line F, the FPU: undefined forms (format 0), the operations a 68040 leaves to software (format 2), packed decimal (vector 55) | in since 2026-12-26 | "Status: the FPU's traps" |
 | MOVEM, illegal modes | in (decode, vector 4) | |
 | privilege violations | in (gfault 8 from every SR-dependent routine) | STOP: in since B5, as MOVE #imm,SR's routine; RESET: in, see "RESET" |
 | MOVEC with an unknown control register | out (stop) | gfault inside a call: the return stack is not empty |
@@ -4908,8 +4908,7 @@ narrowings and FSCALE into the denormal range, every rounding mode),
 from invalid pages, stores to W pages, accesses across into the broken page;
 20 faults, all in millicode), `fp_movem_round` (FMOVEM.X loads of ties,
 sticky bits, unnormals, values below and above the double range, signed
-NaNs with payloads, pseudo-infinities, in every rounding mode), `fp_transc`
-(FSIN: NOT IN SLICE), `q8_fp_restore` (the FPU across a q800sim checkpoint,
+NaNs with payloads, pseudo-infinities, in every rounding mode), `q8_fp_restore` (the FPU across a q800sim checkpoint,
 the console compared with q800sim's run).
 
 **Mutants** (an APFS clone of both trees; millicode mutants in the uisa
@@ -4952,6 +4951,8 @@ at decode instead of a `switch`.
   FPSR bits (the unconditional `(float)r`) or NaN signs (the commuted FADD /
   FMUL). FP2's shared C code is the place to make them explicit (or fix
   them, a user decision).
+- (FP2 was dropped 2026-12-26: these operations trap to the system's software,
+  as on a 68040; "Status: the FPU's traps".)
 - FMOD / FREM wait for FP2: q800sim computes `fmod` / `remainder` (exact)
   and the quotient byte from `trunc` / `nearbyint` of `dst / src` (whose
   flags count): the divider gives the division, but the exact remainder and
@@ -5013,7 +5014,7 @@ converted with `to_d` / `from_d`.
 - FMOVE.X and an X operand load to nearest. FMOVEM.X loads in the FPCR's
   mode, now sign-aware (the old magnitude-rounding quirk is gone).
 - The transcendentals, FMOD / FREM and packed decimal stay host libm
-  (unchanged; FP2).
+  (unchanged; FP2). (2026-12-26: they trap; "Status: the FPU's traps".)
 
 **Shared integer rounding.** `d_round_pack(neg, e, sig, sticky, nbits,
 mode, &flags)` in `fpd_num.h` does every rounding that is not an FPU op:
@@ -10233,3 +10234,52 @@ drives its RSTO pin for 512 bus clocks, for whatever the board hangs on it.
 When a routine is added, `make uisa-gen`, the `gen_ild68k` tables *and*
 `make pla-gen` must all run: the PLA's opword map holds the routines' entry
 addresses (`gen_cf` folds `mc68k_entry.hex` into it).
+
+### Status: the FPU's traps, as on a 68040 (2026-12-26)
+
+The transcendentals, FMOD / FREM, FSINCOS and packed decimal are not
+computed: as on a 68040 they trap, and the operating system's software
+(Motorola's package, in Linux, the Mac's ROM and A/UX) does them. This
+replaces the FP2 plan. FINT, FINTRZ, FSCALE, FGETEXP, FGETMAN and FMOVECR
+stay native, though a 68040 traps those too: no program can tell but by the
+time.
+
+| | Vector | Frame | Stacked PC | FSAVE's frame |
+|---|---|---|---|---|
+| an operation the 68040 leaves to software | 11 | format 2, the operand's address (0: a register, an immediate) | the next instruction | $41, 52 bytes |
+| packed decimal source, a native operation | 55 | format 0 | the next instruction | $41, 100 bytes |
+| packed decimal destination | 55 | format 3, the destination's address | the next instruction | $41, 100 bytes |
+| packed decimal source, one of those operations | 11 | format 2 | the next instruction | $41, 52 bytes |
+| an undefined opmode or form | 11 | format 0 | the instruction | as before it |
+
+- `fpd.c` keeps both operands and the command word in the FP temporaries
+  f12-f15 and says so in `fpused` bits 3:1; FSAVE builds the frame from
+  them. The next FP instruction clears them. FRESTORE of such a frame brings
+  them back (a task switch between the trap and the handler's FSAVE), and of
+  a 100-byte frame that software marked $FE computes the operation with the
+  operand it converted. FRESTORE of any other version or size is a format
+  error (vector 14).
+- **FSIN, FCOS, FTAN and FSINCOS of |x| >= 32**: the operand in the frame is
+  reduced modulo 2 pi first, with the 66-bit pi of Motorola's own package.
+  The package's reduction of large operands (from 15 pi) counts on 64-bit
+  significands in the FP registers; ours are doubles, and it lost all
+  accuracy. A program cannot see the difference but in the results. Past
+  about 1e20 they are only in range, as on the 68040.
+- A 68040 holds a packed source's trap until the next FP instruction; here
+  it is taken at once.
+- FPSR's quotient byte now stands through native operations (they cleared
+  it).
+- Exceptions the FPCR enables (vectors 48-54) are still not taken.
+- The front end needed no change: the routine raises vectors 128 + 11 and
+  128 + 55, whose bit 7 tells `exception.s` to stack an address, and which
+  predict no handler.
+- `fpd_gen` now has FRESTORE in it and is 5,000 words of the ROM's 7,763 (of
+  8,192). The scope analysis (`fe68k_mc.hh` `mc_scope_calc`) could no longer
+  walk it: it now keeps only the constants a later branch tests. The results
+  for the other 34 routines did not change.
+
+Directed tests: `fp_unimp`, `fp_trig`, `fp_packed`, `fp_undef`, and the first
+and third under interrupts (`_irq`). The random generator does not make these
+instructions. The reference (q800sim) was checked apart from the core: every
+operation through the package in a Linux kernel, against libm and an 80-bit
+model; programs under Linux itself; Speedometer on the Mac's ROM.
