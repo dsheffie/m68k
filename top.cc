@@ -3,7 +3,6 @@
 #include "top.hh"
 #include <cstring>
 #include <deque>
-#include "sun4m.hh"
 #include "ckpt.hh"
 #include <iterator>
 #include "fe68k.hh"
@@ -32,22 +31,9 @@
  *   entry <hex address>
  *   # comment
  *
- * What follows describes the SPARC testbench this came from; the sun4m board
- * and checkpoint paths are unused (and the checkpoint option is gone).
- * SPARC V8 Verilator testbench.  s = the architectural state the RTL's retire
- * stream writes back (and the memory image the RTL's memory port serves); ss =
- * the checker ISS (interpret.cc), stepped once per retired instruction.
- *
- * Devices: with --checkpoint (an ss10sim full-system checkpoint) the memory
- * port serves RAM below ram_size and the sun4m devices (sun4m.cc, the same code
- * ss10sim runs) above it.  The device side effects happen once: an RTL device
- * load reads the board and its value is queued for the checker's replay (the
- * RTL issues uncached loads only at the ROB head, so the queue is in retire
- * order); a device store is performed when the checker retires it, and the
- * RTL's later write is only compared against it.  Time is the retired
- * instruction count (ss->icnt), as in ss10sim, so a run follows the same
- * device timeline the checkpoint did.  The board's interrupt level drives the
- * core's irl; the checker takes an interrupt where the RTL reports it took one. */
+ * This came from a SPARC V8 testbench: s = the architectural state the RTL's
+ * retire stream writes back (and the memory image its memory port serves), ss =
+ * the checker's. */
 
 bool globals::enClockFuncts = false;
 uint64_t globals::cycle = 0;
@@ -127,7 +113,7 @@ static uint64_t m68k_steps_total = 0;
  * RTL read), and its device writes are made on the board at once (the
  * reference steps an instruction when the RTL retires it) and recorded, for
  * the RTL's own write (after retirement, from its store buffer) to be
- * compared with -- as the sun4m board's replay_dev did.  --replay-skip N
+ * compared with as the reference stores.  --replay-skip N
  * (test-only) drops the Nth replayed read: the checker must catch it. */
 struct m68k_dev_rec {
   uint32_t pa;
@@ -939,7 +925,7 @@ extern "C" void tlb_fill(int id, int va, int ctx, int ppn, int level, int c, int
   }
 }
 
-/* inbound DMA coherence: a device's DMA write to RAM (sun4m_t::dma_hook) does
+/* inbound DMA coherence: a device's DMA write to RAM (rtl_dma_hook) does
  * not reach the RTL's memory image at once.  It queues per 16-byte line; each
  * line is snooped out of the RTL's caches (l2.sv snoop_req, WBINV: any dirty
  * copy written back, both levels invalidated -- as the MBus would) and only
@@ -953,17 +939,8 @@ struct dma_line_t {
   bool skip = false;   /* B7, --dma-skip (test-only): written with no snoop */
 };
 static std::deque<dma_line_t> g_dma_lines;
-static sun4m_t *g_board = nullptr;
 static bool g_snoop_req = false, g_snoop_busy = false;
 static uint64_t g_snoops = 0;
-/* sun4m_t::dma_busy: a device's DMA is complete (its interrupt, which a driver
- * may also poll for) only once all its lines have landed -- else a process woken
- * by a disk read reads the page's old bytes (a Solaris CD boot: 6K lines still
- * queued when ld.so read a paged-in page) */
-static bool rtl_dma_busy(void *ctx) {
-  (void)ctx;
-  return not g_dma_lines.empty();
-}
 static uint64_t g_dma_skip = 0, g_dma_lines_queued = 0;
 static uint32_t g_dma_slow = 0, g_dma_slow_wait = 0;   /* B7, --dma-slow (test-only) */
 static void rtl_dma_hook(void *ctx, uint64_t pa, const uint8_t *buf, uint32_t len) {
@@ -1028,9 +1005,6 @@ template <typename T> static void snoop_sample(T *tb) {
     g_dma_lines.pop_front();
     g_snoop_busy = false;
     ++g_snoops;
-    if(g_dma_lines.empty() and g_board != nullptr) {
-      g_board->dma_drained();
-    }
   }
 }
 
@@ -1042,7 +1016,7 @@ template <typename T> static void snoop_sample(T *tb) {
  * it) -- a coherent bus.  A write also goes to the RTL's image behind L2
  * snoops (rtl_dma_hook: per line, WBINV, then the bytes), and until every
  * queued line has landed the RTL sees no device read's answer and no IPL
- * (the memory port's hold and the pins, below: sun4m_t::dma_busy's rule), so
+ * (the memory port's hold and the pins, below), so
  * a driver that learns of the DMA from the device or an interrupt reads the
  * new bytes.  (Not covered: the RTL's loads that ran speculatively, past a
  * held device read, from a line still queued -- the L1D squashes no load on
@@ -1075,138 +1049,6 @@ static void m68k_sonic_dma(uint32_t pa, void *buf, uint32_t len, bool to_mem) {
   }
   else {
     g_m68k_dma_rd += len;
-  }
-}
-
-/* ---------------------------------------------------------------- devices */
-
-static bool g_dev_error = false;
-
-/* reads the PROM serves have no side effects: both sides read it directly */
-static bool dev_plain(uint64_t pa) {
-  return pa >= SUN4M_PROM_BASE and pa < SUN4M_PROM_BASE + SUN4M_PROM_SIZE;
-}
-
-struct dev_rec_t {
-  uint64_t pa;
-  uint32_t size, v;
-  bool bus_error;
-};
-
-/* the checker's device space: loads replay what the RTL read, stores happen
- * here (at retirement, as in ss10sim) and wait for the RTL's to compare */
-class replay_dev : public dev_if {
-public:
-  std::deque<dev_rec_t> reads, writes;
-  uint32_t read(state_t *st, uint64_t pa, uint32_t size, bool *bus_error) override {
-    if(dev_plain(pa)) {
-      return g_board->read(st, pa, size, bus_error);
-    }
-    if(reads.empty() or reads.front().pa != pa or reads.front().size != size) {
-      std::cout << "DEVICE DESYNC: the checker loads " << size << " bytes at pa " << std::hex << pa
-		<< " (pc " << st->pc << ") but the RTL read ";
-      if(reads.empty()) {
-	std::cout << "nothing";
-      }
-      else {
-	std::cout << reads.front().size << " bytes at pa " << reads.front().pa;
-      }
-      std::cout << std::dec << "\n";
-      g_dev_error = true;
-      return 0;
-    }
-    dev_rec_t r = reads.front();
-    reads.pop_front();
-    *bus_error = r.bus_error;
-    return r.v;
-  }
-  void write(state_t *st, uint64_t pa, uint32_t size, uint32_t v, bool *bus_error) override {
-    g_board->write(st, pa, size, v, bus_error);
-    writes.push_back(dev_rec_t{pa, size, v, *bus_error});
-  }
-};
-static replay_dev g_replay;
-
-/* one RTL access to device space (size 1, 2 or 4), at the board's current time */
-static uint32_t rtl_dev_read(uint64_t pa, uint32_t size, bool *bus_error) {
-  if(ss->icnt >= g_board->next_event_icnt) {
-    g_board->timer_event(ss);
-  }
-  uint32_t v = g_board->read(ss, pa, size, bus_error);
-  if(not dev_plain(pa)) {
-    g_replay.reads.push_back(dev_rec_t{pa, size, v, *bus_error});
-  }
-  return v;
-}
-
-static void rtl_dev_write(uint64_t pa, uint32_t size, uint32_t v) {
-  if(g_replay.writes.empty()) {
-    std::cout << "DEVICE DESYNC: the RTL writes " << size << " bytes = " << std::hex << v << " at pa " << pa
-	      << " that the checker never stored" << std::dec << "\n";
-    g_dev_error = true;
-    return;
-  }
-  dev_rec_t w = g_replay.writes.front();
-  g_replay.writes.pop_front();
-  if(w.pa != pa or w.size != size or w.v != v) {
-    std::cout << "DEVICE DESYNC: the RTL writes " << size << " bytes = " << std::hex << v << " at pa " << pa
-	      << ", the checker stored " << std::dec << w.size << " bytes = " << std::hex << w.v
-	      << " at pa " << w.pa << std::dec << "\n";
-    g_dev_error = true;
-  }
-}
-
-/* the memory port's 16-byte line + byte mask to device accesses: each run of
- * enabled bytes is one access (an 8-byte run is two words, high then low, as
- * the checker's ldd/std make them).  data[i] holds bytes line+4i.. in host
- * order of the big-endian image (perform_word_load's layout). */
-static void dev_line_access(bool store, uint64_t line, uint16_t mask, uint32_t data[4], bool *bus_error) {
-  uint8_t bytes[16];
-  for(int i = 0; i < 16; i++) {
-    bytes[i] = static_cast<uint8_t>(data[i / 4] >> (8 * (i % 4)));
-  }
-  int k = 0;
-  while(k < 16) {
-    if(not ((mask >> k) & 1)) {
-      ++k;
-      continue;
-    }
-    int e = k;
-    while(e < 16 and ((mask >> e) & 1)) {
-      ++e;
-    }
-    for(int a = k; a < e; ) {
-      uint32_t size = static_cast<uint32_t>(std::min(e - a, 4));
-      if(size == 3) {
-	size = 2;
-      }
-      uint64_t pa = line + a;
-      if(store) {
-	uint32_t v = 0;
-	for(uint32_t b = 0; b < size; b++) {
-	  v = (v << 8) | bytes[a + b];
-	}
-	rtl_dev_write(pa, size, v);
-      }
-      else {
-	bool be = false;
-	uint32_t v = rtl_dev_read(pa, size, &be);
-	*bus_error |= be;
-	for(uint32_t b = 0; b < size; b++) {
-	  bytes[a + b] = static_cast<uint8_t>(v >> (8 * (size - 1 - b)));
-	}
-      }
-      a += size;
-    }
-    k = e;
-  }
-  if(not store) {
-    for(int i = 0; i < 4; i++) {
-      data[i] = 0;
-      for(int j = 0; j < 4; j++) {
-	data[i] |= static_cast<uint32_t>(bytes[4 * i + j]) << (8 * j);
-      }
-    }
   }
 }
 
@@ -2162,40 +2004,6 @@ static void dump_regs(const state_t *st) {
   }
 }
 
-/* (as in ss10sim main.cc) --scsi-disk / --scsi-cdrom: "[ID:]image" targets on the ESP's bus; without an
- * ID the next free one from first_id up (the initiator, the ESP, is ID 7) */
-static bool attach_scsi(sun4m_t *m, const std::vector<std::string> &specs, scsi_dev_t::type_t t,
-			uint32_t first_id) {
-  uint32_t next = first_id;
-  for(const std::string &spec : specs) {
-    uint32_t id;
-    std::string path = spec;
-    const size_t colon = spec.find(':');
-    if(colon == 1 and spec[0] >= '0' and spec[0] <= '6') {
-      id = spec[0] - '0';
-      path = spec.substr(2);
-    }
-    else {
-      while(next < 7 and m->scsi[next] != nullptr) {
-	next++;
-      }
-      id = next;
-    }
-    if(id >= 7 or m->scsi[id] != nullptr) {
-      fprintf(stderr, "scsi: no free target ID for '%s'\n", spec.c_str());
-      return false;
-    }
-    scsi_dev_t *d = new scsi_dev_t(t, path);
-    if(not d->ok()) {
-      delete d;
-      return false;
-    }
-    m->scsi[id] = d;
-    fprintf(stderr, "scsi: target %u: %s\n", id, path.c_str());
-  }
-  return true;
-}
-
 // Verilator 5's runtime references the legacy time hook; time is kept in the
 // VerilatedContext (timeInc below), so this is only a link-time stub
 double sc_time_stamp() { return 0; }
@@ -2561,7 +2369,7 @@ int main(int argc, char **argv) {
     if(g_m68k_board != nullptr) {
       g_ref_bus.board = true;
     }
-    else if(g_board == nullptr) {
+    else {
       g_ref_bus.dev = &g_ref_dev;
     }
     g_ref = new m68k_ref(&g_ref_bus, entry);
@@ -2766,21 +2574,6 @@ int main(int argc, char **argv) {
   while(!Verilated::gotFinish() && (globals::cycle < max_cycle) && (insns_retired < (max_icnt + warmup))) {
     if(fb_every != 0 and globals::cycle % fb_every == 0) {
       fb_dump(sm0, fb_geom, fb_dir, globals::cycle, g_ref ? g_ref->icnt() : 0);
-    }
-    if(g_board) {
-      /* an APC halt (sun4m.cc) holds retirement; time skips to the next timer
-       * event until an interrupt is requested (ss10sim's rule) */
-      if(g_board->cpu_halted) {
-	if(ss->et and ss->irl != 0) {
-	  g_board->cpu_halted = false;
-	}
-	else if(not g_board->warp_to_next_event(ss)) {
-	  std::cout << "FAIL: the CPU halted with no timer event to wake it\n";
-	  incorrect = true;
-	  break;
-	}
-      }
-      tb->retire_allowed = g_board->cpu_halted ? 0 : 1;
     }
     contextp->timeInc(1);
     snoop_drive(tb.get());
@@ -3462,7 +3255,7 @@ int main(int argc, char **argv) {
       last_check = 0;
       last_match_pc = rpc;
     }
-    if(g_dev_error or g_m68k_dev_error) {
+    if(g_m68k_dev_error) {
       incorrect = true;
     }
     if(not g_m68k_mis_oos.empty() and not incorrect) {
@@ -3562,9 +3355,6 @@ int main(int argc, char **argv) {
       break;
     }
     ++last_retire;
-    if(g_board and g_board->cpu_halted) {
-      last_retire = 0;
-    }
     /* B5: the core waits for an interrupt (the reference is stopped) */
     if(g_m68k and g_ref != nullptr and g_ref->stopped()) {
       last_retire = 0;
@@ -3583,7 +3373,6 @@ int main(int argc, char **argv) {
 		<< "\ncore state " << static_cast<int>(tb->core_state)
 		<< ", rob head pc " << std::hex << tb->dbg_head_pc << " status " << static_cast<int>(tb->dbg_head_status) << std::dec
 		<< ", checker pc " << std::hex << g_iss->pc << std::dec
-		<< ", lsu device reads queued " << g_replay.reads.size() << " writes " << g_replay.writes.size()
 		<< ", l1i state " << static_cast<int>(tb->l1i_state) << " l1d state " << static_cast<int>(tb->l1d_state)
 		<< ", flush done i/d/l2 " << static_cast<int>(tb->l1i_flush_done) << static_cast<int>(tb->l1d_flush_done)
 		<< static_cast<int>(tb->l2_flush_done) << "\n";
@@ -4004,31 +3793,6 @@ int main(int argc, char **argv) {
 	  for(int i = 0; i < 4; i++) {
 	    tb->mem_rsp_load_data[i] = ld[i];
 	  }
-	}
-	tb->mem_rsp_valid = 1;
-      }
-      else if(g_board and pa >= s->ram_size) {
-	/* sun4m device space (uncached, so one access per request) */
-	uint32_t d[4] = {0, 0, 0, 0};
-	bool be = false;
-	if(tb->mem_req_opcode == 7) {
-	  for(int i = 0; i < 4; i++) {
-	    d[i] = tb->mem_req_store_data[i];
-	  }
-	}
-	dev_line_access(tb->mem_req_opcode == 7, pa & ~15ULL, m, d, &be);
-	if(atomic and not be) {
-	  uint32_t w[4];
-	  for(int i = 0; i < 4; i++) {
-	    w[i] = tb->mem_req_store_data[i];
-	  }
-	  dev_line_access(true, pa & ~15ULL, m, w, &be);
-	}
-	if(tb->mem_req_opcode == 4 or atomic) {
-	  for(int i = 0; i < 4; i++) {
-	    tb->mem_rsp_load_data[i] = d[i];
-	  }
-	  tb->mem_rsp_bad = be ? 1 : 0;
 	}
 	tb->mem_rsp_valid = 1;
       }

@@ -1,9 +1,6 @@
 UNAME_S = $(shell uname -s)
 
-# the sun4m devices (copied from ss10sim: keep in sync)
-DEV_OBJ = sun4m.o esp.o scsi.o lance.o tcx.o cg14.o
-
-OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o $(DEV_OBJ) disassemble.o helper.o sparse_mem.o ckpt.o
+OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o disassemble.o helper.o sparse_mem.o ckpt.o
 
 # ooo_core --m68k (docs/FE68K.md): the C++ 68k front end (fe68k.cc, behind
 # fe.sv) takes its flows from the uisa tree's model (uisa_machine.cc and the
@@ -14,7 +11,7 @@ UISA_DIR ?= ../uisa
 Q800SIM ?= ../q800sim
 FLOW_MAX := $(shell grep -m1 'define FLOW_MAX' machine.vh | awk '{print $$3}')
 # (B1: and the Quadra 800 board's devices, whose esp_t / escc_t / scsi_dev_t /
-# scsi_req_t collide with the sun4m board's copies of ss10sim's)
+# scsi_req_t names once collided with the SPARC board's here)
 Q8_FLAGS = -std=c++17 -O2 -g -I$(Q800SIM) -Dstate_t=q8_state_t -Dbus_t=q8_bus_t -Dctx_t=q8_ctx_t -Dea_t=q8_ea_t \
 	-Desp_t=q8_esp_t -Descc_t=q8_escc_t -Dscsi_dev_t=q8_scsi_dev_t -Dscsi_req_t=q8_scsi_req_t
 # q800sim's FPU is Berkeley SoftFloat-3 (its softfloat submodule)
@@ -264,9 +261,4 @@ gen_html : gen_html.cc pipeline_record.hh
 clean:
 	rm -rf $(EXE) $(OBJ) $(DEP) fe68k_mcsym.inc m68k_gen m68k_gen.o m68k_tests/fe68k_unit obj_dir obj_fpu
 
-# standalone SPARC V8 ISS (no verilator)
-ISS_OBJ = iss_main.o interpret.o $(DEV_OBJ) disassemble.o loadelf.o helper.o sparse_mem.o
-sparc_iss : $(ISS_OBJ)
-	$(CXX) -o $@ $(ISS_OBJ) $(LIBS)
--include $(ISS_OBJ:.o=.d)
 
