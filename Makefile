@@ -24,7 +24,7 @@ Q8_FLAGS += $(Q8_SF_FLAGS)
 Q8_OBJ = q8_cpu.o q8_ops.o q8_fpu.o q8_disasm.o m68k_ref.o
 # ooo_core --m68k --q800 (docs/FE68K.md B1): q800sim's q800_t and its devices
 # behind m68k_board.hh, and a stand-in for its libslirp network (never enabled)
-Q8_BOARD_OBJ = q8_q800.o q8_via.o q8_escc.o q8_esp.o q8_scsi.o q8_sonic.o q8_asc.o q8_dafb.o m68k_board.o m68k_net_stub.o
+Q8_BOARD_OBJ = q8_q800.o q8_via.o q8_escc.o q8_esp.o q8_scsi.o q8_mode_page.o q8_sonic.o q8_asc.o q8_dafb.o m68k_board.o m68k_net_stub.o
 UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DFE68K_FLOW_MAX=$(FLOW_MAX)
 FE68K_OBJ = fe68k.o uisa_machine.o
 OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
