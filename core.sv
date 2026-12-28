@@ -51,6 +51,8 @@ module core(clk,
 	    fml_robwr_act,
 `endif
 	    single_step,
+	    pmu_sel,
+	    pmu_value,
 	    step,
 	    bp_enable,
 	    fault_clear,
@@ -248,6 +250,9 @@ module core(clk,
    output logic [(1<<`LG_ROB_ENTRIES)-1:0] head_insn_mask;
    input logic resume;
    input logic single_step;
+   /* HW_TOPDOWN counter select / value (registered; see the counter bank) */
+   input logic [3:0] pmu_sel;
+   output logic [47:0] pmu_value;
    input logic step;
    input logic bp_enable;   /* debug: freeze core after retiring bp_pc (also arms the fault-trap) */
    input logic fault_clear; /* debug: clear the fault-trap latch + re-arm + un-freeze (resettable) */
@@ -1245,7 +1250,8 @@ module core(clk,
    logic [`LG_PRF_ENTRIES:0] 	    t_gpr_ffs, t_gpr_ffs2;
    logic 			    t_gpr_ffs_full, t_gpr_ffs2_full;
    wire 		     w_alu_even_full, w_alu_odd_full, w_mem_even_full, w_mem_odd_full;
-   logic [1:0] 		     t_gpr_pool, t_gpr_pool2;   /* {half, parity} of the pool slot 1 / 2 pops */
+   wire 		     w_base_even_full, w_base_odd_full;
+   logic [2:0] 		     t_gpr_pool, t_gpr_pool2;   /* {bank, parity} of the pool slot 1 / 2 pops */
    wire [`LG_PRF_ENTRIES:0]  w_ffs_alu_even, w_ffs_alu_odd, w_ffs_mem_even, w_ffs_mem_odd;
    
    logic 		     t_uq_full, t_uq_next_full;
@@ -5555,25 +5561,25 @@ module core(clk,
 	  begin
 	     t_gpr_ffs      = r_bank_sel ? w_ffs_mem_even : w_ffs_mem_odd;
 	     t_gpr_ffs_full = r_bank_sel ? w_mem_even_full : w_mem_odd_full;
-	     t_gpr_pool     = {1'b1, ~r_bank_sel};
+	     t_gpr_pool     = {2'd1, ~r_bank_sel};
 	  end
 	else
 	  begin
 	     t_gpr_ffs      = r_bank_sel ? w_ffs_alu_even : w_ffs_alu_odd;
 	     t_gpr_ffs_full = r_bank_sel ? w_alu_even_full : w_alu_odd_full;
-	     t_gpr_pool     = {1'b0, ~r_bank_sel};
+	     t_gpr_pool     = {2'd0, ~r_bank_sel};
 	  end
 	if(t_uop2.is_mem)
 	  begin
 	     t_gpr_ffs2      = r_bank_sel ? w_ffs_mem_odd : w_ffs_mem_even;
 	     t_gpr_ffs2_full = r_bank_sel ? w_mem_odd_full : w_mem_even_full;
-	     t_gpr_pool2     = {1'b1, r_bank_sel};
+	     t_gpr_pool2     = {2'd1, r_bank_sel};
 	  end
 	else
 	  begin
 	     t_gpr_ffs2      = r_bank_sel ? w_ffs_alu_odd : w_ffs_alu_even;
 	     t_gpr_ffs2_full = r_bank_sel ? w_alu_odd_full : w_alu_even_full;
-	     t_gpr_pool2     = {1'b0, r_bank_sel};
+	     t_gpr_pool2     = {2'd0, r_bank_sel};
 	  end
      end
    
@@ -5582,12 +5588,12 @@ module core(clk,
 	n_prf_entry = t_gpr_ffs[`LG_PRF_ENTRIES-1:0];
 	n_prf_entry2 = t_gpr_ffs2[`LG_PRF_ENTRIES-1:0];
 	/* S7: slot 1's lane parity is ~r_bank_sel's pools, slot 2's r_bank_sel's
-	 * (as t_gpr_pool / t_gpr_pool2): the ALU pool of that parity, which the
-	 * slot's own (memory) uop leaves unused, so no pool pops twice */
-	n_prf_bentry = r_bank_sel ? w_ffs_alu_even[`LG_PRF_ENTRIES-1:0] : w_ffs_alu_odd[`LG_PRF_ENTRIES-1:0];
-	n_prf_bfull = r_bank_sel ? w_alu_even_full : w_alu_odd_full;
-	n_prf_bentry2 = r_bank_sel ? w_ffs_alu_odd[`LG_PRF_ENTRIES-1:0] : w_ffs_alu_even[`LG_PRF_ENTRIES-1:0];
-	n_prf_bfull2 = r_bank_sel ? w_alu_odd_full : w_alu_even_full;
+	 * (as t_gpr_pool / t_gpr_pool2): the BASE pool of that parity, so no
+	 * pool pops twice */
+	n_prf_bentry = r_bank_sel ? w_fl_head[4] : w_fl_head[5];
+	n_prf_bfull = r_bank_sel ? w_base_even_full : w_base_odd_full;
+	n_prf_bentry2 = r_bank_sel ? w_fl_head[5] : w_fl_head[4];
+	n_prf_bfull2 = r_bank_sel ? w_base_odd_full : w_base_even_full;
      end // always_comb
 
    /* integer frees at retire (r9999's scheme): a GPR writer frees the register it
@@ -5614,9 +5620,11 @@ module core(clk,
    wire w_fp3_set = w_ret1_b;
    wire [`LG_PRF_ENTRIES-1:0] w_fp3_set_idx = t_rob_next_head.old_pbdst;
 
-   /* the integer free list: four FIFOs of free physical register numbers
-    * (free_fifo.sv), one per PRF quadrant.  p[LG_PRF_ENTRIES-1] selects the
-    * ALU(0)/MEM(1) half, p[0] the parity; pool index {half, parity}.  Rename pops
+   /* the integer free list: six FIFOs of free physical register numbers
+    * (free_fifo.sv), two per PRF bank (rf4r2w.sv: ALU 0xx, MEM 100-110, BASE
+    * 111 in the top bits), p[0] the parity; pool index {bank, parity}.  Only
+    * A0-A7 take a base update (uisa_uop.sv), so a BASE pool holds the eight
+    * mapped and a 16-entry ROB's.  Rename pops
     * at most one register per pool per cycle (slot 2 takes the other parity);
     * retire pushes the registers it frees and commits the ones it allocated;
     * recovery (t_rat_copy) returns the in-flight allocations by moving each head
@@ -5624,15 +5632,15 @@ module core(clk,
    localparam N_POOL = N_PRF_ENTRIES/4;
    localparam LG_N_POOL = `LG_PRF_ENTRIES-2;
 
-   function automatic logic [1:0] gpr_pool(input logic [`LG_PRF_ENTRIES-1:0] p);
+   function automatic logic [2:0] gpr_pool(input logic [`LG_PRF_ENTRIES-1:0] p);
       begin
-	 gpr_pool = {p[`LG_PRF_ENTRIES-1], p[0]};
+	 gpr_pool = {(p[`LG_PRF_ENTRIES-1:`LG_PRF_ENTRIES-3] == 3'b111) ? 2'd2 : {1'b0, p[`LG_PRF_ENTRIES-1]}, p[0]};
       end
    endfunction // gpr_pool
 
    /* after reset each pool is filled two entries a cycle (N_POOL/2 cycles; the
     * pools read empty until then, which stalls rename).  Pool entry j is
-    * physical register {half, j, parity}; the ALU pools skip j < 16, p0..p31
+    * physical register {half, j, parity} (BASE: {111, j, parity}); the ALU pools skip j < 16, p0..p31
     * (p0 is pinned, p1..p31 are the reset mappings of r1..r31). */
    logic 		     r_fl_init;
    logic [LG_N_POOL-2:0]     r_fl_idx;
@@ -5661,33 +5669,34 @@ module core(clk,
    wire w_pop2 = t_alloc_two & t_uop2.dst_valid;
    wire w_fl_recover = t_rat_copy;
 
-   logic [`LG_PRF_ENTRIES-1:0] w_fl_head[3:0];
-   logic 		       w_fl_empty[3:0];
-   logic [LG_N_POOL:0] 	       w_fl_count[3:0];
+   logic [`LG_PRF_ENTRIES-1:0] w_fl_head[5:0];
+   logic 		       w_fl_empty[5:0];
 
    generate
-      for(genvar q = 0; q < 4; q = q + 1)
+      for(genvar q = 0; q < 6; q = q + 1)
 	begin : int_fl
-	   localparam logic HALF = q[1];
+	   localparam logic HALF = (q >= 2);
 	   localparam logic PAR = q[0];
-	   localparam integer SKIP = HALF ? 0 : (`N_INT_ARCH_REGS / 2);
+	   /* SKIP: the first j; LIM: how many (the MEM pools stop where BASE starts) */
+	   localparam integer SKIP = (q < 2) ? (`N_INT_ARCH_REGS / 2) : (q < 4) ? 0 : (N_POOL * 3 / 4);
+	   localparam integer LIM = (q < 2) ? (N_POOL - SKIP) : (q < 4) ? (N_POOL * 3 / 4) : (N_POOL / 4);
 	   wire [LG_N_POOL-1:0] w_k0 = {r_fl_idx, 1'b0};
 	   wire [LG_N_POOL-1:0] w_k1 = {r_fl_idx, 1'b1};
 	   wire [LG_N_POOL-1:0] w_j0 = w_k0 + LG_N_POOL'(SKIP);
 	   wire [LG_N_POOL-1:0] w_j1 = w_k1 + LG_N_POOL'(SKIP);
-	   wire w_init0 = r_fl_init & (32'(w_k0) < (N_POOL - SKIP));
-	   wire w_init1 = r_fl_init & (32'(w_k1) < (N_POOL - SKIP));
+	   wire w_init0 = r_fl_init & (32'(w_k0) < LIM);
+	   wire w_init1 = r_fl_init & (32'(w_k1) < LIM);
 	   wire w_c0 = w_push0_ok & (gpr_pool(w_fp0_set_idx) == q);
 	   wire w_c1 = w_push1_ok & (gpr_pool(w_fp1_set_idx) == q);
 	   wire w_c2 = w_push2_ok & (gpr_pool(w_fp2_set_idx) == q);
 	   wire w_c3 = w_push3_ok & (gpr_pool(w_fp3_set_idx) == q);
 	   wire w_pop = (w_pop1 & (t_gpr_pool == q)) | (w_pop2 & (t_gpr_pool2 == q)) |
-			(w_bpop1 & (q == {1'b0, ~r_bank_sel})) | (w_bpop2 & (q == {1'b0, r_bank_sel}));
+			(w_bpop1 & (q == {2'd2, ~r_bank_sel})) | (w_bpop2 & (q == {2'd2, r_bank_sel}));
 	   wire [2:0] w_commit = {2'b0, w_ret0 & (gpr_pool(t_rob_head.pdst) == q)} +
 				 {2'b0, w_ret1 & (gpr_pool(t_rob_next_head.pdst) == q)} +
 				 {2'b0, w_ret0_b & (gpr_pool(t_rob_head.pbdst) == q)} +
 				 {2'b0, w_ret1_b & (gpr_pool(t_rob_next_head.pbdst) == q)};
-	   free_fifo #(.LG_Q(LG_N_POOL), .W(`LG_PRF_ENTRIES))
+	   free_fifo #(.LG_Q((q < 4) ? LG_N_POOL : (LG_N_POOL-2)), .W(`LG_PRF_ENTRIES))
 	   fl (.clk(clk),
 	       .reset(reset),
 	       .push0(r_fl_init ? w_init0 : w_c0),
@@ -5703,7 +5712,7 @@ module core(clk,
 	       .recover(w_fl_recover),
 	       .head_val(w_fl_head[q]),
 	       .empty(w_fl_empty[q]),
-	       .count(w_fl_count[q])
+	       .count()
 	       );
 	end
    endgenerate
@@ -5712,6 +5721,8 @@ module core(clk,
    assign w_alu_odd_full  = w_fl_empty[1] | r_fl_init;
    assign w_mem_even_full = w_fl_empty[2] | r_fl_init;
    assign w_mem_odd_full  = w_fl_empty[3] | r_fl_init;
+   assign w_base_even_full = w_fl_empty[4] | r_fl_init;
+   assign w_base_odd_full  = w_fl_empty[5] | r_fl_init;
    assign w_ffs_alu_even = {1'b0, w_fl_head[0]};
    assign w_ffs_alu_odd  = {1'b0, w_fl_head[1]};
    assign w_ffs_mem_even = {1'b0, w_fl_head[2]};
@@ -6111,7 +6122,9 @@ module core(clk,
    wire [N_PRF_ENTRIES-1:0] w_dbg_q1 = int_fl[1].fl.w_dbg_free;
    wire [N_PRF_ENTRIES-1:0] w_dbg_q2 = int_fl[2].fl.w_dbg_free;
    wire [N_PRF_ENTRIES-1:0] w_dbg_q3 = int_fl[3].fl.w_dbg_free;
-   wire [N_PRF_ENTRIES-1:0] w_dbg_free_any = w_dbg_q0 | w_dbg_q1 | w_dbg_q2 | w_dbg_q3;
+   wire [N_PRF_ENTRIES-1:0] w_dbg_q4 = int_fl[4].fl.w_dbg_free;
+   wire [N_PRF_ENTRIES-1:0] w_dbg_q5 = int_fl[5].fl.w_dbg_free;
+   wire [N_PRF_ENTRIES-1:0] w_dbg_free_any = w_dbg_q0 | w_dbg_q1 | w_dbg_q2 | w_dbg_q3 | w_dbg_q4 | w_dbg_q5;
    always_ff@(negedge clk)
      begin
 	if(!reset && !r_fl_init && t_rob_empty && (r_state == ACTIVE))
@@ -6517,17 +6530,8 @@ module core(clk,
      end // always_ff@ (negedge clk)
 `endif
 
-`ifdef TOPDOWN
-   /* TOP-DOWN accounting (Verilator-only; +define+TOPDOWN, top.cc --topdown).  The
-    * allocation stage is the dispatch point: 2 slots per cycle.  Each cycle report
-    * the state, how many uops the decode queue OFFERS (0/1/2), how many allocated
-    * and retired, and WHY an offered slot did not allocate:
-    *   1 ROB full  2 uop queue full  3 PRF/FP/FCR free list short
-    *   4 oldest-first pending  5 pending fault  6 other  7 pairing rule (slot 1 only:
-    *   two branches, oldest-first or serializing second uop)
-    * top.cc turns that into retiring / bad speculation / frontend / backend. */
-   import "DPI-C" function void topdown_cycle(input int st, input int avail, input int nalloc,
-					      input int nret, input int be0, input int be1);
+   /* top-down slot classification, shared by the TOPDOWN DPI and the HW_TOPDOWN
+    * counters (reason codes in the TOPDOWN comment below) */
    wire [1:0] w_td_avail = t_dq_empty ? 2'd0 : (t_dq_next_empty ? 2'd1 : 2'd2);
    logic [2:0] t_td_be0, t_td_be1;
    always_comb
@@ -6550,6 +6554,17 @@ module core(clk,
 			((t_uop.is_br & t_uop2.is_br) | t_uop.oldest_first | t_uop2.oldest_first | t_uop2.serializing_op) ? 3'd7 : 3'd6;
 	  end
      end // always_comb
+`ifdef TOPDOWN
+   /* TOP-DOWN accounting (Verilator-only; +define+TOPDOWN, top.cc --topdown).  The
+    * allocation stage is the dispatch point: 2 slots per cycle.  Each cycle report
+    * the state, how many uops the decode queue OFFERS (0/1/2), how many allocated
+    * and retired, and WHY an offered slot did not allocate:
+    *   1 ROB full  2 uop queue full  3 PRF/FP/FCR free list short
+    *   4 oldest-first pending  5 pending fault  6 other  7 pairing rule (slot 1 only:
+    *   two branches, oldest-first or serializing second uop)
+    * top.cc turns that into retiring / bad speculation / frontend / backend. */
+   import "DPI-C" function void topdown_cycle(input int st, input int avail, input int nalloc,
+					      input int nret, input int be0, input int be1);
    /* per-uop stage stamps: allocation here, scheduler entry / issue in exec.sv,
     * joined in top.cc by rob index at retirement */
    import "DPI-C" function void topdown_uop(input int ev, input int rob_ptr);
@@ -6592,6 +6607,74 @@ module core(clk,
 			   {29'd0, t_td_be0}, {29'd0, t_td_be1});
 	  end
      end // always_ff
+`endif
+
+`ifdef HW_TOPDOWN
+   /* HW_TOPDOWN: the TOPDOWN accounting above as synthesizable counters (r9999
+    * 6bab220), so the card can measure it.  pmu_sel picks one, pmu_value is that
+    * counter one cycle later (core_l1d_l1i adds a stage).  The events are flopped
+    * first (r_td_*) so each 48-bit adder sees only flops, not the allocation logic.
+    *   0 cycles                     1 uops retired        2 uops allocated
+    *   3 frontend-latency slots (ACTIVE, nothing offered: 2 per cycle)
+    *   4 frontend-bandwidth slots (ACTIVE, one offered: 1 per cycle)
+    *   5..11 offered-but-not-allocated slots by reason 1..7 (ROB full, uop queue
+    *         full, free list short, oldest-first pending, pending fault, other: a
+    *         serializing uop waiting for the ROB to empty, pairing rule)
+    *   12 cycles outside ACTIVE, of which
+    *   13 serializing (ALLOC_FOR_SERIALIZE, WAIT_FOR_SERIALIZE_AND_RESTART, CACHE_FLUSH)
+    *   14 stopped (STOP: Linux's idle loop); the rest is mispredicts and exceptions
+    *   15 mispredicts */
+   localparam N_PMU = 16;
+   logic [47:0] r_pmu[N_PMU-1:0];
+   logic [1:0] 	r_td_avail, r_td_nalloc, r_td_nret;
+   logic [2:0] 	r_td_be0, r_td_be1;
+   logic 	r_td_active, r_td_serial, r_td_stopped, r_td_mispredict;
+   logic [1:0] 	t_pmu_inc[N_PMU-1:0];
+   logic [47:0] r_pmu_value;
+   assign pmu_value = r_pmu_value;
+   always_ff@(posedge clk)
+     begin
+	r_td_active <= (r_state == ACTIVE);
+	r_td_serial <= (r_state == ALLOC_FOR_SERIALIZE) | (r_state == WAIT_FOR_SERIALIZE_AND_RESTART) |
+		       (r_state == CACHE_FLUSH);
+	r_td_stopped <= (r_state == STOPPED);
+	r_td_mispredict <= (r_state == ACTIVE) & (n_state == DRAIN) & !n_m68k_stop_pend;
+	r_td_avail <= w_td_avail;
+	r_td_nalloc <= t_alloc ? (t_alloc_two ? 2'd2 : 2'd1) : 2'd0;
+	r_td_nret <= t_retire ? (t_retire_two ? 2'd2 : 2'd1) : 2'd0;
+	r_td_be0 <= t_td_be0;
+	r_td_be1 <= t_td_be1;
+     end // always_ff
+   always_comb
+     begin
+	t_pmu_inc[0] = 2'd1;
+	t_pmu_inc[1] = r_td_nret;
+	t_pmu_inc[2] = r_td_nalloc;
+	t_pmu_inc[3] = (r_td_active & (r_td_avail == 2'd0)) ? 2'd2 : 2'd0;
+	t_pmu_inc[4] = (r_td_active & (r_td_avail == 2'd1)) ? 2'd1 : 2'd0;
+	for(integer k = 1; k < 8; k = k + 1)
+	  begin
+	     /* be0 is set only when nothing allocated, be1 only when one did: at
+	      * most one of them names a reason in a cycle */
+	     t_pmu_inc[4 + k] = !r_td_active ? 2'd0 :
+				(r_td_be0 == k[2:0]) ? r_td_avail :
+				(r_td_be1 == k[2:0]) ? 2'd1 : 2'd0;
+	  end // for (integer k = 1; k < 8; k = k + 1)
+	t_pmu_inc[12] = {1'b0, !r_td_active};
+	t_pmu_inc[13] = {1'b0, r_td_serial};
+	t_pmu_inc[14] = {1'b0, r_td_stopped};
+	t_pmu_inc[15] = {1'b0, r_td_mispredict};
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	for(integer k = 0; k < N_PMU; k = k + 1)
+	  begin
+	     r_pmu[k] <= reset ? 48'd0 : (r_pmu[k] + {46'd0, t_pmu_inc[k]});
+	  end // for (integer k = 0; k < N_PMU; k = k + 1)
+	r_pmu_value <= r_pmu[pmu_sel];
+     end // always_ff
+`else
+   assign pmu_value = 48'd0;
 `endif
 
 `ifdef FORMAL

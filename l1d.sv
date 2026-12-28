@@ -813,6 +813,7 @@ endfunction
    logic [5:0] 		       r_mem_req_opcode, n_mem_req_opcode;
    logic [63:0] 	       n_cache_accesses, r_cache_accesses;
    logic [63:0] 	       n_cache_hits, r_cache_hits;
+   logic 		       t_cnt_ld_hit, r_cnt_ld_hit, t_cnt_ld_miss, r_cnt_ld_miss;
 
    logic [`PA_WIDTH-1:0]     w_mapped_addr;
    /* port-2 tag is the TLB-TRANSLATED physical tag (w_mapped_addr), not the VA
@@ -865,6 +866,22 @@ endfunction
    
    assign cache_accesses = r_cache_accesses;
    assign cache_hits = r_cache_hits;
+   /* the access counters count load lookups: a hit, or a load whose line is
+    * absent.  A load that waits for something else (its translation, an older
+    * store, a busy line) is counted when it comes back, as is a missed load */
+   always_comb
+     begin
+	t_cnt_ld_miss = r_got_req2 & !r_req2.is_store & !t_port2_hit_cache &
+			(t_direct_fill | t_push_miss |
+			 (n_core_mem_blk_valid & (n_core_mem_rsp.blk == BLK_MISS)));
+	n_cache_hits = r_cache_hits + {63'd0, r_cnt_ld_hit};
+	n_cache_accesses = r_cache_accesses + {63'd0, r_cnt_ld_hit | r_cnt_ld_miss};
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	r_cnt_ld_hit <= !reset & t_cnt_ld_hit;
+	r_cnt_ld_miss <= !reset & t_cnt_ld_miss;
+     end // always_ff
 
    wire					 w_cacheable_mem_rsp_valid = (r_state == INJECT_RELOAD) & 
 					 mem_rsp_valid;
@@ -2992,8 +3009,7 @@ endfunction
 	n_core_mem_rsp.blk_st = 'd0;
 	n_core_mem_rsp.restart_id = r_req.restart_id;
 	
-	n_cache_accesses = r_cache_accesses;
-	n_cache_hits = r_cache_hits;
+	t_cnt_ld_hit = 1'b0;
 	
 	n_flush_req = r_flush_req | flush_req;
 	n_flush_cl_req = r_flush_cl_req | flush_cl_req;
@@ -3354,7 +3370,7 @@ endfunction
 			 n_core_mem_rsp.fp_merge = r_req2.fp_merge;   /* FR=0 lwc1 merge */
 			 n_core_mem_rsp.fp_hi = r_req2.fp_hi;
 			 n_core_mem_rsp.fp_pres = r_req2.fp_pres;
-                         n_cache_hits = r_cache_hits + 'd1;
+                         t_cnt_ld_hit = !r_req2.is_store;
                          n_core_mem_rsp_valid = 1'b1;
 			 n_core_mem_rsp.bad_addr = r_req2.bad_addr;			 
 		      end
@@ -3400,10 +3416,6 @@ endfunction
 					   !(w_cacheable_mem_rsp_valid && (r_mem_req_idx == t_req2_idx)) &&
 					   !(probe_req && (probe_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN] ==
 							   t_remapped_req2.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN]));
-			   end
-			 if(t_port2_hit_cache)
-			   begin
-			      n_cache_hits = r_cache_hits + 'd1;
 			   end
 			 t_pt2 = r_req2.is_store ? 8'd0 : "M";
 			 /* cacheable simple load: hand it back to the LSU with a block
@@ -4249,8 +4261,6 @@ endfunction
 		  
 		  n_last_wr2 = core_mem_req.is_store && !core_mem_req.commit;
 		  n_last_rd2 = !core_mem_req.is_store;
-		  
-		  n_cache_accesses =  r_cache_accesses + 'd1;
 	  end
      end // always_comb
 
@@ -4669,7 +4679,7 @@ endfunction
      end
    final
      begin
-	$display("[P2STAT] accepted %0d (offered %0d cycles, not accepted %0d)", r_cache_accesses, r_p2s_offer, r_p2s_nack);
+	$display("[P2STAT] accepted %0d (offered %0d cycles, not accepted %0d)", r_p2s_offer - r_p2s_nack, r_p2s_offer, r_p2s_nack);
 	$display("[P2STAT] commit_store %0d st_addr %0d ld_hit %0d ld_fwd %0d direct_fill %0d", r_p2s[0], r_p2s[1], r_p2s[2], r_p2s[3], r_p2s[4]);
 	$display("[P2STAT] blk_miss %0d blk_miss_fillconf %0d blk_hit_busy %0d blk_hit_other %0d blk_sb_conf %0d blk_sb_data %0d blk_unc %0d blk_tlb %0d blk_else %0d",
 		 r_p2s[5], r_p2s[6], r_p2s[7], r_p2s[8], r_p2s[9], r_p2s[10], r_p2s[11], r_p2s[12], r_p2s[13]);

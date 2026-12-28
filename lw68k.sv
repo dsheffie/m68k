@@ -17,8 +17,8 @@
  *   DROP  a folded gpcaddi of a temp nothing else reads;
  *   EXP   the row's slots (lower_idx's forms), one lane a cycle out.
  * Then done holds the verdict (lok, lmulti) and the lanes for d_pc until
- * the next start or a flush.  Folding (S7) is off here, as in the long-flow
- * engine (lfe68k runs only with no_fold, the default).
+ * the next start or a flush.  Its flows keep their base updates' addis (no S7
+ * fold), as the long-flow engine's do.
  *
  * The rare path's cycles: a 14-row flow is about 4 x 14 + 16 cycles. */
 module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s_xd, s_xreg, s_xreg2,
@@ -30,7 +30,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    input logic [15:0] s_op;
    input logic [159:0] s_w;              /* the words at pc + 2 .. pc + 21 (low68k's w) */
    input logic [31:0] s_pc;
-   input logic [PLA_ROW_A-1:0] s_base;
+   input logic [PLA_ROW_A:0] s_base;     /* {bank, the map's base}: gen_frows68k.py */
    input logic [2:0] s_len;
    input logic s_xsel;                   /* an XSEL variant (low68k xsel): its rows are s_xd's */
    input logic [15:0] s_xd;
@@ -55,7 +55,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 `ifndef PLA_XROWS_HEX
  `define PLA_XROWS_HEX "pla68k_xrows.hex"
 `endif
-   logic [$bits(pla_row_t)-1:0] rows [0:(1 << PLA_ROW_A) - 1];
+   logic [$bits(pla_row_t)-1:0] rows [0:(2 << PLA_ROW_A) - 1];
    logic [$bits(xrow_t)-1:0] xrows [0:(1 << PLA_ROW_A) - 1];
    initial $readmemh(`PLA_FROWS_HEX, rows);
    initial $readmemh(`PLA_XROWS_HEX, xrows);
@@ -69,12 +69,12 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    logic [15:0] r_op, n_op;
    logic [159:0] r_w, n_w;
    logic [31:0] r_pc, n_pc;
-   logic [PLA_ROW_A-1:0] r_base, n_base;
+   logic [PLA_ROW_A:0] r_base, n_base;
    logic [3:0] r_len, n_len;
    logic r_xsel, n_xsel;
    logic [5:0] r_xreg, n_xreg, r_xreg2, n_xreg2;
    /* the row ROMs' read (registered) */
-   logic [PLA_ROW_A-1:0] t_ra;
+   logic [PLA_ROW_A:0] t_ra;
    logic [$bits(pla_row_t)-1:0] r_prow;
    logic [$bits(xrow_t)-1:0] r_pxrow;
    /* the rows */
@@ -406,7 +406,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	     t_pu = pla_sub(pla_row_t'(r_prow), r_op);
 	  end
 	/* the read address: the next row */
-	t_ra = r_base + PLA_ROW_A'(r_k) + PLA_ROW_A'(1);
+	t_ra = r_base + (PLA_ROW_A+1)'(r_k) + (PLA_ROW_A+1)'(1);
 	case(r_st)
 	  S_RD:
 	    begin
@@ -618,12 +618,12 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	     n_op = s_op;
 	     n_w = s_w;
 	     n_pc = s_pc;
-	     n_base = s_xsel ? s_xd[PLA_ROW_A-1:0] : s_base;
+	     n_base = s_xsel ? {1'b0, s_xd[PLA_ROW_A-1:0]} : s_base;
 	     n_len = s_xsel ? s_xd[15:12] : {1'b0, s_len};
 	     n_xsel = s_xsel;
 	     n_xreg = s_xreg;
 	     n_xreg2 = s_xreg2;
-	     t_ra = s_xsel ? s_xd[PLA_ROW_A-1:0] : s_base;
+	     t_ra = s_xsel ? {1'b0, s_xd[PLA_ROW_A-1:0]} : s_base;
 	     n_k = 4'd0;
 	     n_m = 3'd0;
 	     n_fn = 2'd0;
@@ -653,7 +653,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    always_ff@(posedge clk)
      begin
 	r_prow <= rows[t_ra];
-	r_pxrow <= xrows[t_ra];
+	r_pxrow <= xrows[t_ra[PLA_ROW_A-1:0]];
      end
 
    always_ff@(posedge clk)

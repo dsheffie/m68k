@@ -841,7 +841,7 @@ static int pla_cov(const std::vector<uisa_model::uisa_fuop> &us, const std::vect
  * uops (a decoder's most: the map's clen).  decode_one adds what is dynamic
  * (an MA re-run, --pla-hand); the length ROM's pla bit (gen_ild68k) is this,
  * the same for every extension word it probes */
-static bool pla_shape(uint16_t opword, int cov_cls, const lowered &L, uint32_t ilen) {
+static bool pla_shape(uint16_t opword, int cov_cls, const lowered &L, uint32_t ilen, size_t cl_max = ENTRY_CORE_MAX) {
   if(not(cov_cls >= 0 and cov_cls <= 1 and flows::XSEL_INDEX[opword] < 0 and
 	 flows::FLOW_KIND[opword] == uisa_model::K_PLA and L.ends.size() == 1 and ilen <= 10)) {
     return false;
@@ -850,7 +850,7 @@ static bool pla_shape(uint16_t opword, int cov_cls, const lowered &L, uint32_t i
   for(const auto &x : L.u) {
     cl += (x.op >= uisa::UISA_ST_8_PRE_H and x.op <= uisa::UISA_ST_32_POST_GA) ? 2 : 1;
   }
-  return cl <= ENTRY_CORE_MAX;
+  return cl <= cl_max;
 }
 
 /* T2 (FE68K.md "T"): pla_shape for a flow that lowering does more to than
@@ -872,7 +872,7 @@ static bool pla_shape(uint16_t opword, int cov_cls, const lowered &L, uint32_t i
  * most 10 bytes and 4 core uops. */
 static bool pla_low_shape(uint16_t opword, const std::vector<uisa_model::uisa_fuop> &us,
 			  const std::vector<uint32_t> &imms, const std::vector<idx_word> &iw, const lowered &L,
-			  uint32_t pc, uint32_t ilen) {
+			  uint32_t pc, uint32_t ilen, size_t cl_max = ENTRY_CORE_MAX) {
   using namespace uisa;
   if(not(flows::XSEL_INDEX[opword] < 0 and flows::FLOW_KIND[opword] == uisa_model::K_PLA and L.ends.size() == 1 and
 	 ilen <= 10)) {
@@ -1028,11 +1028,13 @@ static bool pla_low_shape(uint16_t opword, const std::vector<uisa_model::uisa_fu
     }
     cl += (l.op >= UISA_ST_8_PRE_H and l.op <= UISA_ST_32_POST_GA) ? 2 : 1;
   }
-  return j == L.u.size() and m == iw.size() and cl <= ENTRY_CORE_MAX;
+  return j == L.u.size() and m == iw.size() and cl <= cl_max;
 }
 
 /* H1: pla_shape for the instruction at pc whose bytes mem gives (decode's
- * selection, index words, immediates and lowering) */
+ * selection, index words, immediates and lowering), at any size: gen_cf
+ * knows the core rows (a folded base update is none) and applies
+ * ENTRY_CORE_MAX */
 static bool pla_probe_at(uisa_model::Mem &mem, uint32_t pc) {
   using namespace uisa_model;
   uint32_t v = 0;
@@ -1063,7 +1065,8 @@ static bool pla_probe_at(uisa_model::Mem &mem, uint32_t pc) {
     return false;
   }
   const int cov = pla_cov(us, imms, iw, L);
-  return (cov >= 2 and cov <= 4) ? pla_low_shape(opword, us, imms, iw, L, pc, ilen) : pla_shape(opword, cov, L, ilen);
+  return (cov >= 2 and cov <= 4) ?
+    pla_low_shape(opword, us, imms, iw, L, pc, ilen, SIZE_MAX) : pla_shape(opword, cov, L, ilen, SIZE_MAX);
 }
 
 /* E1 (FE68K.md "E"): the routine of a millicode instruction at a line's

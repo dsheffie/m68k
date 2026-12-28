@@ -26,9 +26,9 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    input logic [15:0] op;
    input logic [159:0] w;                /* the words at pc + 2 .. pc + 21: w[15:0] at pc + 2 */
    input logic [31:0] pc;
-   input logic [PLA_ROW_A-1:0] base;
+   input logic [PLA_ROW_A:0] base;       /* {bank, the map's base}: gen_frows68k.py */
    input logic [2:0] len;
-   input logic no_fold;                  /* S7 off (top.cc --no-fold, the default): no base-update fold */
+   input logic no_fold;                  /* no base-update fold (S7): fe.sv ties it on */
    output logic ok;
    output logic lok;                     /* N8i: the lowering itself is good (at most 16 lanes): the long-flow engine's input */
    output logic lmulti;                  /* N8k: more than one ICQ instruction (chunk_flow cuts it: the long route) */
@@ -92,7 +92,8 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
     * pla68k_frows_rom.sv, pla68k_xrows_rom.sv) */
    logic [$bits(pla_row_t)-1:0] w_rrow[6];
    logic [$bits(xrow_t)-1:0] w_xrow[6];
-   logic [PLA_ROW_A-1:0] r_rbase, r_xbase;
+   logic [PLA_ROW_A:0] r_rbase;
+   logic [PLA_ROW_A-1:0] r_xbase;
    logic [15:0] t_xd;
    pla68k_frows_rom #(.W($bits(pla_row_t))) rrom(.clk(clk), .a(base), .q(w_rrow));
    pla68k_xrows_rom #(.W($bits(xrow_t))) xrom(.clk(clk), .a(t_xd[PLA_ROW_A-1:0]), .q(w_xrow));

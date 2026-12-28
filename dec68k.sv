@@ -160,6 +160,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 
    /* the step-th uop of a PLA record, from its row */
    function automatic fe_lane_t pla_lane(input pla_row_t row, input logic [1:0] xk, input logic [1:0] ipc,
+					 input logic bwb, input logic post,
 					 input pla_rec_t rec, input logic [2:0] step, input logic plast);
       fe_lane_t l;
       pla_uop_t u;
@@ -190,6 +191,11 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 if((xk == 2'd1) && pla_xbs(x)) l.imm = {30'd0, x[10:9]};
 	 if(ipc == 2'd1) l.imm = l.imm + rec.pc;
 	 if(ipc == 2'd2) l.imm = l.imm - rec.pc;
+	 /* (S7: a folded row holds its base update's immediate; a post one's
+	  * access is at rs1) */
+	 l.bwb = bwb;
+	 l.binc = bwb ? l.imm[15:0] : 16'd0;
+	 if(post) l.imm = 32'd0;
 	 l.pc = rec.pc;
 	 l.npc = rec.npc;
 	 l.eoi = last;
@@ -270,7 +276,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 		       d_slot[j].eoi = cend;
 		       d_slot[j].iend = cend;
 `ifdef VERILATOR
-		       d_slot[j].fl = pla_lane(w_row[t_rk[k]].f, w_row[t_rk[k]].xk, w_row[t_rk[k]].ipc, r_rec[e], t_fs[t_rk[k]],
+		       d_slot[j].fl = pla_lane(w_row[t_rk[k]].f, w_row[t_rk[k]].xk, w_row[t_rk[k]].ipc,
+				      cf_bwb(w_row[t_rk[k]]), cf_post(w_row[t_rk[k]]), r_rec[e], t_fs[t_rk[k]],
 				      cend | (({1'b0, k} == (n - 3'd2)) & lwb2));
 		       d_slot[j].fv = !wb2;
 		       d_slot[j].part = wb2;
@@ -452,7 +459,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	     $stop;
 	  end
 	if(!reset && !t_restart && hand_v &&
-	   ((hand_clen == 3'd0) || (hand_clen > 3'd4) || (hand_len == 3'd0) || (hand_len > 3'd4) ||
+	   ((hand_clen == 3'd0) || (hand_clen > 3'd4) || (hand_len == 3'd0) ||
+	    (!hand_pla && (hand_len > 3'd4)) ||   /* (a folded base update's row is no core uop) */
 	    (hand_pla && ({1'b0, hand_rec.len} != {1'b0, hand_len}))))
 	  begin
 	     $display("DEC68K: entry of %0d field / %0d core uops (pla %b, map len %0d)", hand_len, hand_clen,

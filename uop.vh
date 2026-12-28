@@ -408,7 +408,7 @@ typedef struct packed {
    /* S7 (docs/FE68K.md): a memory uop's base update, folded in (68k (An)+ /
     * -(An), uisa st.N.pre / .post).  bdst = srcA's register (arch at decode,
     * physical after rename) gets srcA + sext(binc), written at address
-    * generation (exec.sv w_bwb_*) into the ALU bank of the PRF, apart from
+    * generation (exec.sv w_bwb_*) into the BASE bank of the PRF, apart from
     * the access's own result (dst): its own arch name, its own PRF register
     * (core.sv: the ALU pool of the uop's lane parity), its own retire-RAT
     * port.  A uop that faults commits neither.  Never x0, never a uop's dst. */

@@ -20,8 +20,8 @@
  *
  * fail: the split flow cannot run (a misaligned locked access; a flow the
  * point-of-no-return rule cannot cut): the caller stops there, as the
- * model's decode does.  Folding (S7) is off: the engine runs only with
- * no_fold (top.cc's default). */
+ * model's decode does.  Folding (S7): the engine's flows keep their base
+ * updates' addis, a uop each. */
 module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_busy, s_pc, s_npc, s_frec, s_tag, s_pred, s_ptgt, s_bpu,
 	      mc_crack, go, busy, busy_n, fail, sys, n_pieces, lanes, plen, pclen);
    input logic clk;

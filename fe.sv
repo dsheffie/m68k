@@ -2999,12 +2999,17 @@ module fe(clk,
 	w_gd_cls2 = w_gd_known ? w_gd_cls : 4'd0;
      end
 `ifndef PLA_ONLY
-   low68k lw(.clk(clk), .held(t_held), .rdy(w_lw_rdy), .op(w_rc_op), .w(w_lw_w), .pc(r_gd_pc2), .base(w_gd_map.base), .len(w_gd_map.len), .no_fold(no_fold), .ok(w_lw_ok), .lok(w_lw_lok), .lmulti(w_lw_lmulti), .xsel(w_lw_xsel), .xfull(w_lw_xfull), .xdef(w_lw_xdef), .xi(w_lw_xi),
+   /* (the field rows' second bank: a flow with fewer core rows than field rows,
+    * gen_frows68k.py) */
+   wire [PLA_ROW_A:0] w_gd_rbase = {{1'b0, w_gd_map.len} > w_gd_map.clen, w_gd_map.base};
+   /* (S7: the PLA's core rows have the base updates folded; low68k's few flows
+    * keep them as uops: its fold was the longest path) */
+   low68k lw(.clk(clk), .held(t_held), .rdy(w_lw_rdy), .op(w_rc_op), .w(w_lw_w), .pc(r_gd_pc2), .base(w_gd_rbase), .len(w_gd_map.len), .no_fold(1'b1), .ok(w_lw_ok), .lok(w_lw_lok), .lmulti(w_lw_lmulti), .xsel(w_lw_xsel), .xfull(w_lw_xfull), .xdef(w_lw_xdef), .xi(w_lw_xi),
 	      .xd(w_lw_xd), .xreg(w_lw_xreg), .xreg2(w_lw_xreg2),
 	      .n(w_lw_n), .p1(w_lw_p1), .u_op(w_lw_op), .u_rd(w_lw_rd), .u_rs1(w_lw_rs1), .u_rs2(w_lw_rs2), .u_imm(w_lw_imm),
 	      .u_bwb(w_lw_bwb), .u_binc(w_lw_binc), .cls(w_lw_cls), .direct(w_lw_direct));
    lw68k wk(.clk(clk), .reset(reset || !m68k_mode), .flush(n_rs_new), .start(w_wk_start), .s_op(w_rc_op), .s_w(w_lw_w),
-	    .s_pc(r_gd_pc2), .s_base(w_gd_map.base), .s_len(w_gd_map.len), .s_xsel(w_lw_xsel), .s_xd(w_lw_xd),
+	    .s_pc(r_gd_pc2), .s_base(w_gd_rbase), .s_len(w_gd_map.len), .s_xsel(w_lw_xsel), .s_xd(w_lw_xd),
 	    .s_xreg(w_lw_xreg), .s_xreg2(w_lw_xreg2), .busy(w_wk_busy), .done(w_wk_done), .d_pc(w_wk_pc), .lok(w_wk_lok),
 	    .lmulti(w_wk_lmulti), .n(w_wk_n), .u(w_wk_u));
 `else
@@ -3558,11 +3563,13 @@ module fe(clk,
    endfunction
    always_ff@(negedge clk)
      begin
-	if(m68k_mode && !reset && !no_fold && (((r_hand_n != 2'd0) && r_hand_pla[0]) || ((r_hand_n == 2'd2) && r_hand_pla[1])))
+`ifdef ENABLE_FOLD
+	if(m68k_mode && !reset && no_fold && (((r_hand_n != 2'd0) && r_hand_pla[0]) || ((r_hand_n == 2'd2) && r_hand_pla[1])))
 	  begin
-	     $display("FE CORE ROW: the core-form PLA rows are built without base-update folding (--no-fold 1)");
+	     $display("FE CORE ROW: the core-form PLA rows are built with base-update folding (no --no-fold 1)");
 	     $stop;
 	  end
+`endif
 	if(m68k_mode && !reset && t_xf && (cf_noinfo(cs_flush(w_s[0].u, be_xflush_op)) != cf_noinfo(t_cu[0])))
 	  begin
 	     $display("FE CORE ROW: the flush op differs from uisa_uop's");

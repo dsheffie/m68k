@@ -1644,6 +1644,22 @@ int check_insn_bytes(long long pc, int data) {
 static long long lrc = -1;
 static uint64_t record_insns_retired = 0;
 
+/* HW_TOPDOWN counters (core.sv, core_l1d_l1i.sv): the main loop sweeps pmu_sel
+ * over 0..31 and keeps the latest value of each, as the card's host reads them */
+static bool g_pmu_report = false;
+static uint64_t g_pmu_val[32] = {0};
+static void pmu_report() {
+  static const char *names[24] = {
+    "cycles", "retired", "allocated", "fe_lat_slots", "fe_bw_slots",
+    "be_rob_full", "be_uq_full", "be_freelist", "be_oldest_first", "be_pending_fault",
+    "be_other", "be_pairing", "not_active_cyc", "serial_cyc", "stopped_cyc", "mispredicts",
+    "l1i_fills", "i_walks", "l1d_ld_acc", "l1d_ld_hit", "l2_acc", "l2_hit", "mc_uops", "d_walks"
+  };
+  for(int i = 0; i < 24; i++) {
+    std::cout << "[pmu] " << i << " " << names[i] << " = " << g_pmu_val[i] << "\n";
+  }
+}
+
 /* TOP-DOWN accounting (core.sv `ifdef TOPDOWN, --topdown).  core.sv reports, every
  * cycle, the state, how many uops the decode queue offered (0/1/2), how many
  * allocated and retired, and why an offered slot did not allocate.  Accumulated
@@ -2105,7 +2121,7 @@ int main(int argc, char **argv) {
    * unless --no-fold, off in uisa mode unless --fold-uisa */
   /* (default on: the RTL folds only with +define+ENABLE_FOLD, machine.vh;
    * fe.sv stops on a folded uop the RTL cannot take) */
-  bool no_fold = true, fold_uisa = false, no_pla_hand = false, pla_only = false;
+  bool no_fold = false, fold_uisa = false, no_pla_hand = false, pla_only = false;
   uint64_t xflush_every = 0;
   /* --m68k, S6: the test interrupt source (autovectored) */
   uint64_t m68k_irq_every = 0;
@@ -2154,6 +2170,7 @@ int main(int argc, char **argv) {
       ("pipelog,p", po::value<std::string>(&pipelog), "log for pipeline tracing")
       ("pipestart", po::value<uint64_t>(&pipestart)->default_value(0), "when to start logging")
       ("pipeend", po::value<uint64_t>(&pipeend)->default_value(~0UL), "when to stop logging")
+      ("pmu", po::value<bool>(&g_pmu_report)->default_value(false), "print the HW_TOPDOWN counters (read through pmu_sel/pmu_value) at exit")
       ("topdown", po::value<bool>(&topdown::enabled)->default_value(false), "top-down slot accounting over the pipestart..pipeend window (build with +define+TOPDOWN)")
       ("maxcycle", po::value<uint64_t>(&max_cycle)->default_value(1UL<<34), "maximum cycles")
       ("maxicnt", po::value<uint64_t>(&max_icnt)->default_value(1UL<<50), "maximum icnt (after --warmup)")
@@ -2168,7 +2185,7 @@ int main(int argc, char **argv) {
       ("crack-post", po::value<uint32_t>(&crack_post)->default_value(0), "test-only long flows: pads after it (pre + post <= 15)")
       ("pla-only", po::value<bool>(&pla_only)->default_value(false), "--m68k: PLA-only mode (dec68k.sv): no slow path; the run stops (M68K PLA-ONLY STOP) at the first instruction off the fast path (--pla-only 1)")
       ("no-pla-hand", po::value<bool>(&no_pla_hand)->default_value(false), "--m68k: hand every instruction to the uop sequencer as uops (no PLA records: the RTL PLA slice off; --no-pla-hand 1)")
-      ("no-fold", po::value<bool>(&no_fold)->default_value(true), "--m68k: no base-update folding (S7): writeback stores and (An)+ / -(An) updates as separate addi uops (takes a value, as uisa_tests/run_tests.py --args wants: --no-fold 1)")
+      ("no-fold", po::value<bool>(&no_fold)->default_value(false), "--m68k: no base-update folding (S7): writeback stores and (An)+ / -(An) updates as separate addi uops (takes a value, as uisa_tests/run_tests.py --args wants: --no-fold 1)")
       ("fold-uisa", po::value<bool>(&fold_uisa)->default_value(false), "uisa mode: fold writeback stores (st.N.pre / .post) into one uop with a base update (S7; --fold-uisa 1)")
       ("mc-start", po::value<int>(&mc_start_lat)->default_value(1), "millicode switch: cycles after a ROM start reaches decoder 0's head before the routine's first word decodes (-1: the old timing, no head wait)")
       ("mc-taken", po::value<int>(&mc_taken_lat)->default_value(1), "millicode switch: cycles a taken branch, call or return inside a routine waits for its target word")
@@ -3839,6 +3856,12 @@ int main(int argc, char **argv) {
     tb->clk = 0;
     tb->eval();
     ++globals::cycle;
+    /* HW_TOPDOWN: sweep the select; pmu_value is the select of two cycles ago */
+    g_pmu_val[(globals::cycle - 2) & 31] = tb->pmu_value;
+    tb->pmu_sel = globals::cycle & 31;
+  }
+  if(g_pmu_report) {
+    pmu_report();
   }
 
   tb->final();

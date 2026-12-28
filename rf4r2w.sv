@@ -27,9 +27,9 @@ module rf4r2w(clk, reset,
    input logic 		      wen1;
    input logic [WIDTH-1:0]    wr0;
    input logic [WIDTH-1:0]    wr1;
-   /* S7: a second ALU-bank write port, the AGU's folded base update
-    * (exec.sv w_bwb_*): the ALU bank is 2W, the MEM bank stays 1W.  S8: it is
-    * shared with ALU1's result (exec.sv w_p2_*; the base update wins) */
+   /* S7: the AGU's folded base update (exec.sv w_bwb_*), into the BASE bank.
+    * S8: shared with ALU1's result (exec.sv w_p2_*; the base update wins),
+    * which goes to the ALU bank: with ENABLE_ALU1 that bank is 2W */
    input logic [LG_DEPTH-1:0] wrptr2;
    input logic 		      wen2;
    input logic [WIDTH-1:0]    wr2;
@@ -48,11 +48,14 @@ module rf4r2w(clk, reset,
 `endif
 
    /* Clustered (banked) register file (Henry Wong clustered RF).
-    * Pointer MSB selects the ALU bank (0) or MEM bank (1); the low LG_DEPTH-1
-    * bits index within a bank.  Write port 0 = ALU results -> ALU bank,
-    * write port 1 = MEM (load) results -> MEM bank, so each bank has a single
-    * write port.  Reads pick the bank by the source pointer's MSB. */
+    * The pointer selects the bank: MSB 0 the ALU bank; MSB 1 the MEM bank,
+    * but for the top eighth of the pointers (111...), the BASE bank.  Write
+    * port 0 = ALU results -> ALU bank, port 1 = MEM (load) results -> MEM
+    * bank, port 2 = folded base updates -> BASE bank, so each bank has a single
+    * write port (two on one made it flip-flops, 9,600 LUTs more). */
    localparam HALF = 1 << (LG_DEPTH-1);
+   localparam N_BASE = 1 << (LG_DEPTH-3);
+   localparam N_MEM = HALF - N_BASE;
 `ifdef VERILATOR
    /* checkpoint resume (Verilator only): at reset, seed every physical register
     * from the harness (loadprf: the value the reset rename map gives it) */
@@ -67,12 +70,30 @@ module rf4r2w(clk, reset,
      end
 `endif
    `RF_RAM_STYLE logic [WIDTH-1:0] 	    r_ram_alu[HALF-1:0];
-   `RF_RAM_STYLE logic [WIDTH-1:0] 	    r_ram_mem[HALF-1:0];
+   `RF_RAM_STYLE logic [WIDTH-1:0] 	    r_ram_mem[N_MEM-1:0];
+   `RF_RAM_STYLE logic [WIDTH-1:0] 	    r_ram_base[N_BASE-1:0];
 `ifdef FPGA
    /* the FPGA read path below has no rdptr==0 mux: phys reg 0 reads 0 only
     * because the RAM powers up to 0.  Say so, so that a 4-state simulator
     * (XSIM) does not read X from it.  No synthesis change: INIT is already 0. */
    initial r_ram_alu[0] = 'd0;
+`endif
+
+   wire [WIDTH-1:0] w_ram0 = (rdptr0[LG_DEPTH-1:LG_DEPTH-3] == 3'b111) ? r_ram_base[rdptr0[LG_DEPTH-4:0]] :
+			   rdptr0[LG_DEPTH-1] ? r_ram_mem[rdptr0[LG_DEPTH-2:0]] : r_ram_alu[rdptr0[LG_DEPTH-2:0]];
+   wire [WIDTH-1:0] w_ram1 = (rdptr1[LG_DEPTH-1:LG_DEPTH-3] == 3'b111) ? r_ram_base[rdptr1[LG_DEPTH-4:0]] :
+			   rdptr1[LG_DEPTH-1] ? r_ram_mem[rdptr1[LG_DEPTH-2:0]] : r_ram_alu[rdptr1[LG_DEPTH-2:0]];
+   wire [WIDTH-1:0] w_ram2 = (rdptr2[LG_DEPTH-1:LG_DEPTH-3] == 3'b111) ? r_ram_base[rdptr2[LG_DEPTH-4:0]] :
+			   rdptr2[LG_DEPTH-1] ? r_ram_mem[rdptr2[LG_DEPTH-2:0]] : r_ram_alu[rdptr2[LG_DEPTH-2:0]];
+   wire [WIDTH-1:0] w_ram3 = (rdptr3[LG_DEPTH-1:LG_DEPTH-3] == 3'b111) ? r_ram_base[rdptr3[LG_DEPTH-4:0]] :
+			   rdptr3[LG_DEPTH-1] ? r_ram_mem[rdptr3[LG_DEPTH-2:0]] : r_ram_alu[rdptr3[LG_DEPTH-2:0]];
+   wire [WIDTH-1:0] w_ram4 = (rdptr4[LG_DEPTH-1:LG_DEPTH-3] == 3'b111) ? r_ram_base[rdptr4[LG_DEPTH-4:0]] :
+			   rdptr4[LG_DEPTH-1] ? r_ram_mem[rdptr4[LG_DEPTH-2:0]] : r_ram_alu[rdptr4[LG_DEPTH-2:0]];
+`ifdef ENABLE_ALU1
+   wire [WIDTH-1:0] w_ram5 = (rdptr5[LG_DEPTH-1:LG_DEPTH-3] == 3'b111) ? r_ram_base[rdptr5[LG_DEPTH-4:0]] :
+			   rdptr5[LG_DEPTH-1] ? r_ram_mem[rdptr5[LG_DEPTH-2:0]] : r_ram_alu[rdptr5[LG_DEPTH-2:0]];
+   wire [WIDTH-1:0] w_ram6 = (rdptr6[LG_DEPTH-1:LG_DEPTH-3] == 3'b111) ? r_ram_base[rdptr6[LG_DEPTH-4:0]] :
+			   rdptr6[LG_DEPTH-1] ? r_ram_mem[rdptr6[LG_DEPTH-2:0]] : r_ram_alu[rdptr6[LG_DEPTH-2:0]];
 `endif
 
    always_ff@(posedge clk)
@@ -83,27 +104,27 @@ module rf4r2w(clk, reset,
 	 * phys 0 reserved in the free list + never freed), so reading it returns 0
 	 * directly -- no rdptr==0 mux.  Dropping the conditional read removes a 2:1
 	 * mux per port AND lets the banks infer block RAM. */
-	rd0 <= rdptr0[LG_DEPTH-1] ? r_ram_mem[rdptr0[LG_DEPTH-2:0]] : r_ram_alu[rdptr0[LG_DEPTH-2:0]];
-	rd1 <= rdptr1[LG_DEPTH-1] ? r_ram_mem[rdptr1[LG_DEPTH-2:0]] : r_ram_alu[rdptr1[LG_DEPTH-2:0]];
-	rd2 <= rdptr2[LG_DEPTH-1] ? r_ram_mem[rdptr2[LG_DEPTH-2:0]] : r_ram_alu[rdptr2[LG_DEPTH-2:0]];
-	rd3 <= rdptr3[LG_DEPTH-1] ? r_ram_mem[rdptr3[LG_DEPTH-2:0]] : r_ram_alu[rdptr3[LG_DEPTH-2:0]];
-	rd4 <= rdptr4[LG_DEPTH-1] ? r_ram_mem[rdptr4[LG_DEPTH-2:0]] : r_ram_alu[rdptr4[LG_DEPTH-2:0]];
+	rd0 <= w_ram0;
+	rd1 <= w_ram1;
+	rd2 <= w_ram2;
+	rd3 <= w_ram3;
+	rd4 <= w_ram4;
 `ifdef ENABLE_ALU1
-	rd5 <= rdptr5[LG_DEPTH-1] ? r_ram_mem[rdptr5[LG_DEPTH-2:0]] : r_ram_alu[rdptr5[LG_DEPTH-2:0]];
-	rd6 <= rdptr6[LG_DEPTH-1] ? r_ram_mem[rdptr6[LG_DEPTH-2:0]] : r_ram_alu[rdptr6[LG_DEPTH-2:0]];
+	rd5 <= w_ram5;
+	rd6 <= w_ram6;
 `endif
 `else
 	/* No power-up-zero guarantee (e.g. ASIC SRAM): the rdptr==0 -> 0 mux IS the
 	 * mechanism that makes $0 read as 0.  Such a target must keep this (or add an
 	 * explicit RF zero/clear sequence at reset). */
-	rd0 <= rdptr0=='d0 ? 'd0 : (rdptr0[LG_DEPTH-1] ? r_ram_mem[rdptr0[LG_DEPTH-2:0]] : r_ram_alu[rdptr0[LG_DEPTH-2:0]]);
-	rd1 <= rdptr1=='d0 ? 'd0 : (rdptr1[LG_DEPTH-1] ? r_ram_mem[rdptr1[LG_DEPTH-2:0]] : r_ram_alu[rdptr1[LG_DEPTH-2:0]]);
-	rd2 <= rdptr2=='d0 ? 'd0 : (rdptr2[LG_DEPTH-1] ? r_ram_mem[rdptr2[LG_DEPTH-2:0]] : r_ram_alu[rdptr2[LG_DEPTH-2:0]]);
-	rd3 <= rdptr3=='d0 ? 'd0 : (rdptr3[LG_DEPTH-1] ? r_ram_mem[rdptr3[LG_DEPTH-2:0]] : r_ram_alu[rdptr3[LG_DEPTH-2:0]]);
-	rd4 <= rdptr4=='d0 ? 'd0 : (rdptr4[LG_DEPTH-1] ? r_ram_mem[rdptr4[LG_DEPTH-2:0]] : r_ram_alu[rdptr4[LG_DEPTH-2:0]]);
+	rd0 <= rdptr0=='d0 ? 'd0 : w_ram0;
+	rd1 <= rdptr1=='d0 ? 'd0 : w_ram1;
+	rd2 <= rdptr2=='d0 ? 'd0 : w_ram2;
+	rd3 <= rdptr3=='d0 ? 'd0 : w_ram3;
+	rd4 <= rdptr4=='d0 ? 'd0 : w_ram4;
 `ifdef ENABLE_ALU1
-	rd5 <= rdptr5=='d0 ? 'd0 : (rdptr5[LG_DEPTH-1] ? r_ram_mem[rdptr5[LG_DEPTH-2:0]] : r_ram_alu[rdptr5[LG_DEPTH-2:0]]);
-	rd6 <= rdptr6=='d0 ? 'd0 : (rdptr6[LG_DEPTH-1] ? r_ram_mem[rdptr6[LG_DEPTH-2:0]] : r_ram_alu[rdptr6[LG_DEPTH-2:0]]);
+	rd5 <= rdptr5=='d0 ? 'd0 : w_ram5;
+	rd6 <= rdptr6=='d0 ? 'd0 : w_ram6;
 `endif
 `endif
 	/* NEVER write phys reg 0 ($0): the FPGA read path dropped the rdptr==0->0 mux
@@ -113,7 +134,10 @@ module rf4r2w(clk, reset,
 	if(reset && (have_checkpoint() != 0))
 	  begin
 	     r_ram_alu[r_seed_idx] <= WIDTH'(loadprf(32'(r_seed_idx), 1 << LG_DEPTH));
-	     r_ram_mem[r_seed_idx] <= WIDTH'(loadprf(32'(r_seed_idx) + HALF, 1 << LG_DEPTH));
+	     if(32'(r_seed_idx) < N_MEM)
+	       begin
+		  r_ram_mem[r_seed_idx] <= WIDTH'(loadprf(32'(r_seed_idx) + HALF, 1 << LG_DEPTH));
+	       end
 	  end
 	else
 `endif
@@ -126,8 +150,12 @@ module rf4r2w(clk, reset,
 	       begin
 		  r_ram_mem[wrptr1[LG_DEPTH-2:0]] <= wr1;
 	       end
-`ifdef RF_PORT2
-	     if(wen2 & (wrptr2 != 'd0))
+	     if(wen2 & (wrptr2[LG_DEPTH-1:LG_DEPTH-3] == 3'b111))
+	       begin
+		  r_ram_base[wrptr2[LG_DEPTH-4:0]] <= wr2;
+	       end
+`ifdef ENABLE_ALU1
+	     if(wen2 & (wrptr2 != 'd0) & !wrptr2[LG_DEPTH-1])
 	       begin
 		  r_ram_alu[wrptr2[LG_DEPTH-2:0]] <= wr2;
 	       end
@@ -146,13 +174,17 @@ module rf4r2w(clk, reset,
 	  begin
 	     $display("[RF-BANK] ALU-port write to MEM-bank pdst: wrptr0=%d", wrptr0);
 	  end
-	if(wen1 & (wrptr1[LG_DEPTH-1] != 1'b1))
+	if(wen1 & (!wrptr1[LG_DEPTH-1] | (wrptr1[LG_DEPTH-1:LG_DEPTH-3] == 3'b111)))
 	  begin
-	     $display("[RF-BANK] MEM-port write to ALU-bank pdst: wrptr1=%d", wrptr1);
+	     $display("[RF-BANK] MEM-port write to ALU- or BASE-bank pdst: wrptr1=%d", wrptr1);
 	  end
-	if(wen2 & (wrptr2[LG_DEPTH-1] != 1'b0))
+`ifdef ENABLE_ALU1
+	if(wen2 & wrptr2[LG_DEPTH-1] & (wrptr2[LG_DEPTH-1:LG_DEPTH-3] != 3'b111))
+`else
+	if(wen2 & (wrptr2[LG_DEPTH-1:LG_DEPTH-3] != 3'b111))
+`endif
 	  begin
-	     $display("[RF-BANK] AGU base-update / ALU1 write to MEM-bank pdst: wrptr2=%d", wrptr2);
+	     $display("[RF-BANK] AGU base-update / ALU1 write to another bank's pdst: wrptr2=%d", wrptr2);
 	  end
 	if(wen0 & wen2 & (wrptr0 != 'd0) & (wrptr0 == wrptr2))
 	  begin

@@ -4556,6 +4556,34 @@ def t_fp_unimp(pre0=[]):
     return fp_env(c)
 
 
+def t_q8_fptrap(bi=0):
+    """the FPU's traps where only the console shows the result: every operation a
+    68040 leaves to software from a register and from memory, large trig
+    operands, packed sources and destinations; a sum over each exception
+    frame, FSAVE's frame and the FP registers, and the number of traps"""
+    def add_up(nl, tag):   # d6: nl longs at (a7)
+        return [movea("l", An(7), 3), moveq(nl - 1, 5), Label("s_" + tag), move("l", post(3), Dn(0)),
+                shift_i("ro", True, "l", 1, 6), add("l", Dn(0), 6), dbcc("f", 5, "s_" + tag)]
+    h = {11: ["h_u", [addq("l", 1, Dn(7)), fsave(pre(7))] + add_up((52 + 12) // 4, "u") + [lea(d16(52, 7), 7), rte()]],
+         55: ["h_p", [addq("l", 1, Dn(7)), btst_fmt(), bcc("ne", "h_pd"), fsave(pre(7))] + add_up((100 + 8) // 4, "p") +
+              [move("l", imm(0x3fff0000, "l"), d16(88, 7)), move("l", imm(0xc0000000, "l"), d16(92, 7)),
+               move("l", imm(0, "l"), d16(96, 7)), move("b", imm(0xfe, "b"), d16(8, 7)), frestore(post(7)), rte(),
+               Label("h_pd"), fsave(pre(7))] + add_up((100 + 12) // 4, "d") + [lea(d16(100, 7), 7), rte()]]}
+    c = scc_init() + [moveq(0, 6), moveq(0, 7), movea("l", imm(0x3000, "l"), 2)]
+    c += [fop_ea(FP_MOVE, "x", fpimm("x", (0x3ffe + k, 0x9249249249249249)), k) for k in range(8)]
+    c += [fmove_out("x", 5, ind(2))]
+    for i, op in enumerate(FP_UNIMP):
+        c += [fop_r(op, i % 8, (i * 3 + 1) % 8), fop_ea(op, "x", ind(2), i % 8)]
+    for e in (5, 20, 33, 63, 64, 65, 100, 1000):
+        c += [fop_ea(0x0e, "x", fpimm("x", (16383 + e, 0xc90fdaa22168c235)), 1)]
+    P = (7, 4, [0x4001, 0x0001, 0x2345, 0x6789, 0x0123, 0x4567])
+    c += [fop_ea(FP_MOVE, "p", P, 1), fop_ea(FP_ADD, "p", P, 2), fop_ea(FP_MUL, "p", P, 3), fmove_out("p", 4, ind(2), 5)]
+    c += [lea(d16(-96, 7), 7), fmovem_x(0xff, True, ind(7))] + add_up(96 // 4, "r") + [lea(d16(96, 7), 7)]
+    c += puts("traps=") + [move("l", Dn(7), Dn(3)), bsr("puthex", "w")]
+    c += puts(" sum=") + [move("l", Dn(6), Dn(3)), bsr("puthex", "w")] + puts("\r\nDONE\r\n")
+    return q8_prog(c, h)
+
+
 def t_fp_trig():
     """FSIN, FCOS, FTAN, FSINCOS of large operands: FSAVE's frame has them
     reduced modulo 2 pi (|x| >= 32), other operations' unchanged"""
@@ -4843,6 +4871,7 @@ TESTS = {
     "q8_via_skip": ("desync", t_q8_via, {"_q800": "via", "_args": "--replay-skip 5"}),
     # B3: the console (_console: the --console-out text must match; _script:
     # a --console-script)
+    "q8_fptrap": ("halt", t_q8_fptrap, {"_q800": "fptrap", "_console": "traps=%08X sum=" % (2 * len(FP_UNIMP) + 12)}),
     "q8_hello": ("halt", t_q8_hello, {"_q800": "hello", "_console": r"hello, q800\r\n"}),
     "q8_echo": ("halt", t_q8_echo, {"_q800": "echo", "_console": r"ready> abc\r\r\nok\r\n",
                                     "_script": "expect ready>\nsend abc\\r\n"}),

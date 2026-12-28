@@ -28,6 +28,10 @@
 // Tiny 8-line L2 (congestion experiment; no real LUT win -- the FPU dominates).  OFF by default.
 //`define TINY_DEBUG_L2 1
 
+/* HW_TOPDOWN: synthesizable top-down counters (core.sv), read one at a time through
+ * core_l1d_l1i's pmu_sel / pmu_value.  Comment out to remove them. */
+`define HW_TOPDOWN 1
+
 `define FPGA 1
 
 //`define RESPECT_MAPPED 1
@@ -181,19 +185,12 @@
  * read muxes (rf4r2w at 256 entries: 18,100 LUTs, against about 1,000 with
  * one write port per bank).  +define+ENABLE_ALU1 brings ALU1 back. */
 //`define ENABLE_ALU1 1
-/* S7 base-update folding (uop.vh bdst, exec.sv w_bwb_*, rf4r2w wr2): off by
- * default for the same reason; +define+ENABLE_FOLD brings it back (with it
- * the front end folds unless --no-fold 1).  Without it the PRF has one write
- * port per bank and the front end never folds (fe.sv forces no_fold) */
-//`define ENABLE_FOLD 1
-/* the PRF ALU bank's second write port (rf4r2w wr2) exists only with one of
- * them: Vivado infers a RAM per module, before constants cross module
- * boundaries, so a port tied off in exec.sv still made rf4r2w flip-flops */
-`ifdef ENABLE_FOLD
- `define RF_PORT2 1
-`elsif ENABLE_ALU1
- `define RF_PORT2 1
-`endif
+/* S7 base-update folding (uop.vh bdst, exec.sv w_bwb_*, rf4r2w wr2): the
+ * folded update has a PRF bank of its own (BASE), so every bank keeps one
+ * write port.  The core-form PLA rows are built with it (gen_cf reads this
+ * file): run make pla-gen after turning it off.  Without it the front end
+ * never folds (fe.sv forces no_fold) */
+`define ENABLE_FOLD 1
 
 /* usable ALU scheduler entries, at most 1 << LG_INT_SCHED_ENTRIES (e.g. 12 of 16);
  * the top entries are never allocated and synthesis prunes them, as for the LSU.
@@ -231,9 +228,10 @@
 `define LG_PG_SZ 12
 
 /* The RF is banked (core.sv: ALU results allocate only from the low half,
- * loads only from the high half), and any one bank must be able to hold all 64
- * integer arch registers plus in-flight destinations (a 16-entry ROB: at most
- * 32), so 256 (two banks of 128) is the smallest power of two.  (512 dated
+ * loads only from the high half), and the ALU and the MEM bank must each be
+ * able to hold all 64 integer arch registers plus in-flight destinations (a
+ * 16-entry ROB: at most 32).  256: ALU 128, MEM 96, BASE 32 (rf4r2w.sv; BASE
+ * holds only A0-A7 and their in-flight updates).  (512 dated
  * from SPARC register windows: 136 windowed arch registers per bank.  The
  * MIPS / RISC-V cores, 32 arch registers, use 64 per bank.) */
 `ifndef LG_PRF_ENTRIES

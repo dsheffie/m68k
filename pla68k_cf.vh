@@ -175,6 +175,17 @@ typedef struct packed {
 
 localparam logic [1:0] PK_NONE = 2'd0, PK_CALL = 2'd1, PK_RET = 2'd2, PK_GIDX = 2'd3;
 
+/* S7: a core row that is a plain access with its base's addi folded in
+ * (gen_cf: the row's immediate is the addi's; uop.vh bdst), and one whose
+ * access is at the base itself (post).  For dec68k's check: a writeback
+ * store's bdst is its own field uop's */
+function automatic logic cf_bwb(input pla_crow_t c);
+   cf_bwb = c.t.bdst_valid && !((c.f.op >= 10'(uisa_pkg::UISA_ST_8_PRE_H)) && (c.f.op <= 10'(uisa_pkg::UISA_ST_32_POST_GA)));
+endfunction
+function automatic logic cf_post(input pla_crow_t c);
+   cf_post = cf_bwb(c) && !c.i_imm && (c.t.imm == '0);
+endfunction
+
 /* a decode stop (uisa_uop.sv): op II with the stop code tt, nothing read
  * or written; a call at depth 4 / a ret at depth 0 (fe.sv), and PLA-only
  * mode's stop (dec68k.sv) */

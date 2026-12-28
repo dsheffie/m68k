@@ -254,7 +254,7 @@ module exec(clk, m68k_mode,
 
    /* S7: a memory uop's folded base update (uop.vh bdst): bdst = srcA +
     * sext(binc), computed beside the address in the AGU stage (r_mem_ready,
-    * the cycle after the pick) and written there into the PRF's ALU bank
+    * the cycle after the pick) and written there into the PRF's BASE bank
     * through its own write port (rf4r2w wr2), with its wakeup and bypass a
     * third result bus beside the ALU's (t_iwb) and the load's (mem_rsp): a
     * dependent picked this cycle reads it next cycle, as behind an addi.  It
@@ -266,8 +266,8 @@ module exec(clk, m68k_mode,
    logic w_bwb_valid;
    logic [`LG_PRF_ENTRIES-1:0] w_bwb_dst;
    logic [`M_WIDTH-1:0] w_bwb_data;
-   /* S8: the port-2 bus.  The PRF's second ALU-bank write port (rf4r2w wr2)
-    * and the third wakeup / bypass tag carry the AGU's base update or, in a
+   /* S8: the port-2 bus.  The PRF's BASE-bank write port (rf4r2w wr2) and
+    * the third wakeup / bypass tag carry the AGU's base update or, in a
     * cycle without one, ALU1's result (machine.vh ENABLE_ALU1).  Every
     * consumer of the base update (the scheduler wakeups, the forwards, the
     * in-flight clear, the debug shadows) reads this bus, so ALU1 adds no

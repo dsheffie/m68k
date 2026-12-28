@@ -200,8 +200,9 @@ int main(int argc, char **argv) {
     static const uint64_t edge[4] = {0ull, ~0ull, 0x8000800080008000ull, 0x7fff7fff7fff7fffull};
     return (k < 2) ? edge[2 * k + pd] : rng();
   };
-  auto run = [&](uint64_t row, int op, uint64_t w, bool pred, int keep, sample &s) {
+  auto run = [&](uint64_t row, int op, uint64_t w, bool pred, int keep, sample &s, int fmode = 0) {
     pr->row = row;
+    pr->fmode = fmode;
     pr->op = op;
     pr->w = w;
     s.pc = static_cast<uint32_t>(rng()) & ~1u;
@@ -242,8 +243,9 @@ int main(int argc, char **argv) {
   std::map<std::string, int> uniq;         // core row -> count
   std::map<int, std::vector<std::string>> seq;  // field base -> its core rows
   std::set<int> hasx;                            // T2: the templates with transformed rows
-  std::map<int, int> flen;                       // field base -> its field rows
+  std::map<int, std::vector<uint64_t>> ffr;      // field base -> its field rows
   int ntx = 0;
+  int nfold[3] = {}, nalias = 0;   // S7: folded updates by kind; templates' updates an opword's registers rule out
   int nroute[NREG + 3] = {}, npser = 0, nwb = 0;
   for (auto &kv : tm) {
     const int base = kv.first;
@@ -270,6 +272,7 @@ int main(int argc, char **argv) {
     struct frow {
       uint64_t row, probe;
       int xk, ipc;
+      int fmode = 0;   // S7: 1 post, 2 pre (cf_probe.sv)
     };
     std::vector<frow> frs;
     auto fld = [](uint64_t r, int lo, int n) { return static_cast<int>((r >> lo) & ((1ull << n) - 1)); };
@@ -379,6 +382,65 @@ int main(int argc, char **argv) {
       }
       frs.push_back({r, r, 0, 0});
     }
+    // S7 (FE68K.md): a plain access and its base's addi are one row, the
+    // access with the addi's immediate -- fold_bwb's rule (fe68k_scope.hh),
+    // but the addi may be anywhere after (post) or before (pre) the access
+    // when no row between touches the base: an instruction commits whole.
+    // For every opword of the template, by its own registers.
+    for (int i = 0; pr->fold_en && i < static_cast<int>(frs.size()); i++) {
+      auto plain = [&](const frow &f) { return f.xk == 0 && f.ipc == 0 && f.fmode == 0; };
+      if (!plain(frs[i]) || op_of(frs[i].row) != uisa::UISA_ADDI || fld(frs[i].row, 42, 8) != 0 ||
+          rdk(frs[i].row) != rs1k(frs[i].row)) {
+        continue;
+      }
+      int at = -1, mode = 0;
+      bool alias = false;
+      for (int m = 0; m < static_cast<int>(frs.size()) && at < 0; m++) {
+        if (m == i || !plain(frs[m])) continue;
+        const uint64_t mr = frs[m].row;
+        const uisa::opinfo &o = uisa::OPS[op_of(mr)];
+        if (o.is_load == o.is_store || o.wb != 0 || o.reads_u || o.writes_u || o.lock_begin || o.lock_end ||
+            o.is_probe || o.cti != uisa::CTI_NONE || rs1k(mr) != rs1k(frs[i].row) || (mr & M_IMMS) != 0) {
+          continue;
+        }
+        bool ok = true;
+        for (int op : t.ops) {
+          sample s;
+          run(frs[i].row, op, 0, false, 0, s);
+          const int b = s.rs1;
+          ok &= b >= 40 && b <= 47;   // (core.sv's RATs: a base update writes a0-a7)
+          run(mr, op, 0, false, 0, s);
+          if (o.is_load && s.rd == b) ok = false;
+          if (m > i && o.reads_rs2 && s.rs2 == b) ok = false;   // (a pre store's data is the new base)
+          for (int k = std::min(i, m) + 1; k < std::max(i, m); k++) {
+            const int ko = op_of(frs[k].row);
+            const uisa::opinfo &x = uisa::OPS[ko];
+            if (frs[k].xk != 0) {
+              ok = false;   // (an index word's register may be the base)
+              continue;
+            }
+            run(frs[k].row, op, 0, false, 0, s);
+            if (s.rd == b || s.rs1 == b || s.rs2 == b || x.cti != uisa::CTI_NONE || x.serialize) ok = false;
+          }
+        }
+        if (ok) {
+          at = m;
+          mode = (m < i) ? 1 : 2;
+        } else {
+          alias = true;
+        }
+      }
+      if (at < 0) {
+        nalias += alias;
+        continue;
+      }
+      frs[at].row |= frs[i].row & M_IMMS;
+      frs[at].probe = frs[at].row;
+      frs[at].fmode = mode;
+      nfold[mode]++;
+      frs.erase(frs.begin() + i);
+      i--;
+    }
     bool xf = static_cast<int>(frs.size()) != t.len;
     for (int j = 0; j < static_cast<int>(frs.size()) && !xf; j++) xf = frs[j].row != fr[j] || frs[j].xk || frs[j].ipc;
     for (int j = 0; j < static_cast<int>(frs.size()); j++) {
@@ -389,7 +451,7 @@ int main(int argc, char **argv) {
         for (int k = 0; k < trials; k++) {
           for (int pd = 0; pd < 2; pd++) {
             sample s;
-            run(prow, op, ext(k, pd), pd != 0, 0, s);
+            run(prow, op, ext(k, pd), pd != 0, 0, s, frs[j].fmode);
             ss.push_back(s);
           }
         }
@@ -459,7 +521,7 @@ int main(int argc, char **argv) {
           for (int k = 0; k < trials; k++) {
             for (int pd = 0; pd < 2; pd++) {
               sample s;
-              run(prow, op, ext(k, pd), pd != 0, keep, s);
+              run(prow, op, ext(k, pd), pd != 0, keep, s, frs[j].fmode);
               if (!pd) {
                 if (T.empty()) {
                   T = s.t[p];
@@ -479,7 +541,7 @@ int main(int argc, char **argv) {
           for (int k = 0; k < trials; k++) {
             uint64_t w = rng();
             sample s;
-            run(prow, op, w, true, keep, s);
+            run(prow, op, w, true, keep, s, frs[j].fmode);
             int ps = (s.t[p] == T) ? 0 : (s.t[p] == P) ? 1 : -2;
             if (ps == -2 || (pser >= 0 && ps != pser)) {
               fprintf(stderr, "gen_cf: row %d part %d: opword %04x: the prediction changes more than serialization\n",
@@ -515,27 +577,24 @@ int main(int argc, char **argv) {
       hasx.insert(base);
       ntx++;
     }
-    flen[base] = t.len;
+    ffr[base] = fr;
   }
   // lay the templates out: longest first, reusing a matching run or the tail
   std::vector<int> order;
   for (auto &kv : seq) {
     if (kv.first < FB) order.push_back(kv.first);   // (T4: the full variants after, at their places)
   }
-  // (T2: the templates with idx rows last, each at a start of its own: its
-  // field row k is at its core base + k (gen_frows68k.py), and an idx's two
-  // core rows put the two out of step, so it shares only a prefix of another
-  // such template, from that one's base)
-  // (T3: the XSEL templates after both, anywhere a run matches: no field
+  // (T3: the XSEL templates after them, anywhere a run matches: no field
   // rows at their core addresses, and their base may be past 4096)
-  auto grp = [&](int b) { return b >= XB ? 2 : hasx.count(b) ? 1 : 0; };
+  auto grp = [&](int b) { return b >= XB; };
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
     if (grp(a) != grp(b)) return grp(a) < grp(b);
     return seq[a].size() > seq[b].size();
   });
   std::vector<std::string> rom;
   std::map<int, int> cbase;
-  std::vector<int> xstarts;
+  std::map<int, uint64_t> fat[2];   // core address -> the field row there, by bank
+  std::map<int, std::string> full;   // core address -> the full variants' row at it + FOFF
   bool fplaced = false;
   int nfv = 0;
   // (T4: once the opwords' templates are laid out, each full variant at its
@@ -589,41 +648,36 @@ int main(int argc, char **argv) {
       cbase[b] = at;
       continue;
     }
-    if (hasx.count(b)) {
-      for (int i : xstarts) {
-        bool ok = i + n <= static_cast<int>(rom.size());
-        for (int k = 0; ok && k < n; k++) ok = rom[i + k] == s[k];
-        if (ok) {
-          at = i;
-          break;
-        }
-      }
-      if (at < 0) {
-        at = static_cast<int>(rom.size());
-        for (int k = 0; k < n; k++) rom.push_back(s[k]);
-        // (a fold's dropped gpcaddi can leave fewer core rows than field
-        // rows: unread rows after it keep gen_frows68k's field rows its own)
-        for (int k = n; k < flen[b]; k++) rom.push_back(std::string(s[0].size(), '0'));
-        xstarts.push_back(at);
-      }
-      cbase[b] = at;
-      continue;
-    }
-    for (int i = 0; at < 0 && i + n <= static_cast<int>(rom.size()); i++) {
+    // where its core rows, its full variant's (T4: at the same place + FOFF)
+    // and its field rows (gen_frows68k.py: at the core addresses, in the
+    // second bank when there are more of them than core rows) agree with
+    // what is there, adding the fewest rows
+    const auto &g = ffr[b];
+    auto &fa = fat[static_cast<int>(g.size()) > n];
+    const auto *fv = seq.count(FB + b) ? &seq[FB + b] : nullptr;
+    const int end = static_cast<int>(rom.size());
+    int best = 1 << 30;
+    for (int i = 0; best > 0 && i <= end + 8; i++) {
       bool ok = true;
-      for (int k = 0; ok && k < n; k++) ok = rom[i + k] == s[k];
-      if (ok) at = i;
-    }
-    if (at < 0) {
-      int ov = 0;
-      for (int o = std::min(n, static_cast<int>(rom.size())) - 1; o > 0 && !ov; o--) {
-        bool ok = true;
-        for (int k = 0; ok && k < o; k++) ok = rom[rom.size() - o + k] == s[k];
-        if (ok) ov = o;
+      for (int k = 0; ok && k < n; k++) ok = i + k >= end || rom[i + k].empty() || rom[i + k] == s[k];
+      for (int k = 0; ok && fv && k < n; k++) {
+        const auto it = full.find(i + k);
+        ok = it == full.end() || it->second == (*fv)[k];
       }
-      at = static_cast<int>(rom.size()) - ov;
-      for (int k = ov; k < n; k++) rom.push_back(s[k]);
+      for (int k = 0; ok && k < static_cast<int>(g.size()); k++) {
+        const auto it = fa.find(i + k);
+        ok = it == fa.end() || it->second == g[k];
+      }
+      const int add = std::max(0, i + n - end);
+      if (ok && add < best) {
+        best = add;
+        at = i;
+      }
     }
+    if (static_cast<int>(rom.size()) < at + n) rom.resize(at + n);
+    for (int k = 0; k < n; k++) rom[at + k] = s[k];
+    for (int k = 0; fv && k < n; k++) full.emplace(at + k, (*fv)[k]);
+    for (int k = 0; k < static_cast<int>(g.size()); k++) fa.emplace(at + k, g[k]);
     cbase[b] = at;
     if (b < XB && at + n > (1 << ROW_A)) {
       fprintf(stderr, "gen_cf: opword template %d at core row %d, past the map's %d-bit base\n", b, at, ROW_A);
@@ -641,6 +695,15 @@ int main(int argc, char **argv) {
   if (rom.size() > (1u << CROW_A)) {
     fprintf(stderr, "gen_cf: %zu core rows, more than the %d-bit address\n", rom.size(), CROW_A);
     return 1;
+  }
+  // every template reads back
+  for (auto &kv : seq) {
+    for (int k = 0; k < static_cast<int>(kv.second.size()); k++) {
+      if (rom[cbase[kv.first] + k] != kv.second[k]) {
+        fprintf(stderr, "gen_cf: template %d's core row %d was overwritten\n", kv.first, k);
+        return 1;
+      }
+    }
   }
   const int cw = static_cast<int>(rom[0].size());
   for (auto &r : rom) {
@@ -706,6 +769,9 @@ int main(int argc, char **argv) {
           fprintf(stderr, "gen_cf: opword %04x: %zu core uops, more than clen holds\n", op, cl);
           return 1;
         }
+        // (the length ROM's pla bit is the flow's shape: an entry is at most
+        // CLEN_MAX core uops)
+        if (cl > CLEN_MAX) ild[op] &= ~(1u << 13);
         m = (m & ~(0xfull << 19) & ~0xfffull) | (static_cast<uint64_t>(cl) << 19) |
             static_cast<uint64_t>(cbase[static_cast<int>(m & 0xfff)]);
       }
@@ -770,6 +836,7 @@ int main(int argc, char **argv) {
          "%zu distinct, %zu core rows of %d bits (%d in synthesis)\n",
          seq.size(), core_total, nwb, npser, uniq.size(), rom.size(), cw, cw - sim_only);
   printf("gen_cf: %d templates with T2's transformed rows\n", ntx);
+  printf("gen_cf: %d post and %d pre base updates folded, %d not (an opword's registers)\n", nfold[1], nfold[2], nalias);
   printf("gen_cf: %d XSEL keys are PLA records (T3)\n", nxk);
   printf("gen_cf: %d full-format variants, %d opwords' full-format index words (T4)\n", nfv, nfop);
   printf("gen_cf: routed fields:");

@@ -7,6 +7,8 @@ module core_l1d_l1i(clk,
 		    sys_reset,
 		    retire_allowed,
 		    single_step,
+		    pmu_sel,
+		    pmu_value,
 		    crack_mode,
 		    pla_only,
 		    m68k_mode,
@@ -151,6 +153,10 @@ module core_l1d_l1i(clk,
    
    
    input logic single_step;
+   /* HW_TOPDOWN counters: 0-15 the core's (core.sv), 16-23 this module's (below);
+    * pmu_value follows pmu_sel two cycles later */
+   input logic [4:0] pmu_sel;
+   output logic [47:0] pmu_value;
    /* test-only uop cracking (decode_uisa.sv crack, uop.vh CRACK_*); 0 in use */
    input logic [15:0] crack_mode;   /* [13:6]: fe_uisa.sv's long-flow pads; [15:14] S7 fold (uop.vh) */
    /* --m68k: PLA-only mode (dec68k.sv): no slow path; an instruction off the
@@ -1511,10 +1517,52 @@ module core_l1d_l1i(clk,
 	       .be_xflush_op(w_be_xflush_op)
 	       );
 
+   /* two stages on both sides: the core registers its pick, this side registers
+    * its own, then the final select (pmu_sel[4] a cycle late)
+    *   16 L1I lines fetched (fe.sv's fills, prefetches too)   17 I-side table walks (or L2 ATC hits)
+    *   18, 19 L1D load lookups, hits    20, 21 L2 accesses, hits
+    *   22 millicode uops retired        23 D-side, likewise */
+   wire [47:0] w_core_pmu_value;
+   logic [47:0] r_mem_pmu, r_pmu_value;
+   logic 	r_pmu_sel4;
+   assign pmu_value = r_pmu_value;
+`ifdef HW_TOPDOWN
+   logic [47:0] r_pmu_ifill, r_pmu_iwalk, r_pmu_dwalk, r_pmu_mc;
+   logic [1:0] 	r_pmu_nmc;
+   logic 	r_pmu_ifill_v, r_pmu_iwalk_v, r_pmu_dwalk_v;
+   always_ff@(posedge clk)
+     begin
+	r_pmu_ifill_v <= l1i_mem_req_valid;
+	r_pmu_iwalk_v <= w_gwalk_rsp_valid & !w_gwalk_rsp_nohit & r_iwalk_own;
+	r_pmu_dwalk_v <= w_gwalk_rsp_valid & !w_gwalk_rsp_nohit & !r_iwalk_own;
+	r_pmu_nmc <= {1'b0, retired_rob_ptr_valid & retire_mc} + {1'b0, retired_rob_ptr_two_valid & retire_two_mc};
+	r_pmu_ifill <= w_reset ? 48'd0 : (r_pmu_ifill + {47'd0, r_pmu_ifill_v});
+	r_pmu_iwalk <= w_reset ? 48'd0 : (r_pmu_iwalk + {47'd0, r_pmu_iwalk_v});
+	r_pmu_dwalk <= w_reset ? 48'd0 : (r_pmu_dwalk + {47'd0, r_pmu_dwalk_v});
+	r_pmu_mc <= w_reset ? 48'd0 : (r_pmu_mc + {46'd0, r_pmu_nmc});
+	r_mem_pmu <= (pmu_sel[2:0] == 3'd0) ? r_pmu_ifill :
+		     (pmu_sel[2:0] == 3'd1) ? r_pmu_iwalk :
+		     (pmu_sel[2:0] == 3'd2) ? l1d_cache_accesses[47:0] :
+		     (pmu_sel[2:0] == 3'd3) ? l1d_cache_hits[47:0] :
+		     (pmu_sel[2:0] == 3'd4) ? l2_cache_accesses[47:0] :
+		     (pmu_sel[2:0] == 3'd5) ? l2_cache_hits[47:0] :
+		     (pmu_sel[2:0] == 3'd6) ? r_pmu_mc : r_pmu_dwalk;
+     end // always_ff
+`else
+   assign r_mem_pmu = 48'd0;
+`endif
+   always_ff@(posedge clk)
+     begin
+	r_pmu_sel4 <= pmu_sel[4];
+	r_pmu_value <= r_pmu_sel4 ? r_mem_pmu : w_core_pmu_value;
+     end // always_ff
+
    core cpu (
 	     .clk(clk),
 	     .reset(w_reset),
 	     .single_step(single_step),
+	     .pmu_sel(pmu_sel[3:0]),
+	     .pmu_value(w_core_pmu_value),
 	     .bp_enable(bp_enable),
 	     .fault_clear(fault_clear),
 	     .bp_pc(bp_pc),

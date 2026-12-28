@@ -4,10 +4,10 @@ the core-row addresses, for the slow path (low68k.sv).
 
 The map the RTL reads (pla68k_map.hex, gen_cf) gives each PLA opword its
 template's base in the core-row ROM; the field rows (pla68k_rows.hex,
-gen_pla68k.py) are indexed by the field map's base (pla68k_fmap.hex).  A
-field row becomes one or two core rows, so a template's core rows are at
-least as many as its field rows: field row k stored at core base + k never
-lands in another template's rows.  Writes pla68k_frows.hex, after checking
+gen_pla68k.py) are indexed by the field map's base (pla68k_fmap.hex).
+Field row k is at core base + k, in the second bank (+ 4096) for a template
+with fewer core rows than field rows (a base update folded, S7: map len >
+clen); gen_cf places the templates so that they agree.  Writes pla68k_frows.hex, after checking
 every PLA opword's field rows are the same through either address.
 Usage: gen_frows68k.py <dir>"""
 import os
@@ -30,7 +30,7 @@ def main():
     fmap = rd(os.path.join(d, "pla68k_fmap.hex"))
     cmap = rd(os.path.join(d, "pla68k_map.hex"))
     rows = rd(os.path.join(d, "pla68k_rows.hex"))
-    out = [None] * len(rows)
+    out = [None] * (2 * len(rows))
     n = 0
     for op in range(65536):
         f, c = fields(fmap[op]), fields(cmap[op])
@@ -40,7 +40,7 @@ def main():
             sys.exit("opword %04x: the field map's kind / len %d / %d, the core map's %d / %d" %
                      (op, f["kind"], f["len"], c["kind"], c["len"]))
         for k in range(f["len"]):
-            a, v = c["base"] + k, rows[f["base"] + k]
+            a, v = c["base"] + k + (len(rows) if c["len"] > c["clen"] else 0), rows[f["base"] + k]
             if out[a] is not None and out[a] != v:
                 sys.exit("opword %04x: core row %d holds another template's field row" % (op, a))
             out[a] = v
