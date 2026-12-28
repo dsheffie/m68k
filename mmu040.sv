@@ -22,8 +22,7 @@ import "DPI-C" function void m68k_walk_done(input int va, input int fc_s, input 
 
 /* The 68040 hardware table walker (FE68K.md "Milestone 2", W3; W4 adds the
  * l1d's D-ATC fills: req_probe = 0, answered with rsp_pa, rsp_wp and rsp_m
- * too).  Not the
- * SRMMU's mmu.sv (context table, ET encoding, walk caches): this is q800sim
+ * too).  This is q800sim
  * cpu.cc mmu_translate's table search, for a VA that no TTR matches with
  * TC.E set (exec.sv resolves the TTR and TC.E = 0 cases at address
  * generation):
@@ -46,7 +45,7 @@ import "DPI-C" function void m68k_walk_done(input int va, input int fc_s, input 
  * U / M: a non-probe walk sets U on the root and pointer descriptors it
  * finds valid, and U (M too for a write) on a page descriptor that does not
  * fault -- q800sim's writes.  They are made by the L2 inside each table read
- * (as the SRMMU's R/M, mmu.sv), atomic with it: mem_req_data carries, in the
+ * atomic with it: mem_req_data carries, in the
  * entry's bus word, the bits to OR and in its bits 1:0 (descriptor bits
  * 25:24, never one to set) the descriptor kind, which l2.sv pte_set checks
  * against the word it read:
@@ -59,7 +58,7 @@ import "DPI-C" function void m68k_walk_done(input int va, input int fc_s, input 
  * L2 to have written is mirrored into the checker (m68k_walk_set).  A probe
  * (PTEST) writes nothing.
  *
- * The second-level ATC (sparc mmu.sv's second-level TLB, LG_L2ATC_ENTRIES):
+ * The second-level ATC (LG_L2ATC_ENTRIES):
  * a direct-mapped table of completed walks, indexed by VA[19:12] ^ S and
  * tagged {S, VA[31:12]}, one entry per 4K (an 8K page fills one per half, as
  * the D-ATC does). It is looked up in LOOKUP (the cycle after the request:
@@ -77,8 +76,8 @@ import "DPI-C" function void m68k_walk_done(input int va, input int fc_s, input 
  * full walk under its drain rules. The checker hook is not called for it.
  *
  * One walk at a time; requests are pulses, the requester holds nothing (the
- * request is latched).  The memory port is mmu.sv's (GNT_MMU on the L1 -> L2
- * port, core_l1d_l1i.sv), which the SRMMU leaves idle in m68k / uisa mode. */
+ * request is latched).  The memory port is GNT_MMU on the L1 -> L2
+ * port (core_l1d_l1i.sv). */
 module mmu040(clk,
 	      reset,
 	      tc,

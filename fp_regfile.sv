@@ -4,7 +4,7 @@
 // 4 read / 2 write, banked by the physical-pointer MSB:
 //   bank 0 (ptr MSB = 0) = FPU-arith results   -> write port 0 (wr0)
 //   bank 1 (ptr MSB = 1) = mem-pipe FP results -> write port 1 (wr1)
-//                          (FP loads lwc1/ldc1 + mtc1)
+//                          (fsethi / fsetlo)
 // so each bank has a single write port and reads pick the bank by the source
 // pointer's MSB.  Reads are SYNCHRONOUS (registered) so the banks infer
 // LUTRAM/BRAM instead of a flop array + combinational mux tree.
@@ -15,7 +15,7 @@
 // architecturally consumed).  The free-list allocates fp dsts into the bank
 // matching their producing write port, so the ptr MSB is meaningful.
 `ifdef VERILATOR
-/* checkpoint resume: seed the FP PRF from the ISS state at reset (Verilator
+/* checkpoint resume: seed the FP PRF at reset (Verilator
  * only -- stripped from synth). */
 import "DPI-C" function longint loadfpr(input int regid);
 /* the co-sim checker's copy of the FP PRF (top.cc: the FP register compare) */
@@ -23,10 +23,10 @@ import "DPI-C" function void fp_prf_wr(input int ptr, input longint data);
 `endif
 
 module fp_regfile(clk, reset,
-		  rdptr0, rdptr1, rdptr2, rdptr3, rdptr4,
+		  rdptr0, rdptr1, rdptr2, rdptr3,
 		  wrptr0, wrptr1, wen0, wen1,
 		  wr0, wr1,
-		  rd0, rd1, rd2, rd3, rd4);
+		  rd0, rd1, rd2, rd3);
 
    parameter WIDTH = 64;
    parameter LG_DEPTH = 7;
@@ -36,7 +36,6 @@ module fp_regfile(clk, reset,
    input logic [LG_DEPTH-1:0] rdptr1;
    input logic [LG_DEPTH-1:0] rdptr2;
    input logic [LG_DEPTH-1:0] rdptr3;
-   input logic [LG_DEPTH-1:0] rdptr4;   /* ENABLE_MIPS4: madd's fr (fpu operand C) */
 
    input logic [LG_DEPTH-1:0] wrptr0;   // fpu-arith result ptr (bank 0)
    input logic [LG_DEPTH-1:0] wrptr1;   // mem/load result ptr (bank 1)
@@ -49,7 +48,6 @@ module fp_regfile(clk, reset,
    output logic [WIDTH-1:0]   rd1;
    output logic [WIDTH-1:0]   rd2;
    output logic [WIDTH-1:0]   rd3;
-   output logic [WIDTH-1:0]   rd4;
 
    localparam HALF = 1 << (LG_DEPTH-1);
    `RF_RAM_STYLE logic [WIDTH-1:0] r_ram_fpu[HALF-1:0];   // bank 0 (MSB=0)
@@ -74,7 +72,6 @@ module fp_regfile(clk, reset,
 	rd1 <= rdptr1[LG_DEPTH-1] ? r_ram_mem[rdptr1[LG_DEPTH-2:0]] : r_ram_fpu[rdptr1[LG_DEPTH-2:0]];
 	rd2 <= rdptr2[LG_DEPTH-1] ? r_ram_mem[rdptr2[LG_DEPTH-2:0]] : r_ram_fpu[rdptr2[LG_DEPTH-2:0]];
 	rd3 <= rdptr3[LG_DEPTH-1] ? r_ram_mem[rdptr3[LG_DEPTH-2:0]] : r_ram_fpu[rdptr3[LG_DEPTH-2:0]];
-	rd4 <= rdptr4[LG_DEPTH-1] ? r_ram_mem[rdptr4[LG_DEPTH-2:0]] : r_ram_fpu[rdptr4[LG_DEPTH-2:0]];
 	if(wen0)
 	  r_ram_fpu[wrptr0[LG_DEPTH-2:0]] <= wr0;
 	if(wen1)

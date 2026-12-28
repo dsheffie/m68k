@@ -15,7 +15,7 @@ module fpu_compare(clk, a, b, start, cond, fmt, y, fflags);
    input logic [63:0] a;
    input logic [63:0] b;
    input logic 	      start;          // unused (interface parity)
-   /* MIPS C.cond.fmt predicate (insn[3:0]): bit2=less, bit1=equal, bit0=unordered
+   /* the predicate: bit2=less, bit1=equal, bit0=unordered
     * makes-true, bit3=signaling (invalid on any NaN vs. sNaN only). */
    input logic [3:0]  cond;
    input logic 	      fmt;            // 0 = single, 1 = double
@@ -42,8 +42,8 @@ module fpu_compare(clk, a, b, start, cond, fmt, y, fflags);
    wire 	b_is_nan = exp1_b & frac_nz_b;
    wire 	a_qbit = fmt ? a[51] : a[22];     // quiet bit = frac MSB
    wire 	b_qbit = fmt ? b[51] : b[22];
-/* IEEE 754 / SPARC V8 NaN semantics: a NaN is SIGNALING when its fraction MSB
- * (the quiet bit) is CLEAR.  (r9999's R4400 legacy rule was the inverse.) */
+/* IEEE 754 NaN semantics: a NaN is SIGNALING when its fraction MSB
+ * (the quiet bit) is CLEAR. */
    wire 	a_snan = a_is_nan & ~a_qbit;
    wire 	b_snan = b_is_nan & ~b_qbit;
    wire 	w_unordered = a_is_nan | b_is_nan;

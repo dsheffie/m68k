@@ -95,7 +95,7 @@ static inline const char *stop_name(int s) {
 }
 
 /* The side-effect test device: four 32-bit big-endian registers at TESTDEV_BASE,
- * outside RAM (machine.vh SUN4M_RAM_PA: hidden accesses to it are uncached; a
+ * outside RAM (machine.vh RAM_PA: hidden accesses to it are uncached; a
  * guest access is uncached when its TTR says CM noncachable).  Each bus read
  * reads one register, whatever its size (a byte or half takes those bytes of it):
  *   +0x0 TICK   a read counts itself and returns the number of TICK reads so far

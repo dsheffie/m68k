@@ -8,11 +8,10 @@
 
 `include "fp_nan.vh"
 
-module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
+module fpu_f2f(in, to_double, rm, out, denorm, fflags);
    input  logic [63:0] in;
    input  logic        to_double;
    input  logic [1:0]  rm;
-   input  logic        ns;              // FSR.NS: denormals flush to zero, no punt
    output logic [63:0] out;
    output logic        denorm;
    output logic [4:0]  fflags;          // {V,Z,O,U,I}
@@ -25,7 +24,7 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
    wire 	 s_inf  = (&s_exp) & ~(|s_frac);
    wire 	 s_zero = (s_exp == 8'd0) & ~(|s_frac);
    wire 	 s_den  = (s_exp == 8'd0) &  (|s_frac);
-/* SPARC NaN semantics (fp_nan.vh): IEEE quiet bit, a NaN keeps its payload, quieted */
+/* NaN semantics (fp_nan.vh): IEEE quiet bit, a NaN keeps its payload, quieted */
    wire 	 s_snan = s_nan & !s_frac[22];
 
    // ---- source f64 fields (narrow) ----
@@ -66,8 +65,7 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
    wire [4:0] 	 s_lz = lzc23(s_frac);
    wire [23:0] 	 s_nfrac = {1'b0, s_frac} << (s_lz + 5'd1);
    wire [63:0] 	 wide_den = {s_sign, 11'd896 - {6'd0, s_lz}, s_nfrac[22:0], 29'd0};
-   /* FSR.NS: a denormal single widens to a zero of its sign */
-   wire [63:0] 	 wide_y = s_nan ? wide_nan : s_inf ? wide_inf : (s_zero | (ns & s_den)) ? wide_zero :
+   wire [63:0] 	 wide_y = s_nan ? wide_nan : s_inf ? wide_inf : s_zero ? wide_zero :
 			  s_den ? wide_den : wide_norm;
 
    // ===== narrow f64 -> f32 (round 52->23) =====
@@ -113,24 +111,17 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
 		 n_overflow ? n_ovf_y : narrow_norm;
 
    wire 	 n_is_special = d_nan | d_inf | d_zero;
-   /* the unfinished_FPop punt: a denormal operand, or a value below the smallest
-    * single normal before rounding (interpret.cc fp_unfinished) */
-   wire 	 narrow_tiny = ~d_den & ~n_is_special & n_tiny;
-   wire 	 narrow_denorm = d_den | narrow_tiny;
-   /* FSR.NS: a denormal operand reads as zero (exact, no flags); a tiny result is
-    * a zero of its sign, underflowed and inexact */
-   wire 	 narrow_ftz = ~to_double & ns & narrow_tiny;
 
    // ===== select =====
-   assign out = to_double ? wide_y : (ns & narrow_denorm) ? {32'd0, narrow_zero} : {32'd0, narrow_y32};
+   assign out = to_double ? wide_y : {32'd0, narrow_y32};
    /* FP1: no punt */
    assign denorm = 1'b0;
 
    wire 	 w_invalid  = to_double ? s_snan : d_snan;
    wire 	 w_overflow = ~to_double & ~n_is_special & n_overflow;
-   wire 	 w_underflow = ~to_double & ~n_is_special & ~ns & n_underflow;
+   wire 	 w_underflow = ~to_double & ~n_is_special & n_underflow;
    wire 	 w_inexact  = to_double ? 1'b0
-		 : (~n_is_special & ~(ns & narrow_denorm) & (n_inexact | n_overflow));
-   assign fflags = {w_invalid, 1'b0, w_overflow, narrow_ftz | w_underflow, w_inexact | narrow_ftz};
+		 : (~n_is_special & (n_inexact | n_overflow));
+   assign fflags = {w_invalid, 1'b0, w_overflow, w_underflow, w_inexact};
 
 endmodule // fpu_f2f

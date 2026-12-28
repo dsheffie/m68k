@@ -12,7 +12,7 @@ use `$CMURPHI`, default `~/code/murphi/cmurphi`). Rumur reads the same files.
 | `r9999_nb.m` | the probe protocol with a non-blocking L2 |
 | `sdsparc_nb.m` | `r9999_nb.m` plus a non-blocking L1D (several fills in flight, program-order replay), out-of-order DRAM, posted writebacks and a separate eviction buffer. Run with `run_sdnb_rumur.sh` (Rumur, multithreaded); `neg_sdnb.sh` runs its negative controls |
 | `r9999_dma.m`, `r9999_pagewalk.m` | DMA coherence options; the injected page-walk (XPG) order |
-| `r9999_caches.m`, `rv64core_*.m` | earlier r9999 model; rv64core's caches, credits and DMA |
+| `r9999_caches.m` | earlier model |
 
 ## Running
 
@@ -26,5 +26,5 @@ Each model lists its knobs and negative controls in its header. Every negative c
     ./run_va.sh push      ALIAS_PULL=0                        # the C2b protocol
     ./run_va.sh blocked   ALIAS_PULL=0 BUG_PROBE_BLOCKED=1    # must deadlock
 
-`ladder.sh` replays the fix ladder on `rv64core_caches.m`; `sweep_dma.sh` runs every knob
+`sweep_dma.sh` runs every knob
 combination of `r9999_dma.m` in parallel.

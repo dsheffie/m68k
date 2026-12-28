@@ -2,6 +2,7 @@
 #include <regex>
 #include <fstream>
 #include <sstream>
+#include <map>
 #include <vector>
 #include <unistd.h>
 #include <boost/program_options.hpp>
@@ -133,22 +134,31 @@ int main(int argc, char *argv[]) {
 	ss << (k ? "," : "") << "{\"uuid\":\"" << rec.uuid << "\",\"pc\":\"" << hex << rec.pc << dec
 	   << "\",\"str\":" << js(rec.uop) << ",\"mc\":" << (rec.mc ? 1 : 0)
 	   << ",\"faulted\":" << (rec.faulted ? 1 : 0) << ",\"events\":{";
-	/* no fetch cycle is 0: the 68k front end's uops (fe.sv) carry none */
+	/* the letters of each cycle, in order: a cycle with several events has
+	 * several letters.  No fetch cycle is 0: the 68k front end's uops (fe.sv)
+	 * carry none */
+	map<uint64_t, string> ev;
 	if(rec.fetch_cycle != 0) {
-	  ss << "\"" << rec.fetch_cycle << "\":\"F\",";
+	  ev[rec.fetch_cycle] += 'F';
 	}
-	ss << "\"" << rec.alloc_cycle << "\":\"A\",";
-	/* memory-pipe stage events (a later event in the same cycle wins the cell):
+	ev[rec.alloc_cycle] += 'A';
+	/* memory-pipe stage events:
 	 *   Q LSU entry   S LSU issue (address pass; again after a wake)
 	 *   H port-2 hit  V port-2 store->load forward  M port-2 miss (to the MQ)
 	 *   B blocked: miss   X blocked: MQ store   W blocked: LSU store   D blocked: LSU store data
 	 *   U blocked: uncached, not yet at the ROB head
 	 *   K wakeup      P port-1 (MQ) data return   Z store data captured */
 	for(const auto &e : rec.events) {
-	  ss << "\"" << e.first << "\":\"" << e.second << "\",";
+	  ev[e.first] += e.second;
 	}
-	ss << "\"" << rec.complete_cycle << "\":\"C\","
-	   << "\"" << rec.retire_cycle << "\":\"R\"}}";
+	ev[rec.complete_cycle] += 'C';
+	ev[rec.retire_cycle] += 'R';
+	const char *sep = "";
+	for(const auto &e : ev) {
+	  ss << sep << "\"" << e.first << "\":\"" << e.second << "\"";
+	  sep = ",";
+	}
+	ss << "}}";
       }
       ss << "],\"faulted\":" << (flt ? 1 : 0) << "}";
       ops.push_back(ss.str());

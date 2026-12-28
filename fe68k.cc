@@ -1878,10 +1878,8 @@ struct model {
    * CPUSH / CINV no restart follows, so fetch is not held and the blocks
    * already fetched keep their bytes (the values the line had: the drop is
    * no write) */
-  void l2_drop(uint32_t addr, bool line) {
+  void l2_drop() {
     /* (F1: the lines are the RTL's, l1i68k.sv, which drops them) */
-    (void)addr;
-    (void)line;
     ++g_stats.l1i_l2_drops;
   }
 
@@ -5311,8 +5309,8 @@ extern "C" void fe68k_bp_self() {
 }
 
 /* FETCH-L2: an L1I drop from the L2 (fe.sv) */
-extern "C" void fe68k_l2_drop(int addr, int line) {
-  fe68k::g_model.l2_drop(static_cast<uint32_t>(addr), line != 0);
+extern "C" void fe68k_l2_drop() {
+  fe68k::g_model.l2_drop();
 }
 
 /* W6: this cycle's MMU inputs (fe.sv, before fe68k_tick) */

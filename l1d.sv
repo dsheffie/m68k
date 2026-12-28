@@ -1,13 +1,10 @@
 `include "machine.vh"
 `include "rob.vh"
 `include "uop.vh"
-// EXPERIMENT: fence mapped cached loads to ROB-head (non-speculative) -- read-path
-// DMA coherence (stale INQUIRY-buffer reads).  Comment out to disable.
-//`define ENABLE_KERNEL_LOAD_FENCE 1
 // EXPERIMENT (speculation-off test): gate EVERY cached mem request (loads AND
-// stores, mapped or kseg0) on being at the ROB head,
+// stores) on being at the ROB head,
 // so nothing accesses the L1D speculatively -> no speculative fill of a DMA buffer
-// (the R10000-class non-coherent-DMA hazard).  Very slow (serializes memory), a
+// (a non-coherent-DMA hazard).  Very slow (serializes memory), a
 // correctness knob to prove the speculation root cause on silicon.
 //`define ENABLE_MEM_HEAD_SERIALIZE 1
 
@@ -24,42 +21,6 @@ import "DPI-C" function void record_l1d(input int req,
 					input int stall_reason);
 `endif
 
-`ifdef ENABLE_STORE_CHECK
-// Co-sim store-check (forward-ported from rv64core l1d.sv across the shared MIPS
-// ancestor): report each committed store-write so henry_tb can compare vs the golden
-// ISS store stream.  Gated by ENABLE_STORE_CHECK (henry_tb only) -- r9999's own
-// ooo_core Verilator build never sees it.
-import "DPI-C" function void wr_log(input longint pc, input int rob_ptr,
-				    input longint unsigned addr,
-				    input longint unsigned data, int is_atomic);
-// L1D->L2 writeback watch: report each dirty-line writeback so henry_tb can tell whether
-// the L1D hands L2 a clean or already-corrupted cache line (vs the L2->DRAM store DESCWATCH sees).
-import "DPI-C" function void l1d_wb_log(input longint unsigned pa,
-					input longint unsigned data_lo,
-					input longint unsigned data_hi);
-// IRIX o32 .data stale-load debug: fill-cycle map + bcopy-load read trace.  rd_log = a
-// committed load's pc/pa/data/hit; l1d_fill_log = a line fill (pa+data) so henry_tb can
-// record WHEN each line was last loaded; l1d_cacheop_log = a CACHE-op invalidate (pa).
-// Together they timeline the source line: filled-before-DMA (speculative refill) vs a
-// never-invalidated stale line (incomplete CACHE-inval).
-import "DPI-C" function void rd_log(input longint pc, input longint unsigned addr,
-				    input longint unsigned data, input int hit);
-// L1D line-lifecycle trace: l1d_fill records WHICH instruction (pc) at WHICH cycle brought
-// a line into the L1D (fill); l1d_cacheop records a CACHE-op invalidate/writeback hitting a
-// line (pc = the CACHE-op instruction if known, else 0).  henry_tb correlates: a line filled
-// (speculatively?) and never CACHE-op'd before a DMA overwrote DRAM = the stale-read bug.
-import "DPI-C" function void l1d_fill(input longint unsigned cycle, input longint pc,
-				      input longint unsigned pa,
-				      input longint unsigned data_lo, input longint unsigned data_hi);
-import "DPI-C" function void l1d_cacheop(input longint unsigned cycle, input longint pc,
-					 input longint unsigned pa, input int inval);
-// dirty-set-drop watch: fires when a store commit (t_wr_array, wants dirty=1) coincides with a
-// dirty-CLEAR event (refill or invalidate, which win the single dc_dirty write port) -> the
-// store's dirty=1 is DROPPED -> the line looks clean -> evicted with no writeback.  by_refill
-// distinguishes the refill-clear (1) from the invalidate-clear (0).
-import "DPI-C" function void dirtydrop(input longint unsigned cycle, input longint pc,
-				      input longint unsigned pa, input int by_refill);
-`endif
 
 module l1d(clk,
 `ifdef FORMAL_DPRELOAD
@@ -104,7 +65,7 @@ module l1d(clk,
 	   //inputs from core
 	   core_mem_req_valid,
 	   core_mem_req,
-	   //store data (and lwl/lwr data)
+	   //store data
 	   //outputs to core
 	   core_mem_req_ack,
 	   core_mem_rsp,
@@ -229,7 +190,7 @@ module l1d(clk,
    input logic [`M_WIDTH-1:0] flush_cl_addr;
    input logic 		      flush_cl_inval;
    /* DMA-completion invalidate: a SECOND requester into the same per-line
-    * invalidate machinery, independent of the CPU's CACHE-op handshake so the
+    * invalidate machinery, independent of the CPU's cache-op handshake so the
     * core never stalls on it.  One 16B line per request; the SoC-side walker
     * steps the range and holds dma_inval_addr stable until dma_inval_ack.
     * Always drop-without-writeback (software already invalidated pre-DMA, so a
@@ -252,7 +213,7 @@ module l1d(clk,
    output logic 	      probe_dirty;
    output logic [127:0]       probe_data;
    /* injected page op (XPG_WBINV / XPG_INV): walk the page's lines at flush_cl_addr
-    * (page-aligned PA, held by the core like the CACHE-op address), flush_cl_inval =
+    * (page-aligned PA, held by the core like the cache-op address), flush_cl_inval =
     * drop (XPG_INV).  Per line, L1D then L2 -- the core is drained at the ROB head, so
     * the order is free (formal/murphi/r9999_pagewalk.m):
     *   WBINV: L1D dirty hit -> MEM_WB (to DRAM, L2 copy dropped); otherwise invalidate
@@ -540,7 +501,7 @@ endfunction
    wire 				  w_pg_last = flush_pg_8k ? (&r_pg_off) : (&r_pg_off[LG_PG_LINES-1:0]);
    wire 				  w_pg_hit = r_valid_out & (r_tag_out == w_pg_line[`PA_WIDTH-1:TAG_LSB]);
    assign dma_inval_ack = r_dma_inval_ack;
-   /* arbitrated line address/op: the CPU CACHE-op wins; DMA is always invalidate */
+   /* arbitrated line address/op: the CPU cache-op wins; DMA is always invalidate */
    wire [`PA_WIDTH-1:0] 		  w_cl_addr  = r_cl_is_dma ? dma_inval_addr : w_flush_pa;
    wire 				  w_cl_inval = r_cl_is_dma ? 1'b1 : flush_cl_inval;
    logic 				  r_flush_complete, n_flush_complete;
@@ -656,9 +617,8 @@ endfunction
 			     INJECT_UNCACHE_STORE = 'd11,
 			     INJECT_UNCACHE_LOAD = 'd12,
 			     UNCACHE_WB = 'd13,
-			     /* 'd14-'d16 were the 32B "double-beat" CACHE-op states, removed:
-			      * a D CACHE op acts on the one 16B block containing its address
-			      * (Config DB=0).  Encodings below are kept for trace decoders. */
+			     /* 'd14-'d16 were the 32B "double-beat" cache-op states, removed:
+			      * a cache op acts on the one 16B block containing its address.  Encodings below are kept for trace decoders. */
 			     /* injected page op: one line of the page per visit (RAM
 			      * outputs are for w_pg_line), then wait for the L2 ack */
 			     FLUSH_PG = 'd17,
@@ -790,7 +750,7 @@ endfunction
    logic 	n_uncache_wb_dirty, r_uncache_wb_dirty;
 
    /* debug/trace-only observability port (kept 4b to avoid rippling the width
-    * up through core_l1d_l1i/henry_soc/ILA); r_state is 5b, so FLUSH_PG=17 and
+    * up through core_l1d_l1i/the SoC/ILA); r_state is 5b, so FLUSH_PG=17 and
     * FLUSH_PG_WAIT=18 alias 1 and 2 in the trace. */
    assign state = r_state[3:0];
    /* both restart colors folded: "this rob slot has an l1d op in flight" */
@@ -952,47 +912,6 @@ endfunction
 	  end
      end // always_ff
 `endif
-   /* CACHE hit-type mem ops (MEM_CHWB/CHWBINV/CHINV): line ops with dtlb-translated
-    * PAs, admitted only non-speculatively (w_chop_req), performed from the MQ head,
-    * answered when the L2 acks.  The R10000 block ops (MEM_BLK_*) take the same
-    * path, but the l1d hands the whole 128-byte block to the L2. */
-   function automatic logic is_blkop(mem_op_t op);
-      begin
-`ifdef ENABLE_R10000
-	 is_blkop = (op == MEM_BLK_WBINV) | (op == MEM_BLK_INV) | (op == MEM_BLK_IDX);
-`else
-	 is_blkop = 1'b0;
-`endif
-      end
-   endfunction
-   function automatic logic is_chop(mem_op_t op);
-      begin
-	 is_chop = (op == MEM_CHWB) | (op == MEM_CHWBINV) | (op == MEM_CHINV) | is_blkop(op);
-      end
-   endfunction
-   wire w_is_chop2 = is_chop(r_req2.op);
-   wire w_is_chop_head = is_chop(t_mem_head.op);
-   wire w_is_chop_r = is_chop(r_req.op);
-   logic r_chop_wait, n_chop_wait;
-`ifdef CHOP_DEBUG
-   always_ff@(negedge clk)
-     begin
-	if(t_push_miss)
-	  $display("[push] cyc=%d op=%d pa=%x st=%b rob=%d", r_cycle, r_req2.op, t_remapped_req2.addr, r_req2.is_store, r_req2.rob_ptr);
-	if(t_pop_mq & t_mem_head.is_store & !w_is_chop_head)
-	  $display("[st-fire] cyc=%d pa=%x", r_cycle, t_mem_head.addr);
-	if(t_pop_mq & w_is_chop_head)
-	  $display("[chop-fire] cyc=%d op=%d pa=%x", r_cycle, t_mem_head.op, t_mem_head.addr);
-	if(r_got_req & w_is_chop_r)
-	  $display("[chop-retry] cyc=%d op=%d pa=%x v=%b tagm=%b d=%b -> st=%d wb=%b", r_cycle, r_req.op, r_req.addr,
-		   r_valid_out, (r_tag_out == r_cache_tag), r_dirty_out, n_state, n_mem_req_valid);
-	if(r_state == FLUSH_CL)
-	  $display("[funnel-flcl] cyc=%d pa=%x inval=%b v=%b tagm=%b d=%b -> st=%d", r_cycle, flush_cl_addr, flush_cl_inval,
-		   r_valid_out, (r_tag_out == flush_cl_addr[`PA_WIDTH-1:TAG_LSB]), r_dirty_out, n_state);
-	if(n_mem_req_valid & ((n_mem_req_opcode == MEM_WB) | (n_mem_req_opcode == MEM_INVL)) & (r_state != FLUSH_CACHE))
-	  $display("[l2op] cyc=%d op=%s pa=%x data=%x", r_cycle, (n_mem_req_opcode == MEM_WB) ? "WB" : "INVL", n_mem_req_addr, n_mem_req_store_data[31:0]);
-     end
-`endif
 
 
    always_ff@(posedge clk)
@@ -1106,15 +1025,6 @@ endfunction
 		  r_rob_inflight[{t_mem_head.restart_id, t_mem_head.rob_ptr}] <= 1'b0;
 	       end
 	     if(t_ucld_dead_drop | t_uccas_err)
-	       begin
-		  r_rob_inflight[{r_req.restart_id, r_req.rob_ptr}] <= 1'b0;
-	       end
-	     /* a CACHE hit-op retry completes the op on THIS pass whether it hits,
-	      * misses, or tag-mismatches (the line op / L2 scrub is issued either
-	      * way) -- clear its inflight bit unconditionally, else a miss/mismatch
-	      * chop leaves rob_inflight stuck and the next op reusing that rob_ptr
-	      * can never be accepted (l1d wedge, MQ empty). */
-	     if(r_got_req & w_is_chop_r)
 	       begin
 		  r_rob_inflight[{r_req.restart_id, r_req.rob_ptr}] <= 1'b0;
 	       end
@@ -1555,83 +1465,6 @@ endfunction
     * assist in m68k mode (FE68K.md, bus errors); a hidden-space one reads 0 */
    wire w_buserr_trap = mem_rsp_bad & r_req.guest;
 
-`ifdef SCSI_CLOBBER_TRACE
-   // SCSI INQUIRY-clobber debug (address-hardwired to 0x0841d / 0x083dcb). Was under
-   // `ifdef VERILATOR, so it fired on EVERY sim run and floods when a kernel happens
-   // to touch 0x083dcb (e.g. IRIX's boot memory-clear). Gated behind its own define.
-   // TEMP: log the segment/cacheability of accesses to the IRIX descriptor page.
-   always_ff @(posedge clk)
-     if(r_got_req2 & (w_mapped_addr[35:12] == 24'h00841d))
-       $display("[desc-acc] va=%x pa=%x mapped=%b cca=%0d cached=%b store=%b op=%0d",
-		r_req2.addr, w_mapped_addr, r_req2.mapped, w_tlb_c,
-		w_req2_cached, r_req2.is_store, r_req2.op);
-   // TEMP: CPU reads of the INQUIRY buffer (BP=0x083dcb00).  hit=1 -> served from
-   // L1D (STALE if it predates the DMA write); hit=0 -> miss/refill (FRESH from DRAM).
-   always_ff @(posedge clk)
-     if(r_got_req2 & ~r_req2.is_store & (w_mapped_addr[31:8] == 24'h083dcb))
-       $display("[bufrd] cyc=%0d pa=%09x pc=%x hit=%b op=%0d data=%016x", r_cycle, w_mapped_addr,
-		r_req2.pc, t_hit_cache2, r_req2.op, t_rsp_data2);
-   // CPU STORE accepted to the buffer line (cached OR uncached): pc + cached flag +
-   // cycle settle the store-vs-dma_cache_inv program/drain order (the clobber source).
-   always_ff @(posedge clk)
-     if(r_got_req2 & r_req2.is_store & (w_mapped_addr[31:8] == 24'h083dcb))
-       $display("[bufwr] cyc=%0d pa=%09x va=%x pc=%x op=%0d data=%016x cached=%b",
-		r_cycle, w_mapped_addr, r_req2.addr, r_req2.pc, r_req2.op,
-		r_req2.data, w_req2_cached);
-   // L1D FILL of the buffer line: what data lands (fresh INQUIRY or stale DRAM)?
-   always_ff @(posedge clk)
-     if(w_cacheable_mem_rsp_valid & (r_mem_req_addr[35:8] == 28'h0083dcb))
-       $display("[L1Dfill] pa=%09x data=%08x", r_mem_req_addr, mem_rsp_load_data[31:0]);
-   // CPU CACHE op on the buffer line (driver's dma_cache_inv / wback)?
-   always_ff @(posedge clk)
-     if((r_state == FLUSH_CL) & (flush_cl_addr[35:8] == 28'h0083dcb))
-       $display("[L1Dcacheop] cyc=%0d pa=%09x inval=%b", r_cycle, flush_cl_addr, flush_cl_inval);
-   // CPU STORE writing the buffer line in L1D (the clobber?).  pc identifies which
-   // driver store; cross-ref the interp_mips stream for program order vs dma_cache_inv.
-   always_ff @(posedge clk)
-     if(t_wr_array & (r_req.addr[31:8] == 24'h883dcb))
-       $display("[bufst] cyc=%0d va=%x pc=%x op=%0d data=%x rob_ptr=%0d retry=%b",
-		r_cycle, r_req.addr, r_req.pc, r_req.op, t_array_data, r_req.rob_ptr, r_is_retry);
-`endif
-`ifdef ENABLE_STORE_CHECK
-   // Fill-cycle map + bcopy-load read trace for the IRIX o32 .data stale-load bug (henry_tb
-   // only; FPGA path unaffected).  Record every line fill (from ~reconfigure on) so the read
-   // trace can report when the source line was last loaded; trace the kernel bcopy loads
-   // (0x88018f2c..0x88018f48, near the crash) with hit/data.
-   always_ff @(posedge clk)
-     begin
-	if(w_cacheable_mem_rsp_valid)
-	  begin
-	     /* a line fill: t_mem_head is the miss being serviced -> its pc is the
-	      * instruction that brought the line in (speculative if wrong-path). */
-	     l1d_fill({32'd0, r_cycle}, 64'(t_mem_head.pc), 64'(r_mem_req_addr),
-		      mem_rsp_load_data[63:0], mem_rsp_load_data[127:64]);
-	  end
-	if(r_state == FLUSH_CL)
-	  begin
-	     /* CACHE-op (Index/Hit) invalidate/writeback on this line (funnel path). */
-	     l1d_cacheop({32'd0, r_cycle}, 64'd0, 64'(flush_cl_addr), flush_cl_inval ? 32'd1 : 32'd0);
-	  end
-	/* mem-pipe CACHE ops (Hit-Invalidate 0x11 -> CHINV etc.) — these carry the op's pc. */
-	if(r_got_req & w_is_chop_r)
-	  begin
-	     l1d_cacheop({32'd0, r_cycle}, 64'(r_req.pc), 64'({r_req.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}}),
-			 (r_req.op == MEM_CHINV) ? 32'd1 : 32'd0);
-	  end
-	if(r_got_req2 & ~r_req2.is_store & (r_req2.pc[31:0] >= 32'h88018f2c)
-	   & (r_req2.pc[31:0] <= 32'h88018f48))
-	  begin
-	     rd_log(64'(r_req2.pc), 64'(w_mapped_addr), t_rsp_data2, t_hit_cache2 ? 32'd1 : 32'd0);
-	  end
-	/* config_cache epilogue stack reloads (small-L1D derail): ld ra/s2/s1/s0,(sp)
-	 * at 0x8800f89c-a8 -- probe hit/miss + returned data to pin the stale reload. */
-	if(r_got_req2 & ~r_req2.is_store & (r_req2.pc[31:0] >= 32'h8800f89c)
-	   & (r_req2.pc[31:0] <= 32'h8800f8a8))
-	  begin
-	     rd_log(64'(r_req2.pc), 64'(w_mapped_addr), t_rsp_data2, t_hit_cache2 ? 32'd1 : 32'd0);
-	  end
-     end // always_ff
-`endif
 
    /* incoming byte masks for the port-2 same-set hazard refinement.
     * t_mq_mask  = the request being PUSHED to the miss-queue (registered port2 = r_req2).
@@ -1769,7 +1602,6 @@ endfunction
 	     r_flush_pg_req <= 1'b0;
 	     r_pg_off <= 'd0;
 	     r_pg_dirty_cnt <= 16'd0;
-	     r_chop_wait <= 1'b0;
 	     r_cache_idx <= 'd0;
 	     r_cache_tag <= 'd0;
 	     r_cache_idx2 <= 'd0;
@@ -1830,7 +1662,6 @@ endfunction
 	     r_flush_pg_req <= n_flush_pg_req;
 	     r_pg_off <= n_pg_off;
 	     r_pg_dirty_cnt <= n_pg_dirty_cnt;
-	     r_chop_wait <= n_chop_wait;
 	     r_cache_idx <= t_cache_idx;
 	     r_cache_tag <= t_cache_tag;
 	     
@@ -2488,7 +2319,7 @@ endfunction
     * only from here.  A flush that started with a port-1 miss or a port-2 direct
     * fill in hand overwrote n_state, the fill's response was consumed as a flush
     * beat, the load was never answered and its {color,rob} inflight bit leaked:
-    * the next (EXCEPTION_)DRAIN waited on that color forever (the go/IRIX wedge on
+    * the next (EXCEPTION_)DRAIN waited on that color forever (a wedge on
     * silicon, raced by XPG page flushes).  An XPG walk that ran ahead of a retired
     * store to its page also let that store land after the flush (stale DMA read). */
    wire w_l1d_drained = mem_q_empty & (r_n_inflight == 'd0) & !r_got_req & !r_got_req2 & !lsu_sb.retired_pending & !w_pf_busy;
@@ -2503,16 +2334,6 @@ endfunction
 `else
    wire w_one_memop_ok = 1'b1;
 `endif
-   // EXPERIMENT: fence mapped cached LOADS to ROB-head too (non-speculative), so a
-   // speculative refill can't re-cache a stale DMA-target buffer line ahead of the
-   // driver's dma_cache_inv (the R10000 read-path hazard).  DMA buffers are mapped
-   // CCA=3 pages, so this targets them while leaving unmapped kseg0 at full speed.
-`ifdef ENABLE_KERNEL_LOAD_FENCE
-   wire w_fence_load = core_mem_req_valid & ~core_mem_req.is_store &
-                       core_mem_req.mapped & core_mem_req.cached;
-`else
-   wire w_fence_load = 1'b0;
-`endif
 `ifdef ENABLE_MEM_HEAD_SERIALIZE
    wire w_serialize_all = core_mem_req_valid;   /* fence EVERY mem op to ROB head */
 `else
@@ -2525,18 +2346,12 @@ endfunction
    /* the port-2 op is non-speculative (same test as w_uncachable_req) */
    wire	w_req2_nonspec = (head_of_rob_ptr_valid ? ((head_of_rob_ptr == r_req2.rob_ptr) | w_one_insn_ok(r_req2.rob_ptr, rob_one_insn, ser_order, ser_first_ptr)) : 1'b0) |
 			 drain_ds_complete;
-   /* CACHE hit ops are serializing (the LSU issues one only when it is the oldest
-    * memory op and holds everything younger): admit it only when non-speculative,
-    * then perform it with no graduation wait and answer when it is done */
-   wire	w_chop_req = is_chop(core_mem_req.op);
    /* NB: never hold an LSU-held op (lsu_hold) here waiting for the ROB head: the
     * exec request FIFO is in order, and an OLDER op re-issued after a block may be
     * queued behind it -> deadlock.  An uncached simple load answers BLK_UNCACHEABLE
     * at port 2 instead; a plain store's address pass touches no memory (the device
-    * write is its post-retire commit).  CACHE ops (also lsu_hold) are serializing,
-    * so nothing older can be queued behind them. */
-   wire	w_uncachable_req = (core_mem_req_valid & (((core_mem_req.cached==1'b0) & !core_mem_req.lsu_hold) |
-						   w_fence_load | w_serialize_all | w_chop_req)) ?
+    * write is its post-retire commit). */
+   wire	w_uncachable_req = (core_mem_req_valid & (((core_mem_req.cached==1'b0) & !core_mem_req.lsu_hold) | w_serialize_all)) ?
 	(((head_of_rob_ptr_valid ? ((head_of_rob_ptr == core_mem_req.rob_ptr) | w_one_insn_ok(core_mem_req.rob_ptr, rob_one_insn, ser_order, ser_first_ptr)) : 1'b0) | drain_ds_complete)): 1'b1;
 `ifdef VERILATOR
    /* FLOW SPLIT (uop.vh eoi): the non-speculative point is the plain ROB
@@ -2547,8 +2362,7 @@ endfunction
     * there traps instead (GFAULT_FLOW, answered above every wait), a hidden-
     * space load is never there (decode_uisa.sv), and a flow with a cas is
     * serialized.  Held at admission (w_uncachable_req) or sent back to wait
-    * for the head (BLK_UNCACHEABLE: an uncached load, an atomic, an SRMMU
-    * ASI op or mark walk). */
+    * for the head (BLK_UNCACHEABLE: an uncached load, or an atomic). */
    always_ff@(negedge clk)
      begin
 	if(!reset && core_mem_req_valid && !core_mem_req.commit && !t_req_stale && core_mem_req.flow_nf &&
@@ -2702,8 +2516,8 @@ endfunction
     * kind in r_gfc_kind; dropped on a restart or a flush): its replay is
     * answered with an mmu fault, FT_GUEST, GFAULT_WALK (invalid, or S-only
     * from user) or GFAULT_WP, which only stops the core if it reaches the
-    * ROB head (W5 makes it an exception).  Per slot, not the SRMMU's
-    * one-entry fault cache with its "only the ROB head walks while it holds
+    * ROB head (W5 makes it an exception).  Per slot, not a
+    * one-entry fault cache with an "only the ROB head walks while it holds
     * a fault" rule: a non-first uop of a flow is never the ROB head, and
     * under that rule it deadlocked behind another access's fault. */
    logic 		t_gfill_start, t_gfc_use;
@@ -2894,9 +2708,9 @@ endfunction
 	t_got_rd_retry = 1'b0;
 `ifdef L1D_PORT2_ALWAYS_MISS
 	/* DIAGNOSTIC: force every core access to MISS the speculative VA-indexed port-2 read,
-	 * so it serializes through the in-order miss queue (the same path LWL/LWR always take).
+	 * so it serializes through the in-order miss queue.
 	 * Removes the speculative VIPT hit + TLB-physical-tag race entirely -> memory system is
-	 * fully in-order.  If the IRIX be/chkdev corruption disappears, port-2 speculation (fed
+	 * fully in-order.  If a corruption disappears, port-2 speculation (fed
 	 * by the timing-critical TLB) is the culprit.  Very slow (every load refills from L2). */
 	t_port2_hit_cache = 1'b0;
 `else
@@ -2989,7 +2803,7 @@ endfunction
 	n_core_mem_rsp.dst_ptr = r_req.dst_ptr;
 	n_core_mem_rsp.dst_valid = 1'b0;
 	n_core_mem_rsp.fp_dst = r_req.fp_dst;
-	n_core_mem_rsp.fp_merge = r_req.fp_merge;   /* FR=0 lwc1 merge (carried to writeback) */
+	n_core_mem_rsp.fp_merge = r_req.fp_merge;   /* fsethi / fsetlo (carried to writeback) */
 	n_core_mem_rsp.fp_hi = r_req.fp_hi;
 	n_core_mem_rsp.fp_pres = r_req.fp_pres;
 	n_core_mem_rsp.bad_addr = 1'b0;
@@ -3026,7 +2840,6 @@ endfunction
 	
 	t_mark_invalid = 1'b0;
 	n_is_retry = 1'b0;
-	n_chop_wait = r_chop_wait;
 	t_ucld_dead_drop = 1'b0;
 	t_uccas_err = 1'b0;
 	
@@ -3048,7 +2861,7 @@ endfunction
 	 * code compared core_mem_req.addr's high bits (the untranslated VA tag), which
 	 * for a MAPPED access (VA != PA) wrongly fails -> no forward -> the load reads
 	 * stale array data -> every mapped store->load round-trip silently corrupted
-	 * (unmapped kseg0 has w_mapped_addr==va so it happened to match -> kernel boots).
+	 * (an identity-mapped access happened to match).
 	 * The index is within the page offset (VA index == PA index); the physical tag
 	 * is enforced one cycle later by the hit-test (r_tag_out2 == w_tlb_tag2), which
 	 * gates whether the forwarded data is actually used. */
@@ -3287,7 +3100,7 @@ endfunction
 		      end
 		    else if(r_req2.is_atomic && !w_req2_nonspec)
 		      begin
-			 /* ldstub/swap, still speculative: back to the LSU until it is at
+			 /* an atomic, still speculative: back to the LSU until it is at
 			  * the ROB head (BLK_UNCACHEABLE's release) */
 			 t_pt2 = "A";
 			 n_core_mem_blk_valid = 1'b1;
@@ -3295,13 +3108,13 @@ endfunction
 		      end
 		    else if(r_req2.is_atomic)
 		      begin
-			 /* ldstub/swap at the ROB head (admitted only with the MQ empty, and
+			 /* an atomic at the ROB head (admitted only with the MQ empty, and
 			  * the LSU has no older op): queue it.  Port 1 reads the line, writes
 			  * the new value and answers the old one in one pass, filling the
 			  * line first on a miss (rv64core's AMOs) */
 			 t_push_miss = 1'b1;
 		      end
-		    else if(r_req2.is_store && r_req2.lsu_hold && !w_is_chop2)
+		    else if(r_req2.is_store && r_req2.lsu_hold)
 		      begin
 			 /* plain store address pass: record PA/mask in the store buffer and
 			  * ack (the ROB entry completes); the LSU holds the store until it
@@ -3333,12 +3146,6 @@ endfunction
 			 n_core_mem_rsp.bad_addr = r_req2.bad_addr;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
-		    else if(w_is_chop2)
-		      begin
-			 /* CACHE hit op (non-speculative, see w_chop_req): queue it; it
-			  * fires at the MQ head and answers when both beats are done */
-			 t_push_miss = 1'b1;
-		      end
 		    /* L1D_PORT2_ALWAYS_MISS: force port-2 ops off the FAST-HIT reply path
 		     * and down the miss queue instead.  Diagnostic for whether the
 		     * port-2 fast-hit reply is the source of the stale-register
@@ -3367,7 +3174,7 @@ endfunction
 			 n_core_mem_rsp.data = t_rsp_data2[`MEM_WIDTH-1:0];
                          n_core_mem_rsp.dst_valid = t_rsp_dst_valid2;
 			 n_core_mem_rsp.fp_dst = r_req2.fp_dst;   /* port2: route FP loads to the FP PRF */
-			 n_core_mem_rsp.fp_merge = r_req2.fp_merge;   /* FR=0 lwc1 merge */
+			 n_core_mem_rsp.fp_merge = r_req2.fp_merge;
 			 n_core_mem_rsp.fp_hi = r_req2.fp_hi;
 			 n_core_mem_rsp.fp_pres = r_req2.fp_pres;
                          t_cnt_ld_hit = !r_req2.is_store;
@@ -3455,76 +3262,7 @@ endfunction
 
 	       if(r_got_req)
 		 begin
-		    if(w_is_chop_r && is_blkop(r_req.op))
-		      begin
-			 /* R10000 block op: the L2 sequences the 128-byte block (back-
-			  * invalidating any L1D copies itself); answer when it acks.
-			  * Address bit 0 is the index form's way select. */
-			 t_got_miss = 1'b1;
-			 n_mem_req_addr = {r_req.addr[`PA_WIDTH-1:7], 6'd0, r_req.addr[0]};
-			 n_mem_req_idx = r_req_idx;
-			 n_mem_req_opcode = r_req.op;
-			 n_mem_req_cacheable = 1'b1;
-			 n_mem_req_mask = 16'hffff;
-			 n_mem_req_valid = 1'b1;
-			 n_chop_wait = 1'b1;
-			 n_state = FLUSH_CL_WAIT;
-		      end
-		    else if(w_is_chop_r)
-		      begin
-			 /* retried CACHE hit-op: perform the line op on the translated
-			  * PA (mirrors the FLUSH_CL funnel semantics).  Already early-
-			  * acked at translate time -- no rsp here, just clear the
-			  * graduation entry.  CHWB is conservatively treated as
-			  * WB-Invalidate (no clear-dirty-keep-valid path; a refill
-			  * costs a miss, never correctness). */
-			 if(r_valid_out && (r_tag_out == r_cache_tag) && r_dirty_out && (r_req.op != MEM_CHINV))
-			   begin
-			      /* dirty hit, WB variant: write the line through to DRAM.
-			       * t_got_miss blocks a same-cycle MQ head fire (we're leaving
-			       * ACTIVE; a store fired this cycle would be dropped). */
-			      t_got_miss = 1'b1;
-			      t_mark_invalid = 1'b1;
-			      n_mem_req_addr = w_line_pa;
-			      n_mem_req_idx = r_cache_idx;
-			      n_mem_req_opcode = MEM_WB;
-			      n_mem_req_store_data = t_data;
-			      n_mem_req_cacheable = 1'b1;
-			      n_mem_req_mask = 16'hffff;
-			      n_mem_req_valid = 1'b1;
-			      n_inhibit_write = 1'b1;
-			      n_chop_wait = 1'b1;
-			      n_state = FLUSH_CL_WAIT;
-			   end
-			 else
-			   begin
-			      /* INV variants AND CHWB (clean hit or L1D miss): drop any L1D copy,
-			       * CHWB was excluded here and fell into arms that issued NO memory
-			       * request -- on a MISS, literally nothing -- so the op never
-			       * completed and the core wedged with it at the ROB head (silicon:
-			       * IRIX hung in cacheops_refill_1's `cache 0x19` loop).  CHINV and
-			       * CHWBINV take this arm for every non-dirty-hit case and work
-			       * (tests/cache/test_chop_ops.S), so CHWB now follows the identical
-			       * flow -- which is what the WB arm above already claims: "CHWB is
-			       * conservatively treated as WB-Invalidate".
-			       * scrub the L2 copy (MEM_INVL, no WB -- DMA-in drop).
-			       * t_got_miss: see WB arm. */
-			      t_got_miss = 1'b1;
-`ifndef DBG_BREAK_CHOP_INVAL   /* sim negative control for [l1d-invl-keep]: keep the L1D copy */
-			      if(r_valid_out && (r_tag_out == r_cache_tag))
-				t_mark_invalid = 1'b1;
-`endif
-			      n_mem_req_addr = {r_req.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN],{`LG_L1D_CL_LEN{1'b0}}};
-			      n_mem_req_idx = r_req_idx;
-			      n_mem_req_opcode = MEM_INVL;
-			      n_mem_req_cacheable = 1'b1;
-			      n_mem_req_mask = 16'hffff;
-			      n_mem_req_valid = 1'b1;
-			      n_chop_wait = 1'b1;
-			      n_state = FLUSH_CL_WAIT;
-			   end
-		      end
-		    else if((r_req.cached == 1'b0) && !r_req.is_store && drain_ds_complete && dead_rob_mask[r_req.rob_ptr])
+		    if((r_req.cached == 1'b0) && !r_req.is_store && drain_ds_complete && dead_rob_mask[r_req.rob_ptr])
 		      begin
 			 /* dead uncached load (younger than a mispredict/fault, parked in the
 			  * queue waiting for a ROB head it will never reach): complete it with
@@ -3536,9 +3274,8 @@ endfunction
 		      end
 		    else if((r_req.cached == 1'b0) && (r_req.op == MEM_CAS))
 		      begin
-			 /* uncached casa: the memory side performs ldstub/swap blind and
-			  * cannot compare, so it takes data_access_error with no access
-			  * (interpret.cc; nothing is recorded in the fault status) */
+			 /* uncached cas: the memory side cannot compare, so it takes a bus
+			  * error with no access */
 			 t_uccas_err = 1'b1;
 			 n_core_mem_rsp.dst_valid = 1'b0;
 			 n_core_mem_rsp.bad_addr = r_req.bad_addr;
@@ -3572,11 +3309,6 @@ endfunction
 			   begin
 			      n_mem_req_cacheable = 1'b0;
 			      n_mem_req_mask = t_mem_req_mask;
-			 /* an uncached ldstub/swap is one atomic request the memory side
-			  * performs (write the masked lane, answer the old line): it waits
-			  * in INJECT_UNCACHE_LOAD, where the op case picks the old byte or
-			  * word out of the response.  The store data is the op case's
-			  * t_array_data (0xff in the byte lane, or rd in the word). */
 			 n_state = (r_req.is_store && !r_req.is_atomic) ? INJECT_UNCACHE_STORE : INJECT_UNCACHE_LOAD;
 			 n_mem_req_valid = 1'b1;
 			 /* (an uncached MOVE16: its read pass is one line read, its write
@@ -3628,7 +3360,7 @@ endfunction
 			   end
 			 else if(r_req.is_store && !r_req.is_atomic)
 			   begin
-			      /* unreachable: every store but a CACHE op (own arm) or an atomic
+			      /* unreachable: every store but a cache op (own arm) or an atomic
 			       * (answered below; the op case writes the line) is a commit */
 			   end
 			 else if(r_req.op == MEM_M16R)
@@ -3762,24 +3494,6 @@ endfunction
 			    n_is_retry = 1'b1;
 			    n_last_wr = 1'b1;
 			 end
-		       else if(w_is_chop_head)
-			 begin
-			    /* CACHE hit-op at MQ head: it was admitted non-speculative,
-			     * so fire at once.  Re-fire through port 1 as a READ pass;
-			     * the retry arm performs the line op on the TLB-translated PA
-			     * the MQ entry carries. */
-			    t_pop_mq = 1'b1;
-			    n_req = t_mem_head;
-			    n_req_idx = r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
-			    n_xhalf = 1'b0;
-			    t_cache_idx = r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
-			    t_cache_tag = t_mem_head.addr[`PA_WIDTH-1:TAG_LSB];
-			    t_addr = t_mem_head.addr;
-			    t_got_req = 1'b1;
-			    n_is_retry = 1'b1;
-			    n_last_rd = 1'b1;
-			    t_got_rd_retry = 1'b1;
-			 end
 		       else if(t_mem_head.cached || w_mq_head_nonspec)
 			 begin
 			    /* an uncached load (TLB C bit, carried in the queued req) is
@@ -3815,11 +3529,11 @@ endfunction
 	       else if(core_mem_req_valid &&
 		  /* port2 is a 2-stage pipe: the request is ACKed here in ACTIVE but
 		   * PROCESSED next cycle under `ACTIVE:`.  If this cycle's logic already
-		   * decided to leave ACTIVE (a chop or a flush -> FLUSH_CL_WAIT, ...), the
+		   * decided to leave ACTIVE (a cache op or a flush -> FLUSH_CL_WAIT, ...), the
 		   * accepted request lands in a state
 		   * with no port2 handling and is SILENTLY DROPPED -- no ack, no MQ push,
 		   * no fault.  The op then never completes and, being older, blocks retire
-		   * forever (IRIX wedged in cacheops_refill_1's `cache 0x19` loop).  Don't
+		   * forever.  Don't
 		   * take it: core_mem_req_valid stays asserted and we accept once back in
 		   * ACTIVE. */
 		  (n_state == ACTIVE) &&
@@ -3845,7 +3559,7 @@ endfunction
 		    t_cache_idx = 'd0;
 		    n_flush_req = 1'b0;
 		 end
-	       else if(r_flush_cl_req && w_l1d_drained)   /* a chop retry transitions n_state too */
+	       else if(r_flush_cl_req && w_l1d_drained)   
 		 begin
 `ifdef VERILATOR
 		    if(!mem_q_empty) $stop();
@@ -3867,7 +3581,7 @@ endfunction
 	       else if(r_dma_inval_req && w_l1d_drained)
 		 begin
 		    /* DMA-completion invalidate of one line.  Lower priority than the
-		     * CPU's CACHE op above, and only when the mem pipe is quiet -- the
+		     * CPU's cache op above, and only when the mem pipe is quiet -- the
 		     * same guard the CPU path uses. */
 		    t_cache_idx = dma_inval_addr[IDX_STOP-1:IDX_START];
 		    n_dma_inval_req = 1'b0;
@@ -3888,7 +3602,7 @@ endfunction
 	       n_prb_dirty = t_prb_hit && r_dirty_out;
 	       n_prb_data = r_array_out;
 	       /* D3 (in-transit writeback): if this L1D is waiting on its own writeback of
-		* the probed line (MEM_SW victim / MEM_WB CACHE op -- the line was already
+		* the probed line (MEM_SW victim / MEM_WB cache op -- the line was already
 		* invalidated when it was issued), that dirty data is not in the array but
 		* is still newer than the L2's.  The L2 serves one request to completion and
 		* takes a snoop only in IDLE, so the writeback has not been accepted yet:
@@ -4016,7 +3730,7 @@ endfunction
 		     * but only on a real hit (tag match) so we never discard a
 		     * different dirty line that happens to alias this index. Then tell
 		     * L2 to drop its copy too (caches are non-inclusive).
-		     * w_cl_* is the arbitrated address/op: CPU CACHE-op or the
+		     * w_cl_* is the arbitrated address/op: CPU cache-op or the
 		     * DMA-completion invalidate (see r_cl_is_dma). */
 		    if(r_valid_out && (r_tag_out == w_cl_addr[`PA_WIDTH-1:TAG_LSB]))
 		      t_mark_invalid = 1'b1;
@@ -4075,7 +3789,6 @@ endfunction
 	       	if(mem_rsp_valid)
 		  begin
 		     n_inhibit_write = 1'b0;
-		     n_chop_wait = 1'b0;
 		     if(r_cl_is_dma)
 		       begin
 			  /* DMA-completion invalidate: exactly ONE 16B line -- the
@@ -4085,18 +3798,8 @@ endfunction
 			  n_state = ACTIVE;
 		       end
 		     else
-		     /* mem-pipe CACHE hit-ops were early-acked; do NOT pulse the
-		      * core's funnel flush handshake (it latches and would falsely
-		      * satisfy a later CACHE_FLUSH wait). */
-		     if(r_chop_wait)
 		       begin
-			  /* the Hit-op chop's line is done */
-			  n_core_mem_rsp_valid = 1'b1;
-			  n_state = ACTIVE;
-		       end
-		     else
-		       begin
-			  /* the Index / FLUSH_CL line is done; complete the funnel */
+			  /* the line is done; complete the funnel */
 			  n_flush_complete = 1'b1;
 			  n_state = ACTIVE;
 		       end
@@ -4350,41 +4053,11 @@ endfunction
        l1d_xpass();
 `endif
 
-`ifdef ENABLE_STORE_CHECK
-   // forward-ported store-check hook: report each committed store cache-array write
-   // (t_wr_array) so henry_tb can diff it against the golden ISS store stream.
-   always_ff @(negedge clk)
-     if(t_wr_array & ((r_req.op == MEM_SB) | (r_req.op == MEM_SH) |
-		      (r_req.op == MEM_SW) | (r_req.op == MEM_SD) |
-		      (r_req.op == MEM_CAS)))
-       wr_log(64'(r_req.pc), 32'(r_req.rob_ptr), 64'(r_req.addr),
-	      (r_req.op == MEM_SB) ? {56'd0, r_req.data[7:0]}  :
-	      (r_req.op == MEM_SH) ? {48'd0, r_req.data[15:0]} :
-	      (r_req.op == MEM_CAS) ? {32'd0, t_cas_wd} :
-	      (r_req.op == MEM_SW) ? {32'd0, r_req.data[31:0]} : r_req.data,
-	      r_req.is_atomic ? 32'd1 : 32'd0);
-   // dirty-set-drop watch: a store's dirty=1 (t_wr_array) is suppressed when a dirty-clear
-   // (refill w_cacheable_mem_rsp_valid, or invalidate t_mark_invalid) wins the dc_dirty port.
-   always_ff @(negedge clk)
-     if(t_wr_array & (t_mark_invalid | w_cacheable_mem_rsp_valid))
-       dirtydrop({32'd0, r_cycle}, 64'(r_req.pc), 64'(r_req.addr),
-		 w_cacheable_mem_rsp_valid ? 32'd1 : 32'd0);
-   // L1D->L2 store/writeback watch: fire on each accepted store-type request to the L2
-   // (MEM_SW carries dirty-line writebacks too; MEM_WB = explicit CACHE writeback).
-   reg r_wbwatch_prev;
-   always_ff @(posedge clk) r_wbwatch_prev <= reset ? 1'b0 : r_mem_req_valid;
-   always_ff @(negedge clk)
-     if(r_mem_req_valid & ~r_wbwatch_prev &          // rising edge of a new L1D->L2 request
-	((r_mem_req_opcode == MEM_WB)  | (r_mem_req_opcode == MEM_INVL) |
-	 (r_mem_req_opcode == MEM_SW)  | (r_mem_req_opcode == MEM_SD)))
-       l1d_wb_log({{(64-`PA_WIDTH){1'b0}}, r_mem_req_addr},
-		  r_mem_req_store_data[63:0], r_mem_req_store_data[127:64]);
-`endif
 
 `ifdef L1D_STATE_PROFILE
    /* WHERE DO THE CYCLES GO -- per-state occupancy of the L1D FSM.
     *
-    * membw showed cyc/elem = 48.5 + 2.49*mem_latency: ~2.5 SERIALIZED memory round
+    * a memory-bandwidth loop showed cyc/elem = 48.5 + 2.49*mem_latency: ~2.5 SERIALIZED memory round
     * trips per element plus ~48 cycles of latency-INDEPENDENT overhead.  Occupancy
     * counters localise both without per-load tagging, which r9999 can do because it
     * is blocking -- exactly one miss is ever in flight.
@@ -4460,178 +4133,6 @@ endfunction
 `endif
 
 
-`ifdef SPEC_FILL_CHK
-   /* SPECULATIVE-FILL DETECTOR (stage 1: UNGATED).
-    *
-    * IRIX invalidates DMA buffers correctly -- measured in interp_mips: op 0x15
-    * (primary-D Hit-WB-Invalidate) on a 16B stride, exactly the L1D line size, on
-    * kseg0 addresses.  Coverage is complete.  Yet DMA'd blocks read back stale, so
-    * something REFILLS the line after the invalidate.
-    *
-    * r9999 is OOO and loads are NOT gated on graduation (stores are: see the
-    * r_graduated test at the mem-queue pop).  So a load on a mispredicted path can
-    * miss and refill a line from DRAM with pre-DMA contents.  Software has already
-    * done its invalidate and has no reason to repeat it.  An in-order R4400 cannot
-    * do this, which is why the Indy docs can specify non-coherent DMA and be right.
-    *
-    * Stage 1 counts EVERY fill whose requesting ROB entry is later squashed, with no
-    * gating on what was filled.  Later stages narrow it (fill into a line a recent
-    * CACHE op invalidated, then into a live DMA buffer).
-    *
-    * A bit is set when a cacheable fill installs for r_req's ROB entry, and cleared
-    * on that entry going dead (counted) or retiring normally (not counted).  The
-    * clear-on-retire matters: ROB slots are reused, so a stale bit would attribute a
-    * later squash to a fill that had already committed. */
-   /* STAGE 2 GATE: was the filled line one that a CACHE op just invalidated?
-    *
-    * IRIX's DMA invalidate is provably complete (interp_mips: op 0x15, 16B stride ==
-    * the L1D line size, kseg0), so a stale DMA'd block means something REFILLED a
-    * line after software cleaned it.  Counting all squashed-load fills is too broad
-    * (909/boot, mostly harmless lines); what matters is a squashed load refilling a
-    * line that was just invalidated -- that is the DMA-buffer signature.
-    *
-    * 256-entry direct-mapped table of the most recently CACHE-invalidated line
-    * address, indexed by PA[11:4].  Approximate by construction (a later invalidate
-    * to the same index evicts an earlier one), so the count is a LOWER bound. */
-   localparam CINV_TAB_SZ = 256;
-   logic [`PA_WIDTH-1:4] r_cinv_pa [CINV_TAB_SZ-1:0];
-   logic [CINV_TAB_SZ-1:0] r_cinv_vld;
-
-   /* Gate on ANY invalidate, not just the CACHE-hit-op path: cinv_ops read 0 when
-    * this required (t_mark_invalid & w_is_chop_r), because the chop arms only set
-    * t_mark_invalid on a TAG HIT and IRIX also invalidates via the FLUSH_CL funnel.
-    * Recording every invalidate is strictly more inclusive and needs no assumption
-    * about which path software used.  The line being invalidated is the one
-    * currently indexed, so reconstruct its PA the same way the writeback arm does. */
-   wire [`PA_WIDTH-1:0] w_cinv_pa_full =
-	w_line_pa;
-   wire [7:0] w_cinv_wr_idx = w_cinv_pa_full[11:4];
-   wire       w_cinv_wr_en  = t_mark_invalid;
-
-   wire [`PA_WIDTH-1:4] w_fill_pa  = r_mem_req_addr[`PA_WIDTH-1:4];
-   wire [7:0] 	        w_fill_idx8 = r_mem_req_addr[11:4];
-   wire w_fill_hits_cinv = r_cinv_vld[w_fill_idx8] &
-			   (r_cinv_pa[w_fill_idx8] == w_fill_pa);
-
-   /* POISONED-LINE TRACKING.
-    * A fill is only known to be speculative at the squash, so remember which SET each
-    * in-flight fill installed into; on restart_valid every still-tracked fill belonged
-    * to an instruction that never committed, so mark its set POISONED.  The poison is
-    * cleared when software invalidates that line again or a committed fill replaces it.
-    * Consumption = an architectural LOAD hitting a poisoned line: that is the read of
-    * data from a region software had already invalidated. */
-   logic [`LG_L1D_NUM_SETS-1:0] r_fill_set [N_ROB_ENTRIES-1:0];
-   logic [L1D_NUM_SETS-1:0]     r_poison;
-   /* Poison must be qualified by TAG: the bit alone is per-SET, so any later load
-    * aliasing to that set would count as consumption even with a different line. */
-   logic [N_TAG_BITS-1:0]       r_poison_tag [L1D_NUM_SETS-1:0];
-   logic [N_TAG_BITS-1:0]       r_fill_tag [N_ROB_ENTRIES-1:0];
-   logic [31:0] 		r_n_poison_set;
-   logic [31:0] 		r_n_poison_hit;   /* stale data actually consumed */
-   logic [N_ROB_ENTRIES-1:0] r_fill_cinv;   /* fill landed on a just-invalidated line */
-   logic [31:0] r_n_spec_cinv;              /* AND squashed => the smoking gun */
-   logic [31:0] r_n_cinv_ops;
-   logic [N_ROB_ENTRIES-1:0] r_fill_rob;
-   logic [31:0] 	     r_n_spec_fill;   /* fills whose load was squashed */
-   logic [31:0] 	     r_n_fill_total;  /* all cacheable fills */
-
-   wire [N_ROB_ENTRIES-1:0] w_fill_set  = w_cacheable_mem_rsp_valid ?
-			    ({{(N_ROB_ENTRIES-1){1'b0}}, 1'b1} << r_req.rob_ptr) :
-			    {N_ROB_ENTRIES{1'b0}};
-   wire [N_ROB_ENTRIES-1:0] w_ret_clr =
-	(retired_rob_ptr_valid ?
-	 ({{(N_ROB_ENTRIES-1){1'b0}}, 1'b1} << retired_rob_ptr) : {N_ROB_ENTRIES{1'b0}}) |
-	(retired_rob_ptr_two_valid ?
-	 ({{(N_ROB_ENTRIES-1){1'b0}}, 1'b1} << retired_rob_ptr_two) : {N_ROB_ENTRIES{1'b0}});
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_fill_rob <= {N_ROB_ENTRIES{1'b0}};
-	     r_n_spec_fill <= 32'd0;
-	     r_n_fill_total <= 32'd0;
-	     r_fill_cinv <= {N_ROB_ENTRIES{1'b0}};
-	     r_cinv_vld <= {CINV_TAB_SZ{1'b0}};
-	     r_poison <= {L1D_NUM_SETS{1'b0}};
-	     r_n_poison_set <= 32'd0;
-	     r_n_poison_hit <= 32'd0;
-	     r_n_spec_cinv <= 32'd0;
-	     r_n_cinv_ops <= 32'd0;
-	  end
-	else
-	  begin
-	     /* dead_rob_mask is NOT "squashed" -- core.sv sets it on ALLOCATION and
-	      * clears it on RETIRE, i.e. it means "in flight".  Keying on it counted
-	      * essentially every fill.  A squash is restart_valid, which drives
-	      * t_clr_rob and wipes the whole ROB, so every fill still tracked at that
-	      * moment belonged to an instruction that never committed. */
-	     if(w_cinv_wr_en)
-	       begin
-		  r_cinv_pa[w_cinv_wr_idx] <= w_cinv_pa_full[`PA_WIDTH-1:4];
-		  r_cinv_vld[w_cinv_wr_idx] <= 1'b1;
-		  r_n_cinv_ops <= r_n_cinv_ops + 32'd1;
-	       end
-	     if(w_cacheable_mem_rsp_valid)
-	       begin
-		  r_fill_set[r_req.rob_ptr] <= r_cache_idx;
-		  r_fill_tag[r_req.rob_ptr] <= r_cache_tag;
-	       end
-	     /* consumption: an architectural load hits a line a squashed load resurrected */
-	     if(t_hit_cache & ~r_req.is_store & r_poison[r_cache_idx] &
-		(r_poison_tag[r_cache_idx] == r_cache_tag))
-	       begin
-		  r_n_poison_hit <= r_n_poison_hit + 32'd1;
-		  if(r_n_poison_hit < 32'd64)   /* cap: the count is the signal, not the spam */
-		    begin
-		       $display("[poisonhit] cyc=%0d set=%0d rob=%0d addr=%x",
-				r_cycle, r_cache_idx, r_req.rob_ptr, r_req.addr);
-		    end
-	       end
-	     /* software invalidating the line clears the poison */
-	     if(t_mark_invalid)
-	       begin
-		  r_poison[r_cache_idx] <= 1'b0;
-	       end
-	     else if(restart_valid)
-	       begin
-		  for(integer pi = 0; pi < N_ROB_ENTRIES; pi = pi + 1)
-		    begin
-		       if(r_fill_rob[pi])
-			 begin
-			    r_poison[r_fill_set[pi]] <= 1'b1;
-			    r_poison_tag[r_fill_set[pi]] <= r_fill_tag[pi];
-			 end
-		    end
-	       end
-	     if(restart_valid)
-	       begin
-		  r_n_poison_set <= r_n_poison_set + $countones(r_fill_rob);
-		  r_fill_rob <= w_fill_set;
-		  r_fill_cinv <= (w_cacheable_mem_rsp_valid & w_fill_hits_cinv) ?
-				 w_fill_set : {N_ROB_ENTRIES{1'b0}};
-		  r_n_spec_fill <= r_n_spec_fill + $countones(r_fill_rob);
-		  r_n_spec_cinv <= r_n_spec_cinv + $countones(r_fill_rob & r_fill_cinv);
-	       end
-	     else
-	       begin
-		  r_fill_rob <= (r_fill_rob & ~w_ret_clr) | w_fill_set;
-		  r_fill_cinv <= (r_fill_cinv & ~w_ret_clr) |
-				 ((w_cacheable_mem_rsp_valid & w_fill_hits_cinv) ?
-				  w_fill_set : {N_ROB_ENTRIES{1'b0}});
-	       end
-	     if(w_cacheable_mem_rsp_valid)
-	       begin
-		  r_n_fill_total <= r_n_fill_total + 32'd1;
-	       end
-	     if(r_cycle[22:0] == 23'h7fffff)
-	       begin
-		  $display("[specfill] cyc=%0d spec_fills=%0d SPEC_ON_INVALIDATED=%0d POISON_CONSUMED=%0d cinv_ops=%0d total_fills=%0d",
-			   r_cycle, r_n_spec_fill, r_n_spec_cinv, r_n_poison_hit, r_n_cinv_ops, r_n_fill_total);
-	       end
-	  end
-     end // always_ff
-`endif
 
 `ifdef VERILATOR
    /* port-2 outcome accounting (sim only): what each pass that cache_accesses

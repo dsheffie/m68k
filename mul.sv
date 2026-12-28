@@ -43,7 +43,7 @@ module mul(clk,
    input logic [W-1:0] src_A;
    input logic [W-1:0] src_B;
    input logic [`LG_ROB_ENTRIES-1:0] rob_ptr_in;
-   /* SPARC: rd (the low word) and whether icc is written, carried to the
+   /* rd (the low word) and whether icc is written, carried to the
     * writeback like the ROB pointer */
    input logic [`LG_PRF_ENTRIES-1:0] dst_ptr_in;
    input logic 			     dst_val_in;

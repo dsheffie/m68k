@@ -1,7 +1,7 @@
 /* The Quadra 800 board for ooo_core --m68k --q800 (docs/FE68K.md, Milestone 2,
  * B1 / B2): q800sim's q800_t (~/code/q800sim q800.cc: VIA1 / VIA2, the SCC,
  * the ESP and its disks, the SONIC, the built-in video), hosted by the
- * testbench as top.cc hosted ss10sim's sun4m_t.  q800sim's types (state_t,
+ * testbench.  q800sim's types (state_t,
  * bus_t, esp_t, escc_t, scsi_dev_t, ...) collide with this tree's, so they
  * stay behind this interface: m68k_board.cc and the q800sim objects are built
  * with the Makefile's Q8_FLAGS (the renames).

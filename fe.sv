@@ -128,7 +128,7 @@
  * be_arch_csp at every queue clear) and the rdg / wrg replay index r_gidx
  * (be_gidx_valid / be_gidx / be_gidx_pc), matched to a millicode lane at
  * that pc.  S6: be_exc_req / be_exc_pc are the zero-divide assist's, the
- * rest of be_exc_* (the SPARC trap injection) unused. */
+ * rest of be_exc_* unused. */
 module fe(clk,
 	      reset,
 	      m68k_mode,
@@ -191,7 +191,6 @@ module fe(clk,
 	      ifill_drained,
 	      l2_drop_req,
 	      l2_drop_addr,
-	      l2_drop_line,
 	      l2_drop_done,
 	      /* the retired-branch report (the l1i's in uisa mode) */
 	      branch_pc_valid,
@@ -297,7 +296,6 @@ module fe(clk,
    input logic [127:0] ifill_rsp_data;
    input logic 	      l2_drop_req;
    input logic [`PA_WIDTH-1:0] l2_drop_addr;
-   input logic 	      l2_drop_line;
    /* W2c: the L1I has walked the drop (a pulse; the L2 waits for it) */
    output logic 	      l2_drop_done;
    input g_mmu_regs_t g_mmu_regs;
@@ -353,7 +351,7 @@ module fe(clk,
 					  input int ack, input int rsp_valid, input int rsp_fault,
 					  input int rsp_mmusr, input int rsp_pa);
    /* FETCH-L2: an L1I drop from the L2 (a line, or its 128-byte block) */
-   import "DPI-C" function void fe68k_l2_drop(input int addr, input int line);
+   import "DPI-C" function void fe68k_l2_drop();
    /* F1: the RTL L1I's answer to last tick's lookup, before fe68k_tick */
    import "DPI-C" function void fe68k_l1i_rsp(input int hit, input int w0, input int w1, input int w2, input int w3,
 					     input int evict, input int inv_n, input int drop_n, input int tr, input int pa);
@@ -1400,7 +1398,7 @@ module fe(clk,
 	      .fill_addr({r_ifq_addr[0][31:4], 4'd0}), .fill_data(ifill_rsp_data),
 	      .inv_valid(m68k_mode & r_inv_valid), .inv_op(r_inv_op), .inv_addr(r_inv_addr),
 	      .inv_8k(g_mmu_regs.tc[14]),
-	      .drop_valid(m68k_mode & l2_drop_req), .drop_addr(32'(l2_drop_addr)), .drop_line(l2_drop_line), .drop_done(l2_drop_done), .inv_done(w_l1i_inv_done),
+	      .drop_valid(m68k_mode & l2_drop_req), .drop_addr(32'(l2_drop_addr)), .drop_done(l2_drop_done), .inv_done(w_l1i_inv_done),
 	      .st_evict(w_l1i_evict), .st_inv_n(w_l1i_inv_n), .st_drop_n(w_l1i_drop_n));
    /* F3c: the BTB and the TAGE, looked up with the L1I */
    bp68k bp(.clk(clk), .reset(reset),
@@ -4987,7 +4985,7 @@ module fe(clk,
 	/* FETCH-L2: the L2's L1I drops reach the model's L1I */
 	if(m68k_mode & !reset & l2_drop_req)
 	  begin
-	     fe68k_l2_drop(int'(l2_drop_addr), l2_drop_line ? 1 : 0);
+	     fe68k_l2_drop();
 	  end
 `ifndef ENABLE_FOLD
 	/* (the RTL has no folding: machine.vh ENABLE_FOLD; top.cc --no-fold 0 asks

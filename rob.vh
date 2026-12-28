@@ -8,7 +8,7 @@ typedef struct packed {
    logic       faulted;
    logic       is_ii;
    logic       is_fpe;   /* FP exception (FPE, cause 15): denorm/enabled IEEE flag */
-   logic       fp_set_flags; /* completed on FP port 2 (arith/cmp/cvt): update FCSR Cause/Flags at retire */
+   logic       fp_set_flags; /* completed on FP port 2 (arith/cmp/cvt): update fflags at retire */
    logic       overflow;
    logic       trap;
    logic       is_bad_addr;
@@ -21,8 +21,8 @@ typedef struct packed {
    logic       valid_dst;
    logic       valid_fp_dst;   /* dst is an FP physical reg (free into the FP free list at retire) */
    logic       valid_fcr_dst;  /* dst is an FCR (FP cond-code) physical reg; pdst/old_pdst hold the FCR ptr */
-   logic       valid_flags_dst;   /* SPARC: writes icc (icc_pdst, the icc rename) */
-   logic [(`LG_PRF_ENTRIES-1):0] ldst;   /* int: the flat windowed arch index */
+   logic       valid_flags_dst;   /* writes NZVC (icc_pdst, the icc rename) */
+   logic [(`LG_PRF_ENTRIES-1):0] ldst;   /* int: the arch register */
 
    /* Renamed srcA pointer + its architectural name, captured at ALLOC.  With pdst
     * below this makes the retire trace self-checking for renaming: a consumer whose
@@ -56,8 +56,8 @@ typedef struct packed {
    br_type_t 			 br_type;
    logic 			 take_br;
    logic br_go;   /* a branch: its jump is made, even to the next pc (T0 trace; take_br: target != npc) */
-   logic			 is_cache;   /* MIPS CACHE op (serializing flush) */
-   cache_act_t		 cache_act;  /* what the CACHE op does at retire (machine.vh) */
+   logic			 is_cache;   /* a cache op (serializing flush) */
+   cache_act_t		 cache_act;  /* what the cache op does at retire (machine.vh) */
    ucache_t		 ucache;     /* uisa cpush / cinv (CA_UISA) */
    logic [(`MEM_WIDTH-1):0]	 data;
    logic [8:0]			 opcode;
@@ -221,8 +221,8 @@ typedef struct packed {
    logic 		  pred;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    logic		    misaligned;
-   logic		    bad_va;       /* i-side AdEL: mipsseg bad_perms (access-level / VA out-of-range) */
-   logic		    tlb_miss;     /* instruction_access_exception (mmu has the FSR fields) */
+   logic		    bad_va;       /* i-side: a bad fetch address */
+   logic		    tlb_miss;     /* a fetch fault (mmu has its fields) */
    mmu_fault_t		    mmu;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] 	    fetch_cycle;
@@ -306,14 +306,14 @@ typedef struct packed {
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
    logic 		       fp_dst;   /* result writes the FP PRF (vs int) — for moves/FP loads */
-   /* FR=0 lwc1 merge: write only the fp_hi-selected 32b half of the load result,
-    * preserving the other half (fp_pres = the old 32b half read at issue). */
+   /* a half of an FP pair (fsethi / fsetlo): write only the fp_hi-selected
+    * 32b half, preserving the other half (fp_pres = the old 32b half read at issue). */
    logic 		       fp_merge;
    logic 		       fp_hi;
    logic [31:0]		       fp_pres;
    logic [(`MEM_WIDTH-1):0]    data;
    logic [(`M_WIDTH-1):0]      pc;   /* un-guarded for synth: store-tracer PC watchpoint (be birth catch) */
-   /* simple load (LW/LWU/LB/LBU/LH/LHU/LD/LWC1/LDC1): its LSU entry stays until
+   /* simple load (LW LB LBU LH LHU): its LSU entry stays until
     * the data returns, so the l1d may block it instead of replaying it */
    logic 		       lsu_hold;
    logic [`LG_MEM_SCHED_ENTRIES-1:0] lsu_idx;
@@ -324,20 +324,12 @@ typedef struct packed {
     * request/response of the other color belongs to a flushed era and is dropped
     * (commits are never dead and are exempt) */
    logic 		       restart_id;
-   /* SC/SCD commit: the reservation held at its address pass (write only if set) */
    /* load: plain stores older than it at issue (the l1d also checks its age-matrix row) */
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] lsu_older_st;
 `ifdef VERILATOR
    logic [63:0] 	       uuid;
 `endif
 } mem_req_t;
-
-typedef struct packed {
-   logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
-   logic [`LG_PRF_ENTRIES-1:0] src_ptr;
-   logic 		       fp;     /* store data comes from the FP PRF (swc1/sdc1) */
-   logic 		       fp_hi;  /* FR=0 swc1: store the HIGH 32b half (odd reg) */
-} dq_t;
 
 typedef struct packed {
    logic [(`MEM_WIDTH-1):0] data;
@@ -350,12 +342,12 @@ typedef struct packed {
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
    logic 		       fp_dst;   /* result writes the FP PRF (vs int) */
-   logic 		       fp_merge; /* FR=0 lwc1: merge into the fp_hi half, preserve fp_pres */
+   logic 		       fp_merge; /* merge into the fp_hi half, preserve fp_pres */
    logic 		       fp_hi;
    logic [31:0]		       fp_pres;
    logic 		       bad_addr;
    logic 		       bus_err;    /* the bus answered with an error (MC): DBE */
-   mmu_fault_t		       mmu;        /* SRMMU fault (data = the VA) */
+   mmu_fault_t		       mmu;        /* a translation fault (data = the VA) */
    logic 		       lsu_hold;   /* echo of mem_req_t.lsu_hold */
    logic [`LG_MEM_SCHED_ENTRIES-1:0] lsu_idx;
    blk_code_t		       blk;        /* valid with core_mem_blk_valid */
@@ -366,14 +358,14 @@ typedef struct packed {
 
 
 
-/* SRMMU fault types (fault status register FT) */
+/* fault types (mmu_fault_t ft) */
 localparam logic [2:0] FT_NONE        = 3'd0;
 localparam logic [2:0] FT_INVALID     = 3'd1;
 localparam logic [2:0] FT_PROTECTION  = 3'd2;
 localparam logic [2:0] FT_PRIVILEGE   = 3'd3;
 localparam logic [2:0] FT_TRANSLATION = 3'd4;
 localparam logic [2:0] FT_BUS_ERROR   = 3'd5;   /* access bus error (a data_access_error) */
-/* (SRMMU reserved) a uisa guest-space translation fault; mmu.level is GFAULT_* */
+/* a uisa guest-space translation fault; mmu.level is GFAULT_* */
 localparam logic [2:0] FT_GUEST       = 3'd7;
 localparam logic [1:0] GFAULT_NONE    = 2'd0;
 localparam logic [1:0] GFAULT_WP      = 2'd1;   /* write to a TTR W region: UISA_TT_GACCESS */

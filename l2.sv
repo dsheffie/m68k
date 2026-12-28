@@ -50,7 +50,7 @@ module l2(clk,
 	  cache_hits,
 	  cache_accesses,
 
-	  // DMA-coherence snoop (from henry's snoop FIFO): invalidate one L2 line per request.
+	  // DMA-coherence snoop (from the SoC's snoop FIFO): invalidate one L2 line per request.
 	  snoop_req_valid,
 	  snoop_req_addr,
 	  snoop_req_ack,
@@ -65,10 +65,9 @@ module l2(clk,
 	  probe_dirty,
 	  probe_data,
 
-	  // R10000 block op: invalidate the block in the L1I
+	  // drop a line from the L1I
 	  l1i_blk_inv_req,
 	  l1i_blk_inv_addr,
-	  l1i_blk_inv_line,
 	  l1i_blk_inv_done
 	  );
 
@@ -106,8 +105,7 @@ module l2(clk,
     *  - before it replaces or invalidates an entry with pi set, for any reason (the
     *    tag RAM keeps the old tag when an entry is invalidated, so the drop names
     *    the right line even then; a flush leaves pi for the next access to drop);
-    *  - before an uncached store or atomic writes around a line the L1I may hold
-    *    (OBP patches code with the caches disabled, MCR.IE clear, and no FLUSH);
+    *  - before an uncached store or atomic writes around a line the L1I may hold;
     *  - with ENABLE_COHERENT_L1I, before an L1D fill of such a line (a line lives
     *    in the L1I XOR the L1D).
     * A line the L2 does not hold, or holds with pi clear, is in no L1I: an L1D
@@ -169,22 +167,17 @@ module l2(clk,
    input logic 		      probe_ack;
    input logic 		      probe_dirty;
    input logic [127:0] 	      probe_data;
-   /* the L1I is not covered by inclusion, so a block op also invalidates the block
-    * there: a pulse with the block's address on accepting it, and the L1D's answer
-    * waits for the L1I's done */
+   /* the L1I is not covered by inclusion: drop the line at l1i_blk_inv_addr (at every
+    * colour) from it -- the coherence drop before an L1D fill or write-around */
    output logic 	      l1i_blk_inv_req;
    output logic [`PA_WIDTH-1:0] l1i_blk_inv_addr;
-   /* with l1i_blk_inv_req: drop only the line at l1i_blk_inv_addr (at every colour),
-    * not its 128-byte block -- the coherence drop before an L1D fill or write-around,
-    * which concerns one line (a block op still clears the block) */
-   output logic 		      l1i_blk_inv_line;
    input logic 		      l1i_blk_inv_done;
    logic 		      r_probe_req, n_probe_req;
    logic [`PA_WIDTH-1:0]      r_probe_addr, n_probe_addr;
    logic [`L1D_N_COLOUR-1:0]  r_probe_colour, n_probe_colour;
    /* why the probe was sent (stats only): 0 L1I-miss eviction, 1 L1D-miss eviction of an
     * line (any colour), 2 alias on a fill, 3 alias on an INVL, 4 alias on a PGDROP,
-    * 5 external WBINV snoop, 6 external DROP snoop, 7 R10000 block op, 8 uncached hit,
+    * 5 external WBINV snoop, 6 external DROP snoop, 8 uncached hit,
     * 9 coherent-L1I fill */
    logic [3:0] 		      r_probe_reason, n_probe_reason;
    logic 		      r_probed, n_probed;
@@ -229,35 +222,15 @@ module l2(clk,
    logic [127:0]       r_rty_data, n_rty_data;
    logic [5:0] 	       r_rty_opcode, n_rty_opcode;
    logic 	       r_rty_from_d, n_rty_from_d;
-   /* R10000 block op (MEM_BLK_*): acked on arrival, then IDLE launches its eight 16-byte
-    * lines one at a time and, once all eight are done and the L1I has invalidated the
-    * block (r_blk_l1i_done), answers the L1D.  r_blk_cnt = the next line (8 = all
-    * launched), r_blk_way = address bit 0, the index form's way select. */
-   logic 	       r_blk_pend, n_blk_pend;
-   logic [3:0] 	       r_blk_cnt, n_blk_cnt;
    logic 	       r_blk_l1i_req, n_blk_l1i_req;
    /* the CHECK_VALID_AND_TAG L1I drop (pi): requested and waiting, and done for
     * this request (as r_probe_req / r_probed for the L1D) */
    logic 	       r_idrop_wait, n_idrop_wait;
    logic 	       r_idropped, n_idropped;
-   logic 	       r_blk_l1i_done, n_blk_l1i_done;
    assign l1i_blk_inv_req = r_blk_l1i_req;
    logic [`PA_WIDTH-1:7] r_blk_addr, n_blk_addr;
    logic [2:0] 	       r_ci_lsel, n_ci_lsel;   /* the coherence drop's line in r_blk_addr */
-   logic 	       r_inv_line, n_inv_line;   /* the L1I drop in flight is that one line */
-   assign l1i_blk_inv_addr = {r_blk_addr, r_inv_line ? r_ci_lsel : 3'd0, 4'd0};
-   assign l1i_blk_inv_line = r_inv_line;
-   logic [5:0] 	       r_blk_op, n_blk_op;
-   logic 	       r_blk_way, n_blk_way;
-   function automatic logic is_blkop(logic [5:0] op);
-      begin
-`ifdef ENABLE_R10000
-	 is_blkop = (op == MEM_BLK_WBINV) | (op == MEM_BLK_INV) | (op == MEM_BLK_IDX);
-`else
-	 is_blkop = 1'b0;   /* never decoded: the sequencer synthesizes away */
-`endif
-      end
-   endfunction
+   assign l1i_blk_inv_addr = {r_blk_addr, r_ci_lsel, 4'd0};
 `ifdef VERILATOR
    logic [63:0]        r_snoop_hit, n_snoop_hit, r_snoop_dirty, n_snoop_dirty;
    logic [63:0]        r_pd_drop_n;   /* sim: [l2-pd-drop] print limiter */
@@ -309,7 +282,7 @@ module l2(clk,
 			     } flush_state_t;
 
    logic 	r_need_l1i,n_need_l1i,r_need_l1d,n_need_l1d;
-   /* An L1I-only flush (the I-side CACHE op) must NOT walk every L2 line -- the
+   /* An L1I-only flush (the I-side cache op) must NOT walk every L2 line -- the
     * I-cache is read-only and the D-side already writes its lines through to DRAM,
     * so the O(L2_size) writeback walk was pure waste (dominated the boot on a large
     * L2; TIP charged 95% of cycles to the cache-op PC). r_had_l1d = did THIS flush
@@ -372,7 +345,7 @@ module l2(clk,
    assign mem_req_opcode = r_fp ? 5'd4 : r_mem_opcode;
    /* An uncached op issues only from UNCACHE_LOAD/UNCACHE_STORE (MEM_WB reuses
     * UNCACHE_STORE for a cached writeback-through).  Everything else -- fills,
-    * evictions, CACHE-op writebacks -- is cached traffic, and a cached fill can be
+    * evictions, cache-op writebacks -- is cached traffic, and a cached fill can be
     * for a wrong-path load, so the SoC must not raise errors on it. */
    assign mem_req_uncached = (r_state == UNCACHE_LOAD) |
 			     ((r_state == UNCACHE_STORE) & (r_opcode != MEM_WB));
@@ -561,13 +534,6 @@ module l2(clk,
 	begin : g_pipe_no_sel_stage
 	   $error("L2_PIPE excludes L2_SEL_STAGE");
 	end
-`ifdef ENABLE_R10000
-      /* the block op's index form names a line by set + address bit 0, not by way */
-      if(L2_WAYS > 1)
-	begin : g_blk_idx_needs_one_way
-	   $error("ENABLE_R10000 (MEM_BLK_IDX) requires L2_WAYS == 1");
-	end
-`endif
    endgenerate
 
    /* replacement state, one word per set beside the tags (read at t_idx with them);
@@ -850,15 +816,14 @@ module l2(clk,
     * set.  r_store_data holds the PTE bits to set, in the entry's bus word. */
    wire 		w_mmu_rd = (r_src == 3'd2) && !r_is_uncache && (r_opcode == 6'd4);
    /* drop the resident line from the L1I first (pi): for anything but an L1I fill
-    * that hits it (which keeps it) and a block op (which clears the whole block in
-    * the L1I itself); without ENABLE_COHERENT_L1I an L1D fill may share it too */
-   wire 		w_idrop_need = w_ipres && !r_idropped && !is_blkop(r_opcode) &&
+    * that hits it (which keeps it); without ENABLE_COHERENT_L1I an L1D fill may share it too */
+   wire 		w_idrop_need = w_ipres && !r_idropped &&
 			       !(!r_from_d && !r_is_uncache && w_hit && (r_opcode == 6'd4))
 `ifndef ENABLE_COHERENT_L1I
 			       && !(r_from_d && !w_mmu_rd && !r_is_uncache && w_hit && (r_opcode == 6'd4))
 `endif
 			       ;
-   /* stage C2 alias (push, the R10000 PIdx scheme): an L1D request for a line the L1D
+   /* stage C2 alias (push): an L1D request for a line the L1D
     * holds at a DIFFERENT colour -- probe that copy out first (it comes back if dirty).
     * Only for ops whose line the L1D did not supply itself: a fill (LW), an invalidate
     * (INVL) and a page drop (PGDROP); WB/SW carry the L1D's own copy (colour == pidx).
@@ -871,8 +836,8 @@ module l2(clk,
 		  ((r_opcode == 6'd4) || (r_opcode == MEM_INVL) || (r_opcode == MEM_PGDROP));
 `endif
    /* an L1I fill of a line the L1D may hold (pd): probe it out of the L1D first,
-    * so a dirty copy -- an instruction the kernel just patched (SPARC flush) --
-    * is what the L1I gets.  (r9999's IRIX wrote the D-cache back in software.) */
+    * so a dirty copy -- an instruction the kernel just patched --
+    * is what the L1I gets. */
    wire w_ifill_pd = !r_from_d && !r_is_uncache && w_hit && w_pres[N_PIDX] && (r_opcode == 6'd4);
    wire 		w_need_wb = w_valid ? w_dirty : 1'b0;
    /* a walk read's R/M (U/M) update: OR the requested bits into the entry's bus
@@ -906,9 +871,6 @@ module l2(clk,
 				     pte_set(w_mmu_old[95:64], r_store_data[95:64]),
 				     pte_set(w_mmu_old[63:32], r_store_data[63:32]),
 				     pte_set(w_mmu_old[31:0], r_store_data[31:0])};
-   /* the block op's current line; the index form takes whatever line sits at the set */
-   wire [`PA_WIDTH-1:0] w_blk_line = {r_blk_addr, r_blk_cnt[2:0], 4'd0};
-   wire 		w_blk_hit = (r_opcode == MEM_BLK_IDX) ? w_valid : w_hit;
 
    /* L2_HIT_UNDER_MISS: one clean reload (an L1 LW or SW miss) may PARK.  CHECK_VALID_AND_TAG
     * issues its DRAM read from r_fp_* (which drive the DRAM port until the response) and
@@ -916,7 +878,7 @@ module l2(clk,
     * (one transaction per L2 set: formal/murphi/sdsparc_nb.m P1).  One DRAM transaction at
     * a time: a request that misses meanwhile is DEFERRED (r_def_*) on its first CHECK
     * visit, before it probes or changes anything, and replayed once the fill is done;
-    * flushes, snoops, retries, block ops, uncached and CACHE ops wait in IDLE.  The fill
+    * flushes, snoops, retries, uncached and cache ops wait in IDLE.  The fill
     * installs from IDLE (r_fp_data) and re-enters CHECK through WAIT_CLEAN_RELOAD, exactly
     * as a CLEAN_RELOAD would, answering its requester (r_fp_src) through the hit arm. */
 `ifdef L2_HIT_UNDER_MISS
@@ -1199,17 +1161,11 @@ module l2(clk,
 	     r_rty_data <= 128'd0;
 	     r_rty_opcode <= 6'd0;
 	     r_rty_from_d <= 1'b0;
-	     r_blk_pend <= 1'b0;
-	     r_blk_cnt <= 'd0;
 	     r_blk_addr <= 'd0;
-	     r_blk_op <= 6'd0;
-	     r_blk_way <= 1'b0;
 	     r_blk_l1i_req <= 1'b0;
-	     r_blk_l1i_done <= 1'b0;
 	     r_idrop_wait <= 1'b0;
 	     r_idropped <= 1'b0;
 	     r_ci_lsel <= 3'd0;
-	     r_inv_line <= 1'b0;
 `ifdef VERILATOR
 	     r_snoop_hit <= 64'd0;
 	     r_snoop_dirty <= 64'd0;
@@ -1257,17 +1213,11 @@ module l2(clk,
 	     r_rty_data <= n_rty_data;
 	     r_rty_opcode <= n_rty_opcode;
 	     r_rty_from_d <= n_rty_from_d;
-	     r_blk_pend <= n_blk_pend;
-	     r_blk_cnt <= n_blk_cnt;
 	     r_blk_addr <= n_blk_addr;
-	     r_blk_op <= n_blk_op;
-	     r_blk_way <= n_blk_way;
 	     r_blk_l1i_req <= n_blk_l1i_req;
-	     r_blk_l1i_done <= n_blk_l1i_done;
 	     r_idrop_wait <= n_idrop_wait;
 	     r_idropped <= n_idropped;
 	     r_ci_lsel <= n_ci_lsel;
-	     r_inv_line <= n_inv_line;
 `ifdef VERILATOR
 	     r_snoop_hit <= n_snoop_hit;
 	     r_snoop_dirty <= n_snoop_dirty;
@@ -1393,107 +1343,7 @@ module l2(clk,
 	r_cycle <= reset ? 'd0 : (r_cycle + 'd1);
      end
 
-`ifdef VERILATOR
-   // L2 line tracer (L2DBG): watch every boundary of the SCSI-descriptor cache
-   // line 0x083e4000 -- L1D->L2 stores/writebacks in (side 0), L2 fills from DRAM
-   // (side 2), and L2->DRAM evictions out (side 1).  Lets us see whether the L2
-   // faithfully passes the line or corrupts it between in and out.
-   import "DPI-C" function void l2_line_log(input int side,
-					    input longint unsigned pa,
-					    input longint unsigned d0,
-					    input longint unsigned d1,
-					    input int op,
-					    input int mask);
-   // decision log at CHECK_VALID_AND_TAG for the descriptor line: shows whether the
-   // op hit, whether the held line is dirty, and its current content w_d0.
-   import "DPI-C" function void l2_chk_log(input longint unsigned pa,
-					   input int whit, input int wvalid, input int wdirty,
-					   input int op,
-					   input longint unsigned d0lo, input longint unsigned d0hi);
-   reg r_l2wb_prev;
-   always_ff@(posedge clk)
-     begin
-	r_l2wb_prev <= reset ? 1'b0 : r_mem_req;
-     end
-   always_ff@(negedge clk)
-     begin
-	if(l1_mem_req_valid & r_req_ack & (l1_mem_req_addr[31:4] == 28'h083e400))
-	  begin
-	     l2_line_log(0, {{(64-`PA_WIDTH){1'b0}}, l1_mem_req_addr},
-			 l1_mem_req_store_data[63:0], l1_mem_req_store_data[127:64],
-			 {26'd0, l1_mem_req_opcode}, {16'd0, l1_mem_req_mask});
-	  end
-	if(r_mem_req & ~r_l2wb_prev & (r_addr[31:4] == 28'h083e400))
-	  begin
-	     l2_line_log(1, {{(64-`PA_WIDTH){1'b0}}, r_addr},
-			 r_mem_req_store_data[63:0], r_mem_req_store_data[127:64],
-			 {27'd0, r_mem_opcode}, {16'd0, r_store_mask});
-	  end
-	if(mem_rsp_valid & (r_addr[31:4] == 28'h083e400))
-	  begin
-	     l2_line_log(2, {{(64-`PA_WIDTH){1'b0}}, r_addr},
-			 mem_rsp_load_data[63:0], mem_rsp_load_data[127:64], 32'd0, 32'd0);
-	  end
-	if((r_state == CHECK_VALID_AND_TAG) & (r_saveaddr[31:4] == 28'h083e400))
-	  begin
-	     l2_chk_log({{(64-`PA_WIDTH){1'b0}}, r_saveaddr},
-			{31'd0, w_hit}, {31'd0, w_valid}, {31'd0, w_dirty},
-			{26'd0, r_opcode}, w_d0[63:0], w_d0[127:64]);
-	  end
-     end // always_ff
-`endif
 
-`ifdef VERILATOR
-   /* R10000 block-op statistics (sim): ops by kind, and what their lines found in the
-    * L2 -- a line hit, written back (its own dirty copy, or the L1D's via the probe),
-    * or dirty data discarded by Hit Invalidate S.  Probes are [BISTAT] block_op. */
-   logic [63:0] r_bs_wbinv, r_bs_inv, r_bs_idx, r_bs_hit, r_bs_wb_l2, r_bs_wb_l1d, r_bs_drop_dirty;
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_bs_wbinv <= 'd0;
-	     r_bs_inv <= 'd0;
-	     r_bs_idx <= 'd0;
-	     r_bs_hit <= 'd0;
-	     r_bs_wb_l2 <= 'd0;
-	     r_bs_wb_l1d <= 'd0;
-	     r_bs_drop_dirty <= 'd0;
-	  end
-	else
-	  begin
-	     if(r_blk_l1i_req)
-	       begin
-		  r_bs_wbinv <= r_bs_wbinv + ((r_blk_op == MEM_BLK_WBINV) ? 64'd1 : 64'd0);
-		  r_bs_inv <= r_bs_inv + ((r_blk_op == MEM_BLK_INV) ? 64'd1 : 64'd0);
-		  r_bs_idx <= r_bs_idx + ((r_blk_op == MEM_BLK_IDX) ? 64'd1 : 64'd0);
-	       end
-	     if((r_state == CHECK_VALID_AND_TAG) && is_blkop(r_opcode) && t_wr_valid)
-	       begin
-		  r_bs_hit <= r_bs_hit + 64'd1;
-		  if(n_state == UNCACHE_WB_DRAIN)
-		    begin
-		       r_bs_wb_l1d <= r_bs_wb_l1d + (r_probe_dirty ? 64'd1 : 64'd0);
-		       r_bs_wb_l2 <= r_bs_wb_l2 + (r_probe_dirty ? 64'd0 : 64'd1);
-		    end
-		  else if(w_dirty || r_probe_dirty)
-		    begin
-		       r_bs_drop_dirty <= r_bs_drop_dirty + 64'd1;
-		    end
-	       end
-	  end
-     end // always_ff
-   final
-     begin
-	if((r_bs_wbinv | r_bs_inv | r_bs_idx) != 64'd0)
-	  begin
-	     $display("[BLKSTAT] ops: 0x17 hit-wbinv %0d, 0x13 hit-inv %0d, 0x03 index-wbinv %0d",
-		      r_bs_wbinv, r_bs_inv, r_bs_idx);
-	     $display("[BLKSTAT] lines: L2 hit %0d, written back %0d from the L2 + %0d from the L1D, dirty discarded (0x13) %0d",
-		      r_bs_hit, r_bs_wb_l2, r_bs_wb_l1d, r_bs_drop_dirty);
-	  end
-     end
-`endif
 
 `ifdef PRESEVICT_LOG
    /* (sim only, opt-in: ~1M lines per 100M Linux insns) log every L2 replacement of a line
@@ -1571,19 +1421,13 @@ module l2(clk,
 	n_rty_data = r_rty_data;
 	n_rty_opcode = r_rty_opcode;
 	n_rty_from_d = r_rty_from_d;
-	n_blk_pend = r_blk_pend;
-	n_blk_cnt = r_blk_cnt;
 	n_blk_addr = r_blk_addr;
-	n_blk_op = r_blk_op;
-	n_blk_way = r_blk_way;
 	n_blk_l1i_req = 1'b0;
-	n_blk_l1i_done = r_blk_l1i_done | l1i_blk_inv_done;
 	n_idrop_wait = r_idrop_wait;
 	n_idropped = r_idropped;
 	t_wr_ipres = 1'b0;
 	t_ipres = 1'b0;
 	n_ci_lsel = r_ci_lsel;
-	n_inv_line = r_inv_line;
 	n_probe_req = r_probe_req;
 	n_probe_addr = r_probe_addr;
 	n_probe_colour = r_probe_colour;
@@ -1764,7 +1608,7 @@ module l2(clk,
 			 n_cache_hits = r_cache_hits + 64'd1;
 		      end
 		 end
-	       else if(!w_pipe_empty && (n_flush_req || snoop_req_valid || r_rty_pend || r_blk_pend ||
+	       else if(!w_pipe_empty && (n_flush_req || snoop_req_valid || r_rty_pend ||
 					 (l1_mem_req_valid && !w_s0_fast)))
 		 begin
 		    /* L2_PIPE: the pipeline empties before the state machine takes
@@ -1791,7 +1635,7 @@ module l2(clk,
 	       else if(snoop_req_valid)
 		 begin
 		    /* DMA-coherence snoop: the SCSI DMA engine wrote this line to DRAM
-		     * behind the CPU caches, and IRIX can't invalidate r9999's (hidden)
+		     * behind the CPU caches, and software can't invalidate the (hidden)
 		     * L2.  Synthesize a MEM_INVL so CHECK_VALID_AND_TAG drops the now-
 		     * stale L2 copy (a subsequent L1 miss then refetches fresh DRAM).
 		     * Priority above the L1 request; the L1 holds its req one more cycle. */
@@ -1829,31 +1673,6 @@ module l2(clk,
 		    n_rty_pend = 1'b0;
 		    n_state = UNCACHE_LOAD;
 		 end
-	       else if(r_blk_pend && r_blk_cnt[3])
-		 begin
-		    /* all eight lines done: answer once the L1I has the block invalidated */
-		    if(r_blk_l1i_done)
-		      begin
-			 n_blk_pend = 1'b0;
-			 n_rsp_valid = 1'b1;
-		      end
-		 end
-	       else if(r_blk_pend)
-		 begin
-		    /* the next line of a block op.  The index form (0x03) names a set, not
-		     * a line: the way bit stands in for the top index bit, so the kernel's
-		     * sweep of both ways over half the reported size covers every set as
-		     * long as Config reports at least this L2's size. */
-		    t_idx = (r_blk_op == MEM_BLK_IDX) ? {r_blk_way, w_blk_line[LG_L2_LINES+2:4]} :
-			    w_blk_line[LG_L2_LINES+3:4];
-		    n_tag = w_blk_line[`PA_WIDTH-1:LG_L2_LINES+4];
-		    n_addr = w_blk_line;
-		    n_saveaddr = w_blk_line;
-		    n_opcode = r_blk_op;
-		    n_from_d = 1'b0;
-		    n_blk_cnt = r_blk_cnt + 4'd1;
-		    n_state = WAIT_FOR_RAM;
-		 end
 	       else if(l1_mem_req_valid && w_s0_fast)
 		 begin
 		    if(w_s0_ok)
@@ -1868,20 +1687,7 @@ module l2(clk,
 		 begin
 		    /* only an accepted request names the requester (a NACK retry keeps its own) */
 		    n_src = l1_mem_req_src;
-		    if(is_blkop(l1_mem_req_opcode))
-		      begin
-			 /* R10000 block op: take it; the r_blk_pend arm above runs its lines */
-			 n_req_ack = 1'b1;
-			 n_blk_pend = 1'b1;
-			 n_blk_cnt = 4'd0;
-			 n_blk_l1i_req = 1'b1;
-			 n_blk_l1i_done = 1'b0;
-			 n_blk_addr = l1_mem_req_addr[`PA_WIDTH-1:7];
-			 n_inv_line = 1'b0;   /* a block op clears the whole block */
-			 n_blk_way = l1_mem_req_addr[0];
-			 n_blk_op = l1_mem_req_opcode;
-		      end
-		    else if(w_l2_cacheable == 1'b0)
+		    if(w_l2_cacheable == 1'b0)
 		      begin
 			 /* L2 inclusive of L1: always look the line up first; on an
 			  * uncached hit, evict (write back if dirty) + invalidate before
@@ -1935,7 +1741,6 @@ module l2(clk,
 			 n_blk_l1i_req = 1'b1;
 			 n_blk_addr = {w_tag, t_idx[LG_L2_LINES-1:3]};
 			 n_ci_lsel = t_idx[2:0];
-			 n_inv_line = 1'b1;
 			 n_idrop_wait = 1'b1;
 		      end
 		    else if(l1i_blk_inv_done)
@@ -1950,7 +1755,7 @@ module l2(clk,
 		 begin
 		    /* an uncached access to a line the L1D may hold (pd): probe it out first,
 		     * as before any other drop -- else the L2 drops a line the L1D keeps
-		     * (inclusion broken: a later block op or snoop never finds it) and a
+		     * (inclusion broken: a later snoop never finds it) and a
 		     * dirty L1D copy is not what the uncached op sees.  The arm below then
 		     * writes back whichever copy is dirty.  Stay put until the ack. */
 		    n_probe_req = 1'b1;
@@ -2022,48 +1827,6 @@ module l2(clk,
 			 n_probe_data = probe_data;
 		      end
 		 end
-	       else if(is_blkop(r_opcode))
-		 begin
-		    /* one line of a block op: the WBINV snoop (0x17, 0x03) or the DROP
-		     * snoop (0x13) below -- probe out any L1D copy, write back a dirty
-		     * line unless dropping, invalidate -- then back to IDLE for the next
-		     * line (IDLE answers the L1D after the last). */
-		    if(w_blk_hit && w_pres[N_PIDX] && !r_probed)
-		      begin
-			 n_probe_req = 1'b1;
-			 n_probe_addr = {w_tag, t_idx, 4'd0};
-			 n_probe_colour = w_pres[N_PIDX-1:0];
-			 n_probe_reason = 4'd7;
-			 if(r_probe_req && probe_ack)
-			   begin
-			      n_probe_req = 1'b0;
-			      n_probed = 1'b1;
-			      n_probe_dirty = probe_dirty;
-			      n_probe_data = probe_data;
-			   end
-		      end
-		    else if(w_blk_hit && (r_opcode != MEM_BLK_INV) && (w_dirty || r_probe_dirty))
-		      begin
-			 t_wr_valid = 1'b1; t_valid = 1'b0;
-			 t_wr_dirty = 1'b1; t_dirty = 1'b0;
-			 n_mem_req_store_data = r_probe_dirty ? r_probe_data : w_d0;
-			 n_addr = {w_tag, t_idx, 4'd0};
-			 n_mem_opcode = 5'd7;
-			 n_store_mask = 16'hffff;
-			 n_mem_req = 1'b1;
-			 n_got_mem_rsp_valid = 1'b0;
-			 n_state = UNCACHE_WB_DRAIN;   /* drain + turnaround, then the next line */
-		      end
-		    else
-		      begin
-			 if(w_blk_hit)
-			   begin
-			      t_wr_valid = 1'b1; t_valid = 1'b0;
-			      t_wr_dirty = 1'b1; t_dirty = 1'b0;
-			   end
-			 n_state = IDLE;
-		      end
-		 end
 	       else if(r_opcode == MEM_INVL)
 		 begin
 		    /* CACHE-Invalidate: drop the L2 line if present, then ack.
@@ -2075,8 +1838,8 @@ module l2(clk,
 		     * DRAM, then ack.  Route the writeback through UNCACHE_WB_DRAIN
 		     * (NOT straight to a store) so the mem_req turnaround gap runs --
 		     * without it the AXI master's WAIT can't fall to IDLE and the bus
-		     * DEADLOCKS on silicon (the wirepda class; henry_tb DRAM acks
-		     * instantly so sim missed it).  UNCACHE_WB_TURNAROUND acks when
+		     * DEADLOCKS on silicon (a testbench whose DRAM acks
+		     * instantly misses it).  UNCACHE_WB_TURNAROUND acks when
 		     * r_opcode==MEM_INVL. */
 		    if(w_hit)
 		      begin
@@ -2185,8 +1948,8 @@ module l2(clk,
 	       else if(r_opcode == MEM_SNOOP_INVL)
 		 begin
 		    /* DMA-coherence snoop discard: the SCSI DMA overwrote DRAM for this
-		     * line behind the caches, and IRIX (in-order R4x00 model) never issues
-		     * a CACHE op for a buffer it didn't touch -- so a speculatively-cached
+		     * line behind the caches, and software never issues
+		     * a cache op for a buffer it didn't touch -- so a speculatively-cached
 		     * stale L2 copy would survive.  Drop it WITHOUT a writeback: DRAM now
 		     * holds the fresh DMA data, so writing a stale L2 copy back (as MEM_INVL
 		     * does) would clobber it.  A dirty stale copy is a recycled prior-owner
@@ -2343,9 +2106,8 @@ module l2(clk,
 		    /* Evict the resident line only if it is BOTH valid and dirty
 		     * (w_need_wb). A bare w_dirty test wrote back lines that a prior
 		     * MEM_WB left valid=0/dirty=1 (MEM_WB clears valid but not dirty,
-		     * unlike MEM_INVL) -> a stale copy clobbered the SCSI-DMA descriptor
-		     * in DRAM (armed {08398f80,0x40} regressed to {883e4800,0}) -> IRIX
-		     * XFS panic. The CLEAN_RELOAD fill site already defends the same leak. */
+		     * unlike MEM_INVL) -> a stale copy clobbered a DMA descriptor
+		     * in DRAM. The CLEAN_RELOAD fill site already defends the same leak. */
 		    if(w_need_wb || r_probe_dirty)
 		      begin
 			 /* a dirty L1D copy (returned by the probe) is newer than the L2's */
@@ -2589,11 +2351,6 @@ module l2(clk,
 		    n_state = IDLE;
 		    n_snoop_done = 1'b1;
 		 end
-	       else if(is_blkop(r_opcode))
-		 begin
-		    /* a block op line's writeback drained: IDLE runs the next line, or answers */
-		    n_state = IDLE;
-		 end
 	       else
 		 begin
 		    /* re-issue the uncached op that the dirty-evict writeback preceded */
@@ -2632,18 +2389,6 @@ module l2(clk,
 		      (n_state == STORE_TURNAROUND) || (n_state == CLEAN_RELOAD));
      end // always_comb
 
-`ifdef DESC_TRACE
-   // TEMP sim-only trace: the IRIX t1/L0 INQUIRY descriptor page (PA 0x0841d000).
-   // Gated behind DESC_TRACE (was always-on under VERILATOR and spammed the boot).
-   always_ff @(posedge clk) begin
-      if(l1_mem_req_valid & (l1_mem_req_addr[35:12] == 24'h00841d))
-        $display("[desc l1->l2] op=%2d addr=%09x data=%08x", l1_mem_req_opcode,
-                 l1_mem_req_addr, l1_mem_req_store_data[31:0]);
-      if(mem_req_valid & (mem_req_addr[35:12] == 24'h00841d))
-        $display("[desc l2->dram] op=%2d addr=%09x data=%08x", mem_req_opcode,
-                 mem_req_addr, mem_req_store_data[31:0]);
-   end
-`endif
 `ifdef VERILATOR
    /* sim-only: cycles the L2 spends in each state, and how many times each is
     * entered (where an L1 request's latency goes) */

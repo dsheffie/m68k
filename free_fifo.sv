@@ -109,7 +109,7 @@ module free_fifo(clk,
 
 `ifdef VERILATOR
    /* debug only: a push of a register still live after this cycle's commits,
-    * in [n_ret_head, r_tail), is a double free (a %g0 writer frees the pdst it
+    * in [n_ret_head, r_tail), is a double free (an r0 writer frees the pdst it
     * commits this cycle); more than Q live entries means the pool's accounting broke */
    function automatic logic [W-1:0] entry(input logic [LG_Q:0] p);
       begin

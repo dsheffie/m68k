@@ -2,7 +2,7 @@
 `include "machine.vh"
 `include "fp_nan.vh"
 
-/* Unified iterative divider: MIPS integer div/divu/ddiv/ddivu + IEEE-754 FP
+/* Unified iterative divider: integer div / divu / rem / remu + IEEE-754 FP
  * divide + FP square root (SP/DP) on ONE restoring recurrence and ONE subtractor.
  *
  * Why: nu_divider (integer only) is 2.3K LUTs, almost all of it the CLZ trees and
@@ -54,7 +54,6 @@ module uni_divider(clk,
 		   fp_src_a,
 		   fp_src_b,
 		   fp_rm,
-		   fp_ns,
 		   fp_rob_ptr_in,
 		   fp_dst_ptr_in,
 		   fp_wb_slot_used,
@@ -98,8 +97,7 @@ module uni_divider(clk,
    input logic 	       fp_start;
    input logic [63:0]  fp_src_a;
    input logic [63:0]  fp_src_b;
-   input logic [1:0]   fp_rm;		/* FCSR.RM (0=RN 1=RZ 2=RP 3=RM) */
-   input logic 	       fp_ns;		/* FSR.NS: flush denormals to zero (fp_nan.vh fp_ftz) */
+   input logic [1:0]   fp_rm;		/* 0=RN 1=RZ 2=RP 3=RM */
    input logic [`LG_ROB_ENTRIES-1:0] fp_rob_ptr_in;
    input logic [`LG_PRF_ENTRIES-1:0] fp_dst_ptr_in;
    input logic 			     fp_wb_slot_used;
@@ -120,8 +118,7 @@ module uni_divider(clk,
 			     INT_WAITWB = 'd3,
 			     FP_NORM = 'd4,
 			     FP_ROUND = 'd5,
-			     FP_WAITWB = 'd6,
-			     FP_RSQRT2 = 'd7	/* rsqrt: restart as 1.0 / the rounded root */
+			     FP_WAITWB = 'd6
 			     } state_t;
    state_t r_state, n_state;
 
@@ -145,7 +142,6 @@ module uni_divider(clk,
    /* ---- FP metadata ---- */
    logic [`LG_PRF_ENTRIES-1:0] 	     r_fp_dst, n_fp_dst;
    logic [1:0] 			     r_rm, n_rm;
-   logic 			     r_ns, n_ns;
    logic 			     r_fmt, n_fmt;
    logic 			     r_fp_sign, n_fp_sign;
    logic signed [EW+2:0] 	     r_ebase, n_ebase;	/* biased result exponent (pre round-carry) */
@@ -154,10 +150,6 @@ module uni_divider(clk,
    logic 			     r_inv, n_inv;
    logic 			     r_dz, n_dz;
    logic 			     r_inden, n_inden;
-   /* ENABLE_MIPS4 rsqrt: r_rsqrt = the square-root pass of an rsqrt is running; its
-    * flags (inexact, invalid) are kept for the result of the divide pass */
-   logic 			     r_rsqrt, n_rsqrt;
-   logic [5:0] 			     r_ph1_flags, n_ph1_flags;	/* {denorm, fflags} */
    /* normalized significand + guard/round/sticky handed to the round/pack stage */
    logic [FW:0] 		     r_sig, n_sig;
    logic 			     r_gd, n_gd, r_rd, n_rd, r_sd, n_sd;
@@ -197,29 +189,10 @@ module uni_divider(clk,
     * FP unpack + special-case detection (from fpu_iter / fpu_mul), evaluated
     * on the INCOMING operands at fp_start and latched.
     * ===================================================================== */
-   /* The front end sees the incoming op, except in FP_RSQRT2, where it sees the
-    * divide pass of an rsqrt: 1.0 / the root just rounded into r_fp_y.  recip needs
-    * nothing here -- exec.sv hands it in as a divide of 1.0 by fs. */
-`ifdef ENABLE_MIPS4
-   wire        w_rs2 = (r_state == FP_RSQRT2);
-   wire        w_rs2_dbl = r_fmt;
-   wire        w_op_rsqrt = (fp_opcode == SP_RSQRT) || (fp_opcode == DP_RSQRT);
-   wire        w_is_sqrt_op = ~w_rs2 & ((fp_opcode == SP_SQRT) || (fp_opcode == DP_SQRT) || w_op_rsqrt);
-   wire        w_fmt_op     = w_rs2 ? w_rs2_dbl :
-			      ((fp_opcode == DP_DIV) || (fp_opcode == DP_SQRT) ||
-			       (fp_opcode == DP_RECIP) || (fp_opcode == DP_RSQRT));
-   /* FSR.NS: a denormal operand reads as a zero of its sign */
-   wire [63:0] w_in_a = w_rs2 ? (w_rs2_dbl ? 64'h3ff0000000000000 : 64'h000000003f800000) :
-			fp_ns ? fp_ftz(fp_src_a, w_fmt_op) : fp_src_a;
-   wire [63:0] w_in_b = w_rs2 ? r_fp_y : fp_ns ? fp_ftz(fp_src_b, w_fmt_op) : fp_src_b;
-`else
-   wire        w_op_rsqrt = 1'b0;
    wire        w_is_sqrt_op = (fp_opcode == SP_SQRT) || (fp_opcode == DP_SQRT);
    wire        w_fmt_op     = (fp_opcode == DP_DIV)  || (fp_opcode == DP_SQRT);
-   /* FSR.NS: a denormal operand reads as a zero of its sign */
-   wire [63:0] w_in_a = fp_ns ? fp_ftz(fp_src_a, w_fmt_op) : fp_src_a;
-   wire [63:0] w_in_b = fp_ns ? fp_ftz(fp_src_b, w_fmt_op) : fp_src_b;
-`endif
+   wire [63:0] w_in_a = fp_src_a;
+   wire [63:0] w_in_b = fp_src_b;
 
    wire        sgn_a = w_fmt_op ? w_in_a[63] : w_in_a[31];
    wire        sgn_b = w_fmt_op ? w_in_b[63] : w_in_b[31];
@@ -236,7 +209,7 @@ module uni_divider(clk,
    wire        b_is_nan = (exp_b == INF_EXP) & (frac_b != 'd0);
    wire        a_is_inf = (exp_a == INF_EXP) & (frac_a == 'd0);
    wire        b_is_inf = (exp_b == INF_EXP) & (frac_b == 'd0);
-/* SPARC NaN semantics (fp_nan.vh): IEEE quiet bit, operand NaN propagated quieted */
+/* NaN semantics (fp_nan.vh): IEEE quiet bit, operand NaN propagated quieted */
    wire        a_is_snan = fp_is_snan(w_in_a, w_fmt_op);
    wire        b_is_snan = fp_is_snan(w_in_b, w_fmt_op);
    /* FP1: a denormal operand is computed (no punt) */
@@ -245,17 +218,17 @@ module uni_divider(clk,
    /* result sign: div = a^b; sqrt = a (sqrt(-0)=-0) */
    wire        w_sign = w_is_sqrt_op ? sgn_a : (sgn_a ^ sgn_b);
 
-   wire [63:0] DEF_NAN = w_fmt_op ? SPARC_DNAN_D : SPARC_DNAN_S;
+   wire [63:0] DEF_NAN = w_fmt_op ? FP_DNAN_D : FP_DNAN_S;
    wire [63:0] inf_y  = w_fmt_op ? {w_sign, 11'h7ff, 52'd0} : {32'd0, w_sign, 8'hff, 23'd0};
    wire [63:0] zero_y = w_fmt_op ? {w_sign, 63'd0} : {32'd0, w_sign, 31'd0};
 
    /* DIV specials: 0/0 & inf/inf invalid; x/0 (x!=0) -> DZ + inf; inf/x -> inf;
-    * x/inf -> 0; nan -> sparc_nan */
+    * x/inf -> 0; nan -> fp_nan_result */
    wire        any_nan   = a_is_nan | b_is_nan;
    wire        div_dz    = ~a_is_nan & ~a_is_inf & ~b_is_nan & ~b_is_inf & b_is_zero & ~a_is_zero;
    wire        div_inv   = a_is_snan | b_is_snan | (a_is_zero & b_is_zero) | (a_is_inf & b_is_inf);
    wire        div_early = any_nan | a_is_inf | b_is_inf | a_is_zero | b_is_zero;
-   wire [63:0] div_early_y = any_nan ? sparc_nan(w_in_a, w_in_b, w_fmt_op)
+   wire [63:0] div_early_y = any_nan ? fp_nan_result(w_in_a, w_in_b, w_fmt_op)
 			   : ((a_is_zero & b_is_zero) | (a_is_inf & b_is_inf)) ? DEF_NAN
 			   : (a_is_inf | b_is_zero) ? inf_y
 			   : zero_y;
@@ -387,7 +360,6 @@ module uni_divider(clk,
 	r_is_32b <= n_is_32b;
 	r_fp_dst <= n_fp_dst;
 	r_rm <= n_rm;
-	r_ns <= n_ns;
 	r_fmt <= n_fmt;
 	r_fp_sign <= n_fp_sign;
 	r_ebase <= n_ebase;
@@ -396,8 +368,6 @@ module uni_divider(clk,
 	r_inv <= n_inv;
 	r_dz <= n_dz;
 	r_inden <= n_inden;
-	r_rsqrt <= n_rsqrt;
-	r_ph1_flags <= n_ph1_flags;
 	r_sig <= n_sig;
 	r_gd <= n_gd;
 	r_rd <= n_rd;
@@ -422,7 +392,6 @@ module uni_divider(clk,
 	n_is_32b = r_is_32b;
 	n_fp_dst = r_fp_dst;
 	n_rm = r_rm;
-	n_ns = r_ns;
 	n_fmt = r_fmt;
 	n_fp_sign = r_fp_sign;
 	n_ebase = r_ebase;
@@ -431,8 +400,6 @@ module uni_divider(clk,
 	n_inv = r_inv;
 	n_dz = r_dz;
 	n_inden = r_inden;
-	n_rsqrt = r_rsqrt;
-	n_ph1_flags = r_ph1_flags;
 	n_sig = r_sig;
 	n_gd = r_gd;
 	n_rd = r_rd;
@@ -473,12 +440,9 @@ module uni_divider(clk,
 		 begin
 		    n_is_fp = 1'b1;
 		    n_is_sqrt = w_is_sqrt_op;
-		    n_rsqrt = w_op_rsqrt;
-		    n_ph1_flags = 'd0;
 		    n_rob_ptr = fp_rob_ptr_in;
 		    n_fp_dst = fp_dst_ptr_in;
 		    n_rm = fp_rm;
-		    n_ns = fp_ns;
 		    n_fmt = w_fmt_op;
 		    n_fp_sign = w_sign;
 		    n_special = w_op_early | w_in_denorm;
@@ -567,38 +531,9 @@ module uni_divider(clk,
 	    end
 	  FP_ROUND:
 	    begin
-	       /* result registered by the round/pack flop below; advance to WB -- or, for
-		* the square-root pass of an rsqrt, to its divide pass */
-`ifdef ENABLE_MIPS4
-	       n_state = r_rsqrt ? FP_RSQRT2 : FP_WAITWB;
-`else
+	       /* result registered by the round/pack flop below; advance to WB */
 	       n_state = FP_WAITWB;
-`endif
 	    end
-`ifdef ENABLE_MIPS4
-	  FP_RSQRT2:
-	    begin
-	       /* the front end now sees 1.0 / r_fp_y (w_rs2): set up a divide exactly as
-		* fp_start does in IDLE, keeping rob/dst/rm */
-	       n_rsqrt = 1'b0;
-	       n_ph1_flags = {r_fp_denorm, r_fp_fflags};
-	       n_cnt = 'd0;
-	       n_q = 'd0;
-	       n_is_sqrt = 1'b0;
-	       n_fp_sign = w_sign;
-	       n_special = w_op_early | w_in_denorm;
-	       n_early_y = w_op_early_y;
-	       n_inv = w_op_inv;
-	       n_dz = w_op_dz;
-	       n_inden = w_in_denorm;
-	       n_ebase = w_div_ebase;
-	       n_opb = {{(W-FW-1){1'b0}}, sig_b};
-	       n_rem = {{(RW-FW-1){1'b0}}, sig_a};
-	       n_src = 'd0;
-	       n_last = r_fmt ? 'd55 : 'd26;
-	       n_state = flush ? FP_WAITWB : (w_op_early | w_in_denorm) ? FP_ROUND : ITER;
-	    end
-`endif
 	  FP_WAITWB:
 	    begin
 	       if(fp_wb_slot_used == 1'b0)
@@ -656,21 +591,12 @@ module uni_divider(clk,
    wire [63:0] norm_y = r_fmt ? {r_fp_sign, w_pack_exp[10:0], w_final_sig[51:0]}
 		              : {32'd0, r_fp_sign, w_pack_exp[7:0], w_final_sig[51:29]};
 
-   /* special/early result (NaN/Inf/zero/DZ-inf) bypasses the arithmetic pack;
-    * a denormal operand or an underflowing result raises E so the op traps. */
-   wire [63:0] w_y_arith = r_special ? r_early_y : w_overflow ? ovf_y : norm_y;
-   /* the unfinished_FPop punt (the same rule in interpret.cc fp_unfinished): any
-    * denormal operand, or a nonzero exact result below the smallest normal
-    * (tininess before rounding) */
-   wire        w_tiny = w_arith & w_rtiny;
-   /* FSR.NS: the operands arrive flushed, and a tiny result is a zero of its sign,
-    * underflowed and inexact */
-   wire        w_ftz = r_ns & w_tiny;
-   /* FP1: no punt */
+   /* special/early result (NaN/Inf/zero/DZ-inf) bypasses the arithmetic pack */
+   /* FP1: no punt: a denormal operand or result is computed */
    wire        w_denorm = 1'b0;
-   wire [63:0] w_y = w_ftz ? (r_fmt ? {r_fp_sign, 63'd0} : {32'd0, r_fp_sign, 31'd0}) : w_y_arith;
-   wire        w_f_inexact = (w_arith & (w_inexact | w_overflow)) | w_ftz;
-   wire [4:0]  w_fflags = {r_inv, r_dz, w_arith & w_overflow, (w_arith & w_underflow) | w_ftz, w_f_inexact};
+   wire [63:0] w_y = r_special ? r_early_y : w_overflow ? ovf_y : norm_y;
+   wire        w_f_inexact = w_arith & (w_inexact | w_overflow);
+   wire [4:0]  w_fflags = {r_inv, r_dz, w_arith & w_overflow, w_arith & w_underflow, w_f_inexact};
 
    logic [63:0] r_fp_y;
    logic [4:0] 	r_fp_fflags;
@@ -685,14 +611,8 @@ module uni_divider(clk,
 	  end
      end // always_ff@ (posedge clk)
    assign fp_y = r_fp_y;
-   /* rsqrt: the square-root pass's flags join the divide's (0 for every other op) */
-`ifdef ENABLE_MIPS4
-   assign fp_fflags = r_fp_fflags | r_ph1_flags[4:0];
-   assign fp_denorm = r_fp_denorm | r_ph1_flags[5];
-`else
    assign fp_fflags = r_fp_fflags;
    assign fp_denorm = r_fp_denorm;
-`endif
 
 `ifdef VERILATOR
    always_ff@(negedge clk)

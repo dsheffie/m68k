@@ -3,7 +3,7 @@
   Pipeline trace viewer: one line per retired instruction, or per uop
   under it for a core that splits instructions; time to the right.
   The layout follows the Pentium 4 pipetrace viewer shown in Doug Carmean's
-  2005 Cornell talk.  The code is our own.
+  2005 Cornell talk.  The code and the colors are our own.
 
   This file is a template.  The simulator copies it line by line and replaces
   the one line that declares the (empty) data array with the recorded trace.
@@ -16,7 +16,7 @@
 <title>Pipeline trace</title>
 <style>
   body     { margin: 0; height: 100vh; display: flex; flex-direction: column;
-             font: 13px sans-serif; color: #111; background: #d0d0d0; }
+             font: 13px sans-serif; color: #111; background: #f4f4f4; }
   #bar     { padding: 5px 8px; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
   #bar input  { width: 9em; font: 12px monospace; }
   #bar button { min-width: 2em; }
@@ -24,7 +24,7 @@
   #legend b    { display: inline-block; width: 13px; margin-right: 3px; text-align: center;
                  border: 1px solid; font: bold 12px monospace; }
   canvas   { display: block; width: 100%; }
-  #over    { height: 26vh; flex: none; cursor: crosshair; border-bottom: 4px solid #d0d0d0; }
+  #over    { height: 26vh; flex: none; cursor: crosshair; border-bottom: 4px solid #c8c8c8; }
   #detail  { flex: 1; min-height: 0; }
   #status  { padding: 3px 8px; font: 12px monospace; white-space: nowrap; overflow: hidden; }
   #tip     { position: fixed; display: none; pointer-events: none; white-space: pre; padding: 4px 7px;
@@ -52,40 +52,63 @@ var tableData = []
 <script>
 "use strict";
 
-/* Event letters.  Plain pipeline steps and miss handling are outlined; how the
-   access went (hit, miss, blocked, replay) and store data are solid. */
+/* Event letters.  There are too many for a color each: the color tells the
+   group and the letter tells the event.  The group colors were checked to stay
+   apart from each other, also for color-blind readers.  Red is for faults only.
+   The miss itself has black edges, to tell it from the later steps of that miss. */
+const PIPE = "#4a86fc", EXEC = "#e97d45", DONE = "#0e6226", HIT = "#1ba89d",
+      MISS = "#bc329f", BLOCKED = "#8f7202", STORE = "#752bd8";
 const EVENTS = {
-  F: {name: "fetched",                     color: "#404040"},
-  A: {name: "allocated",                   color: "#1a3fd0"},
-  Q: {name: "LSU entry",                   color: "#00708a"},
-  S: {name: "scheduled / issued",          color: "#a04a00"},
-  T: {name: "issued on the second ALU",    color: "#c06a00"},
-  K: {name: "wakeup",                      color: "#5a7000"},
-  C: {name: "completed",                   color: "#007020"},
-  R: {name: "retired",                     color: "#8020a0"},
-  H: {name: "L1D hit",                     color: "#008080", solid: true},
-  V: {name: "store-to-load forward",       color: "#2f9e44", solid: true},
-  M: {name: "L1D miss",                    color: "#d00020", solid: true},
-  O: {name: "leaves the miss queue",       color: "#d00020"},
-  E: {name: "line fill sent",              color: "#b02060"},
-  Y: {name: "uncached load sent",          color: "#7a4a30"},
-  P: {name: "miss data return",            color: "#e03000"},
-  J: {name: "fill reload pass",            color: "#a03070"},
-  L: {name: "L1D replay",                  color: "#d0409a", solid: true},
-  B: {name: "blocked: miss",               color: "#8a6a00", solid: true},
-  X: {name: "blocked: miss-queue store",   color: "#a05010", solid: true},
-  W: {name: "blocked: LSU store",          color: "#706020", solid: true},
-  D: {name: "blocked: LSU store data",     color: "#905848", solid: true},
-  U: {name: "blocked: uncached, waiting for the ROB head", color: "#504030", solid: true},
-  Z: {name: "store data",                  color: "#5068a0", solid: true}
+  F: {name: "fetched",                     color: PIPE},
+  A: {name: "allocated",                   color: PIPE},
+  Q: {name: "LSU entry",                   color: PIPE},
+  S: {name: "scheduled / issued",          color: EXEC},
+  T: {name: "issued on the second ALU",    color: EXEC},
+  K: {name: "wakeup",                      color: EXEC},
+  C: {name: "completed",                   color: DONE},
+  R: {name: "retired",                     color: DONE},
+  H: {name: "L1D hit",                     color: HIT},
+  V: {name: "store-to-load forward",       color: HIT},
+  M: {name: "L1D miss",                    color: MISS, edged: true},
+  O: {name: "leaves the miss queue",       color: MISS},
+  E: {name: "line fill sent",              color: MISS},
+  P: {name: "miss data return",            color: MISS},
+  J: {name: "fill reload pass",            color: MISS},
+  L: {name: "L1D replay",                  color: MISS},
+  Y: {name: "uncached load sent",          color: MISS},
+  B: {name: "blocked: miss",               color: BLOCKED},
+  X: {name: "blocked: miss-queue store",   color: BLOCKED},
+  W: {name: "blocked: LSU store",          color: BLOCKED},
+  D: {name: "blocked: LSU store data",     color: BLOCKED},
+  U: {name: "blocked: uncached, waiting for the ROB head", color: BLOCKED},
+  Z: {name: "store data",                  color: STORE}
 };
-const eventInfo = ch => EVENTS[ch] || {name: "unknown event", color: "#777"};
+/* A trace may rename or add letters: gen_html can write
+   var eventNames = {T: {name: "...", color: "#..."}, ...}
+   after tableData, for a core whose letters mean something else. */
+if(typeof eventNames === "object" && eventNames !== null) {
+  Object.assign(EVENTS, eventNames);
+}
+const UNKNOWN = {name: "unknown event", color: "#777"};
+const eventInfo = ch => EVENTS[ch] || UNKNOWN;
+
+/* Letter color: black or white, whichever has more contrast (WCAG luminance). */
+function inkOn(color) {
+  const g = document.createElement("canvas").getContext("2d");
+  g.fillStyle = color;                                // any CSS color reads back as #rrggbb
+  const [r, gr, b] = [1, 3, 5].map(i => Math.pow((parseInt(g.fillStyle.slice(i, i + 2), 16) / 255 + 0.055) / 1.055, 2.4));
+  return 0.2126 * r + 0.7152 * gr + 0.0722 * b > 0.179 ? "#000" : "#fff";
+}
+for(const e of [UNKNOWN, ...Object.values(EVENTS)]) {
+  e.ink = inkOn(e.color);
+}
 
 const HEAD = 20;                                      // height of the cycle number strip, pixels
 const ROW = 16;                                       // height of one instruction, pixels
 const ZOOMS = [0.25, 0.5, 1, 2, 3, 5, 8, 11, 16, 24]; // pixels per cycle
 const FONT = "12px monospace";
 const FAULT = "#d00000", FAULT_ROW = "#ffc8c8", MILLICODE = "#0060b0";
+const PAPER = "#fff", HEADER = "#ececec", GRID = "#e0e0e0", SELECTED = "#fff0a8";
 
 const el = id => document.getElementById(id);
 const over = el("over"), detail = el("detail"), tip = el("tip");
@@ -105,8 +128,13 @@ const recs = tableData.map(d => {
                faulted: d.faulted === 1 || d.uops.some(u => u.faulted === 1)};
   rec.uops = d.uops.map(u => {
     // Sort: JavaScript only orders object keys numerically below 2^32.
-    const ev = Object.entries(u.events).map(([c, ch]) => ({t: Number(c), ch: ch}));
-    ev.sort((a, b) => a.t - b.t);
+    // A value of several letters is several events in that cycle, in order;
+    // each gets an equal slice of the cycle (sub: its offset in cycles).
+    const ev = [];
+    Object.entries(u.events).forEach(([c, chs]) => {
+      [...chs].forEach((ch, k) => ev.push({t: Number(c), sub: k / chs.length, ch: ch}));
+    });
+    ev.sort((a, b) => a.t + a.sub - b.t - b.sub);
     if(ev.length) {
       base = Math.min(base, ev[0].t);
     }
@@ -281,7 +309,7 @@ function drawGrid(g, x0, width, height, t0, scale) {
   const ten = Math.pow(10, Math.ceil(Math.log10(minStep)));
   const step = [ten / 5, ten / 2, ten].find(s => s >= minStep);
   const phase = base % step;     // put gridlines on round absolute cycle numbers
-  g.fillStyle = "#c8c8c8";
+  g.fillStyle = HEADER;
   g.fillRect(x0, 0, width, HEAD);
   g.font = FONT;
   for(let k = Math.ceil((t0 + phase) / step); ; k++) {
@@ -289,7 +317,7 @@ function drawGrid(g, x0, width, height, t0, scale) {
     if(x > x0 + width) {
       break;
     }
-    g.fillStyle = "#a8a8b8";
+    g.fillStyle = GRID;
     g.fillRect(x, HEAD - 5, 1, height);
     g.fillStyle = "#111";
     g.fillText(String(base + t), x + 3, 14);
@@ -301,7 +329,7 @@ const overScaleY = () => Math.min(ROW, (oh - HEAD - 4) / Math.max(1, rows.length
 
 function drawOverviewImage() {
   const g = over.getContext("2d"), sx = overScaleX(), sy = overScaleY();
-  g.fillStyle = "#e4e4f4";
+  g.fillStyle = PAPER;
   g.fillRect(0, 0, ow, oh);
   drawGrid(g, 0, ow, oh, 0, sx);
   rows.forEach((r, i) => {
@@ -309,7 +337,7 @@ function drawOverviewImage() {
       return;                      // the uop rows below show it
     }
     const y = HEAD + i * sy, h = Math.max(1, sy * 0.7);
-    g.fillStyle = "#9090a0";
+    g.fillStyle = r.uop ? "#d4d4d4" : "#999";
     g.fillRect(r.first * sx, y + (h - 1) / 2, Math.max(1, (r.last - r.first) * sx), r.uop ? 1 : h);
     for(const e of r.ev) {
       g.fillStyle = eventInfo(e.ch).color;
@@ -332,30 +360,31 @@ function drawOverview() {
   const w = Math.max(6, Math.min(visCycs(), span + 1) * overScaleX());
   const h = Math.max(6, Math.min(visRows(), rows.length) * overScaleY());
   const x = Math.max(0, left) * overScaleX(), y = HEAD + topRow * overScaleY();
-  g.fillStyle = "rgba(40, 80, 255, 0.15)";
+  g.fillStyle = "rgba(0, 0, 0, 0.08)";
   g.fillRect(x, HEAD, w, oh);
-  g.strokeStyle = "#1030d0";
+  g.strokeStyle = "#111";
   g.lineWidth = 2;
   g.strokeRect(x + 1, y + 1, w - 2, h - 2);
 }
 
 /* Width of event k's box.  Too close to the next event for a letter: a bar. */
 function eventWidth(ev, k) {
-  const room = k + 1 < ev.length ? (ev[k + 1].t - ev[k].t) * pxPerCyc() : 99;
-  return room >= 8 ? Math.min(room, 12) : Math.max(2, pxPerCyc());
+  const room = k + 1 < ev.length ? (ev[k + 1].t + ev[k + 1].sub - ev[k].t - ev[k].sub) * pxPerCyc() : 99;
+  return room >= 8 ? Math.min(room, 12) : Math.max(2, Math.min(room, pxPerCyc()));
 }
 
 function drawEvent(g, ch, x, y, w) {
-  const info = eventInfo(ch);
+  const info = eventInfo(ch), box = w >= 8 ? w - 1 : w;   // a gap between letter boxes
   g.fillStyle = info.color;
-  g.fillRect(x, y + 1, w, ROW - 2);
+  g.fillRect(x, y + 1, box, ROW - 2);
+  if(info.edged) {
+    g.fillStyle = "#000";
+    g.fillRect(x, y + 1, box, 2);
+    g.fillRect(x, y + ROW - 3, box, 2);
+  }
   if(w >= 8) {
-    if(!info.solid) {
-      g.fillStyle = "#fff";
-      g.fillRect(x + 1, y + 2, w - 2, ROW - 4);
-    }
-    g.fillStyle = info.solid ? "#fff" : info.color;
-    g.fillText(ch, x + (w - charW) / 2, y + 12);
+    g.fillStyle = info.ink;
+    g.fillText(ch, x + (box - charW) / 2, y + 12);
   }
 }
 
@@ -371,11 +400,11 @@ function drawDetail() {
   const g = detail.getContext("2d");
   const firstRow = Math.floor(topRow), endRow = Math.min(rows.length, Math.ceil(topRow + visRows()));
   const rowY = i => HEAD + Math.round((i - topRow) * ROW);
-  g.fillStyle = "#e4e4f4";
+  g.fillStyle = PAPER;
   g.fillRect(0, 0, dw, dh);
   for(let i = firstRow; i < endRow; i++) {
     if(rows[i].n === selRec || rows[i].faulted) {
-      g.fillStyle = rows[i].n === selRec ? "#c4c4ff" : FAULT_ROW;
+      g.fillStyle = rows[i].n === selRec ? SELECTED : FAULT_ROW;
       g.fillRect(0, rowY(i), dw, ROW);
     }
   }
@@ -383,21 +412,21 @@ function drawDetail() {
   // Time side: cycle column, gridlines, then the events of the visible rows only.
   clipTo(g, textW, 0, dw - textW, dh);
   if(selCyc !== null) {
-    g.fillStyle = "#c4c4ff";
+    g.fillStyle = SELECTED;
     g.fillRect(cycToX(selCyc), HEAD, Math.max(2, pxPerCyc()), dh);
   }
   drawGrid(g, textW, dw - textW, dh, left, pxPerCyc());
   g.restore();
   clipTo(g, textW, HEAD, dw - textW, dh);
   g.font = "bold " + FONT;
-  g.strokeStyle = "#555";
+  g.strokeStyle = "#888";
   g.lineWidth = 1;
   g.setLineDash([4, 2]);
   for(let i = firstRow; i < endRow; i++) {
     const r = rows[i], y = rowY(i);
     if(!r.uop) {
       if(!r.rec.open) {                   // collapsed: a plain bar
-        g.fillStyle = "#8080a0";
+        g.fillStyle = "#999";
         g.fillRect(cycToX(r.first), y + 5, (r.last - r.first + 1) * pxPerCyc(), ROW - 10);
       }
       continue;
@@ -415,7 +444,7 @@ function drawDetail() {
       g.stroke();
     }
     r.ev.forEach((e, k) => {
-      const x = cycToX(e.t);
+      const x = cycToX(e.t + e.sub);
       if(x > textW - 24 && x < dw) {
         drawEvent(g, e.ch, x, y, eventWidth(r.ev, k));
       }
@@ -450,11 +479,11 @@ function drawDetail() {
       g.fillStyle = "#fff";
       g.fillText("!", pcX - 9.6, y);
     }
-    g.fillStyle = !below ? "#a00000" : u.mc ? MILLICODE : "#111";
+    g.fillStyle = !below ? "#111" : u.mc ? MILLICODE : "#444";
     g.fillText(below ? "  " + u.dis : r.rec.dis, disX, y);
   }
   g.restore();
-  g.fillStyle = "#c8c8c8";
+  g.fillStyle = HEADER;
   g.fillRect(0, 0, textW, HEAD);
   g.fillStyle = "#111";
   g.fillText("Record".padStart(recChars), 4, 14);
@@ -463,7 +492,7 @@ function drawDetail() {
   if(!recs.length) {
     g.fillText("The trace is empty.", textW + 20, HEAD + 30);
   }
-  g.fillStyle = "#808080";
+  g.fillStyle = "#c8c8c8";
   g.fillRect(textW - 4, 0, 3, dh);
 }
 
@@ -514,8 +543,8 @@ function hover(m) {
   }
   const rec = h.row.rec, u = h.row.uop, ev = h.row.ev;
   // k: last event starting at or left of the mouse; on: the mouse is on its box
-  const k = h.t === null ? -1 : ev.filter(e => cycToX(e.t) <= m.offsetX).length - 1;
-  const on = k >= 0 && m.offsetX < cycToX(ev[k].t) + eventWidth(ev, k);
+  const k = h.t === null ? -1 : ev.filter(e => cycToX(e.t + e.sub) <= m.offsetX).length - 1;
+  const on = k >= 0 && m.offsetX < cycToX(ev[k].t + ev[k].sub) + eventWidth(ev, k);
   const lines = ["record " + h.row.n + (u ? "  uuid " + u.uuid : ""), rec.pc + " " + rec.dis];
   if(!u) {
     lines.push(rec.uops.length + (rec.uops.length === 1 ? " uop" : " uops") + (rec.first >= 0 ?
@@ -640,7 +669,7 @@ function addLegend(mark, name, color, background, border) {
 for(const ch in EVENTS) {
   const e = EVENTS[ch];
   if(seen.has(ch) || !recs.length) {
-    addLegend(ch, e.name, e.solid ? "#fff" : e.color, e.solid ? e.color : "#fff", e.color);
+    addLegend(ch, e.name, e.ink, e.color, e.edged ? "#000 " + e.color : e.color);
   }
 }
 if(recs.some(r => r.faulted)) {

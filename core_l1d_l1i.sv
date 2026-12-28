@@ -241,7 +241,7 @@ module core_l1d_l1i(clk,
    
    input logic [127:0] 			  mem_rsp_load_data;
 
-   /* henry_soc taps.  The FP / FCR retire ports are the core's (core.sv).  The
+   /* SoC taps.  The FP / FCR retire ports are the core's (core.sv).  The
     * retiring loads' VAs are stubs: no core implements them, and they are tied
     * to zero so the SoC elaborates (they READ ZERO, they are not measurements).
     * Implement them for real before trusting any register that shows them. */
@@ -350,8 +350,8 @@ module core_l1d_l1i(clk,
    output logic			 l1d_flush_done;
    output logic			 l1i_flush_done;
    output logic			 l2_flush_done;
-   /* DMA-completion invalidate (henry SoC -> L1D, which forwards MEM_INVL to L2).
-    * Independent of the CPU CACHE-op handshake: the core never stalls on it, and
+   /* DMA-completion invalidate (SoC -> L1D, which forwards MEM_INVL to L2).
+    * Independent of the CPU cache-op handshake: the core never stalls on it, and
     * it must NOT pulse l1d flush_complete (that latches into the whole-cache flush
     * arbiter above and would falsely satisfy a pending CACHE_FLUSH). */
    /* Whole-cache flush request from the SoC (DMA completion).  Feeds the SAME
@@ -378,7 +378,7 @@ module core_l1d_l1i(clk,
     * was not cleaned before its DMA deposit, i.e. a coherence bug */
    output logic [15:0] 	 ext_flush_dirty_cnt;
    /* On-silicon flush diagnostics, readable over AXI even when the CORE is wedged
-    * (mips-axi reads registers on the ARM bus).  REQ != DONE counts => a flush is
+    * (the host reads registers on its own bus).  REQ != DONE counts => a flush is
     * outstanding, and [2:0] says which stage owns it.  Localising the L2 stall
     * cost three board deploys without this. */
    output logic [31:0]   dbg_flush;
@@ -421,7 +421,7 @@ module core_l1d_l1i(clk,
    logic 				  flush_pg_8k;     /* the page op's page is 8 KB (TC.P) */
    wire 				  l1d_flush_complete;
    wire 				  l1i_flush_complete;
-   /* per-line L1I invalidate (I-side CACHE ops), core <-> l1i only */
+   /* per-line L1I invalidate (I-side cache ops), core <-> l1i only */
    wire 				  w_flush_line_req_l1i, w_l1i_flush_line_complete;
    /* the l1i's own flush completions.  In m68k mode the l1i is not the
     * instruction source (fe's fetch port is; it holds no lines and is not
@@ -481,7 +481,7 @@ module core_l1d_l1i(clk,
    logic 	r_ext_cov,  n_ext_cov;       /* the IN-FLIGHT sequence started while pending */
    logic 	r_ext_done, n_ext_done;
    /* the ARM's whole-cache flush now runs through the CORE, like an IRQ (decode
-    * injects a serializing whole-L1D CACHE op; see core.sv ext_flush_req), so the
+    * injects a serializing whole-L1D cache op; see core.sv ext_flush_req), so the
     * caches are never flushed under live core traffic.  The sequencer's own
     * ext path below is no longer driven (r_ext_pend stays 0). */
    wire 	w_core_ext_done;
@@ -572,8 +572,7 @@ module core_l1d_l1i(clk,
    /* sticky latches for the flush handshake: flush_req_l1i/l1d and
     * l1i/l1d_flush_complete arrive as SINGLE-CYCLE pulses.  The old arbiter checked
     * each pulse only in one specific state, so a pulse that arrived when the arbiter
-    * was elsewhere (blast_icache32 fires CACHE ops back-to-back and timing drifts --
-    * e.g. ROB-16 / skid-off) was LOST -> arbiter never chained the L2 flush -> the
+    * was elsewhere was LOST -> arbiter never chained the L2 flush -> the
     * core's CACHE_FLUSH waited forever on l2_flush_complete -> boot deadlock.  Latch
     * the pulses so none is dropped; cleared at sequence end (FLUSH_L2 done). */
    logic 	r_req_l1i_l, n_req_l1i_l;
@@ -697,7 +696,7 @@ module core_l1d_l1i(clk,
 	    end
 	  GOT_L1D:
 	    begin
-	       /* L1I-only flush (the I-side CACHE op): DONE once the L1I is
+	       /* L1I-only flush (the I-side cache op): DONE once the L1I is
 		* invalidated.  Do NOT chain an L2 flush -- the I-cache is read-only
 		* and L2 is its refill source; flushing L2 here was wrong and the
 		* deadlock/O(n^2) source.  Return to IDLE and clear the latches. */
@@ -1024,8 +1023,8 @@ module core_l1d_l1i(clk,
    wire 		 w_probe_dirty;
    wire [127:0] 	 w_probe_data;
 
-   /* R10000 block op: the L2 has the L1I invalidate the block (l2.sv, l1i.sv) */
-   wire w_l1i_blk_inv_req, w_l1i_blk_inv_done, w_l1i_blk_inv_line;
+   /* the L2 has the L1I drop a line (l2.sv, l1i.sv) */
+   wire w_l1i_blk_inv_req, w_l1i_blk_inv_done;
    /* W2c: in m68k mode the L2's drop is done when fe's L1I has walked it */
    wire w_uisa_blk_inv_done, w_cxx_drop_done;
    assign w_l1i_blk_inv_done = m68k_mode ? w_cxx_drop_done : w_uisa_blk_inv_done;
@@ -1093,7 +1092,6 @@ module core_l1d_l1i(clk,
 	       .probe_data(w_probe_data),
 	       .l1i_blk_inv_req(w_l1i_blk_inv_req),
 	       .l1i_blk_inv_addr(w_l1i_blk_inv_addr),
-	       .l1i_blk_inv_line(w_l1i_blk_inv_line),
 	       .l1i_blk_inv_done(w_l1i_blk_inv_done)
 	       );
    
@@ -1332,7 +1330,6 @@ module core_l1d_l1i(clk,
 	      .flush_line_complete(w_l1i_flush_line_complete_raw),
 	      .blk_inv_req(w_l1i_blk_inv_req),
 	      .blk_inv_addr(w_l1i_blk_inv_addr),
-	      .blk_inv_line(w_l1i_blk_inv_line),
 	      .blk_inv_done(w_uisa_blk_inv_done),
 	      .flush_complete(w_l1i_flush_complete_raw),
 	      .restart_pc(restart_pc),
@@ -1454,7 +1451,6 @@ module core_l1d_l1i(clk,
 	       .ifill_rsp_data(w_l1_mem_load_data),
 	       .l2_drop_req(w_l1i_blk_inv_req),
 	       .l2_drop_addr(w_l1i_blk_inv_addr),
-	       .l2_drop_line(w_l1i_blk_inv_line),
 	       .l2_drop_done(w_cxx_drop_done),
 	       .g_mmu_regs(w_g_mmu_regs),
 	       .atc_flush(w_atc_flush),

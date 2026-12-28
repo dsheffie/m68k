@@ -5,8 +5,8 @@
 
 typedef enum logic [8:0]
   {
-   MFC1 = 'd42,
-   MTC1 = 'd43,
+   FGET = 'd42,
+   FSET = 'd43,
    LW = 'd44,
    LB = 'd45,
    LBU = 'd46,
@@ -15,39 +15,17 @@ typedef enum logic [8:0]
    SB = 'd49,
    SH = 'd50,
    SW = 'd51,
-   MTC1_MERGE = 'd70,
-   MFC1_MERGE = 'd71,
    NOP = 'd75,
-   LD = 'd88,
-   SD = 'd89,
    II = 'd118,
    IRQ = 'd119,
-   CHWB = 'd122,      /* CACHE D Hit-Writeback -- mem uop, dtlb-translated (mapped K2SEG buffers) */
-   CHWBINV = 'd123,   /* CACHE D Hit-Writeback-Invalidate -- mem uop */
-   CHINV = 'd124,     /* CACHE D Hit-Invalidate -- mem uop */
-   /* branch-and-link REGIMM variants (BGEZAL/BGEZALL already above) */
-   /* register/immediate traps (the immediate forms reuse these ops with
-    * srcB_valid=0 and compare against the sign-extended imm; TEQ/TNE reused) */
-   /* FP loads/stores */
-   LWC1,
-   SWC1,
-   LDC1,
-   SDC1,
-   CFC1,  /* move from FP control reg (FCR0=FIR / FCR31=FCSR) -> GPR */
-   CTC1,  /* move GPR -> FP control reg (FCR31=FCSR) */
-   DMTC1, /* 64-bit GPR -> FPR move (full reg, no sign-ext) */
-   DMFC1, /* 64-bit FPR -> GPR move (full reg) */
-   /* FP arithmetic (COP1) -- routed to the FP issue queue / fpu unit.
-    * Names match mipscore's fpu.sv (which fpu.sv references). */
+   /* FP arithmetic -- routed to the FP issue queue / fpu unit */
    SP_ADD,
    DP_ADD,
    SP_SUB,
    DP_SUB,
    SP_MUL,
    DP_MUL,
-   /* FP divide / sqrt: NOT implemented in hardware -- the fpu just raises the
-    * Unimplemented-Op (E) bit so they fault (FPE, ExcCode 15, FCSR.Cause.E) and
-    * the OS soft-float emulator handles them. */
+   /* FP divide / sqrt: the iterative divider (uni_divider.sv) */
    SP_DIV,
    DP_DIV,
    SP_SQRT,
@@ -63,21 +41,16 @@ typedef enum logic [8:0]
    DP_NEG,
    SP_MOV,
    DP_MOV,
-   /* FP branches (read the FCR condition-code bit; run in the int pipe) */
-   BC1T,
-   BC1F,
-   BC1TL,
-   BC1FL,
    /* FP converts -- single-cycle (fpu_f2i / fpu_i2f), share the FP writeback
     * port with the multi-cycle fpu via r_fp_wb_bitvec.  f2i = FP->int, i2f = int->FP. */
    TRUNC_W_S,  /* f2i, single src, W dst, RZ */
    TRUNC_W_D,  /* f2i, double src, W dst, RZ */
-   CVT_S_W,    /* i2f, W src, single dst, FCSR.RM */
-   CVT_D_W,    /* i2f, W src, double dst, FCSR.RM */
-   CVT_S_D,    /* f2f, double src -> single dst (narrow, FCSR.RM, E-trap on underflow/denorm) */
+   CVT_S_W,    /* i2f, W src, single dst, the FPCR's RM */
+   CVT_D_W,    /* i2f, W src, double dst, the FPCR's RM */
+   CVT_S_D,    /* f2f, double src -> single dst (narrow, the FPCR's RM, E-trap on underflow/denorm) */
    CVT_D_S,    /* f2f, single src -> double dst (widen, exact) */
    /* f2i->W with selectable rounding (ROUND/CEIL/FLOOR/CVT.W); rm carried in imm:
-    * imm[2]=1 -> FCSR.RM (CVT.W); else imm[1:0] = fixed rm (RN/RP/RM). src fmt by op. */
+    * imm[2]=1 -> the FPCR's RM (CVT.W); else imm[1:0] = fixed rm (RN/RP/RM). src fmt by op. */
    CVT_W_S,
    CVT_W_D,
    /* f2i->L (64-bit): ROUND/TRUNC/CEIL/FLOOR.L + CVT.L; same imm rm carrier
@@ -87,110 +60,15 @@ typedef enum logic [8:0]
    /* i2f from L (64-bit int -> float/double); src_long=1.  dst fmt by op. */
    CVT_S_L,
    CVT_D_L,
-   /* catch-all: any COP1 op not implemented in HW -> raise Unimplemented (E) like
-    * div/sqrt, so the OS soft-float emulator handles it instead of SIGILL. */
-   FP_UNIMPL,
-   /* Zero-compare branches decoded into their OWN uops so exec compares against a
-    * literal 0 instead of reading $zero through the PRF/forwarding network.
-    * `beqz rs' IS `beq rs,$zero' and `b lbl' IS `beq $0,$0', so today every one of
-    * them reads physreg 0 (measured: 10240 physreg-0 port-B reads in one ds hammer
-    * run).  These carry NO srcB, which removes that read, drops a source from the
-    * ALU scheduler's O(N^2) wakeup, and makes the branch immune to $zero
-    * corruption on the bypass.  BRA is `beq $0,$0' -- taken, no sources at all.
-    * APPENDED AT THE END ON PURPOSE: this enum mixes explicit 'dN entries with
-    * IMPLICIT ones, so inserting in the middle silently renumbers everything
-    * downstream (it collided with BLTZAL/BLTZALL/TGE when tried). */
-   /* Same treatment for the register-form traps.  GCC's divide-by-zero guard is
-    * exactly `teq'/`tne' against $zero (and the `break 0x7' that the SIGFPE
-    * signature fires), so these were reading physreg 0 on the operand that decides
-    * whether the trap fires.  TEQZ/TNEZ carry only the non-zero operand.
-    * teq $0,$0 / tne $0,$0 are degenerate and stay plain TEQ/TNE. */
-   /* Single-source bitwise complement.  `nor rd,rs,$0' is the canonical MIPS
-    * `not rd,rs'.  NOR(x,x) yields the same value without reading physreg 0,
-    * but still occupies TWO register read ports -- which defeats the point if
-    * we ever want to exploit single-reader uops to shrink the RF port count.
-    * NOT reads exactly one source. */
-   /* Overflow-CHECK forms of the trapping arithmetic: `add $0,rs,rt' and friends.
-    * These are documented MIPS idioms -- the result is discarded but Integer
-    * Overflow is STILL raised (the exception is independent of rd/rt; interpret.cc
-    * raises it before the gpr[] write), so they cannot be folded to NOP the way
-    * `addu $0,..' can -- that silently disarms the check.  Nor can they keep the
-    * trapping opcode: ADD & co. assert t_wr_int_prf, and with dst_valid=0 the dst
-    * field keeps its default of 0, which the (unguarded) bypass compares would then
-    * match against every concurrent $zero read.  The CHK forms keep the trap and
-    * have NO destination, so they are not int-PRF writers and can never present
-    * dst==0 to the bypass.  One per {overflow signal, operand-mux group}: the csa
-    * operand selects in exec.sv key off the opcode and MUST list these. */
-   /* Branch-LIKELY zero compares.  `beqzl rs' IS `beql rs,$0' and `bnezl rs' IS
-    * `bnel rs,$0', so they read physreg 0 exactly like the non-likely forms that
-    * BEQZ/BNEZ already fixed -- these were simply missed.  They matter in a
-    * workload the earlier measurements could not see: modern gcc emits NO
-    * branch-likely (0 in wc/dhrystone/hello), but big-csmith has 7942 of them,
-    * 514 with a $0 operand, and MIPSpro-built IRIX code uses them idiomatically
-    * -- IRIX being where this bug was first observed.
-    * Identical to BEQZ/BNEZ except t_mispred_br also asserts when NOT taken,
-    * which is how the likely form nullifies its delay slot. */
-   /* Zero-extended immediate load.  `ori rt,$0,imm' is how gas builds any constant
-    * that does not fit a signed 16-bit `li' -- measured 1935 static occurrences
-    * across wc+dhrystone+big-csmith+hello, the largest remaining physreg-0 reader
-    * after `move' was fixed.  MOVI cannot be reused: it SIGN-extends, so it is
-    * wrong whenever imm[15] is set.  Same uop serves `xori rt,$0,imm'. */
-   /* Single-source compare-against-zero forms of slt/sltu.
-    *   sltu rd,$0,rt  ==  (rt != 0)   -> SNEZ   (461 occurrences)
-    *   slt  rd,$0,rt  ==  (rt >  0)   -> SGTZ   (16)
-    *   slt  rd,rs,$0  ==  (rs <  0)   -> SLTZ   (0 measured; same arm, free)
-    * (sltu rd,rs,$0 is unsigned `< 0' -- statically 0 -> MOVI, no uop needed.) */
-   /* 32-bit negate, single source.  `subu rd,$0,rt' is `negu rd,rt' -- 6039 static
-    * occurrences across wc+dhrystone+big-csmith+hello, the last large physreg-0
-    * reader.  Result is sign-extended like SUBU. */
-   /* TRAPPING negate: `sub rd,$0,rt' (gas/objdump spell it `neg rd,rt').  Unlike
-    * NEG it can raise Integer Overflow -- but for exactly ONE input, rt ==
-    * INT_MIN, because -INT_MIN is not representable in 32 bits.  It is NOT
-    * "trap if negative": the overflow rule needs the result sign to differ from
-    * the minuend's, and with a $0 minuend only 0x80000000 does that.  So the
-    * whole overflow condition collapses to a single equality. */
    /* ARM-requested cache maintenance, injected by decode like an IRQ (see
     * core.sv ext_flush_req); the page's physical address rides in {jmp_imm, imm}.
     * Not architectural instructions: they never count as retired. */
    XFLUSH,       /* whole L1D then L2: write back + invalidate */
    XPG_WBINV,    /* one page, before a transfer: write back + invalidate (L1D, then L2) */
    XPG_INV,      /* one page, after a deposit: drop, no write back (L2, then L1D) */
-   /* ENABLE_MIPS4 (MIPS IV): rd = (rt != 0 / == 0) ? rs : rd.  srcA = rs, srcB = rd
-    * (renamed: the old rd), srcC = rt, read only as its physical register's zero flag */
-   /* ENABLE_MIPS4 (MIPS IV movt/movf): rd = (FCC[cc] == tf) ? rs : rd.  srcA = rs,
-    * srcB = rd (renamed: the old rd), the renamed FCC like BC1x (fcr_src_valid,
-    * fcr_src), cc in srcC (not renamed), tf in imm[0] */
-   MOVCI,
-   /* ENABLE_MIPS4 (MIPS IV movt/movf/movz/movn.fmt): fd = cond ? fs : fd.  srcA = fs,
-    * srcB = fd (renamed: the old fd); imm[5:4] = 0 FCC (imm[2:0] cc, imm[3] tf),
-    * 1 movz / 2 movn on GPR rt = srcC (int-renamed, read as its zero flag) */
-   FP_CMOV,
-   /* ENABLE_MIPS4 (MIPS IV COP1X): fd = fs*ft + fr / fs*ft - fr / -(fs*ft + fr) /
-    * -(fs*ft - fr).  NOT fused (R5000/R10000, IV ISA): the product is rounded first.
-    * srcA = fs, srcB = ft, srcC = fr (FP).  fpu.sv: a mul pass, then the rounded
-    * product goes round again through the adder FPU_LAT later. */
-   SP_MADD,
-   DP_MADD,
-   SP_MSUB,
-   DP_MSUB,
-   SP_NMADD,
-   DP_NMADD,
-   SP_NMSUB,
-   DP_NMSUB,
-   /* ENABLE_MIPS4 (MIPS IV): fd = 1/fs and 1/sqrt(fs) on the divider (uni_divider):
-    * recip is a divide of 1.0; rsqrt a square root, then 1.0 / the rounded root */
-   SP_RECIP,
-   DP_RECIP,
-   SP_RSQRT,
-   DP_RSQRT,
-   /* R10000 secondary-cache CACHE ops (decode_mips.sv r10k_cache_act CA_BLK_*): one
-    * mem uop each, carried to the L2 as MEM_BLK_* for the 128-byte block */
-   CHBWBINV,   /* 0x17 Hit WB-Inv S */
-   CHBINV,     /* 0x13 Hit Inv S */
-   CHBIDX,     /* 0x03 Index WB-Inv S */
-   /* ---- two ops the uisa front end emits (uisa_uop.sv), named for their
-    * SPARC origins: operand 2 = srcB_valid ? R[srcB] : the sign-extended
-    * immediate in {jmp_imm[15:0], imm} ---- */
+   /* ---- two ops the uisa front end emits (uisa_uop.sv): operand 2 =
+    * srcB_valid ? R[srcB] : the sign-extended immediate in
+    * {jmp_imm[15:0], imm} ---- */
    S_FLUSH,      /* serializing: I-cache coherence at rs1 + op2 */
    /* cas: one l1d RMW; store-buffer data {rd = swap value, rs2 = compare
     * value} */
@@ -209,7 +87,7 @@ typedef enum logic [8:0]
     *   operand 2 = srcB_valid ? R[srcB] : the 32-bit immediate in {jmp_imm, imm};
     *   the immediate is also always available on its own (bfinsi's descriptor,
     *   a branch's displacement, bx's field, a csr number).
-    * Loads and stores use the LSU's own ops (LB LBU LH LHU LW SB SH SW, as SPARC). */
+    * Loads and stores use the LSU's own ops (LB LBU LH LHU LW SB SH SW). */
    U_ALU,        /* single-cycle integer op (exec.sv uisa_alu) */
    U_MUL,        /* mul mulh mulhu: the multiplier, low or high word */
    U_DIV,        /* div divu rem remu: uni_divider (a zero divisor completes in the ALU) */
@@ -233,8 +111,7 @@ typedef enum logic [8:0]
    } opcode_t;
 
 /* uisa stop codes: a uisa run ends at a fault at the ROB head (core.sv ARCH_FAULT;
- * PSR.ET stays 0, so every one halts), with the code in the ROB data, as SPARC's
- * trap types were.  top.cc reports which. */
+ * every one halts), with the code in the ROB data.  top.cc reports which. */
 `define UISA_TT_IACCESS   8'h01   /* fetch fault */
 `define UISA_TT_ILLEGAL   8'h02   /* not a uisa encoding, or an op the core does not implement (decode_uisa.sv) */
 `define UISA_TT_MISALIGN  8'h07   /* a misaligned load or store (exec.sv mem pipe) */
@@ -332,10 +209,9 @@ function logic is_div(opcode_t op);
    return x;
 endfunction // is_div
 
-/* the stores the LSU holds until retirement and drains itself: all of them but
- * the CACHE ops (serializing, answered when done) */
+/* the stores the LSU holds until retirement and drains itself: SB SH SW */
 function logic is_lsu_store(opcode_t op);
-   return (op == SB) | (op == SH) | (op == SW) | (op == SD) | (op == SWC1) | (op == SDC1);
+   return (op == SB) | (op == SH) | (op == SW);
 endfunction
 
 function logic is_store(opcode_t op);
@@ -346,15 +222,6 @@ function logic is_store(opcode_t op);
      SH:
        x = 1'b1;
      SW:
-       x = 1'b1;
-     SD:
-       x = 1'b1;
-     SWC1:   /* FP stores are stores too -- exec.sv remaps SWC1->MEM_SW / SDC1->MEM_SD,
-              * but t_rob_tail.is_store and t_blocked_by_store use is_store() on the
-              * ORIGINAL op, so without these an sdc1/swc1 was is_store=0 in the ROB and
-              * did not block a younger load (FP interrupt-resume wedge suspect). */
-       x = 1'b1;
-     SDC1:
        x = 1'b1;
      default:
        x = 1'b0;
@@ -374,12 +241,6 @@ function logic is_load(opcode_t op);
      LHU:
        x = 1'b1;     
      LW:
-       x = 1'b1;
-     LD:
-       x = 1'b1;
-     LWC1:   /* FP loads are loads too (exec.sv remaps LWC1->MEM_LW / LDC1->MEM_LD) */
-       x = 1'b1;
-     LDC1:
        x = 1'b1;
      default:
        x = 1'b0;
@@ -401,7 +262,7 @@ typedef struct packed {
    logic [`LG_PRF_ENTRIES-1:0] srcC;
    logic 		       srcC_valid;
    logic 		       fp_srcC_valid;
-   logic [`LG_PRF_ENTRIES-1:0] srcD;        /* SPARC std: rd+1 (the low data word) */
+   logic [`LG_PRF_ENTRIES-1:0] srcD;        /* a second store-data register (cas's compare value) */
    logic 		       srcD_valid;
    logic [`LG_PRF_ENTRIES-1:0] dst;
    logic 		       dst_valid;
@@ -425,8 +286,8 @@ typedef struct packed {
    logic [`LG_ICC_PRF_ENTRIES-1:0] icc_src;
    logic [`LG_ICC_PRF_ENTRIES-1:0] icc_dst;
    logic 			    fcr_src_valid;
-   logic 			    flags_src_valid;   /* SPARC: srcC is the icc (flags RAT) */
-   logic 			    flags_dst_valid;   /* SPARC: dst also takes icc */
+   logic 			    flags_src_valid;   /* srcC is the NZVC version (flags RAT) */
+   logic 			    flags_dst_valid;   /* dst also takes NZVC */
    /* uisa X, renamed apart from NZVC (machine.vh LG_X_PRF_ENTRIES) */
    logic [`LG_X_PRF_ENTRIES-1:0]   x_src;
    logic [`LG_X_PRF_ENTRIES-1:0]   x_dst;
@@ -446,9 +307,9 @@ typedef struct packed {
    logic [5:0] 		    gfn;
    logic [1:0] 		    gsz;
    logic [2:0] 		    gform;
-   logic [3:0] 		    cond;              /* SPARC Bicc/FBfcc/Ticc condition */
-   logic 			    is_call;           /* SPARC call / jmpl rd=%o7 (return stack push) */
-   logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+4 / %o7+4, rd %g0 */
+   logic [3:0] 		    cond;              /* the condition of a b.<c> / sel.<c> / s.<c> */
+   logic 			    is_call;           /* a call (return stack push) */
+   logic 			    is_ret;            /* a ret */
    br_type_t 			    br_type;           /* uisa: control-transfer type (machine.vh) */
      
    logic [15:0] 	       imm;
@@ -567,8 +428,8 @@ typedef struct packed {
    logic 		       is_br;
    logic 		       is_mem;
    logic 		       is_store;
-   logic 		       is_cache;   /* MIPS CACHE op (serializing flush) */
-   cache_act_t 	       cache_act;  /* the CACHE op's retire-time action (machine.vh) */
+   logic 		       is_cache;   /* a cache op (serializing flush) */
+   cache_act_t 	       cache_act;  /* the cache op's retire-time action (machine.vh) */
    ucache_t 	       ucache;     /* uisa cpush / cinv (cache_act CA_UISA) */
    logic 		       is_fp;   /* compute FP op (routes to the FP issue queue) */
    logic [`LG_BPU_TBL_SZ-1:0]      bpu_idx;
@@ -577,7 +438,7 @@ typedef struct packed {
     * reports it, which frees the records before it */
    logic [5:0] 		       frec;
    logic [1:0] 	       usp;        /* uisa memory ops: the address space (uisa_pkg space: 0 h, 1 gd, 2 gp, 3 ga) */
-   mmu_fault_t 	       mmu;        /* instruction_access_exception: the FSR fields */
+   mmu_fault_t 	       mmu;        /* a fetch fault's fields */
 `ifdef VERILATOR
    logic [31:0] 	       clear_id;
    logic [31:0] 	       raw_insn;   /* the fetched word, for the co-sim checker (stale-L1I fetches) */

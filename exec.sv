@@ -26,9 +26,8 @@ module exec(clk, m68k_mode,
 	    gsr_s,
 	    rsto,
 	    reset,
-	    core_fcsr_we,
-	    core_fcsr_cause6,
-	    core_fcsr_flags5,
+	    core_fflags_we,
+	    core_fflags,
 `ifdef VERILATOR
 	    clear_cnt,
 `endif
@@ -111,11 +110,10 @@ module exec(clk, m68k_mode,
    output logic [`LG_ROB_ENTRIES-1:0] bwb_rob;
    output logic [`M_WIDTH-1:0] bwb_rob_data;
        
-   /* FSR update from retire: a retiring FPop sets cexc (its exceptions), ORs
-    * them into aexc and clears ftt */
-   input logic		      core_fcsr_we;
-   input logic [5:0]	      core_fcsr_cause6;  /* {E,V,Z,O,U,I} this op raised */
-   input logic [4:0]	      core_fcsr_flags5;  /* {V,Z,O,U,I} to OR into aexc */
+   /* the IEEE flags {NV,DZ,OF,UF,NX} the FP ops retiring this cycle raised, ORed
+    * into the fflags CSR */
+   input logic		      core_fflags_we;
+   input logic [4:0]	      core_fflags;
 
    
 
@@ -192,7 +190,7 @@ module exec(clk, m68k_mode,
    input logic [`LG_PRF_ENTRIES-1:0] mem_rsp_dst_ptr_in;
    input logic 			     mem_rsp_dst_valid_in;
    input logic 			     mem_rsp_fp_dst_in;
-   input logic 			     mem_rsp_fp_merge;   /* FR=0 lwc1 merge */
+   input logic 			     mem_rsp_fp_merge;   /* fsethi / fsetlo: one half of the pair */
    input logic 			     mem_rsp_fp_hi;
    input logic [31:0]		     mem_rsp_fp_pres;
    input logic [`MEM_WIDTH-1:0]	     mem_rsp_load_data;
@@ -209,7 +207,7 @@ module exec(clk, m68k_mode,
    input logic 			     mem_wake_valid;
    input logic 			     mem_tlb_busy;   /* a dtlb walk is pending (BLK_TLB release) */
    /* the LSU holds a store (unretired, or retired and not yet written by the
-    * l1d): a SPARC flush waits for none before it invalidates the L1I line */
+    * l1d): a flush waits for none before it invalidates the L1I line */
    output logic 			     lsu_st_pending;
    input logic 			     mem_st_done_valid;
    input logic [`LG_MEM_SCHED_ENTRIES-1:0] mem_st_done_idx;
@@ -241,7 +239,7 @@ module exec(clk, m68k_mode,
     * hazard; the decode-side work only removed some of the readers.  Qualifying
     * the single valid signal here covers every mem forward and wakeup compare at
     * once.  Per the decode audit this is currently redundant (all 13 integer
-    * loads plus SC/SCD/MFC1/DMFC1 set dst_valid=(rt!='d0)), which is the point --
+    * loads set dst_valid=(rt!='d0)), which is the point --
     * it makes the invariant STRUCTURAL instead of resting on ~68 per-arm guards,
     * two of which were already found missing this month. */
    /* the effective load response */
@@ -307,38 +305,20 @@ module exec(clk, m68k_mode,
 
    /* FP register file: clustered/banked rf4r2w-style (fp_regfile, instanced below).
     * All four read ports are SYNCHRONOUS (registered inside the module): rd0/rd1 =
-    * fpu operand reads (consumed one cycle later in the FP read stage); rd2 = mfc1
+    * fpu operand reads (consumed one cycle later in the FP read stage); rd2 = fget's
     * source (srcB); rd3 = FP store data (dq).  No flat r_fp_prf flop array anymore. */
    logic [`FP_WIDTH-1:0] 	  w_fp_rawA, w_fp_rawB;     // fpu reads  (rd0/rd1): whole pairs
    logic [`FP_WIDTH-1:0] 	  w_fp_srcA, w_fp_srcB;     // the operands: a single's half, low-justified
-   logic [`FP_WIDTH-1:0] 	  w_fp_srcC;                // the old pair of a single dst (rd4)
-   logic [`FP_WIDTH-1:0] 	  r_fp_rd_srcB, r_fp_rd_dq; // mem reads (rd2/rd3)
+   logic [`FP_WIDTH-1:0] 	  w_fp_srcC;                // the old pair of a single dst (rd3)
+   logic [`FP_WIDTH-1:0] 	  r_fp_rd_srcB; // mem read (rd2)
    logic [N_FP_PRF_ENTRIES-1:0]   r_fp_prf_inflight, n_fp_prf_inflight;
 
    logic 			  t_wr_int_prf;
-   logic 			  t_wr_fcsr;
-   /* the SPARC FSR, all but fcc (bits 11:10, renamed in r_fcr_prf[1:0]): RD 31:30,
-    * TEM 27:23, NS 22, ver 19:17, ftt 16:14, qne 13, aexc 9:5, cexc 4:0.  The FPU's
-    * flags are {V,Z,O,U,I}; the FSR's {NV,OF,UF,DZ,NX} (sparc_exc). */
-   logic [31:0]			  r_fcsr, n_fcsr;
-   function automatic logic [4:0] sparc_exc(input logic [4:0] f);
-      begin
-	 sparc_exc = {f[4], f[2], f[1], f[3], f[0]};
-      end
-   endfunction
    /* FP1: the FP ops' rounding mode is the 68k FPCR's (uisa CSR 0x20 bits
     * 5:4: 0 nearest, 1 toward zero, 2 toward -inf, 3 toward +inf), in the
     * units' encoding (0 RN, 1 RZ, 2 RP, 3 RM).  A write of fpcr serializes
-    * (csrw), so it is stable per FP op.  (The SPARC FSR's RD is gone with the
-    * SPARC decoder.)  Assigned after the CSR file (w_fpcr_rm). */
+    * (csrw), so it is stable per FP op.  Assigned after the CSR file (w_fpcr_rm). */
    logic [1:0] w_fpcr_rm;
-   wire [1:0] w_fsr_rd = w_fpcr_rm;
-   /* FP1: gradual underflow: the units compute denormal operands and results
-    * in full (no flush to zero, no unfinished_FPop punt; FP_FLUSH_TO_ZERO was
-    * SPARC Solaris's) */
-   wire       w_fsr_ns = 1'b0;
-   /* TEM in the FPU's flag order */
-   wire [4:0] w_fsr_tem = {r_fcsr[27], r_fcsr[24], r_fcsr[26], r_fcsr[25], r_fcsr[23]};
    
    logic	t_overflow;
    logic	t_trap;
@@ -371,22 +351,21 @@ module exec(clk, m68k_mode,
    localparam E_BITS = `M_WIDTH-16;
    localparam HI_EBITS = `M_WIDTH-32;
    
-   logic [`M_WIDTH-1:0] t_simm, t_mem_simm;
+   logic [`M_WIDTH-1:0] t_mem_simm;
    logic [`M_WIDTH-1:0] t_result;
 
    
    
-   logic [`M_WIDTH-1:0] t_pc, t_pc4, t_pc8;
-   /* the fall-through (uop.vh npc): a uisa op's not-taken target, link and
-    * restart (t_pc4 / t_pc8 stay the SPARC / MIPS ops') */
+   logic [`M_WIDTH-1:0] t_pc;
+   /* the fall-through (uop.vh npc): an op's not-taken target, link and
+    * restart */
    logic [`M_WIDTH-1:0] t_npc;
-   logic [27:0] t_jaddr;
    logic 	t_srcs_rdy;
 
    
    wire [`M_WIDTH-1:0] w_srcA, w_srcB;
    wire [`M_WIDTH-1:0] w_mem_srcA, w_mem_srcB;
-   wire [`M_WIDTH-1:0] w_mem_srcC;   /* ENABLE_MIPS4: indexed FP load/store index (rf port 4) */
+   wire [`M_WIDTH-1:0] w_mem_srcC;   /* an indexed access's index (rf port 4) */
    
    logic 	r_fwd_int_srcA, r_fwd_int_srcB;
    /* S7: forwarded from a folded base update (w_bwb_*) */
@@ -452,7 +431,7 @@ module exec(clk, m68k_mode,
    /* ... and the mem pipe's: a probe's u, written with its response (W3, w_mwb_u*) */
    logic 	w_mwb_uwr, w_mwb_u;
    logic [`LG_U_PRF_ENTRIES-1:0] w_mwb_u_dst;
-   logic [31:0] w_s_op2;	/* SPARC operand 2 (the datapath below) */
+   logic [31:0] w_s_op2;	/* operand 2 (the datapath below) */
    logic [127:0] w_div_y;	/* uni_divider: {remainder, quotient} */
    logic [(`M_WIDTH*2)-1:0] t_mul_result;
    
@@ -524,13 +503,12 @@ module exec(clk, m68k_mode,
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_valid, n_mem_sched_valid;
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ld, n_mem_sched_ld;          /* simple load */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_st, n_mem_sched_st;          /* plain store */
-   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ser, n_mem_sched_ser;        /* CACHE hit op: serializing */
-   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_old1, n_mem_sched_old1;      /* ldstub/swap: a held op that issues only when oldest */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_old1, n_mem_sched_old1;      /* cas / mov16: a held op that issues only when oldest */
    /* mov16 (S_MOV16): its read pass is done (the l1d's wakeup); it re-issues
     * as its write pass, S_MOV16W at srcD (t_picked_mem_uop) */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_m16w, n_mem_sched_m16w;
-   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_mg, n_mem_sched_mg;          /* LWL/LWR/LDL/LDR: needs the old rt (captured) before issue */
-   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_mv, n_mem_sched_mv;          /* MFC1/MTC1/DMFC1/DMTC1: register move, no memory ordering */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_mg, n_mem_sched_mg;          /* cas, st.c: needs its store data (captured) before issue */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_mv, n_mem_sched_mv;          /* FGET / FSET: register move, no memory ordering */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_issued, n_mem_sched_issued;  /* address pass issued */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_sel, n_mem_sched_sd_sel;  /* store data read issued */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_ok, n_mem_sched_sd_ok;    /* store data in the l1d */
@@ -554,16 +532,16 @@ module exec(clk, m68k_mode,
    /* a conditional access (ld.c / st.c: u_src_valid) issued with u false: it
     * makes no access (t_mem_kill, registered with the AGU stage as r_mem_uq_kill) */
    logic 	t_mem_kill, r_mem_uq_kill;
-   logic 	t_mem_uq_generic_load, t_mem_uq_plain_store, t_mem_uq_serial, t_mem_uq_old1, t_mem_uq_merge, t_mem_uq_move, t_mem_uq_atomic;
+   logic 	t_mem_uq_generic_load, t_mem_uq_plain_store, t_mem_uq_old1, t_mem_uq_move, t_mem_uq_atomic;
    /* the issued op, one stage on (AGU) */
    logic [`LG_MEM_SCHED_ENTRIES-1:0] r_mem_uq_lsu_idx;
    logic 	r_mem_uq_lsu_hold, r_mem_uq_commit, r_mem_uq_color;
    logic 	r_restart_color;
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_uq_older_st;
    /* store data capture */
-   logic 	t_sd_go, r_sd_go, r_sd_fp, r_sd_fp_hi, r_sd_zero, r_sd_std;
-   /* SPARC std reads its two data registers through the one store-data port on
-    * consecutive cycles: r_sd_std_ph2 = this cycle reads rd+1 (r_sd_hi holds rd) */
+   logic 	t_sd_go, r_sd_go, r_sd_zero, r_sd_std;
+   /* a cas reads its two data registers through the one store-data port on
+    * consecutive cycles: r_sd_std_ph2 = this cycle reads the compare value (r_sd_hi holds the swap value) */
    logic 	r_sd_std_ph2;
    logic [31:0] r_sd_hi;
    logic [`LG_PRF_ENTRIES-1:0] t_sd_src;
@@ -673,8 +651,7 @@ module exec(clk, m68k_mode,
 	mem_uq <= t_picked_mem_uop;
 	r_mem_uq_lsu_idx <= t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0];
 	r_mem_uq_lsu_hold <= r_mem_sched_ld[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] |
-			     r_mem_sched_st[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] |
-			     r_mem_sched_ser[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
+			     r_mem_sched_st[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
 	r_mem_uq_commit <= t_mem_issue_cmt;
 	r_mem_uq_kill <= t_mem_kill;
 	r_mem_uq_color <= r_restart_color;
@@ -750,7 +727,7 @@ module exec(clk, m68k_mode,
 	       end
 `endif
 
-	     //fp port (mirrors mipscore r_fq_wait: track ops sitting in fp_uq so a
+	     //fp port (track ops sitting in fp_uq so a
 	     // fault-drain can flash-clear their r_rob_inflight via t_clr_mask).
 	     if(t_push_two_fp)
 	       begin
@@ -998,7 +975,7 @@ module exec(clk, m68k_mode,
    wire [3:0] 			   w_s_icc = r_icc_prf[int_uop.icc_src];
    wire 			   w_s_x = r_x_prf[int_uop.x_src];
 `ifdef VERILATOR
-   /* checkpoint resume: icc, Y and the FSR come from the harness at reset (top.cc) */
+   /* checkpoint resume: the flags come from the harness at reset (top.cc) */
    import "DPI-C" function int have_checkpoint();
    import "DPI-C" function int ckpt_sreg(input int id);
 `endif
@@ -1281,7 +1258,7 @@ module exec(clk, m68k_mode,
 						   (w_p2_valid & (w_p2_dst == uq.srcB))
 						   );
 
-	/* FCR source (BC1x): wakes on the fpu compare writing the same FCR phys reg */
+	/* FCR source: wakes on the fpu compare writing the same FCR phys reg */
 	t_alu_alloc_fcr_match = uq.fcr_src_valid &&
 				(w_fpu_fcr_valid & (w_fpu_fcr_ptr == uq.fcr_src));
 
@@ -1918,17 +1895,9 @@ module exec(clk, m68k_mode,
        .ready(t_div_ready),
        .fp_opcode(r_fp_iss_uop.op),
        .fp_start(t_fdiv_start),
-`ifdef ENABLE_MIPS4
-       /* recip = 1.0 / fs: the constant dividend, fs as the divisor */
-       .fp_src_a(((r_fp_iss_uop.op == SP_RECIP) || (r_fp_iss_uop.op == DP_RECIP)) ?
-		 ((r_fp_iss_uop.op == DP_RECIP) ? 64'h3ff0000000000000 : 64'h000000003f800000) : w_fp_srcA),
-       .fp_src_b(((r_fp_iss_uop.op == SP_RECIP) || (r_fp_iss_uop.op == DP_RECIP)) ? w_fp_srcA : w_fp_srcB),
-`else
        .fp_src_a(w_fp_srcA),
        .fp_src_b(w_fp_srcB),
-`endif
-       .fp_rm(w_fsr_rd),
-       .fp_ns(w_fsr_ns),
+       .fp_rm(w_fpcr_rm),
        .fp_rob_ptr_in(r_fp_iss_uop.rob_ptr),
        .fp_dst_ptr_in(r_fp_iss_uop.dst),
        .fp_wb_slot_used(t_fdiv_wb_used),
@@ -2049,12 +2018,12 @@ module exec(clk, m68k_mode,
 
    /* FP register file -- clustered/banked (Henry Wong scheme), like the int PRF.
     * Bank by physical-ptr MSB: bank 0 (fpu-arith results, write port 0) / bank 1
-    * (mem-pipe FP results = loads + mtc1, write port 1).  The free-list allocates
+    * (mem-pipe FP results = fsethi / fsetlo, write port 1).  The free-list allocates
     * fp dsts into the bank matching their producing write port (core.sv), so the
     * MSB is meaningful.  4 synchronous read ports: rd0/rd1 = fpu operands (address
     * = combinational FP-UQ head; consumed a cycle later in the FP read stage),
-    * rd2/rd3 = mem-pipe reads (mfc1 source / FP store data), aligned with mem_uq /
-    * mem_dq exactly as before.  read-before-write on a same-cycle collision is a
+    * rd2 = the mem pipe's read (fgethi / fgetlo's source, fsethi / fsetlo's old
+    * pair), aligned with mem_uq; rd3 = a single destination's old pair.  read-before-write on a same-cycle collision is a
     * non-issue: inflight pop-gating never lets a source be read the cycle it is
     * written. */
    fp_regfile #(.WIDTH(`FP_WIDTH), .LG_DEPTH(`LG_FP_PRF_ENTRIES))
@@ -2063,8 +2032,7 @@ module exec(clk, m68k_mode,
 	  .rdptr0(fp_uq.srcA[`LG_FP_PRF_ENTRIES-1:0]),
 	  .rdptr1(fp_uq.srcB[`LG_FP_PRF_ENTRIES-1:0]),
 	  .rdptr2(t_picked_mem_uop.srcB[`LG_FP_PRF_ENTRIES-1:0]),
-	  .rdptr3(t_sd_src[`LG_FP_PRF_ENTRIES-1:0]),
-	  .rdptr4(fp_uq.srcC[`LG_FP_PRF_ENTRIES-1:0]),
+	  .rdptr3(fp_uq.srcC[`LG_FP_PRF_ENTRIES-1:0]),
 	  /* bank0 write port shared by fpu-arith result and single-cycle convert
 	   * (mutually exclusive by r_fp_wb_bitvec) */
 	  .wrptr0(w_fp_wb0_ptr[`LG_FP_PRF_ENTRIES-1:0]),
@@ -2072,7 +2040,7 @@ module exec(clk, m68k_mode,
 	  .wen0(w_fdiv_complete | w_fpu_result_valid | r_cvt_valid),
 	  .wen1(mem_rsp_dst_valid & mem_rsp_fp_dst),
 	  .wr0(w_fp_wb0_data),
-	  /* FR=0 lwc1 merge: splice the loaded 32 into the fp_hi half, keep fp_pres. */
+	  /* fsethi / fsetlo: splice the 32 bits into the fp_hi half, keep fp_pres. */
 	  .wr1(mem_rsp_fp_merge
 	       ? (mem_rsp_fp_hi ? {mem_rsp_load_data[31:0], mem_rsp_fp_pres}
 				: {mem_rsp_fp_pres, mem_rsp_load_data[31:0]})
@@ -2080,8 +2048,7 @@ module exec(clk, m68k_mode,
 	  .rd0(w_fp_rawA),
 	  .rd1(w_fp_rawB),
 	  .rd2(r_fp_rd_srcB),
-	  .rd3(r_fp_rd_dq),
-	  .rd4(w_fp_srcC)
+	  .rd3(w_fp_srcC)
 	  );
 
    
@@ -2141,13 +2108,13 @@ module exec(clk, m68k_mode,
      end // always_comb
 
    // =================================================================
-   // FP execution pipe (mirrors mipscore: in-order FP UQ -> fpu -> port 2)
+   // FP execution pipe (in-order FP UQ -> fpu -> port 2)
    // =================================================================
    localparam N_FP_UQ_ENTRIES   = (1<<`LG_FP_UQ_ENTRIES);
    localparam N_FCR_PRF_ENTRIES = (1<<`LG_FCR_PRF_ENTRIES);
 
    /* FP issue queue: a normal circular queue, issued strictly in-order (no
-    * scheduler) -- exactly like mipscore.  Sources wake on r_fp_prf_inflight /
+    * scheduler).  Sources wake on r_fp_prf_inflight /
     * r_fcr_prf_inflight; the fpu is fixed-latency so FP completes 1/cycle on its
     * own ROB port (complete_bundle_2) with no shared writeback-bitvec. */
    uop_t r_fp_uq[N_FP_UQ_ENTRIES];
@@ -2160,15 +2127,6 @@ module exec(clk, m68k_mode,
 
    /* renamed FCR (FP condition-code byte) physical register file */
    logic [7:0] r_fcr_prf[N_FCR_PRF_ENTRIES-1:0];
-   /* FP condition codes live ONLY here.  r_fcsr holds bits 23 and 31:25 at zero
-    * and CFC1 ORs the renamed vector back in, so the two cannot drift apart --
-    * which is how `ctc1 $t,$31; bc1t' came to read a stale condition code. */
-   localparam [31:0] FCC_MASK = {7'h7f, 1'b0, 1'b1, 23'd0};
-   function automatic logic [31:0] fcc_expand(input logic [7:0] cc);
-      begin
-	 fcc_expand = {cc[7:1], 1'b0, cc[0], 23'd0};
-      end
-   endfunction
    logic [N_FCR_PRF_ENTRIES-1:0] r_fcr_prf_inflight, n_fcr_prf_inflight;
 
    /* fpu outputs */
@@ -2184,17 +2142,7 @@ module exec(clk, m68k_mode,
     * complete_bundle_2 with the multi-cycle fpu, arbitrated by r_fp_wb_bitvec.
     * Latency from pop: convert = 2 (read stage + 1), fpu = FPU_LAT+1; reserve each
     * op's writeback slot at pop, gate the head on the matching slot. */
-`ifdef ENABLE_MIPS4
-   /* madd/msub/nmadd/nmsub: a mul pass then an add pass in fpu0 -> 2*FPU_LAT+1 from pop.
-    * Its add pass re-enters fpu0's head FPU_LAT cycles after its own start, so that
-    * start slot is reserved too (r_fp_st_bitvec, same dist conventions: an fpu op
-    * popped now starts at dist 1, a madd's add pass at dist FPU_LAT+1). */
-   localparam FP_WB_BITS = 2*`FPU_LAT + 2;
-   localparam FP_ST_BITS = `FPU_LAT + 2;
-   logic [FP_ST_BITS-1:0] r_fp_st_bitvec, n_fp_st_bitvec;
-`else
    localparam FP_WB_BITS = `FPU_LAT + 2;
-`endif
    logic [FP_WB_BITS-1:0] r_fp_wb_bitvec, n_fp_wb_bitvec;
    wire [63:0] w_f2i_out, w_i2f_out, w_f2f_out;
    wire [4:0]  w_f2i_fflags, w_i2f_fflags, w_f2f_fflags;
@@ -2204,7 +2152,7 @@ module exec(clk, m68k_mode,
    logic [`LG_ROB_ENTRIES-1:0] r_cvt_rob;
    logic [63:0] r_cvt_result;
    logic [4:0]  r_cvt_fflags;
-   logic        r_cvt_denorm;   /* CVT.S.D narrow underflow / denorm operand -> E-trap */
+   logic        r_cvt_denorm;   
    /* head-op (fp_uq) and issue-op (r_fp_iss_uop) convert classification */
    wire w_head_is_cvt = (fp_uq.op == TRUNC_W_S) || (fp_uq.op == TRUNC_W_D) ||
 			(fp_uq.op == CVT_S_W)   || (fp_uq.op == CVT_D_W)   ||
@@ -2227,42 +2175,16 @@ module exec(clk, m68k_mode,
    wire w_iss_is_signop  = (r_fp_iss_uop.op == SP_ABS) || (r_fp_iss_uop.op == DP_ABS) ||
 			   (r_fp_iss_uop.op == SP_NEG) || (r_fp_iss_uop.op == DP_NEG) ||
 			   (r_fp_iss_uop.op == SP_MOV) || (r_fp_iss_uop.op == DP_MOV);
-`ifdef ENABLE_MIPS4
-   wire w_head_is_fcmov = (fp_uq.op == FP_CMOV);
-   wire w_iss_is_fcmov  = (r_fp_iss_uop.op == FP_CMOV);
-`else
-   wire w_head_is_fcmov = 1'b0;
-   wire w_iss_is_fcmov  = 1'b0;
-`endif
-   /* convert, signop and the FP conditional moves are single-cycle (bitvec dist 2,
-    * fpu bypassed) */
-   wire w_head_is_sc = w_head_is_cvt | w_head_is_signop | w_head_is_fcmov;
-`ifdef ENABLE_MIPS4
-   /* recip/rsqrt run on the divider too (uni_divider: 1.0 / fs, and its two-pass rsqrt) */
-   wire w_head_is_ds = (fp_uq.op == SP_DIV) || (fp_uq.op == DP_DIV) ||
-		       (fp_uq.op == SP_SQRT) || (fp_uq.op == DP_SQRT) ||
-		       (fp_uq.op == SP_RECIP) || (fp_uq.op == DP_RECIP) ||
-		       (fp_uq.op == SP_RSQRT) || (fp_uq.op == DP_RSQRT);
-   wire w_iss_is_ds  = (r_fp_iss_uop.op == SP_DIV) || (r_fp_iss_uop.op == DP_DIV) ||
-		       (r_fp_iss_uop.op == SP_SQRT) || (r_fp_iss_uop.op == DP_SQRT) ||
-		       (r_fp_iss_uop.op == SP_RECIP) || (r_fp_iss_uop.op == DP_RECIP) ||
-		       (r_fp_iss_uop.op == SP_RSQRT) || (r_fp_iss_uop.op == DP_RSQRT);
-   wire w_head_is_madd = (fp_uq.op == SP_MADD) || (fp_uq.op == DP_MADD) ||
-			 (fp_uq.op == SP_MSUB) || (fp_uq.op == DP_MSUB) ||
-			 (fp_uq.op == SP_NMADD) || (fp_uq.op == DP_NMADD) ||
-			 (fp_uq.op == SP_NMSUB) || (fp_uq.op == DP_NMSUB);
-`else
+   /* convert and signop are single-cycle (bitvec dist 2, fpu bypassed) */
+   wire w_head_is_sc = w_head_is_cvt | w_head_is_signop;
    wire w_head_is_ds = (fp_uq.op == SP_DIV) || (fp_uq.op == DP_DIV) ||
 		       (fp_uq.op == SP_SQRT) || (fp_uq.op == DP_SQRT);
    wire w_iss_is_ds  = (r_fp_iss_uop.op == SP_DIV) || (r_fp_iss_uop.op == DP_DIV) ||
 		       (r_fp_iss_uop.op == SP_SQRT) || (r_fp_iss_uop.op == DP_SQRT);
-   wire w_head_is_madd = 1'b0;
-`endif
-   /* writeback distance from pop: convert 2, fpu FPU_LAT+1, madd 2*FPU_LAT+1 */
+   /* writeback distance from pop: convert 2, fpu FPU_LAT+1 */
    localparam LG_FP_WB = $clog2(FP_WB_BITS);
-   wire [LG_FP_WB-1:0] w_head_wb_dist = w_head_is_sc ? LG_FP_WB'(2) :
-				       w_head_is_madd ? LG_FP_WB'(2*`FPU_LAT+1) : LG_FP_WB'(`FPU_LAT+1);
-   wire w_iss_is_sc  = w_iss_is_cvt  | w_iss_is_signop | w_iss_is_fcmov;
+   wire [LG_FP_WB-1:0] w_head_wb_dist = w_head_is_sc ? LG_FP_WB'(2) : LG_FP_WB'(`FPU_LAT+1);
+   wire w_iss_is_sc  = w_iss_is_cvt  | w_iss_is_signop;
    /* abs.* clears the sign, neg.* flips it, mov.* copies; single zero-extends low 32 */
    wire w_signop_dbl = (r_fp_iss_uop.op == DP_ABS) || (r_fp_iss_uop.op == DP_NEG) || (r_fp_iss_uop.op == DP_MOV);
    wire w_signop_abs = (r_fp_iss_uop.op == SP_ABS) || (r_fp_iss_uop.op == DP_ABS);
@@ -2282,8 +2204,8 @@ module exec(clk, m68k_mode,
    logic       r_fp_iss_valid;
    logic [7:0] r_fp_iss_fcr;
 
-   /* SPARC FP registers are 64-bit pairs (decode_sparc.sv fidx): d[2k] is the
-    * whole pair, f[2k] its high word, f[2k+1] its low word.  An operand's part
+   /* FP registers are 64-bit pairs: a double is the whole pair, a single one
+    * half of it.  An operand's part
     * (decode's fsel, jmp_imm[2:1] for srcA, [4:3] for srcB) is picked here; a
     * single goes to the units low-justified, as they expect. */
    function automatic logic [63:0] fp_part(input logic [63:0] pair, input logic [1:0] sel);
@@ -2379,18 +2301,11 @@ module exec(clk, m68k_mode,
 	t_fpu_srcB_rdy = fp_uq.fp_srcB_valid ? !r_fp_prf_inflight[fp_uq.srcB[`LG_FP_PRF_ENTRIES-1:0]] : 1'b1;
 	t_fpu_fcr_rdy  = fp_uq.fcr_src_valid ? !r_fcr_prf_inflight[fp_uq.fcr_src] : 1'b1;
 	t_fpu_srcs_rdy = t_fpu_srcA_rdy && t_fpu_srcB_rdy && t_fpu_fcr_rdy;
-	/* a single destination's old pair (and madd's fr) */
+	/* a single destination's old pair */
 	if(fp_uq.fp_srcC_valid && r_fp_prf_inflight[fp_uq.srcC[`LG_FP_PRF_ENTRIES-1:0]])
 	  begin
 	     t_fpu_srcs_rdy = 1'b0;
 	  end
-`ifdef ENABLE_MIPS4
-	/* movz/movn.fmt: GPR rt (srcC) must be written, so its zero flag is valid */
-	if(fp_uq.srcC_valid && r_prf_inflight[fp_uq.srcC])
-	  begin
-	     t_fpu_srcs_rdy = 1'b0;
-	  end
-`endif
 	/* writeback slot for the head op (convert=2, fpu arith/compare=FPU_LAT+1 from pop)
 	 * must be free, else stall a cycle (mixed-latency shared FP writeback port). */
 	/* div.s/div.d/sqrt.s/sqrt.d run on the unified divider (d0), not fpu0.
@@ -2402,14 +2317,6 @@ module exec(clk, m68k_mode,
 	t_pop_fp_uq = !t_fp_uq_empty && !t_flash_clear && t_fpu_srcs_rdy &&
 		      (w_head_is_ds ? w_fdiv_ready
 				    : !r_fp_wb_bitvec[w_head_wb_dist]);
-`ifdef ENABLE_MIPS4
-	/* an fpu op (not convert/signop/cmov, not divider) starts fpu0 next cycle: not in
-	 * the slot a madd's add pass has reserved */
-	if(!w_head_is_sc && !w_head_is_ds && r_fp_st_bitvec[1])
-	  begin
-	     t_pop_fp_uq = 1'b0;
-	  end
-`endif
 	t_fdiv_pop     = t_pop_fp_uq & w_head_is_ds;
 	t_fdiv_start   = r_fp_iss_valid & w_iss_is_ds;
 	t_fdiv_wb_used = w_fpu_result_valid | w_fpu_fcr_valid | r_cvt_valid;
@@ -2426,38 +2333,12 @@ module exec(clk, m68k_mode,
 	if(t_pop_fp_uq)
 	  n_fp_wb_bitvec[w_head_wb_dist - LG_FP_WB'(1)] = 1'b1;
      end
-`ifdef ENABLE_MIPS4
-   always_comb
-     begin
-	integer i;
-	for(i = 0; i < FP_ST_BITS-1; i = i + 1)
-	  begin
-	     n_fp_st_bitvec[i] = r_fp_st_bitvec[i+1];
-	  end
-	n_fp_st_bitvec[FP_ST_BITS-1] = 1'b0;
-	if(t_pop_fp_uq && w_head_is_madd)
-	  begin
-	     n_fp_st_bitvec[`FPU_LAT] = 1'b1;
-	  end
-     end
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_fp_st_bitvec <= 'd0;
-	  end
-	else
-	  begin
-	     r_fp_st_bitvec <= n_fp_st_bitvec;
-	  end
-     end
-`endif
    always_ff@(posedge clk)
      begin
 	/* NOT flushed on t_flash_clear: an FP op already in the pipeline (popped from
 	 * fp_uq) must run to completion so it clears its r_rob_inflight bit -- otherwise
 	 * EXCEPTION_DRAIN (which waits for r_rob_inflight==0 with flash_clear held high
-	 * the whole drain) deadlocks.  Matches mipscore (fq_wait drops the *waiting* ops;
+	 * the whole drain) deadlocks (r_fp_uq_wait drops the *waiting* ops;
 	 * the in-flight pipe drains naturally).  fpu0's internal pipe likewise only resets. */
 	if(reset)
 	  r_fp_wb_bitvec <= 'd0;
@@ -2481,20 +2362,6 @@ module exec(clk, m68k_mode,
 	r_fp_iss_uop <= fp_uq;
 	r_fp_iss_fcr <= r_fcr_prf[fp_uq.fcr_src];
      end
-`ifdef ENABLE_MIPS4
-   /* movz/movn.fmt condition: rt's zero flag, read with the FCC at issue */
-   logic r_fp_iss_zero;
-   always_ff@(posedge clk)
-     begin
-	r_fp_iss_zero <= r_prf_zero[fp_uq.srcC];
-     end
-   /* whole 64-bit register either way (the old fd is srcB): .s keeps fd's upper half */
-   wire w_fcmov_cond = (r_fp_iss_uop.imm[5:4] == 2'd0) ? (r_fp_iss_fcr[r_fp_iss_uop.imm[2:0]] == r_fp_iss_uop.imm[3]) :
-		       (r_fp_iss_uop.imm[5:4] == 2'd2) ? !r_fp_iss_zero : r_fp_iss_zero;
-   wire [63:0] w_fcmov_out = w_fcmov_cond ? w_fp_srcA : w_fp_srcB;
-`else
-   wire [63:0] w_fcmov_out = 64'd0;
-`endif
 
    fpu #(.LG_PRF_WIDTH(`LG_PRF_ENTRIES),
 	 .LG_ROB_WIDTH(`LG_ROB_ENTRIES),
@@ -2508,14 +2375,8 @@ module exec(clk, m68k_mode,
 	.start(r_fp_iss_valid & ~w_iss_is_sc & ~w_iss_is_ds),   /* converts + sign-ops bypass the fpu (single-cycle path); div/sqrt -> d0 */
 	.src_a(w_fp_srcA),
 	.src_b(w_fp_srcB),
-`ifdef ENABLE_MIPS4
-	.src_c(w_fp_srcC),          /* madd fr */
-`else
-	.src_c({`FP_WIDTH{1'b0}}),
-`endif
 	.src_fcr(r_fp_iss_fcr),
-	.rm(w_fsr_rd),   /* FCSR.RM; CTC1 serializes so this is stable per FP op */
-	.ns(w_fsr_ns),
+	.rm(w_fpcr_rm),
 	.rob_ptr_in(r_fp_iss_uop.rob_ptr),
 	.dst_ptr_in(r_fp_iss_uop.dst),
 	.fcr_ptr_in(r_fp_iss_uop.fcr_dst),
@@ -2533,14 +2394,14 @@ module exec(clk, m68k_mode,
 
    /* single-cycle FP convert: combinational on the issue-stage operand (w_fp_srcA),
     * result registered one cycle -> writes bank0 / completes at pop+2.  TRUNC.W = RZ;
-    * CVT.S.W/CVT.D.W use FCSR.RM.  fmt: source-double for f2i, dest-double for i2f. */
-   /* TRUNC.W -> RZ; ROUND/CEIL/FLOOR.W -> fixed rm in imm[1:0]; CVT.W -> FCSR.RM
+    * CVT.S.W/CVT.D.W use the FPCR's RM.  fmt: source-double for f2i, dest-double for i2f. */
+   /* TRUNC.W -> RZ; ROUND/CEIL/FLOOR.W -> fixed rm in imm[1:0]; CVT.W -> the FPCR's
     * (imm[2]).  fmt = source-double (TRUNC_W_D / CVT_W_D). */
    wire w_f2i_src_d = (r_fp_iss_uop.op == TRUNC_W_D) || (r_fp_iss_uop.op == CVT_W_D) ||
 		      (r_fp_iss_uop.op == CVT_L_D);
    wire w_f2i_dst_l = (r_fp_iss_uop.op == CVT_L_S) || (r_fp_iss_uop.op == CVT_L_D);
    wire [1:0] w_f2i_rm = ((r_fp_iss_uop.op == TRUNC_W_S) || (r_fp_iss_uop.op == TRUNC_W_D)) ? 2'b01
-			 : r_fp_iss_uop.imm[2] ? w_fsr_rd
+			 : r_fp_iss_uop.imm[2] ? w_fpcr_rm
 			 : r_fp_iss_uop.imm[1:0];
    fpu_f2i f2i0(.in(w_fp_srcA),
 		.fmt(w_f2i_src_d),
@@ -2550,14 +2411,13 @@ module exec(clk, m68k_mode,
    fpu_i2f i2f0(.in(w_fp_srcA),
 		.src_long((r_fp_iss_uop.op == CVT_S_L) || (r_fp_iss_uop.op == CVT_D_L)),
 		.fmt((r_fp_iss_uop.op == CVT_D_W) || (r_fp_iss_uop.op == CVT_D_L)),
-		.rm(w_fsr_rd),
+		.rm(w_fpcr_rm),
 		.out(w_i2f_out), .fflags(w_i2f_fflags));
    /* FP<->FP convert: CVT.D.S widens (to_double=1, exact); CVT.S.D narrows (rounds
-    * per FCSR.RM, E-trap via denorm on underflow / denorm operand). */
+    * per the FPCR). */
    fpu_f2f f2f0(.in(w_fp_srcA),
 		.to_double(r_fp_iss_uop.op == CVT_D_S),
-		.rm(w_fsr_rd),
-		.ns(w_fsr_ns),
+		.rm(w_fpcr_rm),
 		.out(w_f2f_out), .denorm(w_f2f_denorm), .fflags(w_f2f_fflags));
    always_ff@(posedge clk)
      begin
@@ -2570,11 +2430,10 @@ module exec(clk, m68k_mode,
      end
    always_ff@(posedge clk)
      begin
-	r_cvt_result <= w_iss_is_fcmov  ? w_fcmov_out :
-			w_iss_is_signop ? w_signop_out :
+	r_cvt_result <= w_iss_is_signop ? w_signop_out :
 			w_iss_is_f2f    ? w_f2f_out :
 			w_iss_is_f2i    ? w_f2i_out : w_i2f_out;
-	r_cvt_fflags <= (w_iss_is_signop | w_iss_is_fcmov) ? 5'd0 :
+	r_cvt_fflags <= w_iss_is_signop ? 5'd0 :
 			w_iss_is_f2f    ? w_f2f_fflags :
 			w_iss_is_f2i    ? w_f2i_fflags : w_i2f_fflags;
 	r_cvt_denorm <= w_iss_is_f2f ? w_f2f_denorm : 1'b0;
@@ -2582,14 +2441,12 @@ module exec(clk, m68k_mode,
 	r_cvt_rob    <= r_fp_iss_uop.rob_ptr;
      end
 
-   /* FP exception: the single FP completion this cycle (fpu OR convert -- bitvec
-    * mutually-exclusive) carries {denorm, fflags}.  An op FAULTS (R4000 FPE,
-    * ExcCode 15) iff denorm (Unimplemented E, always) OR an enabled IEEE flag
-    * (fflags & FCSR.Enable[11:7]).  Routed via complete_bundle_2.faulted -> the
-    * ROB is_fpe bit -> ARCH_FAULT.  (convert raises no denorm.) */
+   /* the single FP completion this cycle (fpu, divider or convert -- mutually
+    * exclusive) carries {denorm, fflags}.  denorm (an op with no datapath)
+    * faults; the IEEE flags only accumulate (fflags CSR) */
    wire [4:0] w_fp_cmpl_fflags = w_fdiv_complete ? w_fdiv_fflags : (w_fpu_result_valid | w_fpu_fcr_valid) ? w_fpu_fflags : r_cvt_fflags;
    wire       w_fp_cmpl_denorm = w_fdiv_complete ? w_fdiv_denorm : (w_fpu_result_valid | w_fpu_fcr_valid) ? w_fpu_denorm : r_cvt_denorm;
-   wire       w_fp_fault = w_fp_cmpl_denorm | (|(w_fp_cmpl_fflags & w_fsr_tem));
+   wire       w_fp_fault = w_fp_cmpl_denorm;
 
    // ---- FCR PRF: inflight tracking + write ----
    always_comb
@@ -2601,11 +2458,6 @@ module exec(clk, m68k_mode,
 	  n_fcr_prf_inflight[uq_uop_two.fcr_dst] = 1'b1;
 	if(w_fpu_fcr_valid)
 	  n_fcr_prf_inflight[w_fpu_fcr_ptr] = 1'b0;
-	/* CTC1 produces an FCR value from the INT pipe and must clear its own
-	 * inflight bit, or every later FCR reader waits for an FP completion
-	 * that never comes. */
-	if(r_start_int & t_wr_fcsr)
-	  n_fcr_prf_inflight[int_uop.fcr_dst] = 1'b0;
      end
    always_ff@(posedge clk)
      begin
@@ -2622,17 +2474,9 @@ module exec(clk, m68k_mode,
 	       begin
 		  r_fcr_prf[i] <= 8'd0;
 	       end
-`ifdef VERILATOR
-	     if(have_checkpoint() != 0)
-	       begin
-		  r_fcr_prf[0] <= {6'd0, 2'((ckpt_sreg(5) >> 10) & 3)};   /* fcc, at the reset FCR mapping */
-	       end
-`endif
 	  end
 	else if(w_fpu_fcr_valid)
 	  r_fcr_prf[w_fpu_fcr_ptr] <= w_fpu_result[7:0];
-	else if(r_start_int & t_wr_fcsr)
-	  r_fcr_prf[int_uop.fcr_dst] <= {t_srcA[31:25], t_srcA[23]};
      end
 
    // ---- FP completion -> ROB port 2 ----
@@ -2644,7 +2488,7 @@ module exec(clk, m68k_mode,
 	  /* NOT gated by !ds_done: an in-flight FP op must be allowed to COMPLETE during
 	   * EXCEPTION_DRAIN (ds_done held high the whole drain) so it clears its
 	   * r_rob_inflight bit -- otherwise the drain's r_rob_inflight==0 exit never fires
-	   * and the machine deadlocks.  Matches mipscore (FP complete has no ds_done gate). */
+	   * and the machine deadlocks. */
 	  complete_valid_2 <= (w_fpu_result_valid || w_fpu_fcr_valid || r_cvt_valid || w_fdiv_complete);
      end
    always_ff@(posedge clk)
@@ -2653,7 +2497,7 @@ module exec(clk, m68k_mode,
 	 * r_fp_wb_bitvec guarantees these never assert in the same cycle. */
 	complete_bundle_2.rob_ptr <= w_fdiv_complete ? w_fdiv_rob_ptr : (w_fpu_result_valid || w_fpu_fcr_valid) ? w_fpu_rob_ptr : r_cvt_rob;
 	complete_bundle_2.complete <= 1'b1;
-	complete_bundle_2.faulted <= w_fp_fault;   /* FP exception (denorm/enabled IEEE) -> is_fpe -> ExcCode 15 */
+	complete_bundle_2.faulted <= w_fp_fault;   
 	complete_bundle_2.restart_pc <= 'd0;
 	complete_bundle_2.is_ii <= 1'b0;
 	complete_bundle_2.take_br <= 1'b0;
@@ -2822,12 +2666,12 @@ module exec(clk, m68k_mode,
 		  begin
 		     r_csr[i] <= w_csr_new;
 		  end
-		else if(core_fcsr_we && (i == 'h23))
+		else if(core_fflags_we && (i == 'h23))
 		  begin
 		     /* FP1: fflags, the IEEE flags ({NV,DZ,OF,UF,NX}, the units'
-		      * order) the retiring FP ops raised (core.sv core_fcsr_*).  A
+		      * order) the retiring FP ops raised (core.sv core_fflags).  A
 		      * csrw (serializing) never retires beside an FP op */
-		     r_csr[i] <= r_csr[i] | {27'd0, core_fcsr_flags5};
+		     r_csr[i] <= r_csr[i] | {27'd0, core_fflags};
 		  end
 		else if(g_fault_wr.valid && ((i == 'h41) || (i == 'h48)))
 		  begin
@@ -2878,7 +2722,7 @@ module exec(clk, m68k_mode,
    assign g_mmu_regs.dtt1 = r_csr[8'h08];
    assign g_mmu_regs.urp = r_csr[8'h0a];
    assign g_mmu_regs.srp = r_csr[8'h0b];
-   /* FP1: the FPCR's rounding mode in the units' encoding (above, w_fsr_rd) */
+   /* FP1: the FPCR's rounding mode in the units' encoding (above) */
    assign w_fpcr_rm = {r_csr[8'h20][5], r_csr[8'h20][5] ^ r_csr[8'h20][4]};
    wire 	w_tlbflush = w_u_exec & (int_uop.op == U_CSR) & (int_uop.uisa_op == uisa_pkg::UISA_TLBFLUSH);
    wire 	w_mmu_csr_wr = w_csr_wr & (((w_csr_idx >= 8'h04) & (w_csr_idx <= 8'h08)) |
@@ -2990,19 +2834,14 @@ module exec(clk, m68k_mode,
      begin
 	t_npc = r_int_npc;
 	t_pc = t_npc;  /* default restart = the fall-through */
-	t_pc4 = r_int_pc + zero_extend32(32'd4);
-	t_pc8 = r_int_pc + zero_extend32(32'd8);
 	t_result = zero_extend32(32'd0);
 	t_unimp_op = 1'b0;
 	t_fault = 1'b0;
-	t_simm = {{E_BITS{int_uop.imm[15]}},int_uop.imm};
 	t_wr_int_prf = 1'b0;
-	t_wr_fcsr = 1'b0;
 	t_take_br = 1'b0;
 	t_br_go = 1'b0;
 	t_odd_tgt = 1'b0;
 	t_mispred_br = 1'b0;
-	t_jaddr = {r_int_jmp_imm[9:0],int_uop.imm,2'd0};
 	t_alu_valid = 1'b0;
 	t_start_mul = 1'b0;
 	t_signed_div = 1'b0;
@@ -3017,75 +2856,6 @@ module exec(clk, m68k_mode,
 	t_u_out = 1'b0;
 	
 	case(int_uop.op)
-	  /* Overflow-check forms: raise the trap, write NOTHING.  Deliberately no
-	   * t_result and no t_wr_int_prf -- that is the whole point, see uop.vh. */
-`ifdef ENABLE_MIPS4
-	  MOVCI:
-	    begin
-	       /* movt (imm[0]=1) / movf (imm[0]=0): the FCC bit BC1x reads */
-	       t_result = (r_fcr_prf[int_uop.fcr_src][int_uop.srcC[2:0]] == int_uop.imm[0]) ? t_srcA : t_srcB;
-	       t_wr_int_prf = 1'b1;
-	       t_alu_valid = 1'b1;
-	    end // case: MOVCI
-`endif
-	  /* Zero-compare branches: the compare is against a LITERAL zero, so these
-	   * never read $zero through the PRF or the forwarding network.  Direction
-	   * and target maths are copied verbatim from BEQ/BNE above so semantics
-	   * cannot drift; only the operand source differs. */
-	  BC1T:
-	    begin
-	       t_take_br = r_fcr_prf[int_uop.fcr_src][int_uop.srcC[2:0]];
-	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? (t_pc4 + {t_simm[`M_WIDTH-3:0], 2'd0}) : t_pc8;
-	       t_alu_valid = 1'b1;
-	    end
-	  BC1F:
-	    begin
-	       t_take_br = ~r_fcr_prf[int_uop.fcr_src][int_uop.srcC[2:0]];
-	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? (t_pc4 + {t_simm[`M_WIDTH-3:0], 2'd0}) : t_pc8;
-	       t_alu_valid = 1'b1;
-	    end
-	  BC1TL:
-	    begin
-	       t_take_br = r_fcr_prf[int_uop.fcr_src][int_uop.srcC[2:0]];
-	       t_mispred_br = int_uop.br_pred != t_take_br || !t_take_br;
-	       t_pc = t_take_br ? (t_pc4 + {t_simm[`M_WIDTH-3:0], 2'd0}) : t_pc8;
-	       t_alu_valid = 1'b1;
-	    end
-	  BC1FL:
-	    begin
-	       t_take_br = ~r_fcr_prf[int_uop.fcr_src][int_uop.srcC[2:0]];
-	       t_mispred_br = int_uop.br_pred != t_take_br || !t_take_br;
-	       t_pc = t_take_br ? (t_pc4 + {t_simm[`M_WIDTH-3:0], 2'd0}) : t_pc8;
-	       t_alu_valid = 1'b1;
-	    end
-	  // J:
-	  //   begin
-	  //      t_take_br = 1'b1;
-	  //      t_mispred_br = int_uop.br_pred != t_take_br;
-	  //      t_pc = {t_pc4[`M_WIDTH-1:28],t_jaddr};
-	  //      t_alu_valid = 1'b1;
-	  //      t_srcs_rdy = 1'b1;	       
-	  //   end
-	  CFC1:
-	    begin
-	       /* fs in srcA[4:0]: FCR0=FIR (read-only R4000 id), FCR31=FCSR */
-	       t_result = (int_uop.srcA[4:0] == 5'd0) ?
-			  sign_extend32(`FIR_VALUE) : /* FIR (machine.vh) */
-			  sign_extend32(r_fcsr | fcc_expand(r_fcr_prf[int_uop.fcr_src]));
-	       t_alu_valid = 1'b1;
-	       t_wr_int_prf = 1'b1;
-	    end
-	  CTC1:
-	    begin
-	       /* only FCR31 (FCSR) is writable; fs in dst */
-	       t_wr_fcsr = 1'b1;
-	       t_alu_valid = 1'b1;
-	    end
-	  /* traps: B operand is the register (srcB) or, for the immediate forms
-	   * (srcB_valid=0), the sign-extended immediate. */
-	  /* zero-compare traps: compare against a LITERAL 0, no $zero read */
 	  II:
 	    begin
 	       t_unimp_op = 1'b1;
@@ -3249,11 +3019,10 @@ module exec(clk, m68k_mode,
      end // always_comb
 
 
-   /* base + offset, where the offset is the index GPR for the ENABLE_MIPS4 indexed FP
-    * loads/stores (decode_mips.sv COP1X: index in srcC, imm 0) and the sign-extended
-    * immediate otherwise.  A 2:1 select on a registered bit in front of a two-input add:
+   /* base + offset, where the offset is the index register of an indexed access
+    * (srcC, imm 0) and the immediate otherwise.  A 2:1 select on a registered bit in front of a two-input add:
     * a three-input (carry-save) add here cost ~2.7 ns in front of the DTLB match
-    * (henry 5aa9462e, WNS +5.016 -> +2.309 at 50 MHz).  index = $0 -> srcC_valid = 0 ->
+    * (WNS +5.016 -> +2.309 at 50 MHz).  index = $0 -> srcC_valid = 0 ->
     * imm, which is 0 for these ops. */
 `ifdef ENABLE_INT_SRCC
    wire [`M_WIDTH-1:0] w_mem_off = mem_uq.srcC_valid ? t_mem_srcC : {mem_uq.jmp_imm[15:0],mem_uq.imm};
@@ -3373,8 +3142,8 @@ module exec(clk, m68k_mode,
 `endif
 
 
-   /* mfc1's FP source is the registered FP read r_fp_rd_srcB (aligned with mem_uq).
-    * mfc1 (FP src -> address/mem-pop) gates the address pop on its FP source; FP stores
+   /* fget's FP source is the registered FP read r_fp_rd_srcB (aligned with mem_uq).
+    * fget (FP src -> address/mem-pop) gates the address pop on its FP source; FP stores
     * read the FP PRF through the store-data queue instead, so they don't gate here. */
 
 
@@ -3394,12 +3163,8 @@ module exec(clk, m68k_mode,
     *     ROB ack; PA/mask land in the l1d store buffer), data captured separately
     *     when its source is ready, held until it retires, then committed oldest
     *     store first and freed when the l1d has written it.
-    *   strict (everything else: LL/SC, SWL/SWR/SDL/SDR, LWL/LWR/LDL/LDR, CACHE,
-    *     TLBP, GPR<->FPR moves): issues only when every older entry is gone and
-    *     leaves at issue (today's l1d paths) -- except CACHE hit ops
-    *     (r_mem_sched_ser), which are fully serializing: they also hold their
-    *     entry (and so everything younger) until the l1d answers that the line
-    *     op is done; the l1d admits them only at the ROB head.
+    *   strict (everything else: the GPR<->FPR moves): issues only when every
+    *     older entry is gone and leaves at issue.
     * Ordering: an entry may issue only when no older entry is "pending" (a strict
     * op, or a store whose address pass has not issued), so every older store has
     * its PA in the store buffer before a load reaches the l1d, and a load never
@@ -3418,7 +3183,7 @@ module exec(clk, m68k_mode,
 				       (w_p2_valid && (r_mem_sched_uops[i].srcA == w_p2_dst)) |
 				       (w_mem_rsp_int_valid && (r_mem_sched_uops[i].srcA == mem_rsp_dst_ptr))) : 1'b1) &&
 `ifdef ENABLE_INT_SRCC
-				     /* indexed FP load/store: the index (srcC) too */
+				     /* an indexed access: the index (srcC) too */
 				     (r_mem_sched_uops[i].srcC_valid ?
 				      (!r_prf_inflight[r_mem_sched_uops[i].srcC] |
 				       (t_iwb && (t_iwb_dst != 'd0) && (r_mem_sched_uops[i].srcC == t_iwb_dst)) |
@@ -3443,9 +3208,8 @@ module exec(clk, m68k_mode,
 		/* store data source ready (read through the store-data PRF port) */
 		t_mem_sd_rdy[i] = (t_mem_st_live[i] || (r_mem_sched_valid[i] && r_mem_sched_mg[i])) &&
 				  !r_mem_sched_sd_sel[i] && !t_flash_clear &&
-				  (r_mem_sched_uops[i].fp_srcB_valid ? !r_fp_prf_inflight[r_mem_sched_uops[i].srcB[`LG_FP_PRF_ENTRIES-1:0]] :
-				   r_mem_sched_uops[i].srcB_valid ? !r_prf_inflight[r_mem_sched_uops[i].srcB] : 1'b1) &&
-				  /* SPARC std: rd+1, read the cycle after rd through the same port */
+				  (r_mem_sched_uops[i].srcB_valid ? !r_prf_inflight[r_mem_sched_uops[i].srcB] : 1'b1) &&
+				  /* cas: the compare value, read the cycle after the swap value through the same port */
 				  (r_mem_sched_uops[i].srcD_valid ? !r_prf_inflight[r_mem_sched_uops[i].srcD] : 1'b1);
 		t_mem_st_retire[i] = t_mem_st_live[i] && r_mem_sched_issued[i] && !r_mem_sched_ret[i] &&
 				     ((retired_rob_ptr_valid && (r_mem_sched_uops[i].rob_ptr == retired_rob_ptr)) ||
@@ -3561,9 +3325,9 @@ module exec(clk, m68k_mode,
 	  end
 	/* freed: a strict op or FP<->GPR move at issue, a simple load at its data
 	 * response, a plain store when the l1d has written it */
-	t_mem_free_entry = t_mem_select_entry & (t_mem_strict | r_mem_sched_mv) & ~r_mem_sched_ser & {N_MEM_SCHED_ENTRIES{t_mem_issue_addr}};
+	t_mem_free_entry = t_mem_select_entry & (t_mem_strict | r_mem_sched_mv) & {N_MEM_SCHED_ENTRIES{t_mem_issue_addr}};
 	t_mem_free_entry = t_mem_free_entry | (t_mem_select_entry & {N_MEM_SCHED_ENTRIES{t_mem_kill}});
-	if(mem_rsp_valid && mem_rsp_lsu_hold && (r_mem_sched_ld[mem_rsp_lsu_idx] | r_mem_sched_ser[mem_rsp_lsu_idx]))
+	if(mem_rsp_valid && mem_rsp_lsu_hold && r_mem_sched_ld[mem_rsp_lsu_idx])
 	  begin
 	     t_mem_free_entry[mem_rsp_lsu_idx] = 1'b1;
 	  end
@@ -3573,34 +3337,25 @@ module exec(clk, m68k_mode,
 	  end
 	t_mem_free_entry = t_mem_free_entry & r_mem_sched_valid;
 	t_mem_sched_mask_valid = r_mem_sched_valid & (~t_mem_free_entry);
-	/* merging partial loads read memory like any load; their old register is
-	 * captured into the entry's store-buffer data slot before they issue.  No
-	 * SPARC integer load merges (MIPS LWL/LWR did); kept for the FP singles
-	 * that land in half of a 64-bit FP register. */
-	t_mem_uq_merge = 1'b0;
-	/* ldstub/swap (rv64core's AMOs): held like a load (a block replays it),
-	 * issued only as the oldest LSU op so every older store has drained and
-	 * nothing younger passes it, and performed non-speculatively by the l1d as
-	 * one read-modify-write.  swap's rd (the store data) is captured into its
-	 * store-buffer data slot before issue, as a merging load's old register. */
+	/* cas (rv64core's AMOs): held like a load (a block replays it), issued only
+	 * as the oldest LSU op so every older store has drained and nothing younger
+	 * passes it, and performed non-speculatively by the l1d as one
+	 * read-modify-write.  Its store data is captured into its store-buffer data
+	 * slot before issue. */
 	/* mov16 is held and issued as cas is: the oldest LSU op, made at the ROB
 	 * head by the l1d (its two passes, MEM_M16R then MEM_M16W) */
 	t_mem_uq_atomic = (t_mem_uq.op == S_CASA) | (t_mem_uq.op == S_MOV16) | (t_mem_uq.op == S_MOV16R);
 	t_mem_uq_generic_load = (t_mem_uq.op == LW) |
 				(t_mem_uq.op == LB) | (t_mem_uq.op == LBU) |
 				(t_mem_uq.op == LH) | (t_mem_uq.op == LHU) |
-				(t_mem_uq.op == LD) | (t_mem_uq.op == LWC1) |
-				(t_mem_uq.op == LDC1) | t_mem_uq_merge | t_mem_uq_atomic |
+				t_mem_uq_atomic |
 				(t_mem_uq.op == U_PROBE);   /* W3: held until its response (w_mp) */
 	t_mem_uq_plain_store = is_lsu_store(t_mem_uq.op);
-	t_mem_uq_serial = (t_mem_uq.op == CHWB) | (t_mem_uq.op == CHWBINV) | (t_mem_uq.op == CHINV) |
-			  (t_mem_uq.op == CHBWBINV) | (t_mem_uq.op == CHBINV) | (t_mem_uq.op == CHBIDX);
 	/* issue only as the oldest op */
 	t_mem_uq_old1 = t_mem_uq_atomic;
 	/* GPR<->FPR moves only borrow the mem pipe as a cross-register-file path (MEM_MOV,
 	 * echoed by the l1d with no cache access): no memory ordering either way */
-	t_mem_uq_move = (t_mem_uq.op == MFC1) | (t_mem_uq.op == MTC1) |
-			(t_mem_uq.op == DMFC1) | (t_mem_uq.op == DMTC1);
+	t_mem_uq_move = (t_mem_uq.op == FGET) | (t_mem_uq.op == FSET);
      end // always_comb
 
    /* LSU state next-values */
@@ -3609,7 +3364,6 @@ module exec(clk, m68k_mode,
 	n_mem_sched_valid = r_mem_sched_valid;
 	n_mem_sched_ld = r_mem_sched_ld;
 	n_mem_sched_st = r_mem_sched_st;
-	n_mem_sched_ser = r_mem_sched_ser;
 	n_mem_sched_old1 = r_mem_sched_old1;
 	n_mem_sched_m16w = r_mem_sched_m16w;
 	n_mem_sched_mg = r_mem_sched_mg;
@@ -3631,12 +3385,11 @@ module exec(clk, m68k_mode,
 	     n_mem_sched_valid[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
 	     n_mem_sched_ld[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_generic_load;
 	     n_mem_sched_st[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_plain_store;
-	     n_mem_sched_ser[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_serial;
 	     n_mem_sched_old1[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_old1;
 	     n_mem_sched_m16w[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b0;
 	     /* st.c (a plain store reading u) captures its data before it issues,
 	      * so a false one, which leaves at issue, still completes its data */
-	     n_mem_sched_mg[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_merge | (t_mem_uq.op == S_CASA) |
+	     n_mem_sched_mg[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = (t_mem_uq.op == S_CASA) |
 										    (t_mem_uq_plain_store & t_mem_uq.u_src_valid);
 	     n_mem_sched_mv[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_move;
 	  end
@@ -3686,7 +3439,6 @@ module exec(clk, m68k_mode,
 		  n_mem_sched_valid[i] = 1'b0;
 		  n_mem_sched_ld[i] = 1'b0;
 		  n_mem_sched_st[i] = 1'b0;
-		  n_mem_sched_ser[i] = 1'b0;
 		  n_mem_sched_old1[i] = 1'b0;
 		  n_mem_sched_mg[i] = 1'b0;
 		  n_mem_sched_mv[i] = 1'b0;
@@ -3706,7 +3458,6 @@ module exec(clk, m68k_mode,
 	  begin
 	     n_mem_sched_valid = t_mem_survive;
 	     n_mem_sched_ld = 'd0;
-	     n_mem_sched_ser = 'd0;
 	     n_mem_sched_old1 = n_mem_sched_old1 & t_mem_survive;
 	     n_mem_sched_m16w = 'd0;
 	     n_mem_sched_mg = 'd0;
@@ -3734,7 +3485,6 @@ module exec(clk, m68k_mode,
 	     r_mem_sched_valid <= 'd0;
 	     r_mem_sched_ld <= 'd0;
 	     r_mem_sched_st <= 'd0;
-	     r_mem_sched_ser <= 'd0;
 	     r_mem_sched_old1 <= 'd0;
 	     r_mem_sched_m16w <= 'd0;
 	     r_mem_sched_mg <= 'd0;
@@ -3756,7 +3506,6 @@ module exec(clk, m68k_mode,
 	     r_mem_sched_valid <= n_mem_sched_valid;
 	     r_mem_sched_ld <= n_mem_sched_ld;
 	     r_mem_sched_st <= n_mem_sched_st;
-	     r_mem_sched_ser <= n_mem_sched_ser;
 	     r_mem_sched_old1 <= n_mem_sched_old1;
 	     r_mem_sched_m16w <= n_mem_sched_m16w;
 	     r_mem_sched_mg <= n_mem_sched_mg;
@@ -3788,7 +3537,7 @@ module exec(clk, m68k_mode,
     * buffer at t+1 -- which is also the ROB's store-data-complete (retire gate) */
    always_ff@(posedge clk)
      begin
-	/* a std is picked at t (rd read), reads rd+1 at t+1 (r_sd_std_ph2: no new
+	/* a cas is picked at t (the swap value read), reads the compare value at t+1 (r_sd_std_ph2: no new
 	 * pick, the r_sd_* fields hold), and writes the store buffer at t+2 */
 	if(reset)
 	  begin
@@ -3808,11 +3557,8 @@ module exec(clk, m68k_mode,
 	else
 	  begin
 	     r_sd_idx <= t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0];
-	     r_sd_fp <= r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].fp_srcB_valid;
 	     r_sd_std <= r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].srcD_valid;
-	     r_sd_fp_hi <= r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].jmp_imm[0];
-	     r_sd_zero <= !(r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].fp_srcB_valid |
-			    r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].srcB_valid);
+	     r_sd_zero <= !r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].srcB_valid;
 	     r_sd_rob <= r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].rob_ptr;
 	  end
      end // always_ff@ (posedge clk)
@@ -3828,11 +3574,9 @@ module exec(clk, m68k_mode,
 	lsu_sb.retired_pending = |(t_mem_st_live & r_mem_sched_ret);
 	lsu_sb.data_valid = r_sd_go;
 	lsu_sb.data_idx = r_sd_idx;
-	/* FR=0 swc1 odd reg (fp_hi): store the HIGH 32b half (placed low for MEM_SW) */
 	lsu_sb.data =
 		      r_sd_zero ? 64'd0 :
-		      r_sd_fp ? (r_sd_fp_hi ? {32'd0, r_fp_rd_dq[63:32]} : r_fp_rd_dq) :
-		      /* std: rd at the address, rd+1 after it (big-endian MEM_SD) */
+		      /* cas: {swap value, compare value} */
 		      r_sd_std ? {r_sd_hi, w_mem_srcB[31:0]} :
 		      64'(w_mem_srcB);
      end // always_comb
@@ -4029,11 +3773,9 @@ module exec(clk, m68k_mode,
    wire        w_pgend = (&w_agu[11:4]) & (!w_pg8k | w_agu[12]);   /* the last line of a page */
    wire        w_x16 = &w_agu[3:0];
    wire        w_x32 = (&w_agu[3:2]) & (|w_agu[1:0]);
-   wire        w_x64 = w_agu[3] & (|w_agu[2:0]);
    wire        w_g_inl = w_g_guest & m68k_mode;   /* the in-line rule (m68k mode only) */
    wire        w_bad16 = w_g_inl ? (w_x16 & w_pgend) : w_agu[0];
    wire        w_bad32 = w_g_inl ? (w_x32 & w_pgend) : (w_agu[1:0] != 2'd0);
-   wire        w_bad64 = w_g_inl ? (w_x64 & w_pgend) : (w_agu[2:0] != 3'd0);
 
    always_comb
      begin
@@ -4078,16 +3820,6 @@ module exec(clk, m68k_mode,
 	t_mem_tail.uuid = {32'd0, r_cycle[31:0]};   /* r_cycle is now 64b; uuid keeps the low 32 */
 `endif	
 	case(mem_uq.op)
-	  CHBWBINV, CHBINV, CHBIDX:
-	    begin
-	       /* R10000 secondary-cache ops: like the CH ops, one non-speculative mem op
-		* the l1d answers when its L2 request is acked; the L2 does the block */
-	       t_mem_tail.op = (mem_uq.op == CHBWBINV) ? MEM_BLK_WBINV :
-			       (mem_uq.op == CHBINV) ? MEM_BLK_INV : MEM_BLK_IDX;
-	       t_mem_tail.is_store = 1'b1;
-	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = w_bad_seg_perms;
-	    end
 	  SB:
 	    begin
 	       t_mem_tail.op = MEM_SB;
@@ -4139,19 +3871,6 @@ module exec(clk, m68k_mode,
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
 	       t_mem_tail.bad_addr = w_bad16 | w_bad_seg_perms;
 	    end // case: LH
-	  LD:
-	    begin
-	       t_mem_tail.op = MEM_LD;
-	       t_mem_tail.dst_valid = mem_uq.dst_valid;
-	       t_mem_tail.bad_addr = w_bad64 | w_bad_seg_perms;
-	    end
-	  SD:
-	    begin
-	       t_mem_tail.op = MEM_SD;
-	       t_mem_tail.is_store = 1'b1;
-	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = w_bad64 | w_bad_seg_perms;
-	    end
 	  S_MOV16, S_MOV16W:
 	    begin
 	       /* MOVE16's two passes (machine.vh MEM_M16R / MEM_M16W): the low 4
@@ -4173,50 +3892,11 @@ module exec(clk, m68k_mode,
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
 	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
 	    end
-	  LWC1:
-	    begin
-	       /* FP load (word): normal L1D load, result writes the FP PRF.  FR=0
-		* (fp_srcB_valid): merge the loaded 32 into the jmp_imm[0] half, preserving
-		* the OTHER half (fp_pres = old even-reg half read at issue), spliced at
-		* writeback. */
-	       t_mem_tail.op = MEM_LW;
-	       t_mem_tail.dst_valid = 1'b1;
-	       t_mem_tail.fp_dst = 1'b1;
-	       t_mem_tail.fp_merge = mem_uq.fp_srcB_valid;
-	       t_mem_tail.fp_hi = mem_uq.jmp_imm[0];
-	       t_mem_tail.fp_pres = mem_uq.jmp_imm[0] ? r_fp_rd_srcB[31:0] : r_fp_rd_srcB[63:32];
-	       t_mem_tail.bad_addr = w_bad32 | w_bad_seg_perms;
-	    end
-	  LDC1:
-	    begin
-	       /* FP load (dword): normal L1D load, result writes the FP PRF */
-	       t_mem_tail.op = MEM_LD;
-	       t_mem_tail.dst_valid = 1'b1;
-	       t_mem_tail.fp_dst = 1'b1;
-	       t_mem_tail.bad_addr = w_bad64 | w_bad_seg_perms;
-	    end
-	  SWC1:
-	    begin
-	       /* FP store (word): store data comes from the FP PRF via the dq */
-	       t_mem_tail.op = MEM_SW;
-	       t_mem_tail.is_store = 1'b1;
-	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = w_bad32 | w_bad_seg_perms;
-	    end
-	  SDC1:
-	    begin
-	       /* FP store (dword): store data comes from the FP PRF via the dq */
-	       t_mem_tail.op = MEM_SD;
-	       t_mem_tail.is_store = 1'b1;
-	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = w_bad64 | w_bad_seg_perms;
-	    end
-	  MTC1:
+	  FSET:
 	    begin
 	       /* FP1 fsethi / fsetlo (uisa_uop.sv): the integer srcA into the
 		* jmp_imm[0] half of the FP pair (high when set), the other half
-		* kept from the old pair (srcB, read here as an FP load merge
-		* reads it).  A MEM_MOV: the l1d echoes the data, no access */
+		* kept from the old pair (srcB).  A MEM_MOV: the l1d echoes the data, no access */
 	       t_mem_tail.op = MEM_MOV;
 	       t_mem_tail.addr = `REQ_ADDR_WIDTH'(t_mem_srcA);
 	       t_mem_tail.dst_valid = 1'b1;
@@ -4231,7 +3911,7 @@ module exec(clk, m68k_mode,
 	       t_mem_tail.gxlate = 1'b0;
 	       t_mem_tail.bad_addr = 1'b0;
 	    end
-	  MFC1:
+	  FGET:
 	    begin
 	       /* FP1 fgethi / fgetlo: a half of the FP pair (srcB) to the
 		* integer rd, echoed as a MEM_MOV */
@@ -4415,7 +4095,7 @@ module exec(clk, m68k_mode,
      end // always_ff@ (posedge clk)
 `endif
 
-   /* SPARC icc rename (core.sv): version icc_dst written by the icc writers' ALU
+   /* NZVC rename (core.sv): version icc_dst written by the icc writers' ALU
     * writeback (the ALU, or a multiply or divide completing), read by icc_src.
     * Like r_prf_zero, a reader woken by the writer's writeback executes the next
     * cycle, after this write -- no bypass.  Version 0 is the reset icc. */
@@ -4701,32 +4381,6 @@ module exec(clk, m68k_mode,
 
    
    
-   /* FP control/status register FCR31 (FCSR): ctc1 writes it, cfc1 reads it,
-    * a retiring FP op updates Cause/Flags.  CTC1 serializes, so it never
-    * coincides with a retiring FP op's update (core_fcsr_we). */
-   always_comb
-     begin
-	n_fcsr = r_fcsr;
-	if(r_start_int & t_wr_fcsr)
-	  begin
-	     n_fcsr = t_srcA[31:0] & ~FCC_MASK;   /* FCC lives in r_fcr_prf */
-	  end
-	else if(core_fcsr_we)
-	  begin
-	     n_fcsr[4:0] = sparc_exc(core_fcsr_cause6[4:0]);              /* cexc */
-	     n_fcsr[9:5] = r_fcsr[9:5] | sparc_exc(core_fcsr_flags5);     /* aexc */
-	     n_fcsr[16:14] = 3'd0;                                         /* ftt */
-	  end
-     end // always_comb
-
-   always_ff@(posedge clk)
-     begin
-`ifdef VERILATOR
-	r_fcsr <= reset ? ((have_checkpoint() != 0) ? (32'(ckpt_sreg(5)) & ~32'h00000c00) : 32'd0) : n_fcsr;
-`else
-	r_fcsr <= reset ? 32'd0 : n_fcsr;
-`endif
-     end // always_ff
 
 
    
@@ -5008,7 +4662,7 @@ module exec(clk, m68k_mode,
 
 `ifdef VERILATOR
    /* debug only: a retired store must commit and free its slot (the r_graduated
-    * failure mode: one store retired but never freed wedges every flush/CACHE op).
+    * failure mode: one store retired but never freed wedges every flush/cache op).
     * Per-entry age since retirement, reset when the slot is freed or reallocated. */
    logic [31:0] r_dbg_ret_age [N_MEM_SCHED_ENTRIES-1:0];
    always_ff@(posedge clk)
@@ -5069,7 +4723,7 @@ module exec(clk, m68k_mode,
 	     dbg_exec_snap[128 + 3*i +: 3] = r_mem_sched_blk[i];
 	  end
 	dbg_exec_snap[159:152] = {r_prf_inflight[t_hu.srcA], r_prf_inflight[t_hu.srcB], 6'd0};
-	dbg_exec_snap[191:160] = {{(8-`LG_MQ_ENTRIES-1){1'b0}}, r_mq_head_ptr, {(8-`LG_MQ_ENTRIES-1){1'b0}}, r_mq_tail_ptr, r_mem_sched_sd_ok, r_mem_sched_ser};
+	dbg_exec_snap[191:160] = {{(8-`LG_MQ_ENTRIES-1){1'b0}}, r_mq_head_ptr, {(8-`LG_MQ_ENTRIES-1){1'b0}}, r_mq_tail_ptr, r_mem_sched_sd_ok, {N_MEM_SCHED_ENTRIES{1'b0}}};
 	dbg_exec_snap[319:192] = r_prf_inflight;
      end
 `else

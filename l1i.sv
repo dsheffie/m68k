@@ -33,7 +33,6 @@ module l1i(clk,
 	   flush_line_complete,
 	   blk_inv_req,
 	   blk_inv_addr,
-	   blk_inv_line,
 	   blk_inv_done,
 	   restart_pc,
 	   dbg_arch_hist,
@@ -78,21 +77,18 @@ module l1i(clk,
    
    input logic 	      flush_req;
    output logic       flush_complete;
-   /* per-line invalidate (I-side CACHE ops): clear both ways of one set, instead of
+   /* per-line invalidate (I-side cache ops): clear both ways of one set, instead of
     * the whole-cache flush above.  Separate handshake, so the L1/L2 flush sequencers
     * never see it. */
    input logic 	      flush_line_req;
    input logic [`LG_L1I_NUM_SETS-1:0] flush_line_idx;
    output logic       flush_line_complete;
-   /* R10000 block op, from the L2: clear the 128-byte block's 8 sets at every colour
-    * (the kernel may name the block by an address of another colour) in the
-    * background -- through the valid arrays' write port, giving way to fills and to a
-    * flush -- while fetch carries on.  blk_inv_done pulses when all are clear. */
+   /* from the L2: drop the line at blk_inv_addr, at every colour (its coherence drop
+    * before an L1D fill or write-around) -- 1 cycle per colour, in the background,
+    * through the valid arrays' write port, giving way to fills and to a flush, while
+    * fetch carries on.  blk_inv_done pulses when all are clear. */
    input logic 	      blk_inv_req;
    input logic [`PA_WIDTH-1:0] blk_inv_addr;
-   /* with blk_inv_req: only the line at blk_inv_addr, at every colour (the L2's
-    * coherence drop before an L1D fill or write-around) -- 1 cycle per colour */
-   input logic 	      blk_inv_line;
    output logic       blk_inv_done;
    //restart signals
    input logic [`M_WIDTH-1:0] restart_pc;
@@ -463,10 +459,8 @@ endfunction
    logic [BINV_CNT_BITS-1:0] r_binv_cnt, n_binv_cnt;
    logic [`LG_PG_SZ-8:0]  r_binv_off, n_binv_off;   /* the block's offset in the page */
    logic 		  r_binv_done;
-   logic 		  r_binv_line, n_binv_line;   /* one line, every colour */
-   /* the last {colour, line} of the walk: every colour of a line, or the whole block */
-   wire 		  w_binv_last = r_binv_line ? ((r_binv_cnt | BINV_CNT_BITS'(7)) == {BINV_CNT_BITS{1'b1}}) :
-			  (r_binv_cnt == {BINV_CNT_BITS{1'b1}});
+   /* the last colour of the line */
+   wire 		  w_binv_last = ((r_binv_cnt | BINV_CNT_BITS'(7)) == {BINV_CNT_BITS{1'b1}});
    logic 		  t_binv_fire;
    logic [31:0] 	  t_binv_va;
    assign blk_inv_done = r_binv_done;
@@ -479,19 +473,17 @@ endfunction
 	n_binv_busy = r_binv_busy;
 	n_binv_cnt = r_binv_cnt;
 	n_binv_off = r_binv_off;
-	n_binv_line = r_binv_line;
 	if(blk_inv_req)
 	  begin
 	     n_binv_busy = 1'b1;
-	     /* a line drop starts at colour 0 of its line; a block drop at line 0 */
-	     n_binv_cnt = blk_inv_line ? BINV_CNT_BITS'(blk_inv_addr[6:4]) : 'd0;
+	     /* start at colour 0 of the line */
+	     n_binv_cnt = BINV_CNT_BITS'(blk_inv_addr[6:4]);
 	     n_binv_off = blk_inv_addr[`LG_PG_SZ-1:7];
-	     n_binv_line = blk_inv_line;
 	  end
 	else if(t_binv_fire)
 	  begin
-	     /* a line drop steps the colour only (the line is cnt[2:0]) */
-	     n_binv_cnt = r_binv_cnt + (r_binv_line ? BINV_CNT_BITS'(8) : BINV_CNT_BITS'(1));
+	     /* step the colour only (the line is cnt[2:0]) */
+	     n_binv_cnt = r_binv_cnt + BINV_CNT_BITS'(8);
 	     n_binv_busy = !w_binv_last;
 	  end
      end // always_comb
@@ -503,14 +495,12 @@ endfunction
 	     r_binv_cnt <= 'd0;
 	     r_binv_off <= 'd0;
 	     r_binv_done <= 1'b0;
-	     r_binv_line <= 1'b0;
 	  end
 	else
 	  begin
 	     r_binv_busy <= n_binv_busy;
 	     r_binv_cnt <= n_binv_cnt;
 	     r_binv_off <= n_binv_off;
-	     r_binv_line <= n_binv_line;
 	     r_binv_done <= t_binv_fire && w_binv_last;
 	  end
      end // always_ff

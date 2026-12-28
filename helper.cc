@@ -14,8 +14,6 @@
 #endif
 
 #include "helper.hh"
-#include "interpret.hh"
-#include "disassemble.hh"
 
 
 #ifdef __amd64__

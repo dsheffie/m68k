@@ -1,9 +1,7 @@
-/* first: disassemble.hh (via top.hh) #defines names uisa.h uses (FMT_S, FMT_L) */
 #include "uisa_iss.hh"
 #include "top.hh"
 #include <cstring>
 #include <deque>
-#include "ckpt.hh"
 #include <iterator>
 #include "fe68k.hh"
 #include "m68k_ref.hh"
@@ -31,9 +29,7 @@
  *   entry <hex address>
  *   # comment
  *
- * This came from a SPARC V8 testbench: s = the architectural state the RTL's
- * retire stream writes back (and the memory image its memory port serves), ss =
- * the checker's. */
+ * s = the RTL's memory image and pc, ss = the checker's. */
 
 bool globals::enClockFuncts = false;
 uint64_t globals::cycle = 0;
@@ -531,7 +527,7 @@ extern "C" void rtl_csr_wr(int idx, int v) {
  * m68k_walk_set: the RTL's table walker ORed bits (U 0x8, M 0x10) into the
  * descriptor word at pa in the RTL's memory, possibly for a wrong-path
  * access the reference never makes.  Mirror it into the reference's memory
- * (sm1) so the halt-time compare agrees (as mmu_set_ref, the SRMMU's R bit).
+ * (sm1) so the halt-time compare agrees .
  *
  * m68k_atc_fill: the RTL filled an ATC entry for va (page) with pa (its
  * physical page; the low 12 bits are ignored) and attrs, the entry in the
@@ -542,7 +538,7 @@ extern "C" void rtl_csr_wr(int idx, int v) {
  * reference's probe of the same function code and va in its memory (which
  * holds every retired store, as the walker sees memory): a TTR hit or TC.E
  * clear is a fill that should not have happened.  A difference is reported
- * (the first 10) and counted, not fatal, as tlb_fill. */
+ * (the first 10) and counted, not fatal. */
 static uint64_t g_m68k_walk_sets = 0, g_m68k_atc_fills = 0, g_m68k_atc_fill_bad = 0;
 /* W2: exec.sv's atc_flush pulses (a tlbflush, or a write to TC, a TTR, URP
  * or SRP): counted (M68K MMU line); how is the tlbflush imm (0 for a CSR
@@ -777,20 +773,8 @@ static std::string uisa_dis(uint32_t pc) {
   return uisa_iss::disasm(get_insn(pc, s));
 }
 
-/* l2.sv's `ifdef VERILATOR` L2DBG descriptor-line tracer DPI probes are only
- * implemented in the henry full-system tb (henry_tb.cpp).  ooo_core does no L2
- * tracing, so give it no-op defs to satisfy the link. */
-extern "C" void l2_line_log(int, unsigned long long, unsigned long long,
-                            unsigned long long, int, int) {}
-extern "C" void l2_chk_log(unsigned long long, int, int, int, int,
-                           unsigned long long, unsigned long long) {}
-
-/* Checkpoint-resume DPI seed hooks: at reset the RTL takes its integer
- * registers (rf4r2w), PSR/TBR (core.sv), icc, Y and the FSR (exec.sv), the
- * FP registers (fp_regfile) and SRMMU registers (mmu_preload) from the restored
- * checker state.  The FQ and the MMU fault registers start at their reset
- * values on both sides. */
-static state_t *g_ckpt_state = nullptr;
+/* DPI seed hooks: at reset the RTL can take its integer registers (rf4r2w), flags
+ * (exec.sv) and FP registers (fp_regfile) from here. */
 /* B1 (--q800): the guest registers the core starts with when they are not
  * all 0 (q800sim's reset loads the SP from RAM 0, and a kernel's PT_LOAD may
  * cover it): seeded through the checkpoint path (rf4r2w.sv loadprf at the
@@ -806,61 +790,35 @@ static uint64_t g_m68k_fp_preload[8] = {0};
 /* FP1: FPU instructions retired (their routines' entries: fe68k::fp_entry) */
 static uint64_t g_m68k_fp_insns = 0, g_m68k_fp_uops = 0;
 extern "C" {
-  int       have_checkpoint(void)               { return g_ckpt_state != nullptr or g_m68k_preload_on; }
-  int       have_ckpt_t(void)                   { return 0; }
-  /* fp_regfile's reset identity map holds the SPARC pairs at the even arch
-   * entries (decode_sparc.sv fidx): f[2k] the high word, f[2k+1] the low */
+  int       have_checkpoint(void)               { return g_m68k_preload_on; }
   long long loadfpr(int regid) {
     /* FP1 (--q800-restore): FPk is FP arch register 2k (uisa_uop.sv fp_reg) */
-    if(g_m68k_preload_on and g_ckpt_state == nullptr) {
+    if(g_m68k_preload_on) {
       return ((regid & 1) == 0 and regid < 16) ? static_cast<long long>(g_m68k_fp_preload[regid >> 1]) : 0;
     }
-    if(g_ckpt_state == nullptr or (regid & 1) or regid >= 32) {
-      return 0;
-    }
-    return static_cast<long long>((static_cast<uint64_t>(g_ckpt_state->f[regid]) << 32) | g_ckpt_state->f[regid + 1]);
+    return 0;
   }
   /* physical register preg under core.sv's reset_preg map: the 32 integer
    * registers are identity-mapped (arch r -> pr) */
   long long loadprf(int preg, int depth) {
     (void)depth;
-    if(g_m68k_preload_on and g_ckpt_state == nullptr) {
+    if(g_m68k_preload_on) {
       return (preg >= 1 and preg < 64) ? static_cast<long long>(g_m68k_preload[preg]) : 0;
     }
-    if(g_ckpt_state == nullptr or preg < 1 or preg >= N_ARCH_REGS) {
-      return 0;
-    }
-    return static_cast<long long>(g_ckpt_state->r[preg]);
+    return 0;
   }
   int ckpt_sreg(int id) {
-    if(g_ckpt_state == nullptr) {
-      /* (--q800's preload: the reset values, PSR S and EF: core.sv; B8: the
-       * checkpoint's NZVC (3) and X (6)) */
-      if(g_m68k_preload_on and id == 3) {
-	return static_cast<int>(g_m68k_preload_ccr & 15);
-      }
-      if(g_m68k_preload_on and id == 6) {
-	return static_cast<int>((g_m68k_preload_ccr >> 4) & 1);
-      }
-      return (g_m68k_preload_on and id == 0) ? ((1 << 12) | (1 << 7)) : 0;
+    /* (B8: the checkpoint's NZVC (3) and X (6)) */
+    if(g_m68k_preload_on and id == 3) {
+      return static_cast<int>(g_m68k_preload_ccr & 15);
     }
-    switch(id)
-      {
-      case 0: return static_cast<int>(g_ckpt_state->get_psr());
-      case 1: return 0;   /* (was WIM: no register windows) */
-      case 2: return static_cast<int>(g_ckpt_state->tbr);
-      case 3: return (g_ckpt_state->icc_n << 3) | (g_ckpt_state->icc_z << 2) | (g_ckpt_state->icc_v << 1) | g_ckpt_state->icc_c;
-      case 4: return static_cast<int>(g_ckpt_state->y);
-      case 5: return static_cast<int>(g_ckpt_state->fsr);
-      default: return 0;
-      }
+    if(g_m68k_preload_on and id == 6) {
+      return static_cast<int>((g_m68k_preload_ccr >> 4) & 1);
+    }
+    return 0;
   }
 }
 
-/* core.sv rtl_sregs: the RTL's committed PSR fields (the V8 layout: EF bit 12,
- * PIL 11:8, S 7, PS 6, ET 5; CWP is always 0) after its last retire cycle */
-static uint32_t g_rtl_psr = 0;
-static bool g_rtl_sregs_valid = false;
 /* l1i.sv: an L1I line fill against memory (the checker's, ss, and the RTL
  * image, s); bus word k is the 4 bytes at line+4k as stored */
 extern "C" void l1i_fill_chk(long long pa, int w0, int w1, int w2, int w3, int way, int idx) {
@@ -889,39 +847,6 @@ extern "C" void l1i_fill_chk(long long pa, int w0, int w1, int w2, int w3, int w
       std::cout << " " << s->mem.get<uint32_t>(static_cast<uint64_t>(pa) + 4*k);
     }
     std::cout << std::dec << "\n";
-  }
-}
-extern "C" void rtl_sregs(int psr) {
-  g_rtl_psr = static_cast<uint32_t>(psr);
-  g_rtl_sregs_valid = true;
-}
-
-/* tlb.sv tlb_fill: an RTL TLB fill, checked against the ISS walking the same VA
- * and context in its memory (which holds every retired store, as the RTL's
- * walker sees memory).  A difference is reported, not fatal: the first ones
- * localize a stale or mis-tagged translation. */
-static uint64_t g_tlb_fills = 0, g_tlb_fill_bad = 0;
-extern "C" void tlb_fill(int id, int va, int ctx, int ppn, int level, int c, int acc) {
-  ++g_tlb_fills;
-  if(ss == nullptr or not (ss->mmu_ctrl & MCR_E)) {
-    return;
-  }
-  const uint32_t save_ctx = ss->mmu_ctx;
-  ss->mmu_ctx = static_cast<uint32_t>(ctx);
-  uint32_t pte = 0, lvl = 0;
-  uint64_t pa = 0;
-  const bool ok = debug_walk(ss, static_cast<uint32_t>(va), &pte, &lvl, &pa);
-  ss->mmu_ctx = save_ctx;
-  const uint32_t iss_ppn = (pte >> 8) & 0xffffff, iss_c = (pte >> 7) & 1, iss_acc = (pte >> 2) & 7;
-  if(not ok or iss_ppn != static_cast<uint32_t>(ppn) or lvl != static_cast<uint32_t>(level) or
-     iss_c != static_cast<uint32_t>(c) or iss_acc != static_cast<uint32_t>(acc)) {
-    if(++g_tlb_fill_bad <= 10) {
-      std::cout << "TLB FILL MISMATCH (" << (id ? "itlb" : "dtlb") << ") cycle " << globals::cycle
-		<< " retired icnt " << ss->icnt << std::hex << ": va " << static_cast<uint32_t>(va)
-		<< " ctx " << ctx << " rtl ppn " << ppn << " level " << level << " c " << c << " acc " << acc
-		<< " | iss " << (ok ? "" : "(walk faults) ") << "ppn " << iss_ppn << " level " << lvl
-		<< " c " << iss_c << " acc " << iss_acc << " (iss ctx now " << save_ctx << ")" << std::dec << "\n";
-    }
   }
 }
 
@@ -1261,24 +1186,8 @@ static bool m68k_dev_access(bool store, bool uncached, uint64_t line, uint16_t m
   return true;
 }
 
-/* SRMMU registers at reset (--mmu-ctrl/--mmu-ctpr/--mmu-ctx), until lda/sta to
- * ASI 0x4 reach the RTL's MMU: mmu.sv reads them at reset and the checker ISS
- * starts with the same values. */
-static uint32_t g_mmu_preload[3] = {0x800 /* MCR_RESET: MBus mode */, 0, 0};
-extern "C" int mmu_preload(int regid) {
-  return static_cast<int>(g_mmu_preload[regid]);
-}
-/* the walker set R in a PTE, possibly for a wrong-path access the ISS never
- * makes: mirror it into the checker's memory so the halt-time compare agrees.
- * (The R bit is bit 5 of the big-endian word: the byte at pte_pa + 3.) */
-extern "C" void mmu_set_ref(long long pte_pa, int pte) {
-  (void)pte;
-  uint64_t a = static_cast<uint64_t>(pte_pa) + 3;
-  ss->mem.set<uint8_t>(a, ss->mem.get<uint8_t>(a) | 0x20);
-}
-
 /* the FP register compare: the RTL's architectural FP state is its FP retire RAT
- * (even arch entries: SPARC pairs, decode_sparc.sv fidx) over its FP PRF, both
+ * (even arch entries: 64-bit pairs) over its FP PRF, both
  * mirrored here as they are written (fp_regfile.sv / core.sv); the PRF and the
  * retire RAT start as the reset seed (identity; zero, or the checkpoint's FP
  * registers -- loadfpr -- which main copies in here) */
@@ -1378,93 +1287,17 @@ static uint32_t rtl_ccr() {
   return ((g_rtl_x_prf[g_rtl_x_rrat] & 1) << 4) | (g_rtl_icc_prf[g_rtl_icc_rrat] & 15);
 }
 
-/* the store check (r9999's, from rv64core): l1d.sv reports each store it writes
- * into the L1D array (wr_log, ENABLE_STORE_CHECK), the ISS each store it writes
- * into cacheable RAM (interpret.cc STORE_CHECK); both are program order, so the
- * first front-to-front mismatch is the root store -- a lost, extra or wrong
- * store, caught where it happens rather than when something reads it back */
-#ifdef STORE_CHECK
-std::deque<store_rec> g_iss_stores;
-bool g_store_check = false;
-static std::deque<store_rec> g_rtl_stores;
-static bool g_store_diverged = false;
-static uint64_t g_stores_checked = 0;
-#endif
-extern "C" void wr_log(long long pc, int rob_ptr, unsigned long long addr,
-		       unsigned long long data, int is_atomic) {
-  (void)rob_ptr;
-  (void)is_atomic;
-#ifdef STORE_CHECK
-  if(g_store_check) {
-    g_rtl_stores.emplace_back(static_cast<uint64_t>(pc), addr, data);
-  }
-#else
-  (void)pc;
-  (void)addr;
-  (void)data;
-#endif
-}
-#ifdef STORE_CHECK
-static void drain_store_check() {
-  while(not g_iss_stores.empty() and not g_rtl_stores.empty()) {
-    const store_rec &i = g_iss_stores.front(), &r = g_rtl_stores.front();
-    if((static_cast<uint32_t>(i.pc) != static_cast<uint32_t>(r.pc)) or (i.addr != r.addr) or (i.data != r.data)) {
-      fprintf(stderr, "[STORE-CHECK] ROOT STORE DIVERGENCE at cycle %llu (%llu stores matched)\n"
-	      "  ISS pc=%08x addr=%09llx data=%016llx\n"
-	      "  RTL pc=%08x addr=%09llx data=%016llx\n",
-	      static_cast<unsigned long long>(globals::cycle), static_cast<unsigned long long>(g_stores_checked),
-	      static_cast<uint32_t>(i.pc), static_cast<unsigned long long>(i.addr), static_cast<unsigned long long>(i.data),
-	      static_cast<uint32_t>(r.pc), static_cast<unsigned long long>(r.addr), static_cast<unsigned long long>(r.data));
-      fprintf(stderr, "  [queues] ISS depth=%zu RTL depth=%zu\n", g_iss_stores.size(), g_rtl_stores.size());
-      for(size_t k = 0; (k < 8) and (k < g_iss_stores.size()); k++) {
-	fprintf(stderr, "    ISS[%zu] pc=%08x addr=%09llx data=%016llx\n", k, static_cast<uint32_t>(g_iss_stores[k].pc),
-		static_cast<unsigned long long>(g_iss_stores[k].addr), static_cast<unsigned long long>(g_iss_stores[k].data));
-      }
-      for(size_t k = 0; (k < 8) and (k < g_rtl_stores.size()); k++) {
-	fprintf(stderr, "    RTL[%zu] pc=%08x addr=%09llx data=%016llx\n", k, static_cast<uint32_t>(g_rtl_stores[k].pc),
-		static_cast<unsigned long long>(g_rtl_stores[k].addr), static_cast<unsigned long long>(g_rtl_stores[k].data));
-      }
-      g_store_diverged = true;
-      return;
-    }
-    g_iss_stores.pop_front();
-    g_rtl_stores.pop_front();
-    g_stores_checked++;
-  }
-}
-#endif
-extern "C" void l1d_wb_log(unsigned long long, unsigned long long, unsigned long long) {
-}
-extern "C" void rd_log(long long, unsigned long long, unsigned long long, int) {
-}
-extern "C" void l1d_fill(unsigned long long, long long, unsigned long long, unsigned long long,
-			 unsigned long long) {
-}
-extern "C" void l1d_cacheop(unsigned long long, long long, unsigned long long, int) {
-}
 extern "C" void l1d_discard(unsigned long long pa) {
   g_discards.push_back(pa);
-}
-extern "C" void dirtydrop(unsigned long long cycle, long long pc, unsigned long long pa, int by_refill) {
-  static uint64_t n = 0;
-  if(n++ < 64) {
-    fprintf(stderr, "[dirtydrop] cyc=%llu pc=%08x pa=%09llx store's dirty bit lost to %s\n",
-	    cycle, (uint32_t)pc, pa, by_refill ? "a refill" : "an invalidate");
-  }
 }
 
 static uint64_t insns_retired = 0;
 static uint64_t pipestart = 0, pipeend = ~(0UL);
 static pipeline_logger *pl = nullptr;
-/* the instruction word at a pc for the pipeline log and the TIP report: through the
- * checker ISS's MMU state (ss), since the RTL-side image is physical and a VA read
- * there gives garbage once the MMU is on; the physical read when that fails */
+/* the instruction word at a pc for the pipeline log and the TIP report: from the
+ * checker's memory */
 static uint32_t insn_at(uint32_t pc, const state_t *s) {
-  uint32_t iw = 0;
-  if(ss != nullptr and debug_fetch(ss, pc, &iw)) {
-    return iw;
-  }
-  return get_insn(pc, s);
+  return get_insn(pc, (ss != nullptr) ? ss : s);
 }
 static uint64_t l1d_misses = 0, l1d_insns = 0;
 static uint64_t last_retire_cycle = 0, last_retire_pc  = 0;
@@ -1522,8 +1355,7 @@ void record_branches(int n_branches) {
   branch_distribution[n_branches]++;
 }
 
-// timer-IRQ trace DPI: only henry_tb records it (for its monitor `timer` query);
-// ooo_core just needs the symbol, so this is a no-op here.
+// timer-IRQ trace DPI: a no-op here, the RTL needs the symbol
 void log_timer_irq(void) {}
 
 void record_faults(int n_faults) {
@@ -1902,7 +1734,7 @@ void record_retirement(long long pc, long long fetch_cycle, long long alloc_cycl
 		       int faulted , int is_mem, int is_fp, int missed_l1d) {
 
   //if(pc == 0x2033c || pc == 0x20340 || pc == 0x20344 || pc == 0x20348) {
-  //auto i = getAsmString(get_insn(pc, s), pc);
+  //auto i = uisa_iss::disasm(get_insn(pc, s));
   //std::cout << std::hex << pc << std::dec << " " << i << " : " << alloc_cycle << "," << complete_cycle << "," << retire_cycle << "," << faulted << "\n";
   //}
   uint32_t insn = get_insn(pc, s);
@@ -1915,7 +1747,7 @@ void record_retirement(long long pc, long long fetch_cycle, long long alloc_cycl
   lrc = retire_cycle;
   
   if(is_mem) {
-    //auto i = getAsmString(insn, pc);
+    //auto i = uisa_iss::disasm(insn);
     //std::cout << std::hex << pc << std::dec << " " << i << " : " << alloc_cycle << ","
     //<< complete_cycle << "," << retire_cycle << "," << faulted << "\n";
     //std::cout << std::hex << pc << std::dec << " " << i << " : "
@@ -1929,8 +1761,8 @@ void record_retirement(long long pc, long long fetch_cycle, long long alloc_cycl
     non_mem_lat_map[(complete_cycle-alloc_cycle)]++;
   }
   //if(delta == 3) {
-  //std::cout << "curr = " << std::hex << pc << std::dec << " : " << getAsmString(get_insn(pc, s), pc) << "\n";
-  //std::cout << "last = " << std::hex << last_retire_pc << std::dec << " : " << getAsmString(get_insn(last_retire_pc, s), last_retire_pc) << "\n";
+  //std::cout << "curr = " << std::hex << pc << std::dec << " : " << uisa_iss::disasm(get_insn(pc, s)) << "\n";
+  //std::cout << "last = " << std::hex << last_retire_pc << std::dec << " : " << uisa_iss::disasm(get_insn(last_retire_pc, s)) << "\n";
   //}
   //std::cout << "delta = " << delta << "\n";
   retire_map[delta]++;
@@ -1940,7 +1772,7 @@ void record_retirement(long long pc, long long fetch_cycle, long long alloc_cycl
   
   if(missed_l1d) {
     //std::cout << "pc = " << std::hex << pc << " missed cache " << std::dec
-    //<< " : " << getAsmString(get_insn(pc, s), pc)
+    //<< " : " << uisa_iss::disasm(get_insn(pc, s))
     //<< "\n";
     ++l1d_misses;
   }
@@ -1968,7 +1800,7 @@ void record_retirement(long long pc, long long fetch_cycle, long long alloc_cycl
       prev_eoi = pt::eoi[k];
     }
     /* a millicode uop's pc is a millicode address: no 68k disassembly */
-    const std::string dis = mc ? std::string("") : g_m68k ? m68k_dis(static_cast<uint32_t>(pc)) : getAsmString(insn_at(pc, s), pc);
+    const std::string dis = mc ? std::string("") : g_m68k ? m68k_dis(static_cast<uint32_t>(pc)) : uisa_iss::disasm(insn_at(pc, s));
     pl->append(record_insns_retired, dis, pc, fetch_cycle,
 	       alloc_cycle, complete_cycle, retire_cycle, faulted, (k >= 0) ? pt::ev[k] : no_events, uop, mc,
 	       last);
@@ -2008,16 +1840,6 @@ static inline void clock_tb(Vcore_l1d_l1i *tb) {
   tb->eval();
   tb->clk = 0;
   tb->eval();
-}
-
-static void dump_regs(const state_t *st) {
-  for(uint32_t i = 0; i < N_ARCH_REGS; i += 8) {
-    std::cout << "r[" << std::dec << i << "]" << std::hex;
-    for(uint32_t j = i; (j < (i + 8)) && (j < N_ARCH_REGS); j++) {
-      std::cout << " " << st->r[j];
-    }
-    std::cout << std::dec << "\n";
-  }
 }
 
 // Verilator 5's runtime references the legacy time hook; time is kept in the
@@ -2080,8 +1902,8 @@ static void fb_dump(const sparse_mem *sm, const fb_geom_t &g, const std::string 
 
 int main(int argc, char **argv) {
   namespace po = boost::program_options;
-  bool enable_checker = true, user = false;
-  std::string pipelog, sparc_binary;
+  bool enable_checker = true;
+  std::string pipelog, image_file;
   std::string log_name = "log.txt";
   std::string pushout_name = "pushout.txt";
   std::string branch_name = "branch_info.txt";
@@ -2096,16 +1918,9 @@ int main(int argc, char **argv) {
     uint64_t cycle = 0, insns = 0, mispredicts = 0, l1d_hits = 0, l1d_acc = 0;
     uint64_t l2_hits = 0, l2_acc = 0, loads = 0, stores = 0;
   } w0;
-  /* MBus mode, data cache enabled (DE), MMU-off accesses cacheable (AC): an elf
-   * runs cached, as the RTL caches only with DE (and AC with the MMU off) */
-  std::string mmu_ctrl = "0x8900", mmu_ctpr = "0", mmu_ctx = "0";
   /* the uisa CACR at reset: both caches enabled (DE, IE), so guest-space data
    * runs cached as it did before guest accesses took CACR.DE (exec.sv w_g_*) */
   std::string cacr = "0x80008000";
-  std::string ckpt_file, tcx_rom;
-  std::vector<std::string> scsi_disks, scsi_cdroms;
-  bool cg14 = false;
-  bool no_kbd = false;
   std::map<uint32_t, uint64_t> pushout_histo;
   /* --crack: decode_uisa.sv's test-only cracking (uop.vh CRACK_*), so faults
    * land on uops that are not their instruction's first; --xflush-every: an
@@ -2161,7 +1976,7 @@ int main(int argc, char **argv) {
     desc.add_options()
       ("help", "Print help messages")
       ("checker,c", po::value<bool>(&enable_checker)->default_value(true), "use checker")
-      ("file,f", po::value<std::string>(&sparc_binary), "uisa program image (the text format at the top of top.cc)")
+      ("file,f", po::value<std::string>(&image_file), "uisa program image (the text format at the top of top.cc)")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat)->default_value(1<<24), "heartbeat for stats")
       ("log,l", po::value<std::string>(&log_name), "stats log filename")
       ("pushout", po::value<std::string>(&pushout_name), "pushout log filename")
@@ -2176,9 +1991,6 @@ int main(int argc, char **argv) {
       ("maxicnt", po::value<uint64_t>(&max_icnt)->default_value(1UL<<50), "maximum icnt (after --warmup)")
       ("warmup", po::value<uint64_t>(&warmup)->default_value(0), "instructions retired before the stats (-l) start counting")
       ("trace,t", po::value<bool>(&globals::trace_retirement)->default_value(false), "trace retired instruction stream")
-      ("mmu-ctrl", po::value<std::string>(&mmu_ctrl), "SRMMU control register at reset (sim: until ASI 0x4 is plumbed)")
-      ("mmu-ctpr", po::value<std::string>(&mmu_ctpr), "SRMMU context table pointer at reset")
-      ("mmu-ctx", po::value<std::string>(&mmu_ctx), "SRMMU context at reset")
       ("cacr", po::value<std::string>(&cacr), "uisa CACR at reset (DE bit 31: guest-space data cache enable)")
       ("starttrace,s", po::value<uint64_t>(&start_trace_at)->default_value(~0UL), "start tracing retired instructions")
       ("crack-pre", po::value<uint32_t>(&crack_pre)->default_value(0), "test-only long flows: pads before the uop of each plain ALU op / guest load (fe_uisa.sv)")
@@ -2239,7 +2051,7 @@ int main(int argc, char **argv) {
       std::cerr << "--q800 needs exactly one of --kernel and --q800-restore\n";
       return -1;
     }
-    if(vm.count("help") or (sparc_binary.empty() and not q800)) {
+    if(vm.count("help") or (image_file.empty() and not q800)) {
       std::cout << desc << "\n";
       return -1;
     }
@@ -2260,14 +2072,6 @@ int main(int argc, char **argv) {
   sparse_mem *sm1 = new sparse_mem();
   s = new state_t(*sm0);
   ss = new state_t(*sm1);
-  ss->user_emu = user;
-  initState(s);
-  initState(ss);
-#ifdef STORE_CHECK
-  g_store_check = enable_checker;
-#endif
-  (void)cg14; (void)no_kbd; (void)ckpt_file; (void)tcx_rom; (void)scsi_disks; (void)scsi_cdroms;
-  initCapstone();
   uint32_t entry = 0;
   if(q800) {
     /* B1: q800sim's direct boot into the board's RAM, copied into both
@@ -2374,7 +2178,7 @@ int main(int argc, char **argv) {
     std::cout << "M68K Q800: " << q8_ram_mb << " MB RAM, " << pages << " pages loaded, entry " << std::hex << entry
 	      << std::dec << "\n";
   }
-  else if(not load_uisa_image(sparc_binary, *sm0, *sm1, entry)) {
+  else if(not load_uisa_image(image_file, *sm0, *sm1, entry)) {
     return -1;
   }
   s->pc = ss->pc = entry;
@@ -2483,12 +2287,6 @@ int main(int argc, char **argv) {
     g_iss->csr[i] = g_csr_preload[i];
     g_rtl_csr[i] = g_csr_preload[i];
   }
-  g_mmu_preload[0] = std::stoul(mmu_ctrl, nullptr, 0);
-  g_mmu_preload[1] = std::stoul(mmu_ctpr, nullptr, 0) & ~3u;
-  g_mmu_preload[2] = std::stoul(mmu_ctx, nullptr, 0) & 0xffffu;
-  ss->mmu_ctrl = g_mmu_preload[0];
-  ss->mmu_ctpr = g_mmu_preload[1];
-  ss->mmu_ctx = g_mmu_preload[2];
   /* the stop the core halts on: the fault code of the ROB head in ARCH_FAULT */
   int rtl_stop = -1;
   uint32_t rtl_stop_pc = 0;
@@ -2536,9 +2334,7 @@ int main(int argc, char **argv) {
   tb->mem_rsp_bad = 0;
   /* a checkpoint resume seeds the register file one entry per bank per reset
    * cycle (rf4r2w.sv): hold reset past its depth */
-  /* >= 128 cycles: exec.sv seeds its backing RF of the window registers one
-   * entry per reset cycle (and rf4r2w a checkpoint's PRF, HALF per bank) */
-  const uint64_t reset_cycles = (g_ckpt_state or g_m68k_preload_on) ? 2 * (1u << 10) : 256;
+  const uint64_t reset_cycles = g_m68k_preload_on ? 2 * (1u << 10) : 256;
   for(globals::cycle = 0; (globals::cycle < reset_cycles) && !Verilated::gotFinish(); ++globals::cycle) {
     contextp->timeInc(1);
     tb->mem_rsp_valid = 0;
@@ -3282,12 +3078,6 @@ int main(int argc, char **argv) {
       program_ended = true;
       break;
     }
-#ifdef STORE_CHECK
-    drain_store_check();
-    if(g_store_diverged) {
-      incorrect = true;
-    }
-#endif
     if(incorrect) {
       break;
     }
@@ -3696,12 +3486,12 @@ int main(int argc, char **argv) {
     }
     else if(tb->got_ud) {
       std::cerr << "GOT UD for " << std::hex << tb->epc << std::dec
-		<< " " << getAsmString(get_insn(tb->epc, s), tb->epc) << "\n";
+		<< " " << uisa_iss::disasm(get_insn(tb->epc, s)) << "\n";
       break;
     }
     else if(tb->got_bad_addr) {
       std::cerr << "GOT BAD VA for " << std::hex << tb->epc << std::dec
-		<< " " << getAsmString(get_insn(tb->epc, s), tb->epc) << "\n";
+		<< " " << uisa_iss::disasm(get_insn(tb->epc, s)) << "\n";
       break;
     }
     inflight[tb->inflight & 31]++;
@@ -3745,10 +3535,6 @@ int main(int argc, char **argv) {
       assert(tb->mem_req_valid);
       tb->mem_rsp_bad = 0;
       const uint64_t pa = tb->mem_req_addr;
-      /* an uncached ldstub/swap (mem_op_t MEM_LDSTUB 8 / MEM_SWAP 9, l1d.sv):
-       * the memory side's atomic read-modify-write -- answer the old line, write
-       * the store data under the mask */
-      const bool atomic = (tb->mem_req_opcode == 8) or (tb->mem_req_opcode == 9);
       if(g_m68k_board != nullptr and m68k_board::is_device(static_cast<uint32_t>(pa)) and
 	 tb->mem_req_opcode == 4 and tb->mem_req_uncached and m == 0xffff) {
 	/* an uncached 16-byte line read of device space: an instruction fetch
@@ -3767,18 +3553,15 @@ int main(int argc, char **argv) {
 	++g_m68k_ifetch_dev;
       }
       else if(g_m68k_board != nullptr and m68k_board::is_device(static_cast<uint32_t>(pa))) {
-	/* B2: the Quadra 800 board (no atomics: the core's cas is cached-only) */
+	/* B2: the Quadra 800 board */
 	uint32_t sd[4], ld[4];
 	bool bad = false;
 	for(int i = 0; i < 4; i++) {
 	  sd[i] = tb->mem_req_store_data[i];
 	}
 	const bool st = (tb->mem_req_opcode == 7);
-	if(atomic or not (st or tb->mem_req_opcode == 4) or
+	if(not (st or tb->mem_req_opcode == 4) or
 	   not m68k_dev_access(st, tb->mem_req_uncached, pa & ~15ULL, m, sd, ld, &bad)) {
-	  if(atomic) {
-	    std::cout << "FAIL: an atomic access to the Quadra 800's device space\n";
-	  }
 	  incorrect = true;
 	  break;
 	}
@@ -3791,18 +3574,14 @@ int main(int argc, char **argv) {
 	tb->mem_rsp_valid = 1;
       }
       else if(g_m68k_board == nullptr and testdev_line(pa)) {
-	/* the side-effect test device (no atomics: the core's cas is cached-only
-	 * or an uncached ldstub/swap-style op the device does not take) */
+	/* the side-effect test device */
 	uint32_t sd[4], ld[4];
 	for(int i = 0; i < 4; i++) {
 	  sd[i] = tb->mem_req_store_data[i];
 	}
 	const bool st = (tb->mem_req_opcode == 7);
-	if(atomic or not (st or tb->mem_req_opcode == 4) or
+	if(not (st or tb->mem_req_opcode == 4) or
 	   not testdev_access(st, tb->mem_req_uncached, pa, m, sd, ld)) {
-	  if(atomic) {
-	    std::cout << "FAIL: an atomic access to the side-effect test device\n";
-	  }
 	  incorrect = true;
 	  break;
 	}
@@ -3812,16 +3591,6 @@ int main(int argc, char **argv) {
 	  }
 	}
 	tb->mem_rsp_valid = 1;
-      }
-      else if(atomic) {
-	assert((tb->mem_req_addr & 0xf) == 0);
-	for(int i = 0; i < 4; i++) {
-	  uint32_t ea = (tb->mem_req_addr + 4*i) & (~0U);
-	  tb->mem_rsp_load_data[i] = perform_word_load(s, ea, 0xffff);
-	  perform_word_store(s, ea, m, tb->mem_req_store_data[i]);
-	}
-	++n_loads;
-	++n_stores;
       }
       else if(tb->mem_req_opcode == 4) { /* load line */
 	for(int i = 0; i < 4; i++) {
@@ -4043,7 +3812,7 @@ int main(int argc, char **argv) {
     out << total_pushout << " cycles of pushout\n";
     dump_histo(pushout_name, pushout_histo, s);
 
-    /* TIP dump (rv64core-format: PC:disasm,cycles,per-kiloinsn), sorted desc */
+    /* TIP dump (PC:disasm,cycles,per-kiloinsn), sorted desc */
     {
       double tip_total = 0.0;
       for(auto &p : tip_map) { tip_total += p.second; }
@@ -4054,7 +3823,7 @@ int main(int argc, char **argv) {
       for(auto &p : tv) {
 	uint32_t pc = static_cast<uint32_t>(p.first);
 	tf << std::hex << p.first << std::dec << ":"
-	   << getAsmString(insn_at(pc, s), pc) << ","
+	   << uisa_iss::disasm(insn_at(pc, s)) << ","
 	   << p.second << ","
 	   << (insns_retired ? (p.second / insns_retired) * 1000.0 : 0.0) << "\n";
       }
@@ -4140,13 +3909,7 @@ int main(int argc, char **argv) {
     std::cout << "total_retire = " << total_retire << "\n";
     std::cout << "total_cycle  = " << total_cycle << "\n";
     std::cout << "total ipc    = " << static_cast<double>(total_retire) / total_cycle << "\n";
-#ifdef STORE_CHECK
-    std::cout << "stores checked = " << g_stores_checked << " (unmatched: ISS " << g_iss_stores.size()
-	      << ", RTL " << g_rtl_stores.size() << ")\n";
-#endif
-    /* L1D/L1I/L2 access+hit counters (l1d.sv).  Tied off at the henry_soc level,
-     * so nothing has ever read them -- print here to establish WHAT THEY COUNT
-     * before wiring them to AXI regs. */
+    /* L1D/L1I/L2 access+hit counters (l1d.sv). */
     std::cout << "[ctr] l1d acc=" << tb->l1d_cache_accesses << " hit=" << tb->l1d_cache_hits;
     if(tb->l1d_cache_accesses) std::cout << " (" << (100.0*tb->l1d_cache_hits)/tb->l1d_cache_accesses << "%)";
     std::cout << "\n[ctr] l1i acc=" << tb->l1i_cache_accesses << " hit=" << tb->l1i_cache_hits;
@@ -4159,10 +3922,7 @@ int main(int argc, char **argv) {
   }
   else {
     std::cout << "instructions retired = " << insns_retired << "\n";
-  /* L1D/L1I/L2 access+hit counters (l1d.sv r_cache_accesses/r_cache_hits).  These
-   * have never been read by anything -- they are tied off at the henry_soc level
-   * -- so print them here to establish WHAT THEY COUNT before anyone wires them
-   * to AXI regs and draws conclusions from them. */
+  /* L1D/L1I/L2 access+hit counters (l1d.sv r_cache_accesses/r_cache_hits). */
   std::cout << "[ctr] l1d_accesses = " << tb->l1d_cache_accesses
             << "  l1d_hits = " << tb->l1d_cache_hits;
   if(tb->l1d_cache_accesses) {
@@ -4175,7 +3935,6 @@ int main(int argc, char **argv) {
   }
   
   /* the checks with no failure of their own: how much they saw */
-  std::cout << "tlb fills checked = " << g_tlb_fills << ", mismatched = " << g_tlb_fill_bad << "\n";
   std::cout << "dma line snoops = " << g_snoops << " (" << g_dma_lines.size() << " still queued)\n";
   std::cout << "simulation took " << t0 << " seconds, " << (insns_retired/t0)
 	    << " insns per second\n";
@@ -4187,7 +3946,6 @@ int main(int argc, char **argv) {
   if(pl) {
     delete pl;
   }
-  stopCapstone();
   if(not incorrect and not program_ended) {
     /* the run hit a limit (cycles, instructions) before the program ended */
     std::cout << "FAIL: no stop: the run ended at a limit\n";

@@ -13,7 +13,7 @@ module fpu_mul(/*AUTOARG*/
    // Outputs
    y, denorm, fflags,
    // Inputs
-   clk, a, b, en, rm, ns, fmt
+   clk, a, b, en, rm, fmt
    );
    parameter MUL_LAT = 4;
 
@@ -22,7 +22,6 @@ module fpu_mul(/*AUTOARG*/
    input logic [63:0] b;
    input logic 	      en;
    input logic [1:0]  rm;
-   input logic 	      ns;   /* FSR.NS: a tiny result -> a signed zero (UF, NX), no punt */
    input logic 	      fmt;
    output logic [63:0] y;
    output logic        denorm;
@@ -49,7 +48,7 @@ module fpu_mul(/*AUTOARG*/
    wire 	b_is_nan = exp_all1_b & (frac_b != 'd0);
    wire 	a_is_inf = exp_all1_a & (frac_a == 'd0);
    wire 	b_is_inf = exp_all1_b & (frac_b == 'd0);
-/* SPARC NaN semantics (fp_nan.vh): IEEE quiet bit, operand NaN propagated quieted */
+/* NaN semantics (fp_nan.vh): IEEE quiet bit, operand NaN propagated quieted */
    wire 	a_is_snan = fp_is_snan(a, fmt);
    wire 	b_is_snan = fp_is_snan(b, fmt);
    wire 	any_nan = a_is_nan | b_is_nan;
@@ -58,9 +57,9 @@ module fpu_mul(/*AUTOARG*/
    wire 	s1_invalid = a_is_snan | b_is_snan | inf_x_zero;
    wire 	s1_in_denorm = ((exp_a == 'd0) & (frac_a != 'd0)) | ((exp_b == 'd0) & (frac_b != 'd0));
 
-   wire [63:0] 	DEF_NAN = fmt ? SPARC_DNAN_D : SPARC_DNAN_S;
+   wire [63:0] 	DEF_NAN = fmt ? FP_DNAN_D : FP_DNAN_S;
    wire [63:0] 	inf_y = fmt ? {w_sign, 11'h7ff, 52'd0} : {32'd0, w_sign, 8'hff, 23'd0};
-   wire [63:0] 	special_y = any_nan ? sparc_nan(a, b, fmt) : inf_x_zero ? DEF_NAN : inf_y;
+   wire [63:0] 	special_y = any_nan ? fp_nan_result(a, b, fmt) : inf_x_zero ? DEF_NAN : inf_y;
    wire [63:0] 	zero_y = fmt ? {w_sign, 63'd0} : {32'd0, w_sign, 31'd0};
    wire 	s1_early_valid = special | a_is_zero | b_is_zero;
    wire [63:0] 	s1_early_y = special ? special_y : zero_y;
@@ -96,12 +95,11 @@ module fpu_mul(/*AUTOARG*/
    logic signed [EW+1:0] r1_expa, r1_expb;
    logic 	r1_sign, r1_fmt, r1_evalid, r1_special, r1_inv, r1_inden;
    logic [1:0] 	r1_rm;
-   logic 	r1_ns;
    logic [63:0] r1_early;
    always_ff @(posedge clk)
      begin
 	r1_siga <= sig_a; r1_sigb <= sig_b; r1_expa <= sexp_a; r1_expb <= sexp_b;
-	r1_sign <= w_sign; r1_fmt <= fmt; r1_rm <= rm; r1_ns <= ns;
+	r1_sign <= w_sign; r1_fmt <= fmt; r1_rm <= rm;
 	r1_evalid <= s1_early_valid; r1_special <= special; r1_inv <= s1_invalid;
 	r1_inden <= s1_in_denorm; r1_early <= s1_early_y;
      end
@@ -113,12 +111,11 @@ module fpu_mul(/*AUTOARG*/
    logic signed [EW+1:0] r2_expa, r2_expb;
    logic 	    r2_sign, r2_fmt, r2_evalid, r2_special, r2_inv, r2_inden;
    logic [1:0] 	    r2_rm;
-   logic 	    r2_ns;
    logic [63:0]     r2_early;
    always_ff @(posedge clk)
      begin
 	r2_prod <= s2_prod; r2_expa <= r1_expa; r2_expb <= r1_expb;
-	r2_sign <= r1_sign; r2_fmt <= r1_fmt; r2_rm <= r1_rm; r2_ns <= r1_ns;
+	r2_sign <= r1_sign; r2_fmt <= r1_fmt; r2_rm <= r1_rm;
 	r2_evalid <= r1_evalid; r2_special <= r1_special; r2_inv <= r1_inv;
 	r2_inden <= r1_inden; r2_early <= r1_early;
      end
@@ -148,13 +145,12 @@ module fpu_mul(/*AUTOARG*/
    logic 	r3_tiny;
    logic 	r3_gd, r3_rd, r3_sd, r3_sign, r3_fmt, r3_evalid, r3_special, r3_inv, r3_inden;
    logic [1:0] 	r3_rm;
-   logic 	r3_ns;
    logic signed [EW+2:0] r3_ebase;
    logic [63:0] r3_early;
    always_ff @(posedge clk)
      begin
 	r3_sig <= s3_sig; r3_gd <= s3_gd; r3_rd <= s3_rd; r3_sd <= s3_sd; r3_tiny <= s3_tiny;
-	r3_sign <= r2_sign; r3_fmt <= r2_fmt; r3_rm <= r2_rm; r3_ns <= r2_ns; r3_ebase <= s3_ebase;
+	r3_sign <= r2_sign; r3_fmt <= r2_fmt; r3_rm <= r2_rm; r3_ebase <= s3_ebase;
 	r3_evalid <= r2_evalid; r3_special <= r2_special; r3_inv <= r2_inv;
 	r3_inden <= r2_inden; r3_early <= r2_early;
      end
@@ -199,18 +195,11 @@ module fpu_mul(/*AUTOARG*/
 		              : {32'd0, r3_sign, w_pack_exp[7:0], w_final_sig[51:29]};
 
    wire [63:0] 	w_y = r3_evalid ? r3_early : w_overflow ? ovf_y : norm_y;
-   /* the unfinished_FPop punt (the same rule in interpret.cc fp_unfinished): any
-    * denormal operand, or a nonzero exact result below the smallest normal
-    * (tininess before rounding) */
-   wire 	w_tiny = w_arith & r3_tiny;
-   /* FSR.NS: the operands arrive flushed (fpu.sv fp_ftz), and a tiny result is a
-    * zero of its sign, underflowed and inexact */
-   wire 	w_ftz = r3_ns & ~r3_special & w_tiny;
    /* FP1: no punt */
    wire 	w_denorm = 1'b0;
-   wire 	w_f_inexact  = (w_arith & (w_inexact | w_overflow)) | w_ftz;
+   wire 	w_f_inexact  = w_arith & (w_inexact | w_overflow);
    wire 	w_f_overflow = w_overflow;
-   wire 	w_f_underflow = w_underflow | w_ftz;
+   wire 	w_f_underflow = w_underflow;
    wire [4:0] 	w_fflags = {r3_inv, 1'b0, w_f_overflow, w_f_underflow, w_f_inexact};
 
    logic [63:0] r4_y;
@@ -218,7 +207,7 @@ module fpu_mul(/*AUTOARG*/
    logic [4:0] 	r4_fflags;
    always_ff @(posedge clk)
      begin
-	r4_y <= w_ftz ? (r3_fmt ? {r3_sign, 63'd0} : {32'd0, r3_sign, 31'd0}) : w_y;
+	r4_y <= w_y;
 	r4_denorm <= w_denorm; r4_fflags <= w_fflags;
      end
    assign y = r4_y;

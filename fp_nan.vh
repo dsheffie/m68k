@@ -9,10 +9,10 @@
  * default NaN, all ones: 0x7fffffffffffffff / 0x7fffffff.  fmt: 0 = single
  * (low 32 bits), 1 = double.  (The millicode handles NaN operands in
  * software before any FP op, as q800sim does before SoftFloat, so the units'
- * choice matters only to uisa programs.  The SPARC_ names are historical.) */
+ * choice matters only to uisa programs.) */
 
-localparam [63:0] SPARC_DNAN_D = 64'h7fffffffffffffff;
-localparam [63:0] SPARC_DNAN_S = 64'h000000007fffffff;
+localparam [63:0] FP_DNAN_D = 64'h7fffffffffffffff;
+localparam [63:0] FP_DNAN_S = 64'h000000007fffffff;
 
 function automatic logic fp_is_nan(input logic [63:0] x, input logic fmt);
    begin
@@ -34,22 +34,10 @@ endfunction // fp_quiet
 
 /* the result of an op with a NaN operand (either a or b is a NaN): a's
  * (rs1, the 68881's destination) if it is one, else b's, quieted */
-function automatic logic [63:0] sparc_nan(input logic [63:0] a, input logic [63:0] b, input logic fmt);
+function automatic logic [63:0] fp_nan_result(input logic [63:0] a, input logic [63:0] b, input logic fmt);
    begin
-      sparc_nan = fp_is_nan(a, fmt) ? fp_quiet(a, fmt) : fp_quiet(b, fmt);
+      fp_nan_result = fp_is_nan(a, fmt) ? fp_quiet(a, fmt) : fp_quiet(b, fmt);
    end
-endfunction // sparc_nan
-
-/* FSR.NS (nonstandard mode, -fns): a denormal operand reads as a zero of its sign
- * instead of punting unfinished_FPop, and a tiny result (nonzero, below the
- * smallest normal before rounding) is delivered as a zero of its sign with UF and
- * NX (interpret.cc exec_fpop).  fp_ftz flushes one operand; the high word of a
- * single (fmt 0) is kept. */
-function automatic logic [63:0] fp_ftz(input logic [63:0] x, input logic fmt);
-   begin
-      fp_ftz = fmt ? (((x[62:52] == 11'd0) & (|x[51:0])) ? {x[63], 63'd0} : x)
-		   : (((x[30:23] == 8'd0) & (|x[22:0])) ? {x[63:32], x[31], 31'd0} : x);
-   end
-endfunction // fp_ftz
+endfunction // fp_nan_result
 
 `endif

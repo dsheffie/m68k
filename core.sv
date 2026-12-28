@@ -275,7 +275,7 @@ module core(clk,
    output logic 		ready_for_resume;
    output logic 		flush_req_l1d;
    output logic 		flush_req_l1i;
-   /* I-side CACHE op: invalidate one L1I set (both ways) instead of the whole L1I */
+   /* I-side cache op: invalidate one L1I set (both ways) instead of the whole L1I */
    output logic 		flush_line_req_l1i;
    output logic [`LG_L1I_NUM_SETS-1:0] flush_line_idx_l1i;
    /* with flush_req_l1i / flush_line_req_l1i: the I-side scope of a uisa
@@ -338,7 +338,7 @@ module core(clk,
     *   be_dec_active             the back end is ACTIVE: decode may hand over
     *                             instructions and inject a trap
     *   be_dec_hold               decode holds: oldest-first serialization pending, or a
-    *                             PSR writer / rdg-wrg first pass (U_GIDX) at the ROB head
+    *                             gsr writer / rdg-wrg first pass (U_GIDX) at the ROB head
     *   be_arch_csp               the retired millicode return stack depth (this cycle's,
     *                             after retirement): the decode depth's reload on a clear
     *   be_gidx_valid / _gidx / _gidx_pc
@@ -485,7 +485,7 @@ module core(clk,
    output logic 			  retire_breg_two_valid;
    /* FP and FCR architectural writes, for the co-sim.  retire_reg_valid tests
     * only valid_dst, so an FP register write was invisible to the checker --
-    * every FP value bug stayed silent until it leaked through an mfc1/swc1.
+    * every FP value bug stayed silent until it leaked through a move or a store.
     * rob_entry_t.data already carries the FP result (complete_bundle_2 writes
     * it), and for a compare data[7:0] is the condition-code vector. */
    output logic [4:0] 		  retire_fp_reg_ptr;
@@ -514,8 +514,7 @@ module core(clk,
    output logic 			  retire_two_mc;
 `ifdef VERILATOR
    /* the instruction word each retiring op was fetched as: the L1I is not coherent with
-    * stores, so it can differ from memory (IRIX utlbmiss_reset patches the refill vector
-    * with no I-cache flush); the co-sim checker runs this word, not memory's */
+    * stores, so it can differ from memory; the co-sim checker runs this word, not memory's */
    output logic [31:0] 			  retire_insn;
    output logic [31:0] 			  retire_two_insn;
    logic [31:0] 			  r_rob_raw_insn[(1<<`LG_ROB_ENTRIES)-1:0];
@@ -865,7 +864,7 @@ module core(clk,
    logic [`M_WIDTH-1:0 ] r_addrs[ROB_ENTRIES-1:0];
    /* FP IEEE flags side-band (1W at FP completion / 2R at retire), mirroring
     * r_addrs: {denorm(E), V,Z,O,U,I} of each completed FP op, indexed by ROB ptr.
-    * Read at retire to update FCSR.Cause/Flags (gated by the fp_set_flags bit). */
+    * Read at retire to update fflags (gated by the fp_set_flags bit). */
    logic [5:0] 		 r_fp_flags[ROB_ENTRIES-1:0];
 
    
@@ -1089,7 +1088,7 @@ module core(clk,
    find_lowest_set_bit#(`LG_U_PRF_ENTRIES) ffs_u_hi(.in(w_u_free_rev), .y(w_u_ffs_hi_rev));
    /* committed reference counts: how many committed mappings (GPR RAT entries
     * plus the flags RAT) hold each integer physical register.  Changed only at
-    * retire; a register is freed when its count reaches 0.  p0 (%g0, also the
+    * retire; a register is freed when its count reaches 0.  p0 (r0, also the
     * reset flags register) is pinned and never counted. */
    
 
@@ -1125,10 +1124,9 @@ module core(clk,
    logic 			   t_free_fcr;
    logic [`LG_FCR_PRF_ENTRIES-1:0]  t_free_fcr_ptr;
 
-   /* FCSR (FCR31) Cause/Flags update -> exec (internal), driven at retire/fault */
-   logic			   core_fcsr_we;
-   logic [5:0]			   core_fcsr_cause6;
-   logic [4:0]			   core_fcsr_flags5;
+   /* the retiring FP ops' IEEE flags, to exec's fflags CSR */
+   logic			   core_fflags_we;
+   logic [4:0]			   core_fflags;
 
    logic [N_ROB_ENTRIES-1:0] 	    uq_wait, mq_wait, fp_uq_wait;
    /* DEBUG: ROB-indexed mem-op PC readback from exec (dbg_trace_index[14]=1 mode). */
@@ -1297,7 +1295,7 @@ module core(clk,
 			     WRITE_EPC = 'd10,
 			     EXCEPTION_DRAIN = 'd11,
 			     /* 12, 13 unused */
-			     CACHE_FLUSH = 'd14, // serializing CACHE op: nuke L1I/L1D/L2, then restart
+			     CACHE_FLUSH = 'd14, // serializing cache op: nuke L1I/L1D/L2, then restart
 			     DEAD = 'd15
 			     } state_t;
    
@@ -1312,8 +1310,7 @@ module core(clk,
 
 `ifdef ENABLE_DEBUG_WATCHPOINT
    // On-silicon HW breakpoint + store value+address watchpoint + fault-trap. Gated OFF
-   // by default; henry binds bp_pc/bp_wp_x/fault_clear/dbg_frozen/dbg_wp_data
-   // unconditionally, so when the guard is off the outputs tie to 0 (else branch) and no
+   // by default; when the guard is off the outputs tie to 0 (else branch) and no
    // compare logic is generated. Retiring insn matching bp_pc, or a store of bp_wp_val to
    // bp_wp_addr, latches r_bp_hit/r_wp_hit and freezes the core so GPRs/DRAM read coherent.
    // bp_pc/bp_wp_x are driver-programmable (slv_reg9-11), no re-synth.
@@ -1342,11 +1339,9 @@ module core(clk,
    assign dbg_wp_data = r_wp_data;
    /* fault-only mode wants ONLY the fault-at-bp_pc freeze: suppress the store watchpoint too
     * (else a store matching a reset/stale bp_wp_addr spuriously freezes retirement -> boot hang). */
-   /* PC+THRESHOLD store watchpoint -- the IRIX `be` small-int-in-a-pointer-field BIRTH catch
-    * (2026-07-26).  The corrupt struct-field ADDRESS is nondeterministic heap, so we can't preset
-    * bp_wp_addr to it; instead key on the store's PC (bp_wp_addr repurposed = producer PC, e.g.
-    * 0f377124 `sw r21,0x1c(r17)`) and freeze when its DATA is SMALL (< bp_wp_val, e.g. 0x01000000)
-    * -- a small int where a heap pointer belongs.  mem_req_t.pc is un-guarded for synth. */
+   /* PC+THRESHOLD store watchpoint: bp_wp_addr is the store's PC; freeze when its
+    * data is SMALL (< bp_wp_val) -- a small int where a heap pointer belongs.
+    * mem_req_t.pc is un-guarded for synth. */
    wire		w_wp_addr_match = bp_enable & ~bp_fault_only & t_mem_req_valid & t_mem_req.is_store &
 		(t_mem_req.pc[31:0] == bp_wp_addr);
    wire		w_wp_data_here  = r_wp_pending & t_core_store_data_ptr_valid &
@@ -2660,7 +2655,7 @@ module core(clk,
    	     retire_fcr_reg_two_data <= t_rob_next_head.data[`M_WIDTH-1:0];
    	     retire_fcr_reg_two_valid <= t_rob_next_head.valid_fcr_dst && t_retire_two;
 	     
-   	     /* an injected ext_flush uop (XFLUSH/XPG_*) leaves the ROB like any CACHE op
+   	     /* an injected ext_flush uop (XFLUSH/XPG_*) leaves the ROB like any cache op
    	      * but is NOT an architectural instruction -- it replaced the insn at .pc,
    	      * which the restart re-executes -- so it must not count as retired (an IRQ
    	      * uop never retires either: it commits through the fault path). */
@@ -2717,17 +2712,6 @@ module core(clk,
      begin
 	localparam ZP = (64-`M_WIDTH);	
 	
-	/* sim-only "ran off into nowhere" guard, tuned for the Linux kernel (all
-	 * kseg0 @ 0x88xxxxxx).  DISABLED: it false-trips on IRIX, which legitimately
-	 * executes uncached in kseg1 -- its cache-init jumps to the kseg1 alias of its
-	 * own text (e.g. `or v0,0x88011734,0xa0000000; jr v0` -> 0xa8011734) to size/
-	 * flush the caches uncached.  The FPGA has no such guard anyway. */
-	// if(retire_valid & retire_pc[63] & (retire_pc[31:0] > 32'h89000000)
-	//    & ~((retire_pc[31:0] >= 32'hbfc00000) & (retire_pc[31:0] <= 32'hbfc0ffff)))
-	//   begin
-	//      $display("jumped into lala land at with pc %x at cycle %d, last retire pc %x", retire_pc, r_cycle, last_retire_pc);
-	//      $stop();
-	//   end
 	
 	
 
@@ -2884,9 +2868,8 @@ module core(clk,
 	
 	t_retire = 1'b0;
 	t_retire_two = 1'b0;
-	core_fcsr_we = 1'b0;
-	core_fcsr_cause6 = 6'd0;
-	core_fcsr_flags5 = 5'd0;
+	core_fflags_we = 1'b0;
+	core_fflags = 5'd0;
 	t_rat_copy = 1'b0;
 	t_clr_rob = 1'b0;
 	t_clr_dq = 1'b0;
@@ -3047,7 +3030,7 @@ module core(clk,
 		     *  - if any uop of the flow faulted (w_icq_h_xcpt), NONE retires: the
 		     *    head's clean, complete uops leave the ROB unretired
 		     *    (w_flow_disc: no RAT, free-list, store, return-stack, flags or
-		     *    PSR effect -- all of those happen at t_retire) until the head
+		     *    gsr effect -- all of those happen at t_retire) until the head
 		     *    is the oldest faulting uop, whose fault is then taken as the
 		     *    instruction's (ARCH_FAULT, at the instruction's pc).  This does
 		     *    not wait for the rest of the instruction: uops behind the fault
@@ -3200,19 +3183,16 @@ module core(clk,
 				   & ~single_step;
 `endif
 		    /* non-trapping FP ops retiring this cycle: accumulate IEEE flags
-		     * into FCSR.Flags and set Cause to the youngest's exceptions. */
+		     * into fflags. */
 		    if(t_retire & t_rob_head.fp_set_flags)
 		      begin
-			 core_fcsr_we = 1'b1;
-			 core_fcsr_cause6 = r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
-			 core_fcsr_flags5 = r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0];
+			 core_fflags_we = 1'b1;
+			 core_fflags = r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0];
 		      end
 		    if(t_retire_two & t_rob_next_head.fp_set_flags)
 		      begin
-			 core_fcsr_we = 1'b1;
-			 core_fcsr_cause6 = r_fp_flags[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
-			 core_fcsr_flags5 = core_fcsr_flags5 |
-					    r_fp_flags[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0];
+			 core_fflags_we = 1'b1;
+			 core_fflags = core_fflags | r_fp_flags[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0];
 		      end
 		 end // if (t_can_retire_rob_head)
 	       else if(!t_dq_empty)
@@ -3333,7 +3313,7 @@ module core(clk,
 	    end
 	  ALLOC_FOR_SERIALIZE:
 	    begin
-	       /* CTC1 now takes an FCR dst, so the serialize path must check the
+	       /* the serialize path must check the
 		* non-integer free lists too -- find_lowest_set_bit hands out index
 		* 0 on an empty bank, i.e. physreg 0. */
 	       t_alloc = !t_rob_full && !t_uq_full
@@ -3350,7 +3330,7 @@ module core(clk,
 	    end
 	  WAIT_FOR_SERIALIZE_AND_RESTART:
 	    begin
-	       /* a SPARC flush makes earlier stores visible to instruction fetch: its
+	       /* a flush makes earlier stores visible to instruction fetch: its
 		* L1I line invalidate (and the refetch, whose fill probes the L1D)
 		* waits for every older store to be written into the L1D -- an LSU
 		* store slot frees only when the l1d has written it (st_done) */
@@ -3404,17 +3384,9 @@ module core(clk,
 		 begin
 		    if(t_rob_head.is_cache | is_xflush(t_rob_head.opcode))
 		      begin
-`ifdef IRIX_CACHE_TRACE
-			 $display("[cache] pc=%x act=%0d EA=%x",
-				  t_rob_head.pc[31:0], t_rob_head.cache_act,
-				  t_rob_head.data[31:0] & 32'h1fffffff);
-`endif
-			 /* CACHE op: D-side does a surgical per-line writeback of the
-			  * addressed line to L2 (flush_cl at EA = rob.data); I-side
-			  * invalidates the addressed L1I set (flush_line). Fake
-			  * the completes of the caches we don't touch so CACHE_FLUSH's
-			  * uniform all-three wait still fires. Restart afterward to
-			  * refetch (mandatory once L1I is gone; harmless for D). */
+			 /* a cache op: fake the completes of the caches it does not touch, so
+			  * CACHE_FLUSH's uniform all-three wait still fires.  Restart
+			  * afterward to refetch. */
 			 if(t_rob_head.opcode == XFLUSH)
 			   begin
 			      /* injected whole-cache ext_flush: the whole L1D, and the
@@ -3434,7 +3406,7 @@ module core(clk,
 			      n_l1i_flush_complete = 1'b1;          /* not flushing L1I */
 			      n_l2_flush_complete  = 1'b1;          /* the page walk covers the L2 */
 			   end
-			 else if(t_rob_head.cache_act == CA_UISA)
+			 else   /* CA_UISA */
 			   begin
 			      /* uisa cpush / cinv (decode_uisa.sv): the L1D side and the L1I
 			       * side at once (the L1I goes IDLE after its invalidate and
@@ -3502,30 +3474,6 @@ module core(clk,
 				   n_flush_req_l1i = 1'b1;
 				end
 			   end
-			 else if((t_rob_head.cache_act == CA_D_LINE_WB) || (t_rob_head.cache_act == CA_D_LINE_INV))
-			   begin
-			      n_flush_cl_req  = 1'b1;
-			      /* EA = base+offset, masked to a physical address (kseg0/kseg1
-			       * unmapped: PA = VA & 0x1fffffff) so L1D can tag-match it and
-			       * the L2 drop targets the right line. */
-			      n_flush_cl_addr = t_rob_head.data[`M_WIDTH-1:0] & 32'h1fffffff;
-			      n_flush_cl_inval = (t_rob_head.cache_act == CA_D_LINE_INV); /* drop, no WB */
-			      n_l1i_flush_complete = 1'b1;          /* not flushing L1I */
-			      n_l2_flush_complete  = 1'b1;          /* flush_cl bypasses the L2 flush */
-			   end
-			 else
-			   begin
-			      /* I-side op (Index/Hit Invalidate_I, Fill_I, Index tag ops, and
-			       * the secondary-I ops r9999 routes here): invalidate the one L1I
-			       * set the EA indexes, both ways -- a superset of what each op
-			       * needs.  Was a whole-L1I flush per op: IRIX's
-			       * __cache_wb_inval runs one op per 16B over a whole DMA buffer
-			       * (userdma -> _bclean_caches), ~29% of all cycles under Doom. */
-			      n_flush_line_req_l1i = 1'b1;
-			      n_flush_line_idx_l1i = t_rob_head.data[`LG_L1D_CL_LEN+`LG_L1I_NUM_SETS-1:`LG_L1D_CL_LEN];
-			      n_l1d_flush_complete = 1'b1;          /* not flushing L1D */
-			      n_l2_flush_complete  = 1'b1;          /* no L2 work for an L1I line */
-			   end
 			 n_state = CACHE_FLUSH;
 		      end
 		    else
@@ -3558,7 +3506,7 @@ module core(clk,
 	  CACHE_FLUSH:
 	    begin
 	       /* hold until L1I, L1D and L2 flushes have all completed, then
-		* restart at the CACHE op's sequential target (refetch the I-stream
+		* restart at the cache op's sequential target (refetch the I-stream
 		* now that L1I is empty). Mirrors WAIT_FOR_SERIALIZE_AND_RESTART.
 		* NB: keep the latched completes asserted until the restart is
 		* acked -- clearing them early drops the condition before the ack
@@ -3887,7 +3835,7 @@ module core(clk,
 	  begin
 	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < 'd32; i_rat = i_rat + 'd1)
 	       begin
-		  /* only the even arch indices are used (decode_sparc.sv fidx): an
+		  /* only the even arch indices are used: an
 		   * odd slot aliases its even neighbour and takes no register */
 		  r_fp_alloc_rat[i_rat[4:0]] <= {i_rat[`LG_PRF_ENTRIES-1:1], 1'b0};
 		  r_fp_retire_rat[i_rat[4:0]] <= {i_rat[`LG_PRF_ENTRIES-1:1], 1'b0};
@@ -4059,7 +4007,7 @@ module core(clk,
 	  begin
 	     if(t_uop.dst_valid)
 	       begin
-		  /* a write to %g0 (cmp) gets a register but leaves %g0 mapped to p0 */
+		  /* a write to r0 (cmp) gets a register but leaves r0 mapped to p0 */
 		  if(t_uop.dst != 'd0)
 		    begin
 		       n_alloc_rat[arch_idx(t_uop.dst)] = n_prf_entry;
@@ -4532,7 +4480,7 @@ module core(clk,
 			* fault's VA in data) */
 		       t_rob_tail.data = (t_uop.mmu.fault && (t_uop.mmu.ft == FT_GUEST)) ? `MEM_WIDTH'({t_uop.jmp_imm, t_uop.imm}) :
 					 `MEM_WIDTH'(t_uop.imm[7:0]);   /* the decode trap type */
-		       t_rob_tail.mmu = t_uop.mmu;   /* an instruction_access_exception's FSR */
+		       t_rob_tail.mmu = t_uop.mmu;   /* a fetch fault's fields */
 		    end
 		  else if(t_uop.op == IRQ)
 		    begin
@@ -4625,20 +4573,14 @@ module core(clk,
 	       begin
 		  r_rob_is_mem[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.is_mem;
 		  r_rob_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_fold_uop;
-		  /* must match exec.sv w_uop_has_sdata: an FP store's data operand is
-		   * fp_srcB (srcB_valid=0).  Without the fp term sdc1/swc1 retired
-		   * BEFORE their data half was read; the src physreg could then be
-		   * freed + reallocated (find-lowest free list) to a younger load that
-		   * sits behind the dataless graduated store in the L1D -> deadlock
-		   * (an FP wedge), or to an op that completes -> wrong store data. */
 		  /* a store waits for its data */
-		  r_rob_sd_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop.is_mem & (t_uop.srcB_valid | (t_uop.fp_srcB_valid & t_uop.is_store)));
+		  r_rob_sd_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop.is_mem & t_uop.srcB_valid);
 	       end
 	     if(t_alloc_two)
 	       begin
 		  r_rob_is_mem[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_mem;
 		  r_rob_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_fold_uop2;
-		  r_rob_sd_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop2.is_mem & (t_uop2.srcB_valid | (t_uop2.fp_srcB_valid & t_uop2.is_store)));
+		  r_rob_sd_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop2.is_mem & t_uop2.srcB_valid);
 	       end
 	     if(t_complete_valid_1)
 	       begin
@@ -5248,7 +5190,7 @@ module core(clk,
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].complete_cycle <= r_cycle;
 `endif
 		  end
-		  /* FP IEEE flags side-band (1W), read at retire (see core_fcsr_*) */
+		  /* FP IEEE flags side-band (1W), read at retire (see core_fflags) */
 		  r_fp_flags[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.fp_flags;
 	       end
 	     if(core_mem_rsp_valid)
@@ -6152,7 +6094,7 @@ module core(clk,
      end
 `endif
 
-   /* decode waits out a serializing PSR writer at the ROB head, and an rdg/wrg
+   /* decode waits out a serializing gsr writer at the ROB head, and an rdg/wrg
     * first pass (r_gidx) */
    wire w_dec_hold = !t_rob_empty & (t_rob_head.opcode == U_GIDX);
 
@@ -6274,9 +6216,8 @@ module core(clk,
 	   .dbg_exec_snap(w_dbg_exec_snap),
 	   .clk(clk), 
 	   .reset(reset),
-	   .core_fcsr_we(core_fcsr_we),
-	   .core_fcsr_cause6(core_fcsr_cause6),
-	   .core_fcsr_flags5(core_fcsr_flags5),
+	   .core_fflags_we(core_fflags_we),
+	   .core_fflags(core_fflags),
 
 	   .divide_ready(t_divide_ready),
 `ifdef VERILATOR

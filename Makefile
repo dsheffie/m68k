@@ -1,6 +1,6 @@
 UNAME_S = $(shell uname -s)
 
-OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o disassemble.o helper.o sparse_mem.o ckpt.o
+OBJ = top.o verilated.o verilated_vcd_c.o helper.o sparse_mem.o
 
 # ooo_core --m68k (docs/FE68K.md): the C++ 68k front end (fe68k.cc, behind
 # fe.sv) takes its flows from the uisa tree's model (uisa_machine.cc and the
@@ -10,8 +10,7 @@ OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o disassemble.o he
 UISA_DIR ?= ../uisa
 Q800SIM ?= ../q800sim
 FLOW_MAX := $(shell grep -m1 'define FLOW_MAX' machine.vh | awk '{print $$3}')
-# (B1: and the Quadra 800 board's devices, whose esp_t / escc_t / scsi_dev_t /
-# scsi_req_t names once collided with the SPARC board's here)
+# (B1: and the Quadra 800 board's devices)
 Q8_FLAGS = -std=c++17 -O2 -g -I$(Q800SIM) -Dstate_t=q8_state_t -Dbus_t=q8_bus_t -Dctx_t=q8_ctx_t -Dea_t=q8_ea_t \
 	-Desp_t=q8_esp_t -Descc_t=q8_escc_t -Dscsi_dev_t=q8_scsi_dev_t -Dscsi_req_t=q8_scsi_req_t
 # q800sim's FPU is Berkeley SoftFloat-3 (its softfloat submodule)
@@ -63,25 +62,8 @@ OPT = -O3 -g -std=c++14 #-fomit-frame-pointer
 CXXFLAGS = -std=c++11 -g  $(OPT) -I$(VERILATOR_INC) -I$(VERILATOR_DPI_INC) #-DLINUX_SYSCALL_EMULATION=1
 LIBS =  $(Q8_SF_LIB) $(EXTRA_LD) -lpthread
 
-# keep the C++ ISS/checker in step with machine.vh's CPU-model and MIPS IV knobs
-# (ENABLE_R10000 implies ENABLE_MIPS4; interpret.hh derives N_TLB_ENTRIES from it)
-ifneq ($(shell grep -c '^`define ENABLE_R10000' machine.vh),0)
-CXXFLAGS += -DENABLE_R10000 -DENABLE_MIPS4
-else ifneq ($(shell grep -c '^`define ENABLE_MIPS4' machine.vh),0)
-CXXFLAGS += -DENABLE_MIPS4
-endif
-ifneq ($(shell grep -c '^`define FP_FLUSH_TO_ZERO' machine.vh),0)
-CXXFLAGS += -DFP_FLUSH_TO_ZERO
-endif
-# those flags come from a grep, not an #include, and they change state_t's layout: every
-# C++ object that uses state_t must rebuild when machine.vh does
+# every C++ object rebuilds when machine.vh does
 $(filter-out verilated.o verilated_vcd_c.o,$(OBJ)): machine.vh
-
-# STORE_CHECK=1: the co-sim store check (l1d.sv wr_log vs the ISS's store stream, top.cc)
-ifeq ($(STORE_CHECK),1)
-CXXFLAGS += -DSTORE_CHECK
-VFLAGS_EXTRA += +define+ENABLE_STORE_CHECK
-endif
 
 # CPUSH_TO_DRAM=1: machine.vh's CPUSH_TO_DRAM without editing it (a CPUSH
 # pushes through the L2 to DRAM; top.cc then checks DRAM after each push)

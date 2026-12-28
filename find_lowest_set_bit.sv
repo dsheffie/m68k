@@ -7,9 +7,8 @@
 // consumer (free-list allocators, scheduler select, and critically the TLB
 // match) wants a deterministic LOWEST-index result.  A duplicate TLB entry is
 // the one case where highest-vs-lowest is observable: the old high-priority
-// pick disagreed with the golden ISS (and IRIX's software), which select the
-// lowest matching entry -- the IRIX o32 TLB-Modify loop / SIGSEGV.  Renamed and
-// flipped to true LSB priority; see tests/tlbmod/test_tlb_dup.S.
+// pick disagreed with the reference, which selects the lowest matching entry.
+// Renamed and flipped to true LSB priority.
 module find_lowest_set_bit#(parameter LG_N = 2)(in, y);
    localparam N = 1<<LG_N;
    localparam N2 = 1<<(LG_N-1);

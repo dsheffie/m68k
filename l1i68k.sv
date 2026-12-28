@@ -50,7 +50,6 @@ module l1i68k(input logic clk,
 	      output logic 	  inv_done,
 	      input logic 	  drop_valid,
 	      input logic [31:0]  drop_addr,
-	      input logic 	  drop_line,
 	      output logic 	  drop_done,
 	      /* the model's counters (fe68k.hh l1i_*): this cycle's eviction,
 	       * and the valid lines the walker's invalidate and drop cleared */
@@ -89,7 +88,7 @@ module l1i68k(input logic clk,
    logic [31:0] 	  r_wk_addr, n_wk_addr;
    logic 		  r_wk_ln, n_wk_ln, r_wk_8k, n_wk_8k;
    /* a drop waiting for the walker */
-   logic 		  r_dp_v, n_dp_v, r_dp_ln, n_dp_ln;
+   logic 		  r_dp_v, n_dp_v;
    logic [31:0] 	  r_dp_addr, n_dp_addr;
    /* this invalidate request has been walked (or is): cleared when it drops */
    logic 		  r_inv_taken, n_inv_taken;
@@ -190,13 +189,11 @@ module l1i68k(input logic clk,
 	n_wk_ln = r_wk_ln;
 	n_wk_8k = r_wk_8k;
 	n_dp_v = r_dp_v;
-	n_dp_ln = r_dp_ln;
 	n_dp_addr = r_dp_addr;
 	n_inv_taken = r_inv_taken && inv_valid;
 	if(drop_valid)
 	  begin
 	     n_dp_v = 1'b1;
-	     n_dp_ln = drop_line;
 	     n_dp_addr = drop_addr;
 	  end
 	if(r_wk_v)
@@ -210,9 +207,9 @@ module l1i68k(input logic clk,
 	     n_wk_v = 1'b1;
 	     n_wk_kind = WK_DROP;
 	     n_wk_addr = r_dp_addr;
-	     n_wk_ln = r_dp_ln;
-	     n_wk_set = r_dp_ln ? r_dp_addr[4 +: LG_SETS] : {r_dp_addr[9:7], 3'd0};
-	     n_wk_end = r_dp_ln ? r_dp_addr[4 +: LG_SETS] : {r_dp_addr[9:7], 3'd7};
+	     n_wk_ln = 1'b1;
+	     n_wk_set = r_dp_addr[4 +: LG_SETS];
+	     n_wk_end = r_dp_addr[4 +: LG_SETS];
 	  end
 	else if(inv_valid && !r_inv_taken)
 	  begin
@@ -362,7 +359,6 @@ module l1i68k(input logic clk,
 	r_wk_addr <= n_wk_addr;
 	r_wk_ln <= n_wk_ln;
 	r_wk_8k <= n_wk_8k;
-	r_dp_ln <= n_dp_ln;
 	r_dp_addr <= n_dp_addr;
      end
 

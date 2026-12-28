@@ -27,11 +27,10 @@
 #include <fenv.h>
 #include <verilated.h>
 #include "Vcore_l1d_l1i.h"
-#include "loadelf.hh"
 #include "helper.hh"
-#include "interpret.hh"
+#include "sparse_mem.hh"
 #include "globals.hh"
-#include "disassemble.hh"
+#include "uisa_iss.hh"
 #include "pipeline_record.hh"
 
 #include "Vcore_l1d_l1i__Dpi.h"
@@ -84,6 +83,13 @@ static inline T round_to_alignment(T x, T m) {
   return ((x+m-1) / m) * m;
 }
 
+/* one side's memory image and pc (the RTL's, the checker's) */
+struct state_t {
+  uint32_t pc = 0;
+  sparse_mem &mem;
+  state_t(sparse_mem &m) : mem(m) {}
+};
+
 static inline uint32_t get_insn(uint32_t pc, const state_t *s) {
   return bswap<false>(s->mem.get<uint32_t>(pc));
 }
@@ -102,7 +108,7 @@ static inline void dump_histo(const std::string &fname,
   for(auto it = sorted_by_cnt.rbegin(), E = sorted_by_cnt.rend(); it != E; ++it) {
     uint32_t r_inst = s->mem.get<uint32_t>(it->second);
     r_inst = bswap<false>(r_inst);	
-    auto s = getAsmString(r_inst, it->second);
+    auto s = uisa_iss::disasm(r_inst);
     out << std::hex << it->second << ":"
   	      << s << ","
   	      << std::dec << it->first << "\n";

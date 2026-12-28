@@ -228,7 +228,7 @@ module uisa_uop #(
    endfunction // rstk_reg
 
    /* FP1: FP register n (uisa fp_regs f0-f15) is FP arch register 2n, the
-    * even index the FP rename's 64-bit pairs use (decode_sparc.sv fidx) */
+    * even index the FP rename's 64-bit pairs use */
    function automatic logic [`LG_PRF_ENTRIES-1:0] fp_reg(input logic [5:0] r);
       begin
 	 fp_reg = {{(`LG_PRF_ENTRIES-5){1'b0}}, r[3:0], 1'b0};
@@ -442,16 +442,15 @@ module uisa_uop #(
 	  begin
 	     /* FP1: the FP ops (spec FP section, uisa_pkg unit 6).  An FP
 	      * register specifier (t_dec.fpregs: bit 0 rd, 1 rs1, 2 rs2) n names
-	      * FP arch register 2n: the FP rename's 64-bit pairs (as SPARC's
-	      * doubles, decode_sparc.sv fidx).  Singles ride the low half of a
+	      * FP arch register 2n: the FP rename's 64-bit pairs.  Singles ride the low half of a
 	      * pair (jmp_imm[2:1] / [4:3] FSEL_LO, exec.sv fp_part); a single
 	      * result writes the whole pair, {0, single} (jmp_imm[5] clear).
 	      * Arithmetic and the converts go to the FP queue (is_fp); fmov /
 	      * fneg / fabs are its single-cycle sign ops.  The integer moves go
-	      * through the mem pipe as the MIPS ones did (exec.sv MEM_MOV, no
-	      * memory access): fsethi / fsetlo are MTC1 (data rs1 in srcA, the
+	      * through the mem pipe (exec.sv MEM_MOV, no
+	      * memory access): fsethi / fsetlo are FSET (data rs1 in srcA, the
 	      * old pair in srcB, jmp_imm[0] the high half), merged into the pair
-	      * at the response; fgethi / fgetlo are MFC1 (the pair in srcB). */
+	      * at the response; fgethi / fgetlo are FGET (the pair in srcB). */
 	     t_u.imm = 'd0;
 	     t_u.jmp_imm = 'd0;
 	     t_u.srcA = fp_reg(t_dec.rs1);
@@ -460,7 +459,7 @@ module uisa_uop #(
 	     case(t_dec.op)
 	       UISA_FSETHI, UISA_FSETLO:
 		 begin
-		    t_u.op = MTC1;
+		    t_u.op = FSET;
 		    t_u.is_mem = 1'b1;
 		    t_u.srcA = w_rs1;
 		    t_u.srcA_valid = 1'b1;
@@ -471,7 +470,7 @@ module uisa_uop #(
 		 end
 	       UISA_FGETHI, UISA_FGETLO:
 		 begin
-		    t_u.op = MFC1;
+		    t_u.op = FGET;
 		    t_u.is_mem = 1'b1;
 		    t_u.srcB = fp_reg(t_dec.rs1);
 		    t_u.fp_srcB_valid = 1'b1;
@@ -711,7 +710,7 @@ module uisa_uop #(
 		    t_u.dst_valid = w_wr_rd;
 		    /* FP1: a read of fflags (CSR 0x23) serializes too, so every
 		     * older FP op has retired and ORed its flags in (core.sv
-		     * core_fcsr_flags5, exec.sv's CSR file) */
+		     * core_fflags, exec.sv's CSR file) */
 		    t_u.serializing_op = (t_dec.op != UISA_CSRR) || (t_dec.imm[7:0] == 8'h23);
 		    if((t_dec.op == UISA_CSRR) && !w_wr_rd)
 		      begin
@@ -737,7 +736,7 @@ module uisa_uop #(
 		 end
 	       UISA_CAS_32_H, UISA_CAS_32_GD, UISA_CAS_32_GP, UISA_CAS_32_GA:
 		 begin
-		    /* SPARC casa's uop (the l1d's atomic word compare-and-swap, made
+		    /* cas (the l1d's atomic word compare-and-swap, made
 		     * non-speculative there): address rs1 + imm in srcA / imm, the
 		     * swap value rd in srcB, the compare value rs2 in srcD
 		     * (store-buffer data {rd, rs2}); rd gets the old word.  cas.8 /

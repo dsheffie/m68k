@@ -40,13 +40,13 @@
  * can accept, driving the freshly-AGU'd request straight to the L1D the same
  * cycle (saves 1 cycle of load-to-use); falls back to enqueue ("skid") when the
  * L1D is busy.  Validated: load-to-use 3->2 cyc / +44% IPC on the dependent-load
- * microbench (tests/memlat), randgen 400/400 + FP co-sim 15/15 clean, henry synth
+ * microbench (tests/memlat), random tests clean, synth
  * WNS +0.204 (worst path unchanged = ITLB CAM, not the bypass).  Comment out to
  * fall back to the plain enqueue-then-dequeue path. */
 
 `define ENABLE_L1D_SKID 1
 
-/* Pipeline performance knobs (PERF_TOPDOWN.md has the measurements).  All off by
+/* Pipeline performance knobs All off by
  * default; area/timing cost not yet characterized.
  *   ENABLE_SCHED_BYPASS: when no ALU scheduler entry is ready, a ready uop-queue
  *     head issues directly instead of spending a cycle in the scheduler.
@@ -54,69 +54,25 @@
  *     ALU scheduler (allocation pushes two, the queue used to pop one). */
 //`define ENABLE_SCHED_BYPASS 1
 
-/* ENABLE_R10000: model an R10000 (IP28 / Indigo2) instead of the R4400 (Indy / IP22).
- * Implies the CPU's ISA and TLB: ENABLE_MIPS4 and a 64-entry JTLB (N_TLB_ENTRIES).
- * Address space: 44-bit virtual addresses (SEGBITS), so the 44-bit XContext layout
- * and a 31-bit TLB match; and TLB_PA_WIDTH 31, for IP28's 1 GB at
- * 0x20000000..0x5fffffff.  The IP28 IRIX kernel's K2 heap sets VA[43:40]
- * (0xc0000fc0...).  An R4400 must take an Address Error there, so this is a
- * CPU-model switch, not a free widening.  The C++ checker follows it (Makefile ->
- * -DENABLE_R10000). */
-//`define ENABLE_R10000 1
 /* keep the L1I coherent with core stores by making a line live in the L1I XOR the L1D
  * (the L2 drops it from the L1I before an L1D fill or uncached store, and probes it out
- * of the L1D before an L1I fill).  The SuperSPARC's I-cache is coherent with stores in
- * hardware and software relies on it: Linux's viking_flush_sig_insns is a no-op, and OBP
- * patches code with cached stores and runs it with no FLUSH.  Instructions already
- * fetched are not covered (FLUSH still refetches), nor is DMA. */
+ * of the L1D before an L1I fill).  Instructions already
+ * fetched are not covered, nor is DMA. */
 /* uisa models the 68040's contract for self-modifying code: stores do NOT reach the
  * L1I, the FTQ, the fetch queue or in-flight instructions; code changes become
  * visible only through cpush / cinv (decode_uisa.sv), which invalidate the L1I and
  * restart the front end.  So the coherent L1I is OFF by default (an L1D fill no
  * longer drops the line from the L1I, and a stale copy survives until a cpush/cinv
- * covering it -- or an ordinary replacement).  +define+ENABLE_COHERENT_L1I brings
- * back the SuperSPARC behaviour.  An L1I fill still probes a dirty L1D copy out
+ * covering it -- or an ordinary replacement).  +define+ENABLE_COHERENT_L1I keeps
+ * the L1I coherent with stores.  An L1I fill still probes a dirty L1D copy out
  * through the inclusive L2 (l2.sv w_ifill_pd), which a 68040 never does: see
  * decode_uisa.sv's cpush/cinv notes. */
 
-/* FP_FLUSH_TO_ZERO: behave as if FSR.NS were always set -- a denormal operand reads as
- * a zero of its sign and a tiny result is a zero of its sign (UF, NX), so the FPU never
- * punts unfinished_FPop.  The punt traps with an empty FQ; Solaris's FP-exception path
- * needs the FPop in the FQ, finds none, and re-runs the same FPop forever (iropt's
- * SolveMatrix fdtos under -xprofile=collect).  Until there is a one-entry FQ with the
- * trap taken after the FPop, this trades IEEE gradual underflow for not livelocking.
- * Column-0 `define: the Makefile greps it into -DFP_FLUSH_TO_ZERO for the ISS. */
-`define FP_FLUSH_TO_ZERO 1
-
-/* ENABLE_MIPS4: the MIPS IV (R5000/R10000) instructions; on by itself for an R4400
- * with MIPS IV bolted on (the cmov silicon builds), and implied by ENABLE_R10000.
- *
- * - Conditional moves: int movn/movz (SPECIAL 0x0b/0x0a), movt/movf (SPECIAL 0x01),
- *   and movt/movf/movz/movn.fmt (COP1 0x11-0x13).  Each is "two data sources + one
- *   condition bit": the old destination is a renamed source (no extra RAT/PRF port).
- *   The GPR-rt conditions read a 1-bit zero flag per int physical register, written
- *   with every int PRF write (a third ALU-scheduler ready bit; the in-order FP queue
- *   checks rt's inflight bit); the FCC conditions reuse the renamed FCC that BC1x reads.
- * - COP1X indexed FP loads/stores lwxc1/ldxc1/swxc1/sdxc1 (index register in srcC,
- *   a 2:1 mux in front of the AGU's offset) and prefx (a NOP).
- * - madd/msub/nmadd/nmsub.fmt: NOT fused -- the R10000 rounds the product, so the
- *   fpu runs multiply, then re-injects for the add (third FP read port for fr).
- * - recip/rsqrt.fmt (COP1 0x15/0x16) on the iterative divider (uni_divider).
- *
- * Already present WITHOUT this knob: pref (a NOP) and the eight FCCs (c.cond.fmt
- * cc / bc1t/f cc).  The C++ checker follows it (Makefile -> -DENABLE_MIPS4). */
-//`define ENABLE_MIPS4 1
-`ifdef ENABLE_R10000
- `ifndef ENABLE_MIPS4
-  `define ENABLE_MIPS4 1
- `endif
-`endif
 //`define ENABLE_UQ_DUAL_POP 1
 
 /* Register the L1D -> core response instead of driving it combinationally.
  *
- * rv64core does this unconditionally (l1d.sv: BOTH arms of its `ifdef FOUR_CYCLE_L1D
- * use r_core_mem_rsp*), r9999 did not.  Two reasons to follow it:
+ * Two reasons:
  *   TIMING: core_mem_rsp is a wide combinational output of the L1D that feeds the
  *   PRF write port and the load-data forward, and closed inside its own noise floor.
  *   CORRECTNESS: those consumers must AGREE.  If the path is marginal they can latch
@@ -195,7 +151,7 @@
 /* usable ALU scheduler entries, at most 1 << LG_INT_SCHED_ENTRIES (e.g. 12 of 16);
  * the top entries are never allocated and synthesis prunes them, as for the LSU.
  * 4 of 8 (2026-11): OOC ZU3EG -843 LUTs and +0.29 ns WNS vs 6 (with LSU 6), for
- * no Dhrystone loss and -0.4% csmith IPC. */
+ * no Dhrystone loss and -0.4% random-program IPC. */
 `ifndef INT_SCHED_ENTRIES
  `define INT_SCHED_ENTRIES 4
 `endif
@@ -220,7 +176,7 @@
 
 /* branch-predictor update state stays in the front end: each fetch block's PHT index
  * is written to a 2^LG_BPU_TBL_SZ-entry table in l1i, and only that table index rides
- * through decode/ROB to retire (rv64core 291b0cb).  64 entries >> the ~30 insns that
+ * through decode/ROB to retire.  64 entries >> the ~30 insns that
  * can be in flight (FQ 8 + DQ 4 + ROB 16 + stage regs), so a live entry never wraps. */
 `define LG_BPU_TBL_SZ 6
 
@@ -231,16 +187,14 @@
  * loads only from the high half), and the ALU and the MEM bank must each be
  * able to hold all 64 integer arch registers plus in-flight destinations (a
  * 16-entry ROB: at most 32).  256: ALU 128, MEM 96, BASE 32 (rf4r2w.sv; BASE
- * holds only A0-A7 and their in-flight updates).  (512 dated
- * from SPARC register windows: 136 windowed arch registers per bank.  The
- * MIPS / RISC-V cores, 32 arch registers, use 64 per bank.) */
+ * holds only A0-A7 and their in-flight updates). */
 `ifndef LG_PRF_ENTRIES
  `define LG_PRF_ENTRIES 8
 `endif
 
-/* FP physical registers: their own size, not the integer PRF's.  SPARC
- * renames the 16 64-bit FP pairs (only the even arch indices, decode_sparc.sv
- * fidx), and allocation is banked by producer (fpu arith -> low half, memory ->
+/* FP physical registers: their own size, not the integer PRF's.  Rename
+ * covers the 16 64-bit FP pairs (only the even arch indices), and allocation
+ * is banked by producer (fpu arith -> low half, memory ->
  * high half), so each half must hold all 16 arch pairs plus every in-flight FP
  * destination (at most one per ROB entry): (1 << LG_FP_PRF_ENTRIES) / 2 >=
  * 16 + ROB_ENTRIES.  Sizing it at the integer PRF's 512 cost ~20K LUTs (the
@@ -255,7 +209,7 @@
 `define N_INT_ARCH_REGS 64
 
 
-/* the condition codes (uisa NZVC, once SPARC icc) have their own rename
+/* the condition codes (uisa NZVC) have their own rename
  * (core.sv / exec.sv r_icc_prf): 16 versions of {N, Z, V, C}.  It used to ride in the integer PRF
  * beside each icc writer's value, which made a register ownable by both a GPR
  * mapping and the flags RAT (reference counts on every physical register). */
@@ -344,7 +298,7 @@
  * of 16) never allocates the top slots, so their valid bits are constant 0 and
  * synthesis prunes their state in exec and the l1d store buffer */
 /* 6 of 8 (2026-11): with ALU 4, OOC -2.5K LUTs vs 8/8 at -3.3% Dhrystone and -1.0%
- * csmith IPC; 4 LSU slots cost Dhrystone 18.5% (store-buffer bound). */
+ * random-program IPC; 4 LSU slots cost Dhrystone 18.5% (store-buffer bound). */
 `ifndef MEM_SCHED_ENTRIES
  `ifdef TINY_CORE
   `define MEM_SCHED_ENTRIES (1 << `LG_MEM_SCHED_ENTRIES)
@@ -362,10 +316,9 @@
 
 `define MUL_LAT 3
 
-/* FP unit: fixed-latency pipelined add/sub/mul/compare (mirrors mipscore fpu.sv).
+/* FP unit: fixed-latency pipelined add/sub/mul/compare.
  * FP completes on its own ROB port (complete_bundle_2), so no shared wb-bitvec. */
 `define FPU_LAT 4
-`define FP_MAX_LAT `FPU_LAT
 /* renamed FP condition-code (FCR) register file */
 `define LG_FCR_PRF_ENTRIES 2
 /* FP issue queue (in-order, mirrors the int UQ) */
@@ -373,7 +326,7 @@
 
 /* nu_divider worst case = IDLE -> CLZ -> DIVIDE(M_WIDTH) -> PACK -> WAIT: one
  * cycle longer than the old fixed divider (the extra CLZ state), so the writeback
- * reservation is M_WIDTH+2 (== rv64core DIV64_LAT=66 for M_WIDTH=64).  Must be
+ * reservation is M_WIDTH+2 .  Must be
  * >= the worst-case latency or the deadlock backstop under-reserves. */
 `define DIV32_LAT (`M_WIDTH+2)
 
@@ -398,7 +351,7 @@
 //number of sets in direct mapped cache
 /* GEOMETRY OVERRIDE: each size below is wrapped in `ifndef, so ANY of them can be set
  * straight from the build command line and wins over every branch here:
- *     SV2V_DEFINES="... LG_L2_NUM_SETS=8"      ./gen_mipscore.sh     (FPGA)
+ *     SV2V_DEFINES="... LG_L2_NUM_SETS=8"      ./convert_sv_to_v.py  (FPGA)
  *     make VFLAGS_EXTRA=+define+LG_L2_NUM_SETS=8                     (verilator)
  * A size is a NUMBER, so pass the number -- this replaces the per-size boolean knobs
  * (ENABLE_L1_4K, ENABLE_L2_4K, ...) that were accreting one `elsif per experiment,
@@ -436,7 +389,7 @@
 // EXPERIMENT: shrink the L2 to 4 lines (LG_L2_NUM_SETS=2).  Keeps the correct
 // write-back path but a 4-set direct-mapped L2 aliases constantly, so a
 // speculatively-filled line is evicted almost immediately and can't survive as a
-// stale reservoir to a later read (the R10000-class non-coherent-DMA bug).
+// stale reservoir to a later read (a non-coherent-DMA bug).
 // Comment out to restore the full 128KB L2.
 //`define ENABLE_L2_TINY 1
 // EXPERIMENT: fully bypass the L2 as a cache (see l2.sv) -- data ops go straight
@@ -492,22 +445,21 @@
 
 `define M_WIDTH (1 << `LG_M_WIDTH)
 
-/* SPARC V8: the integer datapath (registers, ALU, PC, virtual addresses) is
+/* The integer datapath (registers, ALU, PC, virtual addresses) is
  * M_WIDTH = 32.  Two things stay 64 bits wide:
  *   FP_WIDTH   an FP physical register holds a double (the FPU is 64-bit);
- *   MEM_WIDTH  the L1D data path (lddf/stdf move 64 bits in one access) and the
+ *   MEM_WIDTH  the L1D data path (64 bits in one access) and the
  *              ROB's result field, which carries FP results to retirement. */
 `define FP_WIDTH 64
 
-/* the int scheduler's third source (srcC) and the LSU's index operand: SPARC
- * needs both (icc readers take the flags register in srcC; reg+reg addressing).
- * They were the MIPS IV movn/movz and COP1X paths. */
+/* the int scheduler's third source (srcC) and the LSU's index operand
+ * (reg+reg addressing). */
 `define ENABLE_INT_SRCC 1
 `define MEM_WIDTH 64
 
 /* the ROB's data field.  Retire and the trap logic read only its low M_WIDTH
- * bits: trap types, wrpsr/wrtbr values, the fault VA, the
- * flush address.  The upper half (an ldd's high word, Y) and FP results (FP and
+ * bits: trap types, the fault VA, the
+ * flush address.  The upper half and FP results (FP and
  * FCR state are renamed in their own PRFs) feed only the co-sim checker's retire
  * ports, so a synthesis build stores M_WIDTH and drops the FP completion write. */
 `ifdef VERILATOR
@@ -522,7 +474,7 @@
 `define PA_WIDTH 36
 `define REQ_ADDR_WIDTH ((`PA_WIDTH > `M_WIDTH) ? `PA_WIDTH : `M_WIDTH)
 
-/* an SRMMU fault (L1D/L1I -> ROB -> the trap): the fault status register fields
+/* a translation fault (L1D/L1I -> ROB -> the trap): the fault status register fields
  * the trap records (with the VA: a data fault's rides in the ROB entry's data, an
  * instruction fault's is its pc) */
 typedef struct packed {
@@ -579,7 +531,7 @@ typedef struct packed {
 `ifndef N_GATC_ENTRIES
  `define N_GATC_ENTRIES 16
 `endif
-/* mmu040.sv's second-level ATC (sparc mmu.sv's second-level TLB): log2 of its
+/* mmu040.sv's second-level ATC: log2 of its
  * direct-mapped entries, behind the D-ATC and the front end's ITLB; a hit
  * answers a walk in LOOKUP without reading the tables. 0 disables it (and
  * l1d.sv's lookup-only requests); make LG_L2ATC_ENTRIES=N (Makefile) */
@@ -610,51 +562,11 @@ typedef struct packed {
 
 `define RF_RAM_STYLE         (* ram_style = "block" *)
 
-/* CP0 PRId (processor identification) values. imp field is bits [15:8];
- * the R4000 family shares imp=0x04 and is distinguished by the revision byte. */
-`define PRID_R4000  32'h00000400   /* imp 0x04, rev 0x00 */
-`define PRID_R4400  32'h00000440   /* imp 0x04, rev 0x40 */
-`define PRID_R4600  32'h00002020   /* imp 0x20, rev 0x20 */
-`define PRID_R10000 32'h00000900   /* imp 0x09, rev 0x00 */
-/* IRIX /unix branches on PRId.IMP in `start`: imp 0x20 (R4600) takes the
- * Indy per-CPU init path; imp 0x04 (R4000/R4400) falls through to a different
- * cache/TLB-refill path that diverges before the KPTEBASE page-table backing
- * (MAME_QUESTIONS.md Q5). The old R4000/R4400 divergence turned out to be a
- * since-fixed TLB bug: R4400 now reaches the SCSI scan, and unlike R4600 (fixed
- * 32-byte L1 line) its Config DB bit lets IRIX manage 16-byte lines matching
- * r9999's LG_L1D_CL_LEN=4. Present R4400. */
-/* Which MIPS cache-coherency attributes (xkphys VA[61:59], EntryLo C) cache.  The R4400
- * model caches only CCA 3 (cacheable noncoherent: what IRIX/Linux on an Indy use).  The
- * R10000's coherent CCAs 4 (exclusive) and 5 (exclusive-on-write) are cacheable too and,
- * with one CPU, behave as 3 -- and the IP28 kernel runs at xkphys CCA 5 (0xa8...): as
- * uncached it ran wholly uncached, half-aliased with its CCA 3 K2 mappings. */
-`ifdef ENABLE_R10000
-`define CCA_CACHED(c) (((c) == 3'd3) || ((c) == 3'd4) || ((c) == 3'd5))
-`else
-`define CCA_CACHED(c) ((c) == 3'd3)
-`endif
-
 /* RAM: the low 512 MB of physical space.  A hidden-space access is cached only
  * there (l1d.sv): anything else is accessed uncached, so it reaches the bus only
  * from the ROB head.  (The out-of-order core issues cached misses speculatively;
  * a wrong-path line fill from a device would have side effects.) */
 `define RAM_PA(pa) ((pa) < `PA_WIDTH'(36'h20000000))
-
-`ifdef ENABLE_R10000
-/* IP28: an R10000 rev 2.5 (0x0925, as IRIS and indysim report; the IP28 kernel
- * panics in r1nk_perf_architecture on an R4400 PRId), its FPU (FIR imp 0x09), and
- * the R10000 Config layout: IC = DC = 32 KB [31:29]/[28:26], BE [15], SB = 128-byte
- * secondary lines [13], SS = 0 (512 KB) [18:16], K0 = 2.  SS must be at least the
- * L2's real size: the kernel's index-op sweep (l2.sv MEM_BLK_IDX) covers what
- * Config claims. */
-`define PRID_VALUE  32'h00000925
-`define FIR_VALUE   32'h00000900
-`define CONFIG_VALUE 32'h6c00a002
-`else
-`define PRID_VALUE  `PRID_R4400
-`define FIR_VALUE   32'h00000500   /* imp 0x05 (R4000 FPU), rev 0 */
-`define CONFIG_VALUE 32'h0002e483  /* see exec.sv CP0 'd16 */
-`endif
 
 /* BTB (l1i.sv): the only thing that identifies a control transfer at fetch.  Four
  * banks, one per instruction slot of a 16B fetch line (pc[3:2]), each 2^LG_BTB_SZ
@@ -696,9 +608,7 @@ typedef enum logic [2:0] {
  *
  * Kept in USER space and 4-byte aligned ON PURPOSE.  A kernel-space poison
  * would turn the routine cold-indirect speculative fetch from a TLB miss into
- * a privilege AdEL, changing the fault class in exactly the squash window
- * under investigation; an unaligned one may not fault cleanly at all (see the
- * Sail conformance gap on address-errors for out-of-range fetch). */
+ * a privilege fault. */
 `define BTB_POISON_PC 32'hdeadcafc
 
 typedef enum logic [5:0] {
@@ -710,34 +620,23 @@ typedef enum logic [5:0] {
    MEM_SB   = 6'd5,
    MEM_SH   = 6'd6,
    MEM_SW   = 6'd7,
-   MEM_LDSTUB = 6'd8,  /* SPARC ldstub: old byte back, 0xff written (one l1d RMW) */
-   MEM_SWAP = 6'd9,    /* SPARC swap: old word back, rd written (one l1d RMW) */
-   MEM_CAS  = 6'd10,   /* SPARC casa: old word back; data {swap, compare}: the swap value
+   MEM_CAS  = 6'd10,   /* cas: old word back; data {swap, compare}: the swap value
                         * written if the old word equals compare (one l1d RMW, cached only:
                         * never sent to the memory side) */
    MEM_LD   = 6'd14,
    MEM_SD   = 6'd15,
-   MEM_INVL = 6'd24,   /* L2 line invalidate -- CACHE DMA-in drop; a dirty L2 line (or a dirty
+   MEM_INVL = 6'd24,   /* L2 line invalidate -- a DMA-in drop; a dirty L2 line (or a dirty
                         * other-colour L1D copy found by the alias probe) is written back first */
    MEM_MOV  = 6'd25,   /* GPR<->FPR move: data carried in req.addr, echoed by L1D (no memory access) */
-   MEM_WB   = 6'd26,   /* CACHE writeback-through: L2 hit -> flush line to DRAM + invalidate;
-                        * L2 miss -> write the carried data straight to DRAM (so a CACHE
-                        * D-writeback reaches memory instead of sitting dirty in L2) */
-   MEM_CHWB    = 6'd27, /* CACHE D Hit-Writeback: mem-pipe (dtlb-translated) per-line op */
-   MEM_CHWBINV = 6'd28, /* CACHE D Hit-Writeback-Invalidate (mem-pipe) */
-   MEM_CHINV   = 6'd29, /* CACHE D Hit-Invalidate, no WB (DMA-in drop; mem-pipe) */
+   MEM_WB   = 6'd26,   /* writeback-through: L2 hit -> flush line to DRAM + invalidate;
+                        * L2 miss -> write the carried data straight to DRAM (so a
+                        * D-cache push reaches memory instead of sitting dirty in L2) */
    MEM_SNOOP_INVL = 6'd30, /* DMA-coherence snoop: drop the L2 line, DISCARD even if dirty
                            * (a stale prior-owner dirty line must not clobber DMA data), and
                            * emit NO L1 response (the request came from the snoop FIFO, not an L1) */
    MEM_PGDROP = 6'd31, /* injected page drop (XPG_INV, after a DMA deposit): drop the L2 line
                         * WITHOUT writeback and ack the L1D; rsp_data[0] = the line was dirty
                         * (never expected: the pre-transfer XPG_WBINV cleaned the page) */
-   /* R10000 secondary-cache ops (CA_BLK_*): one request for the 128-byte block at
-    * PA & ~0x7f, sequenced by the L2.  L1 -> L2 only: the L2's memory-side opcode
-    * stays 5 bits and never carries these. */
-   MEM_BLK_WBINV = 6'd32,  /* Hit WB-Inv S (0x17) */
-   MEM_BLK_INV   = 6'd33,  /* Hit Inv S (0x13): drop, no writeback */
-   MEM_BLK_IDX   = 6'd34,  /* Index WB-Inv S (0x03): the sets the address indexes */
    /* the 68040's MOVE16 (uisa mov16, exec.sv S_MOV16): one LSU entry, two
     * passes.  MEM_M16R reads the source line into the l1d's line buffer
     * (r_m16_buf) and answers with a wakeup (no ROB completion); the LSU then
@@ -762,27 +661,10 @@ typedef enum logic [5:0] {
  * MEM_INVL per line; top.cc checks DRAM after them) */
 //`define CPUSH_TO_DRAM
 
-/* What a MIPS CACHE instruction does to this core's caches.  The encodings
- * (insn[20:16]) differ by CPU -- decode_mips.sv maps them with one table per CPU
- * model (r4400_cache_act / r10k_cache_act, chosen by ENABLE_R10000) -- and
- * everything past decode sees only these actions.  CA_I_LINE_INV..CA_D_LINE_INV
- * are the serializing retire-time actions the ROB carries (kept in the low two
- * bits); CA_NOP and the CA_D_HIT_* become a NOP uop and the CHINV/CHWBINV/CHWB
- * mem uops in decode.  CA_BLK_* are the R10000 secondary-cache ops: a 128-byte L2
- * block, inclusive of the L1s. */
-typedef enum logic [3:0] {
-   CA_NONE            = 4'd0,  /* not a CACHE op */
-   CA_I_LINE_INV      = 4'd1,  /* invalidate the L1I set the EA indexes (both ways) */
-   CA_D_LINE_WB       = 4'd2,  /* flush_cl: write back the L1D line at the EA */
-   CA_D_LINE_INV      = 4'd3,  /* flush_cl: drop the L1D line at the EA, no writeback */
-   CA_NOP             = 4'd4,  /* no cache effect (barrier, tag/data diagnostics, CDX) */
-   CA_D_HIT_INV       = 4'd5,  /* CHINV mem uop: translated, drop the line */
-   CA_D_HIT_WBINV     = 4'd6,  /* CHWBINV mem uop */
-   CA_D_HIT_WB        = 4'd7,  /* CHWB mem uop */
-   CA_BLK_INDEX_WBINV = 4'd8,  /* R10000 Index WB-Inv S: the 128 B block at the index */
-   CA_BLK_HIT_INV     = 4'd9,  /* R10000 Hit Inv S: the 128 B block, translated */
-   CA_BLK_HIT_WBINV   = 4'd10, /* R10000 Hit WB-Inv S */
-   CA_UISA            = 4'd11  /* uisa cpush / cinv: the action is the uop's ucache */
+/* what a serializing cache op does as it retires (the ROB carries it) */
+typedef enum logic {
+   CA_NONE = 1'd0,   /* not a cache op */
+   CA_UISA = 1'd1    /* uisa cpush / cinv: the action is the uop's ucache */
 } cache_act_t;
 
 /* uisa cpush / cinv (68040 CPUSH / CINV; decode_uisa.sv): which caches, over what,
@@ -794,55 +676,6 @@ typedef struct packed {
    logic       icache;
    logic       dcache;
 } ucache_t;
-
-/* MIPS R10000 exception ordering 
-* Cold Reset (highest priority)
-* Soft Reset
-* Nonmaskable Interrupt (NMI)‡
-* Cache error –– Instruction cache*
-* Cache error –– Data cache*
-* Cache error –– Secondary cache*
-* Cache error –– System interface*
-* Address error –– Instruction fetch
-* TLB refill –– Instruction fetch
-* TLB invalid –– Instruction fetch
-* Bus error –– Instruction fetch
-* Integer overflow, 
-* Trap, 
-* System Call,
-* Breakpoint, 
-* Reserved Instruction, 
-* Coprocessor Unusable
-* Floating-Point Exception
-* Address error –– Data access
-* TLB refill –– Data access
-* TLB invalid –– Data access
-* TLB modified –– Data write
-* Watch
-* Bus error –– Data access
-* Interrupt (lowest priority)
-*/
-
-typedef enum logic [4:0] {
- NO_ERROR = 5'd0,			   
- IC_ERROR = 5'd1,
- DC_ERROR = 5'd2,
- IA_ERROR = 5'd3, /* instruction address error */
- ITLB_REFILL_ERROR = 5'd4,
- ITLB_INVALID_ERROR = 5'd5,
- INSN_BUS_ERROR = 5'd6,
- INT_OVERFLOW = 5'd7,
- RESERVED_INSN = 5'd8,
- COPROC_UNUSABLE = 5'd9,
- FP_EXCEPTION = 5'd10,
- DA_ERROR = 5'd11, /* data address error */
- DTLB_REFILL_ERROR = 5'd12,
- DTLB_INVALID_ERROR = 5'd13,
- DTLB_MODIFIED_ERROR = 5'd14,
- DATA_BUS_ERROR	= 5'd15,
- BR_MISPREDICT = 5'd16			  
-} exception_t;
-
 
 function logic [31:0] bswap32(logic [31:0] in);
 `ifdef BIG_ENDIAN
@@ -882,4 +715,3 @@ endfunction // is_mult
 
 `endif
 //`define GHOST_DEBUG 1  // TLB side-effect trace (spray bug diagnosis)
-//`define CHOP_DEBUG 1  // l1d mem-pipe CACHE-op trace

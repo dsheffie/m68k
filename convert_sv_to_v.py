@@ -10,9 +10,8 @@ def main():
     if not os.path.isdir('verilog'):
         os.mkdir('verilog')
 
-    # Extra sv2v -D defines, space/comma separated (e.g. henry's gen_mipscore.sh sets
-    # SV2V_DEFINES=ENABLE_DEBUG_WATCHPOINT so the r9999 submodule machine.vh can stay ==
-    # main -- the henry-only build knobs are injected here, not committed in the header).
+    # Extra sv2v -D defines, space/comma separated (build knobs injected here, not
+    # committed in machine.vh).
     extra_defines = ['-D=' + d for d in os.environ.get('SV2V_DEFINES', '').replace(',', ' ').split()]
 
     outputs = []
