@@ -1,6 +1,6 @@
 -- r9999_pagewalk.m -- SCSI DMA coherence with a hardware PAGE-LIST walker (design B, per page)
 -- Builds on r9999_dma.m's cache abstraction (blocking L1D; write-back L2 with early-acked
--- MEM_SW; IRIX's own prep: Hit ops / Index_WB_Inv_D (FIX_INDEX_INV = cb7d225) / skip;
+-- MEM_SW; IRIX's own prep: Hit ops / Index_WB_Inv_D (FIX_INDEX_INV = 564f960) / skip;
 -- speculative fills).  Addresses stand for PAGES (the SCSI extents are whole aligned pages).
 --
 -- A disk READ (DMA-in) of a set of pages:

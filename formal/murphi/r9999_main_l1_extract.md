@@ -1,6 +1,6 @@
 # r9999 L1D / L1I / L1->L2 arbiter -- RTL-anchored protocol extract (for a Murphi model)
 
-Source: `/home/dsheffie/code/r9999-incl` @ `3b78e9b` (branch `inclusive-l2-v2`). All anchors are `file:line` in that tree.
+Source: `/home/dsheffie/code/r9999-incl` @ `27ad537` (branch `inclusive-l2-v2`). All anchors are `file:line` in that tree.
 Read-only extraction. "UNSURE" marks places where I am inferring rather than reading a definite fact.
 
 ## 0. Geometry and default knobs

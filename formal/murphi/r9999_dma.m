@@ -29,7 +29,7 @@
 --   IRIX_SKIP      IRIX may skip the prep when the line is not in the L1D
 --   SPEC_FILL      wrong-path fills allowed inside the window
 --   USE_INDEX_PREP / FIX_INDEX_INV / FWD_INDEX  as in r9999_caches.m (FIX_INDEX_INV
---                  defaults ON: cb7d225)
+--                  defaults ON: 564f960)
 --   ARM            1 = the ARM (or engine) invalidates the transferred range itself, after the
 --                  DRAM write and BEFORE ringing the completion doorbell: every line is
 --                  dropped from the L1D and the L2 with NO writeback (SNOOP should be 0)
