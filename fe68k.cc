@@ -784,6 +784,10 @@ static int pla_uops(const uisa_model::Flow &f, uisa_model::Machine &mach, std::v
     if(u.rd == G_XREG2) u.rd = static_cast<uint8_t>(f.xreg2);
     if(u.rs1 == G_XREG2) u.rs1 = static_cast<uint8_t>(f.xreg2);
     if(u.rs2 == G_XREG2) u.rs2 = static_cast<uint8_t>(f.xreg2);
+    if(f.fop and u.op == uisa::UISA_FADD_R) {   /* (an FPU flow's op) */
+      u.op = f.fop;
+      u.rs1 = (uisa::OPS[u.op].fpregs & 4) ? u.rs1 : u.rs2;
+    }
     /* (a push of the return address -- JSR / BSR -- is past the full-format
      * extension words too, as the model's GPUSHR: Machine::full_extra;
      * found by Linux's syscall dispatch, JSR ([table, d0.l*4]) at 25ee) */
@@ -3056,13 +3060,14 @@ struct model {
       /* (N7e: and RTE, whose steer pops the RTL's exception return stack) */
       const bool rte_rtl = opword0 == 0x4e73 and static_cast<uint32_t>(f.mc_entry) == MC_SYM_rte and
 			   getenv("FE68K_NO_N7E") == nullptr;
-      /* (N7f: and an XSEL opword's default routine -- a bitfield, DIVx.L or
-       * MOVE16 whose extension word picks no variant -- with no full-format
+      /* (N7f: and an XSEL opword's default routine -- a bitfield, DIVx.L,
+       * MOVE16 or FPU opword whose extension word picks no variant -- with no full-format
        * index word at pc + 4: low68k.sv xdef) */
       uint32_t w4 = 0;
       qm.ifetch(dpc + 4, 2, w4);
       const bool xdef_rtl = flows::XSEL_INDEX[opword] >= 0 and
-			    (((opword & 0xf8c0) == 0xe8c0) or ((opword & 0xffc0) == 0x4c40) or ((opword & 0xfff8) == 0xf620)) and
+			    (((opword & 0xf8c0) == 0xe8c0) or ((opword & 0xffc0) == 0x4c40) or ((opword & 0xfff8) == 0xf620) or
+			     ((opword & 0xffc0) == 0xf200)) and
 			    not((((opword >> 3) & 7) == 6 or (opword & 0x3f) == 0x3b) and (w4 & 0x100) and
 				(opword & 0xfff8) != 0xf620) and
 			    not ild_known(opword) and getenv("FE68K_NO_N7F") == nullptr;
@@ -4009,14 +4014,7 @@ struct model {
       return lower_gfault(d);
     }
     if(d.op == UISA_BRK) {
-      /* FP1: the FPU routine's (millicode/fpd.c BRK_FP_*) */
-      static const char *const fp_why[5] = {
-	"a transcendental or FMOD / FREM (FP2)", "packed decimal", "an FMOVEM.X load of an extended value that is "
-	"not exactly a double (the FP registers hold doubles)", "a full-format index extension word",
-	"a form q800sim answers with an exception after changing state"};
-      const std::string what = (d.imm >= 30 and d.imm <= 34) ? std::string("the FPU: ") + fp_why[d.imm - 30]
-							     : std::string("a form the routine does not handle");
-      deliver_mc_stop("millicode brk " + std::to_string(d.imm) + ": " + what);
+      deliver_mc_stop("millicode brk " + std::to_string(d.imm) + ": a form the routine does not handle");
       return true;
     }
     if(not rtl_accepts(d, &bad) or d.op == UISA_JALR) {

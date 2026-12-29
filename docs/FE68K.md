@@ -4712,6 +4712,10 @@ instance split at once) is the obvious next step if this matters.
 
 ### Status: FP1, 68k floating point on the core's FPU (2026-11-20)
 
+*(Superseded by "Status: the 80-bit FPU", at the end: the registers are
+extended, the common instructions run without millicode, and none of the units
+named here remain.)*
+
 **Decisions (user, 2026-11-20).** The harness assist of the Milestone 2
 plan is replaced: 68k FP runs on the core's existing double-precision FPU
 (`fpu.sv` and its units, the shared divider `uni_divider.sv` for FDIV /
@@ -4971,6 +4975,9 @@ at decode instead of a `switch`.
   an FP operand and packed decimal stop cleanly (NOT IN SLICE).
 
 ### Status: FP1 rework, SoftFloat-3 and the 68881's rules (2026-11-21)
+
+*(The rules stand; the double-precision arithmetic, SoftFloat and `fpd_num.h`
+are gone: "Status: the 80-bit FPU", at the end.)*
 
 The reference no longer depends on the host's compiler or FPU. q800sim
 (local branch `softfloat-68881`) computes with Berkeley SoftFloat-3, an
@@ -10283,3 +10290,57 @@ and third under interrupts (`_irq`). The random generator does not make these
 instructions. The reference (q800sim) was checked apart from the core: every
 operation through the package in a Linux kernel, against libm and an 80-bit
 model; programs under Linux itself; Speedometer on the Mac's ROM.
+
+### Status: the 80-bit FPU (2026-12-29)
+
+The FPU computes in the 68881's extended format. Before, the registers held
+doubles, and every FP instruction was a routine of about 170 uops. Now the
+registers are 80 bits, the arithmetic is one uop, and the common instructions
+have flows of their own.
+
+**The format and the rules.** The FP register file holds {sign, 15-bit
+exponent, 64-bit significand}. Exponent 0 has the bias of the others (16383),
+unlike an x87's. The reference is q800sim's `fx80.hh` (integers only, one
+rounding), which the uisa model shares. Where a rule is easy to get wrong:
+
+- The FPCR's precision, and FS* / FD*, limit the exponent's range as well as
+  the significand (single 0x3f81-0x407e, double 0x3c01-0x43fe). Precision 3 is
+  double. FINT, FINTRZ, FGETMAN and FGETEXP ignore the precision.
+- FSGLMUL and FSGLDIV cut their operands to 24 bits, and round to single in
+  the extended range. FMOVECR rounds the significand only.
+- UNFL is set when the result is tiny before rounding. OVFL sets INEX2 only
+  when bits are lost.
+- An infinity's integer bit is a don't care, and 0 when made here.
+- The NaN rules are the FP1 rework's: the destination's NaN first, quieted,
+  its sign and payload kept.
+
+**The units.** `fpu80.sv` is one pipeline for add, multiply, the conversions,
+compares, FINT, FSCALE and the rest. `fpu80_div.sv` divides and takes square
+roots, and uses the pipeline's last stages to round. `fpu80_ld.sv` is the
+single-cycle moves and conversions between the register files. The FP queue
+issues in order. `int_divider.sv` keeps the integer half of `uni_divider.sv`,
+which is gone with `fpu.sv` and its units.
+
+**The FPSR.** Each FP uop carries its condition codes and exception bits to
+retirement, in the ROB; exec.sv folds up to two retiring uops into FPSR (the
+accrued byte included). There is no renamed FP condition register any more. The
+same uops write FPIAR (the 68k instruction's address) and mark the FPU used, so
+no flow writes those CSRs. A `csrr` of any of them serializes.
+
+**Direct flows.** FPU-gen opwords F200-F23B are XSEL opwords: low68k picks the
+flow from the command word's class and format, and the operation from its low
+seven bits (`FP_OPMODE`, `pla68k_fpop.vh`; flows.yaml `fpu:`).
+
+| Form | uops |
+|---|---|
+| register to register | 1 |
+| Dn source | 2-3 |
+| memory source, L or S | 3-4 |
+| memory source, D | 4-5 |
+| memory source, X | 6-7 |
+| a store | 4-9 |
+
+Still routines: FBcc, FScc, FDBcc, FTRAPcc, FMOVEM, FSAVE, FRESTORE, packed
+decimal, an immediate source (F23C, whose length its command word gives), and
+what a 68040 leaves to software. FMOVECR has a flow when its opword's
+effective address field is a Dn, as assemblers write it (F200).

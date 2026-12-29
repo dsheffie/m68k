@@ -316,11 +316,9 @@
 
 `define MUL_LAT 3
 
-/* FP unit: fixed-latency pipelined add/sub/mul/compare.
- * FP completes on its own ROB port (complete_bundle_2), so no shared wb-bitvec. */
-`define FPU_LAT 4
-/* renamed FP condition-code (FCR) register file */
-`define LG_FCR_PRF_ENTRIES 2
+/* The FP pipeline's stages (fpu80.sv: fixed).  FP completes on its own ROB port
+ * (complete_bundle_2). */
+`define FPU_LAT 5
 /* FP issue queue (in-order, mirrors the int UQ) */
 `define LG_FP_UQ_ENTRIES 3
 
@@ -446,11 +444,11 @@
 `define M_WIDTH (1 << `LG_M_WIDTH)
 
 /* The integer datapath (registers, ALU, PC, virtual addresses) is
- * M_WIDTH = 32.  Two things stay 64 bits wide:
- *   FP_WIDTH   an FP physical register holds a double (the FPU is 64-bit);
+ * M_WIDTH = 32.  Two things are wider:
+ *   FP_WIDTH   an FP physical register: {sign, exponent, 64-bit significand};
  *   MEM_WIDTH  the L1D data path (64 bits in one access) and the
- *              ROB's result field, which carries FP results to retirement. */
-`define FP_WIDTH 64
+ *              ROB's result field. */
+`define FP_WIDTH 80
 
 /* the int scheduler's third source (srcC) and the LSU's index operand
  * (reg+reg addressing). */
@@ -459,9 +457,8 @@
 
 /* the ROB's data field.  Retire and the trap logic read only its low M_WIDTH
  * bits: trap types, the fault VA, the
- * flush address.  The upper half and FP results (FP and
- * FCR state are renamed in their own PRFs) feed only the co-sim checker's retire
- * ports, so a synthesis build stores M_WIDTH and drops the FP completion write. */
+ * flush address.  The upper half feeds only the co-sim checker's retire ports,
+ * so a synthesis build stores M_WIDTH.  FP results never go there. */
 `ifdef VERILATOR
  `define ROB_DATA_WIDTH `MEM_WIDTH
 `else

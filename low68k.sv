@@ -21,7 +21,7 @@
  * Anything else stays the model's.  Its answer is three cycles after the rows'
  * (the row reads are 7 ports here, the fast path's ROM copies are 3
  * dual-port). */
-module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, xd, xreg, xreg2, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct, held, rdy);
+module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, xdef, xi, xd, xreg, xreg2, xfop, n, p1, u_op, u_rd, u_rs1, u_rs2, u_imm, u_bwb, u_binc, cls, direct, held, rdy);
    input logic clk;
    input logic [15:0] op;
    input logic [159:0] w;                /* the words at pc + 2 .. pc + 21: w[15:0] at pc + 2 */
@@ -38,6 +38,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    output logic [9:0] xi;                /* N8: its XSEL index + 1 (0: not an XSEL opword; mc68k_sym.vh mc_xdef_entry) */
    output logic [15:0] xd;               /* N9 step 2: the XSEL variant's {len, base} (lw68k's rows) */
    output logic [5:0] xreg, xreg2;       /* (and the extension word's registers) */
+   output logic [11:0] xfop;             /* an FPU variant's op: {valid, one operand, op} (low68k_fn.vh fpop_sub) */
    output logic [4:0] n;                 /* field uops (lanes), 1-8 (N9 step 2: longer lowerings are lw68k's) */
    output logic [3:0] p1;                /* the first piece's lanes (n: one piece) */
    output uisa_pkg::uisa_op_t u_op[8];
@@ -150,6 +151,9 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
    logic t_xv_ok, t_xsel, t_fit;
    logic [15:0] t_e;   /* (t_xd: above, with the row banks) */
    logic [5:0] t_xreg, t_xreg2;
+   logic [11:0] t_xfop;
+   logic [10:0] t_fpm;
+   uisa_dec_t t_fpa;
    logic [3:0] t_len;
    /* lower's scan: fold_src (-1: none), from_sp, drop */
    int t_fold[NI];
@@ -183,6 +187,9 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	t_xv_ok = 1'b0;
 	t_xreg = 6'd0;
 	t_xreg2 = 6'd0;
+	t_fpm = fp_opmode(t_e[6:0]);
+	t_fpa = uisa_attrs(uisa_op_t'(t_fpm[9:0]));
+	t_xfop = 12'd0;
 	bo = t_e[10:6];
 	bw = t_e[4:0];
 	bn = (6'({3'd0, bo[2:0]}) + ((bw == 5'd0) ? 6'd32 : 6'(bw)) + 6'd7) >> 3;
@@ -225,6 +232,18 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	     t_xv_ok = 1'b1;
 	     t_xreg = 6'd40 + {3'd0, t_e[14:12]};
 	  end
+	else if((op & 16'hffc0) == 16'hf200)
+	  begin
+	     /* the FPU: by the command word's class and format (uisa flows.yaml
+	      * fpu): 7 a register source, 8 + the format a memory or Dn one, 15
+	      * FMOVECR, the format a store's */
+	     t_xv = (t_e[15:13] == 3'd0) ? 4'd7 : {t_e[15:13] == 3'd2, t_e[12:10]};
+	     t_xv_ok = (t_e[15:13] == 3'd3) ? (t_e[12:10] != 3'd7) :
+		       (t_e[15:10] == 6'b010111) || (((t_e[15:13] == 3'd0) || (t_e[15:13] == 3'd2)) && t_fpm[10]);
+	     t_xreg = {3'd0, t_e[9:7]};
+	     t_xreg2 = {3'd0, t_e[12:10]};
+	     t_xfop = {(t_e[15:13] != 3'd3) && (t_e[15:10] != 6'b010111), !t_fpa.fpregs[2], t_fpm[9:0]};
+	  end
 	t_xd = (t_xi != 10'd0) ? xdir[14'({t_xi - 10'd1, 4'd0}) + 14'(t_xv)] : 16'd0;
 	t_xsel = (t_xi != 10'd0) && t_xv_ok && (t_xd[15:12] != 4'd0) && (t_xd[15:12] <= 4'd14);
 	t_len = t_xsel ? t_xd[15:12] : {1'b0, len};
@@ -232,12 +251,14 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	xd = t_xd;
 	xreg = t_xreg;
 	xreg2 = t_xreg2;
+	xfop = t_xfop;
      end
    /* registered beside the row reads: the XSEL variant's choice (this
     * instruction's when r_same) */
    logic r_x_sel, r_x_fit, r_same, r_x_def, t_xdef;
    logic [3:0] r_x_len;
    logic [5:0] r_x_reg, r_x_reg2;
+   logic [11:0] r_x_fop;
    always_ff@(posedge clk)
      begin
 	r_same <= held;
@@ -247,6 +268,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	r_x_len <= t_len;
 	r_x_reg <= t_xreg;
 	r_x_reg2 <= t_xreg2;
+	r_x_fop <= t_xfop;
      end
    /* the field uops: the full-format scan (Machine::scan_full, in flow
     * order), then each uop's immediate and index word at its adjusted offset */
@@ -269,6 +291,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		  t_pu[k].ik = xr.ik;
 		  t_pu[k].ioff = xr.ioff;
 		  t_pu[k].imm = (xr.imm_sel == 4'd0) ? xr.imm_c : pla_imm(xr.imm_sel, 8'd0, op);
+		  t_pu[k] = fpop_sub(t_pu[k], r_x_fop);
 	       end
 	     else
 	       begin
@@ -930,10 +953,10 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	   xsel = r_same && r_x_sel;
 	   xdef = r_same && r_x_def;
 	   xfull = t_any;
-	   /* N7f: a bitfield, DIVx.L or MOVE16 that select_flow leaves on its
+	   /* N7f: a bitfield, DIVx.L, MOVE16 or FPU opword that select_flow leaves on its
 	    * default flow (millicode) */
 	   t_xdef = (t_xi != 10'd0) && (((op[15:11] == 5'b11101) && (op[7:6] == 2'b11)) || ((op & 16'hffc0) == 16'h4c40) ||
-				    ((op & 16'hfff8) == 16'hf620)) &&
+				    ((op & 16'hfff8) == 16'hf620) || ((op & 16'hffc0) == 16'hf200)) &&
 		  !(t_xv_ok && (t_xd[15:12] != 4'd0));   /* (W0: a full-format index word too: gdec68k sizes it) */
 	   t_ok = r_fit && (r_len != 4'd0) && !t_bad0 && !t_bad1 && !t_bad2 && !r_full && (t_nf >= 1) && (t_nf <= 8) && (c2 <= 4) &&
 		(t_core0 <= 8) && (t_nst <= 6) && (t_n <= NO);

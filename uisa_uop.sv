@@ -440,35 +440,38 @@ module uisa_uop #(
 	  end
 	else if(t_dec.unit == 3'd6)
 	  begin
-	     /* FP1: the FP ops (spec FP section, uisa_pkg unit 6).  An FP
-	      * register specifier (t_dec.fpregs: bit 0 rd, 1 rs1, 2 rs2) n names
-	      * FP arch register 2n: the FP rename's 64-bit pairs.  Singles ride the low half of a
-	      * pair (jmp_imm[2:1] / [4:3] FSEL_LO, exec.sv fp_part); a single
-	      * result writes the whole pair, {0, single} (jmp_imm[5] clear).
-	      * Arithmetic and the converts go to the FP queue (is_fp); fmov /
-	      * fneg / fabs are its single-cycle sign ops.  The integer moves go
-	      * through the mem pipe (exec.sv MEM_MOV, no
-	      * memory access): fsethi / fsetlo are FSET (data rs1 in srcA, the
-	      * old pair in srcB, jmp_imm[0] the high half), merged into the pair
-	      * at the response; fgethi / fgetlo are FGET (the pair in srcB). */
+	     /* The FP ops (spec FP section, uisa_pkg unit 6).  An FP register
+	      * specifier (t_dec.fpregs: bit 0 rd, 1 rs1, 2 rs2) n names FP arch
+	      * register 2n.  What only FP registers go into goes to the FP
+	      * queue (is_fp), the op's fn in imm.  The moves from and to
+	      * integer registers, and the exact conversions of what a load
+	      * brought there, go through the mem pipe (exec.sv MEM_MOV, no
+	      * memory access): FSET, its sources in srcA and srcC (fsetlo's old
+	      * value in srcB), jmp_imm[1:0] the format (fpu80_ld.sv),
+	      * jmp_imm[2] fsetlo; FGET, jmp_imm[1:0] which word of srcB. */
 	     t_u.imm = 'd0;
 	     t_u.jmp_imm = 'd0;
 	     t_u.srcA = fp_reg(t_dec.rs1);
 	     t_u.srcB = fp_reg(t_dec.rs2);
 	     t_u.dst = fp_reg(t_dec.rd);
 	     case(t_dec.op)
-	       UISA_FSETHI, UISA_FSETLO:
+	       UISA_FSETHI, UISA_FCVT_X_D, UISA_FSETLO, UISA_FCVT_X_L, UISA_FCVT_X_S:
 		 begin
 		    t_u.op = FSET;
 		    t_u.is_mem = 1'b1;
 		    t_u.srcA = w_rs1;
 		    t_u.srcA_valid = 1'b1;
+		    t_u.srcC = w_rs2;
+		    t_u.srcC_valid = t_dec.reads_rs2;
 		    t_u.srcB = fp_reg(t_dec.rd);
-		    t_u.fp_srcB_valid = 1'b1;
+		    t_u.fp_srcB_valid = (t_dec.op == UISA_FSETLO);
 		    t_u.fp_dst_valid = 1'b1;
-		    t_u.jmp_imm[0] = (t_dec.op == UISA_FSETHI);
+		    t_u.jmp_imm[1:0] = (t_dec.op == UISA_FCVT_X_L) ? 2'd1 :
+				       (t_dec.op == UISA_FCVT_X_S) ? 2'd2 :
+				       (t_dec.op == UISA_FCVT_X_D) ? 2'd3 : 2'd0;
+		    t_u.jmp_imm[2] = (t_dec.op == UISA_FSETLO);
 		 end
-	       UISA_FGETHI, UISA_FGETLO:
+	       UISA_FGETEX, UISA_FGETHI, UISA_FGETLO:
 		 begin
 		    t_u.op = FGET;
 		    t_u.is_mem = 1'b1;
@@ -476,7 +479,7 @@ module uisa_uop #(
 		    t_u.fp_srcB_valid = 1'b1;
 		    t_u.dst = w_rd;
 		    t_u.dst_valid = w_wr_rd;
-		    t_u.jmp_imm[0] = (t_dec.op == UISA_FGETHI);
+		    t_u.jmp_imm[1:0] = (t_dec.op == UISA_FGETEX) ? 2'd2 : (t_dec.op == UISA_FGETHI) ? 2'd1 : 2'd0;
 		    if(!w_wr_rd)
 		      begin
 			 t_u.op = NOP;
@@ -487,34 +490,31 @@ module uisa_uop #(
 	       default:
 		 begin
 		    t_u.is_fp = 1'b1;
-		    t_u.fp_srcA_valid = 1'b1;
+		    t_u.imm[6:0] = t_dec.ffn;
+		    t_u.fp_srcA_valid = t_dec.reads_rs1;
 		    t_u.fp_srcB_valid = t_dec.reads_rs2;
-		    t_u.fp_dst_valid = 1'b1;
+		    t_u.fp_dst_valid = t_dec.writes_rd;
+		    t_u.op = FP_PIPE;
 		    case(t_dec.op)
-		      UISA_FADD_D: t_u.op = DP_ADD;
-		      UISA_FSUB_D: t_u.op = DP_SUB;
-		      UISA_FMUL_D: t_u.op = DP_MUL;
-		      UISA_FDIV_D: t_u.op = DP_DIV;
-		      UISA_FSQRT_D: t_u.op = DP_SQRT;
-		      UISA_FMUL_S: begin t_u.op = SP_MUL; t_u.jmp_imm[4:1] = 4'b0101; end
-		      UISA_FDIV_S: begin t_u.op = SP_DIV; t_u.jmp_imm[4:1] = 4'b0101; end
-		      UISA_FCVT_S_D: t_u.op = CVT_S_D;
-		      UISA_FCVT_D_S: begin t_u.op = CVT_D_S; t_u.jmp_imm[2:1] = 2'b01; end
-		      UISA_FMOV_D: t_u.op = DP_MOV;
-		      UISA_FNEG_D: t_u.op = DP_NEG;
-		      UISA_FABS_D: t_u.op = DP_ABS;
+		      UISA_FDIV_R, UISA_FDIV_S, UISA_FDIV_D, UISA_FSGLDIV,
+		      UISA_FSQRT_R, UISA_FSQRT_S, UISA_FSQRT_D:
+			begin
+			   t_u.op = FP_DIVSQ;
+			end
+		      UISA_FMOV_X:
+			begin
+			   t_u.op = FP_MOV;
+			end
+		      UISA_FEXC:
+			begin
+			   t_u.op = FP_EXC;
+			end
 		      default:
 			begin
-			   t_u.op = II;
-			   t_u.imm = {8'd0, `UISA_TT_ILLEGAL};
-			   t_u.is_fp = 1'b0;
-			   t_u.fp_srcA_valid = 1'b0;
-			   t_u.fp_srcB_valid = 1'b0;
-			   t_u.fp_dst_valid = 1'b0;
 			end
-		    endcase
+		    endcase // case (t_dec.op)
 		 end
-	     endcase
+	     endcase // case (t_dec.op)
 	  end
 	else if(m1_alu(t_dec.op))
 	  begin
@@ -708,10 +708,10 @@ module uisa_uop #(
 		    t_u.srcA_valid = t_dec.reads_rs1;
 		    t_u.dst = w_rd;
 		    t_u.dst_valid = w_wr_rd;
-		    /* FP1: a read of fflags (CSR 0x23) serializes too, so every
-		     * older FP op has retired and ORed its flags in (core.sv
-		     * core_fflags, exec.sv's CSR file) */
-		    t_u.serializing_op = (t_dec.op != UISA_CSRR) || (t_dec.imm[7:0] == 8'h23);
+		    /* a read of what the FP ops write as they retire (CSRs 0x21 to
+		     * 0x24: FPSR, FPIAR, fflags, fpused) serializes too, so every older FP op has retired and updated them
+		     * (exec.sv's CSR file) */
+		    t_u.serializing_op = (t_dec.op != UISA_CSRR) || ((t_dec.imm[7:0] >= 8'h21) && (t_dec.imm[7:0] <= 8'h24));
 		    if((t_dec.op == UISA_CSRR) && !w_wr_rd)
 		      begin
 			 t_u.op = NOP;

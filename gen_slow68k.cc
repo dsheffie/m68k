@@ -56,6 +56,10 @@ static int pla_uops(const Flow &f, Machine &mach, std::vector<uisa_fuop> &us, st
     if(u.rd == G_XREG2) u.rd = static_cast<uint8_t>(f.xreg2);
     if(u.rs1 == G_XREG2) u.rs1 = static_cast<uint8_t>(f.xreg2);
     if(u.rs2 == G_XREG2) u.rs2 = static_cast<uint8_t>(f.xreg2);
+    if(f.fop and u.op == uisa::UISA_FADD_R) {   /* (an FPU flow's op) */
+      u.op = f.fop;
+      u.rs1 = (uisa::OPS[u.op].fpregs & 4) ? u.rs1 : u.rs2;
+    }
     const uint32_t imm = (u.op == UISA_PSEUDO_IDX) ? 0 :
 			 mach.imm(u) + ((u.op == uisa::UISA_GPUSHR) ? static_cast<uint32_t>(mach.full_extra) : 0u);
     if(mach.fail != R_MATCH) {

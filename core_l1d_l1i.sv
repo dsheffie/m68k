@@ -41,18 +41,6 @@ module core_l1d_l1i(clk,
 		    mem_rsp_retry,
 		    mem_rsp_load_data,
 		    
-		    retire_fp_reg_ptr,
-		    retire_fp_reg_data,
-		    retire_fp_reg_valid,
-		    retire_fp_reg_two_ptr,
-		    retire_fp_reg_two_data,
-		    retire_fp_reg_two_valid,
-		    retire_fcr_reg_ptr,
-		    retire_fcr_reg_data,
-		    retire_fcr_reg_valid,
-		    retire_fcr_reg_two_ptr,
-		    retire_fcr_reg_two_data,
-		    retire_fcr_reg_two_valid,
 		    retire_load_addr,
 		    retire_load_addr_two,
 		    wf_epc,
@@ -241,22 +229,10 @@ module core_l1d_l1i(clk,
    
    input logic [127:0] 			  mem_rsp_load_data;
 
-   /* SoC taps.  The FP / FCR retire ports are the core's (core.sv).  The
+   /* SoC taps.  The
     * retiring loads' VAs are stubs: no core implements them, and they are tied
     * to zero so the SoC elaborates (they READ ZERO, they are not measurements).
     * Implement them for real before trusting any register that shows them. */
-   output logic [4:0] 			  retire_fp_reg_ptr;
-   output logic [`FP_WIDTH-1:0]		  retire_fp_reg_data;
-   output logic 			  retire_fp_reg_valid;
-   output logic [4:0] 			  retire_fp_reg_two_ptr;
-   output logic [`FP_WIDTH-1:0]		  retire_fp_reg_two_data;
-   output logic 			  retire_fp_reg_two_valid;
-   output logic [4:0] 			  retire_fcr_reg_ptr;
-   output logic [`M_WIDTH-1:0]		  retire_fcr_reg_data;
-   output logic 			  retire_fcr_reg_valid;
-   output logic [4:0] 			  retire_fcr_reg_two_ptr;
-   output logic [`M_WIDTH-1:0]		  retire_fcr_reg_two_data;
-   output logic 			  retire_fcr_reg_two_valid;
    output logic [31:0] 			  retire_load_addr;
    output logic [31:0] 			  retire_load_addr_two;
    output logic [31:0] 			  wf_epc;
@@ -1677,18 +1653,6 @@ module core_l1d_l1i(clk,
 	     .retire_breg_two_ptr(retire_breg_two_ptr),
 	     .retire_breg_two_data(retire_breg_two_data),
 	     .retire_breg_two_valid(retire_breg_two_valid),
-	     .retire_fp_reg_ptr(retire_fp_reg_ptr),
-	     .retire_fp_reg_data(retire_fp_reg_data),
-	     .retire_fp_reg_valid(retire_fp_reg_valid),
-	     .retire_fp_reg_two_ptr(retire_fp_reg_two_ptr),
-	     .retire_fp_reg_two_data(retire_fp_reg_two_data),
-	     .retire_fp_reg_two_valid(retire_fp_reg_two_valid),
-	     .retire_fcr_reg_ptr(retire_fcr_reg_ptr),
-	     .retire_fcr_reg_data(retire_fcr_reg_data),
-	     .retire_fcr_reg_valid(retire_fcr_reg_valid),
-	     .retire_fcr_reg_two_ptr(retire_fcr_reg_two_ptr),
-	     .retire_fcr_reg_two_data(retire_fcr_reg_two_data),
-	     .retire_fcr_reg_two_valid(retire_fcr_reg_two_valid),
 	     .retire_valid(retire_valid),
 	     .retire_two_valid(retire_two_valid),
 	     .retire_pc(retire_pc),

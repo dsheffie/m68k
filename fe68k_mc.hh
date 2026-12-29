@@ -106,16 +106,12 @@ static inline bool rtl_accepts(const uisa::dec_t &d, std::string *why = nullptr)
   case UISA_FENCE: case UISA_CPUSH: case UISA_CINV: case UISA_TLBFLUSH:
   case UISA_CAS_32_GD: case UISA_CAS_32_GP: case UISA_CAS_32_GA:
   case UISA_GEXIT:
-  /* FP1: the FP ops (uisa_uop.sv: the FP queue, its sign ops, the mem pipe's
-   * integer <-> FP moves) */
-  case UISA_FADD_D: case UISA_FSUB_D: case UISA_FMUL_D: case UISA_FDIV_D: case UISA_FSQRT_D:
-  case UISA_FMUL_S: case UISA_FDIV_S: case UISA_FCVT_S_D: case UISA_FCVT_D_S:
-  case UISA_FMOV_D: case UISA_FNEG_D: case UISA_FABS_D:
-  case UISA_FSETHI: case UISA_FSETLO: case UISA_FGETHI: case UISA_FGETLO:
     return true;
   default:
     break;
   }
+  /* the FP ops: the FP queue's, the mem pipe's integer <-> FP moves */
+  if(o.unit == UNIT_FPU) return true;
   if(d.op >= UISA_SEL_T and d.op <= UISA_S_LE) return true;    /* sel.<c> / s.<c> */
   if(d.op >= UISA_BCC_T and d.op <= UISA_BCC_LE) return true;  /* bcc.<c> */
   if((o.is_load or o.is_store or o.is_probe) and d.sp == 0) return no("hidden-space access");

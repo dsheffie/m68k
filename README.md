@@ -13,7 +13,7 @@ ones.  Thank you to the people whose work this core and its simulators learned f
   developers behind its 68040, a reference for what a 68040 does.
 - Robert S. Boyer and Yuan Yu for their formal MC68020 specification, which the 68k
   micro-op flows are proved against.
-- John R. Hauser for **Berkeley SoftFloat**, which the FPU is checked against.
+- John R. Hauser for **Berkeley SoftFloat**, which the FPU was first checked against.
 - The **Verilator**, **Yosys**, **Murphi**, **Z3** and **Capstone** developers.
 
 The Quadra 800 models are q800sim's; its README thanks the people behind them.

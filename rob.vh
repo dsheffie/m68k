@@ -20,7 +20,6 @@ typedef struct packed {
    logic       is_store;
    logic       valid_dst;
    logic       valid_fp_dst;   /* dst is an FP physical reg (free into the FP free list at retire) */
-   logic       valid_fcr_dst;  /* dst is an FCR (FP cond-code) physical reg; pdst/old_pdst hold the FCR ptr */
    logic       valid_flags_dst;   /* writes NZVC (icc_pdst, the icc rename) */
    logic [(`LG_PRF_ENTRIES-1):0] ldst;   /* int: the arch register */
 
@@ -114,7 +113,6 @@ typedef struct packed {
    logic is_store;
    logic valid_dst;
    logic valid_fp_dst;
-   logic valid_fcr_dst;
    logic valid_flags_dst;
    logic [(`LG_PRF_ENTRIES-1):0] ldst;
    logic [(`LG_PRF_ENTRIES-1):0] srcA_ptr;
@@ -187,6 +185,16 @@ typedef struct packed {
 `endif
 } crob_entry_t;
 
+/* what an FP op does to the FPSR and to CSR fflags when it retires (exec.sv's
+ * CSR file) */
+typedef struct packed {
+   logic post;			/* fexc: CSR fflags are the exceptions */
+   logic sets_fpsr;
+   logic sets_fflags;		/* the exceptions go to CSR fflags instead */
+   logic [3:0] cc;		/* {N, Z, I, NAN} */
+   logic [5:0] exc;		/* {SNAN, OPERR, OVFL, UNFL, DZ, INEX2} */
+} fp_flags_t;
+
 typedef struct packed {
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic 		       complete;
@@ -197,7 +205,7 @@ typedef struct packed {
    logic 		       is_ii;
    logic		       overflow;
    logic		       trap;
-   logic [5:0]		       fp_flags;  /* {denorm(E), V,Z,O,U,I} of a completing FP op (port 2) */
+   fp_flags_t		       fp_flags;  /* a completing FP op's (port 2) */
    logic [(`MEM_WIDTH-1):0]    data;
    /* Which source the operand mux actually used for srcA at execute:
     *   bit1 = r_fwd_int_srcA (forwarded ALU result)
@@ -306,11 +314,10 @@ typedef struct packed {
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
    logic 		       fp_dst;   /* result writes the FP PRF (vs int) — for moves/FP loads */
-   /* a half of an FP pair (fsethi / fsetlo): write only the fp_hi-selected
-    * 32b half, preserving the other half (fp_pres = the old 32b half read at issue). */
-   logic 		       fp_merge;
-   logic 		       fp_hi;
-   logic [31:0]		       fp_pres;
+   /* an FP result: {fp_hi, the data's low 32 bits} in the format fp_fmt
+    * (fpu80_ld.sv makes the register's value of it, exec.sv) */
+   logic [1:0]		       fp_fmt;
+   logic [47:0]		       fp_hi;
    logic [(`MEM_WIDTH-1):0]    data;
    logic [(`M_WIDTH-1):0]      pc;   /* un-guarded for synth: store-tracer PC watchpoint (be birth catch) */
    /* simple load (LW LB LBU LH LHU): its LSU entry stays until
@@ -342,9 +349,8 @@ typedef struct packed {
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
    logic 		       fp_dst;   /* result writes the FP PRF (vs int) */
-   logic 		       fp_merge; /* merge into the fp_hi half, preserve fp_pres */
-   logic 		       fp_hi;
-   logic [31:0]		       fp_pres;
+   logic [1:0]		       fp_fmt;   /* mem_req_t's */
+   logic [47:0]		       fp_hi;
    logic 		       bad_addr;
    logic 		       bus_err;    /* the bus answered with an error (MC): DBE */
    mmu_fault_t		       mmu;        /* a translation fault (data = the VA) */

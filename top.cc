@@ -506,6 +506,23 @@ static std::string m68k_pnr_probe(const uint32_t *rtl_r, uint32_t rtl_ccr_v) {
  * the VBR with the reference's */
 static uint32_t g_rtl_csr[256] = {0};
 static bool g_rtl_csr_written[256] = {false};
+/* the FPSR (CSR 0x21) -- and FPIAR, fpused (0x22, 0x24) --, which retiring FP ops update: after slot 0, and what it
+ * is after both of the cycle's retirement slots */
+static uint32_t g_rtl_fpsr_fin = 0;
+static bool g_rtl_fpsr_pend = false;
+static bool g_rtl_fpiar_pend = false;
+static uint32_t g_rtl_fpiar_fin = 0;
+extern "C" void rtl_fpsr_ret(int v0, int v1, int insn0, int insn1, int pc0, int pc1) {
+  if(insn0) {
+    g_rtl_csr[0x22] = static_cast<uint32_t>(pc0);
+    g_rtl_csr[0x24] = 1;
+  }
+  g_rtl_fpiar_pend = insn1 != 0;
+  g_rtl_fpiar_fin = static_cast<uint32_t>(pc1);
+  g_rtl_csr[0x21] = static_cast<uint32_t>(v0);
+  g_rtl_fpsr_fin = static_cast<uint32_t>(v1);
+  g_rtl_fpsr_pend = true;
+}
 #ifdef FE_RTL_ONLY
 /* W0: the RTL's interrupt acknowledge this cycle (fe.sv fe68k_w0_irq):
  * the gexit at w0_irq_pc retiring now ends an interrupt entry at w0_irq_level */
@@ -785,18 +802,27 @@ static uint32_t g_m68k_preload[64] = {0};
 /* B8 (--q800-restore): the checkpoint's CCR (X N Z V C), at the reset icc and
  * X versions (ckpt_sreg 3 / 6) */
 static uint32_t g_m68k_preload_ccr = 0;
-/* FP1 (--q800-restore): the checkpoint's FP0-FP7 as doubles */
-static uint64_t g_m68k_fp_preload[8] = {0};
+/* an FP register, as the core's: sign and exponent, significand */
+struct fpr_t {
+  uint16_t se = 0;
+  uint64_t m = 0;
+  bool operator!=(const fpr_t &o) const { return se != o.se or m != o.m; }
+};
+/* FP1 (--q800-restore): the checkpoint's FP0-FP7 */
+static fpr_t g_m68k_fp_preload[8];
 /* FP1: FPU instructions retired (their routines' entries: fe68k::fp_entry) */
 static uint64_t g_m68k_fp_insns = 0, g_m68k_fp_uops = 0;
 extern "C" {
   int       have_checkpoint(void)               { return g_m68k_preload_on; }
-  long long loadfpr(int regid) {
+  void loadfpr(int regid, svBitVecVal *v) {
     /* FP1 (--q800-restore): FPk is FP arch register 2k (uisa_uop.sv fp_reg) */
-    if(g_m68k_preload_on) {
-      return ((regid & 1) == 0 and regid < 16) ? static_cast<long long>(g_m68k_fp_preload[regid >> 1]) : 0;
+    fpr_t r;
+    if(g_m68k_preload_on and (regid & 1) == 0 and regid < 16) {
+      r = g_m68k_fp_preload[regid >> 1];
     }
-    return 0;
+    v[0] = static_cast<uint32_t>(r.m);
+    v[1] = static_cast<uint32_t>(r.m >> 32);
+    v[2] = r.se;
   }
   /* physical register preg under core.sv's reset_preg map: the 32 integer
    * registers are identity-mapped (arch r -> pr) */
@@ -1187,68 +1213,29 @@ static bool m68k_dev_access(bool store, bool uncached, uint64_t line, uint16_t m
 }
 
 /* the FP register compare: the RTL's architectural FP state is its FP retire RAT
- * (even arch entries: 64-bit pairs) over its FP PRF, both
+ * (even arch entries) over its FP PRF, both
  * mirrored here as they are written (fp_regfile.sv / core.sv); the PRF and the
  * retire RAT start as the reset seed (identity; zero, or the checkpoint's FP
  * registers -- loadfpr -- which main copies in here) */
-static uint64_t g_rtl_fp_prf[1024] = {0};
+static fpr_t g_rtl_fp_prf[1024];
 static uint32_t g_rtl_fp_rrat[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 				    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
-extern "C" void fp_prf_wr(int ptr, long long data) {
-  g_rtl_fp_prf[ptr & 1023] = static_cast<uint64_t>(data);
+/* after both of the cycle's retirement slots (m68k_slot1_lands) */
+static uint32_t g_rtl_fp_rrat_fin[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+				    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+extern "C" void fp_prf_wr(int ptr, const svBitVecVal *data) {
+  fpr_t &r = g_rtl_fp_prf[ptr & 1023];
+  r.m = (static_cast<uint64_t>(data[1]) << 32) | data[0];
+  r.se = static_cast<uint16_t>(data[2]);
 }
-extern "C" void fp_rrat_wr(int arch, int preg) {
-  g_rtl_fp_rrat[arch & 31] = static_cast<uint32_t>(preg);
+extern "C" void fp_rrat_wr(int arch, int preg0, int preg) {
+  g_rtl_fp_rrat[arch & 31] = static_cast<uint32_t>(preg0);
+  g_rtl_fp_rrat_fin[arch & 31] = static_cast<uint32_t>(preg);
 }
-static uint64_t rtl_fp_pair(uint32_t k) {
+/* the 68k FP registers are FP arch registers 0, 2, .., 14 (uisa f0-f7:
+ * uisa_uop.sv fp_reg) */
+static const fpr_t &rtl_fp(uint32_t k) {
   return g_rtl_fp_prf[g_rtl_fp_rrat[2 * k] & 1023];
-}
-/* FP1: the 68k FP registers are FP arch registers 0, 2, .., 14 (uisa f0-f7:
- * uisa_uop.sv fp_reg) and hold doubles.  The checker compares q800sim's 80-bit
- * images with the core's doubles as q800sim's from_d would store them (exact;
- * a NaN keeps its sign and payload, zeros below) -- in integers: no host FP
- * in the checker */
-static void m68k_d_to_ext(uint64_t d, uint16_t &se, uint64_t &m) {
-  const uint16_t sg = (d >> 63) ? 0x8000 : 0;
-  const uint32_t e = static_cast<uint32_t>(d >> 52) & 0x7ff;
-  const uint64_t f = d & 0x000fffffffffffffull;
-  if(e == 0x7ff and f != 0) { se = sg | 0x7fff; m = (1ull << 63) | (f << 11); return; }   /* sign and payload kept */
-  if(e == 0x7ff) { se = sg | 0x7fff; m = 0; return; }
-  if(e == 0 and f == 0) { se = sg; m = 0; return; }
-  if(e != 0) { se = static_cast<uint16_t>(sg | (e - 1023 + 16383)); m = (1ull << 63) | (f << 11); return; }
-  const int lz = __builtin_clzll(f);
-  m = f << lz;
-  se = static_cast<uint16_t>(sg | (16383 - 1011 - lz));
-}
-/* the double an 80-bit image is exactly (q800sim to_d of a value from_d made),
- * or false: a register the core's doubles cannot hold */
-static bool m68k_ext_to_d(uint16_t se, uint64_t m, uint64_t &d) {
-  const uint64_t sign = (se & 0x8000) ? (1ull << 63) : 0;
-  const uint32_t e = se & 0x7fff;
-  if(e == 0x7fff) {
-    if(m == 0) { d = sign | 0x7ff0000000000000ull; return true; }
-    d = sign | 0x7ff0000000000000ull | ((m >> 11) & 0x000fffffffffffffull);   /* a NaN: its upper payload */
-    uint16_t se2;
-    uint64_t m2;
-    m68k_d_to_ext(d, se2, m2);
-    return (d & 0x000fffffffffffffull) != 0 and se2 == se and m2 == m;
-  }
-  if(m == 0) { d = sign; return e == 0; }
-  if(!(m >> 63)) return false;
-  const int x = static_cast<int>(e) - 16383;
-  if(x >= 1024) return false;
-  if(x >= -1022) {
-    if(m & 0x7ff) return false;
-    d = sign | (static_cast<uint64_t>(x + 1023) << 52) | ((m >> 11) & 0x000fffffffffffffull);
-    return true;
-  }
-  const int sh = -1022 - x + 11;   /* a double denormal */
-  if(sh >= 64 or (m & ((1ull << sh) - 1))) return false;
-  d = sign | (m >> sh);
-  uint16_t se2;
-  uint64_t m2;
-  m68k_d_to_ext(d, se2, m2);
-  return se2 == se and m2 == m;
 }
 
 /* uisa: the RTL's committed 68k flags.  NZVC (the icc rename) and X are
@@ -2260,23 +2247,16 @@ int main(int argc, char **argv) {
       g_csr_preload[i] = g_ref->ctl(i);
     }
     g_csr_preload[3] &= 0x80008000u;
-    /* FP1: the FPU (uisa CSRs fpcr fpsr fpiar fpused; the FP registers as
-     * doubles through loadfpr, and the checker's PRF mirror) */
+    /* FP1: the FPU (uisa CSRs fpcr fpsr fpiar fpused; the FP registers through
+     * loadfpr, and the checker's PRF mirror) */
     g_csr_preload[0x20] = g_ref->fpcr();
     g_csr_preload[0x21] = g_ref->fpsr();
     g_csr_preload[0x22] = g_ref->fpiar();
     g_csr_preload[0x24] = g_ref->fpu_null() ? 0 : 1;
     for(int k = 0; k < 8; k++) {
-      uint16_t se;
-      uint64_t m, d = 0;
-      g_ref->fp(k, se, m);
-      if(not m68k_ext_to_d(se, m, d)) {
-	std::cout << "M68K NOT IN SLICE: the checkpoint's FP" << k << " (" << std::hex << se << ":" << m << std::dec
-		  << ") is not exactly a double (the core's FP registers hold doubles)\n";
-	return 3;
-      }
-      g_m68k_fp_preload[k] = d;
-      g_rtl_fp_prf[2 * k] = d;
+      fpr_t &r = g_m68k_fp_preload[k];
+      g_ref->fp(k, r.se, r.m);
+      g_rtl_fp_prf[2 * k] = r;
     }
   }
   if(g_ref) {
@@ -2663,18 +2643,16 @@ int main(int argc, char **argv) {
 	  }
 	}
       }
-      /* FP1: the FPU: FP0-FP7 (the core's doubles as q800sim's 80-bit
-       * images), FPCR, FPSR, FPIAR (uisa CSRs 0x20-0x22) and q800sim's
-       * fpu_null (CSR 0x24 fpused, inverted) */
+      /* FP1: the FPU: FP0-FP7, FPCR, FPSR, FPIAR (uisa CSRs 0x20-0x22) and
+       * q800sim's fpu_null (CSR 0x24 fpused, inverted) */
       for(int k = 0; k < 8; k++) {
-	uint16_t rse, fse;
-	uint64_t rm, fm;
-	m68k_d_to_ext(rtl_fp_pair(static_cast<uint32_t>(k)), rse, rm);
-	g_ref->fp(k, fse, fm);
-	if(rse != fse or rm != fm) {
+	const fpr_t &r = rtl_fp(static_cast<uint32_t>(k));
+	fpr_t f;
+	g_ref->fp(k, f.se, f.m);
+	if(r != f) {
 	  ++mismatches;
-	  std::cout << "M68K MISMATCH: FP" << k << " does not match : rtl " << std::hex << rse << ":" << rm
-		    << " (double " << rtl_fp_pair(static_cast<uint32_t>(k)) << ") reference " << fse << ":" << fm
+	  std::cout << "M68K MISMATCH: FP" << k << " does not match : rtl " << std::hex << r.se << ":" << r.m
+		    << " reference " << f.se << ":" << f.m
 		    << " after " << last_match_pc << std::dec << " : " << m68k_dis(static_cast<uint32_t>(last_match_pc))
 		    << "\n";
 	  bad = true;
@@ -2741,6 +2719,16 @@ int main(int argc, char **argv) {
       g_rtl_icc_rrat = g_rtl_icc_rrat_fin;
       g_rtl_x_rrat = g_rtl_x_rrat_fin;
       g_rtl_u_rrat = g_rtl_u_rrat_fin;
+      std::copy(std::begin(g_rtl_fp_rrat_fin), std::end(g_rtl_fp_rrat_fin), std::begin(g_rtl_fp_rrat));
+      if(g_rtl_fpsr_pend) {
+	g_rtl_csr[0x21] = g_rtl_fpsr_fin;
+	g_rtl_fpsr_pend = false;
+      }
+      if(g_rtl_fpiar_pend) {
+	g_rtl_csr[0x22] = g_rtl_fpiar_fin;
+	g_rtl_csr[0x24] = 1;
+	g_rtl_fpiar_pend = false;
+      }
     };
     if(tb->retire_valid) {
       retire_pcs[n_retire++] = tb->retire_pc;

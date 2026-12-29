@@ -655,6 +655,7 @@ module fe(clk,
    logic [159:0] w_lw_w;
    logic [15:0]  w_lw_xd;
    logic [5:0] 	 w_lw_xreg, w_lw_xreg2;
+   logic [11:0]  w_lw_xfop;
    /* N9 step 2: the row walker (lw68k): the long-flow engine's lowering, and
     * the verdict on a flow longer than low68k's 6 rows / 8 lanes */
    logic 	 w_wk_cand, w_wk_start, w_wk_busy, w_wk_done, w_wk_lok, w_wk_lmulti, w_wk_here;
@@ -3003,12 +3004,12 @@ module fe(clk,
    /* (S7: the PLA's core rows have the base updates folded; low68k's few flows
     * keep them as uops: its fold was the longest path) */
    low68k lw(.clk(clk), .held(t_held), .rdy(w_lw_rdy), .op(w_rc_op), .w(w_lw_w), .pc(r_gd_pc2), .base(w_gd_rbase), .len(w_gd_map.len), .no_fold(1'b1), .ok(w_lw_ok), .lok(w_lw_lok), .lmulti(w_lw_lmulti), .xsel(w_lw_xsel), .xfull(w_lw_xfull), .xdef(w_lw_xdef), .xi(w_lw_xi),
-	      .xd(w_lw_xd), .xreg(w_lw_xreg), .xreg2(w_lw_xreg2),
+	      .xd(w_lw_xd), .xreg(w_lw_xreg), .xreg2(w_lw_xreg2), .xfop(w_lw_xfop),
 	      .n(w_lw_n), .p1(w_lw_p1), .u_op(w_lw_op), .u_rd(w_lw_rd), .u_rs1(w_lw_rs1), .u_rs2(w_lw_rs2), .u_imm(w_lw_imm),
 	      .u_bwb(w_lw_bwb), .u_binc(w_lw_binc), .cls(w_lw_cls), .direct(w_lw_direct));
    lw68k wk(.clk(clk), .reset(reset || !m68k_mode), .flush(n_rs_new), .start(w_wk_start), .s_op(w_rc_op), .s_w(w_lw_w),
 	    .s_pc(r_gd_pc2), .s_base(w_gd_rbase), .s_len(w_gd_map.len), .s_xsel(w_lw_xsel), .s_xd(w_lw_xd),
-	    .s_xreg(w_lw_xreg), .s_xreg2(w_lw_xreg2), .busy(w_wk_busy), .done(w_wk_done), .d_pc(w_wk_pc), .lok(w_wk_lok),
+	    .s_xreg(w_lw_xreg), .s_xreg2(w_lw_xreg2), .s_xfop(w_lw_xfop), .busy(w_wk_busy), .done(w_wk_done), .d_pc(w_wk_pc), .lok(w_wk_lok),
 	    .lmulti(w_wk_lmulti), .n(w_wk_n), .u(w_wk_u));
 `else
    /* PLA_ONLY (synthesis experiment): no slow path -- low68k and the row
@@ -3016,7 +3017,7 @@ module fe(clk,
    always_comb
      begin
 	w_lw_rdy = 1'b1; w_lw_ok = 1'b0; w_lw_lok = 1'b0; w_lw_lmulti = 1'b0; w_lw_xsel = 1'b0; w_lw_xfull = 1'b0; w_lw_xdef = 1'b0;
-	w_lw_xi = 10'd0; w_lw_xd = 16'd0; w_lw_xreg = 6'd0; w_lw_xreg2 = 6'd0; w_lw_n = 5'd0; w_lw_p1 = 4'd0;
+	w_lw_xi = 10'd0; w_lw_xd = 16'd0; w_lw_xreg = 6'd0; w_lw_xreg2 = 6'd0; w_lw_xfop = 12'd0; w_lw_n = 5'd0; w_lw_p1 = 4'd0;
 	w_lw_cls = 3'd0; w_lw_direct = 1'b0;
 	for(int i = 0; i < 8; i++)
 	  begin

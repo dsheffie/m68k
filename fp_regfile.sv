@@ -1,10 +1,10 @@
 `include "machine.vh"
 // Clustered FP register file (Henry Wong clustered-RF scheme, FP variant).
 //
-// 4 read / 2 write, banked by the physical-pointer MSB:
-//   bank 0 (ptr MSB = 0) = FPU-arith results   -> write port 0 (wr0)
-//   bank 1 (ptr MSB = 1) = mem-pipe FP results -> write port 1 (wr1)
-//                          (fsethi / fsetlo)
+// 3 read / 2 write, banked by the physical-pointer MSB:
+//   bank 0 (ptr MSB = 0) = the FP queue's results -> write port 0 (wr0)
+//   bank 1 (ptr MSB = 1) = mem-pipe FP results    -> write port 1 (wr1)
+//                          (fset*, fcvt.x.*)
 // so each bank has a single write port and reads pick the bank by the source
 // pointer's MSB.  Reads are SYNCHRONOUS (registered) so the banks infer
 // LUTRAM/BRAM instead of a flop array + combinational mux tree.
@@ -17,25 +17,24 @@
 `ifdef VERILATOR
 /* checkpoint resume: seed the FP PRF at reset (Verilator
  * only -- stripped from synth). */
-import "DPI-C" function longint loadfpr(input int regid);
+import "DPI-C" function void loadfpr(input int regid, output bit [79:0] v);
 /* the co-sim checker's copy of the FP PRF (top.cc: the FP register compare) */
-import "DPI-C" function void fp_prf_wr(input int ptr, input longint data);
+import "DPI-C" function void fp_prf_wr(input int ptr, input bit [79:0] data);
 `endif
 
 module fp_regfile(clk, reset,
-		  rdptr0, rdptr1, rdptr2, rdptr3,
+		  rdptr0, rdptr1, rdptr2,
 		  wrptr0, wrptr1, wen0, wen1,
 		  wr0, wr1,
-		  rd0, rd1, rd2, rd3);
+		  rd0, rd1, rd2);
 
-   parameter WIDTH = 64;
+   parameter WIDTH = 80;
    parameter LG_DEPTH = 7;
    input logic 		      clk;
    input logic 		      reset;   /* only consumed by the VERILATOR seed below */
    input logic [LG_DEPTH-1:0] rdptr0;
    input logic [LG_DEPTH-1:0] rdptr1;
    input logic [LG_DEPTH-1:0] rdptr2;
-   input logic [LG_DEPTH-1:0] rdptr3;
 
    input logic [LG_DEPTH-1:0] wrptr0;   // fpu-arith result ptr (bank 0)
    input logic [LG_DEPTH-1:0] wrptr1;   // mem/load result ptr (bank 1)
@@ -47,12 +46,18 @@ module fp_regfile(clk, reset,
    output logic [WIDTH-1:0]   rd0;
    output logic [WIDTH-1:0]   rd1;
    output logic [WIDTH-1:0]   rd2;
-   output logic [WIDTH-1:0]   rd3;
 
    localparam HALF = 1 << (LG_DEPTH-1);
    `RF_RAM_STYLE logic [WIDTH-1:0] r_ram_fpu[HALF-1:0];   // bank 0 (MSB=0)
    `RF_RAM_STYLE logic [WIDTH-1:0] r_ram_mem[HALF-1:0];   // bank 1 (MSB=1)
 
+`ifdef VERILATOR
+   function automatic logic [WIDTH-1:0] seed(input integer i);
+      begin
+	 loadfpr(i, seed);
+      end
+   endfunction // seed
+`endif
    always_ff@(posedge clk)
      begin
 `ifdef VERILATOR
@@ -61,8 +66,8 @@ module fp_regfile(clk, reset,
 	     /* seed phys fpr i = arch fpr i (initial RAT identity); both banks. */
 	     for(integer i = 0; i < 32; i=i+1)
 	       begin
-		  r_ram_fpu[i] <= loadfpr(i);
-		  r_ram_mem[i] <= loadfpr(i);
+		  r_ram_fpu[i] <= seed(i);
+		  r_ram_mem[i] <= seed(i);
 	       end
 	  end
 	else
@@ -71,7 +76,6 @@ module fp_regfile(clk, reset,
 	rd0 <= rdptr0[LG_DEPTH-1] ? r_ram_mem[rdptr0[LG_DEPTH-2:0]] : r_ram_fpu[rdptr0[LG_DEPTH-2:0]];
 	rd1 <= rdptr1[LG_DEPTH-1] ? r_ram_mem[rdptr1[LG_DEPTH-2:0]] : r_ram_fpu[rdptr1[LG_DEPTH-2:0]];
 	rd2 <= rdptr2[LG_DEPTH-1] ? r_ram_mem[rdptr2[LG_DEPTH-2:0]] : r_ram_fpu[rdptr2[LG_DEPTH-2:0]];
-	rd3 <= rdptr3[LG_DEPTH-1] ? r_ram_mem[rdptr3[LG_DEPTH-2:0]] : r_ram_fpu[rdptr3[LG_DEPTH-2:0]];
 	if(wen0)
 	  r_ram_fpu[wrptr0[LG_DEPTH-2:0]] <= wr0;
 	if(wen1)

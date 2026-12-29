@@ -567,44 +567,15 @@ void add_mc_ext_forms(mc_pool &p) {
 }
 
 /* FP1: the reference's FPU state into a model state (uisa_m68k_state's FP
- * fields): FP0-FP7 as doubles -- exactly, as q800sim's registers always are
- * after an instruction the generator kept (an FMOVEM.X load of a value that is
- * not a double is out of the slice: the model's routine stops) --, FPCR, FPSR,
- * FPIAR and fpused */
-bool fp_x2d(uint16_t se, uint64_t m, uint64_t &d) {
-  const uint64_t sign = (se & 0x8000) ? (1ull << 63) : 0;
-  const uint32_t e = se & 0x7fff;
-  if(e == 0x7fff) {
-    if(m == 0) { d = sign | 0x7ff0000000000000ull; return true; }
-    /* a NaN as from_d stores it: the integer bit set, its payload's upper 52
-     * bits, zeros below */
-    d = sign | 0x7ff0000000000000ull | ((m >> 11) & 0x000fffffffffffffull);
-    return (m >> 63) and !(m & 0x7ff) and (d & 0x000fffffffffffffull) != 0;
-  }
-  if(m == 0) { d = sign; return e == 0; }
-  if(!(m >> 63)) return false;
-  const int x = static_cast<int>(e) - 16383;
-  if(x >= 1024) return false;
-  if(x >= -1022) {
-    if(m & 0x7ff) return false;
-    d = sign | (static_cast<uint64_t>(x + 1023) << 52) | ((m >> 11) & 0x000fffffffffffffull);
-    return true;
-  }
-  const int sh = -1022 - x + 11;
-  if(sh >= 64 or (m & ((1ull << sh) - 1))) return false;
-  d = sign | (m >> sh);
-  return true;
-}
+ * fields): FP0-FP7, FPCR, FPSR, FPIAR and fpused */
 void fp_state(const m68k_ref &ref, uisa_m68k_state &s) {
   s.fp_valid = UISA_FP_VALID;
   for(int k = 0; k < 8; k++) {
     uint16_t se;
     uint64_t m;
     ref.fp(k, se, m);
-    if(not fp_x2d(se, m, s.fp[k])) {
-      s.fp_valid = 0;
-      s.fp[k] = 0;
-    }
+    s.fp[k].se = se;
+    s.fp[k].m = m;
   }
   s.fpcr = ref.fpcr();
   s.fpsr = ref.fpsr();
@@ -837,7 +808,7 @@ struct fp_maker {
       /* FMOVEM.X: to memory (-(An), control) or from memory ((An)+,
        * control).  A load takes, one time in two, the images the last
        * FMOVEM.X to an abs.L address stored; otherwise random memory
-       * (arbitrary extended values, rounded to doubles as q800sim does) */
+       * (arbitrary extended values) */
       if(have_st and rnd(2) == 0) {
 	last = "fmovem.x in (stored images)";
 	w = {0xf239, static_cast<uint16_t>(0xc000 | (2 << 11) | st_list), static_cast<uint16_t>(st_addr >> 16),

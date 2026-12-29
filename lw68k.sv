@@ -21,7 +21,7 @@
  * fold), as the long-flow engine's do.
  *
  * The rare path's cycles: a 14-row flow is about 4 x 14 + 16 cycles. */
-module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s_xd, s_xreg, s_xreg2,
+module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s_xd, s_xreg, s_xreg2, s_xfop,
 	     busy, done, d_pc, lok, lmulti, n, u);
    input logic clk;
    input logic reset;
@@ -35,6 +35,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    input logic s_xsel;                   /* an XSEL variant (low68k xsel): its rows are s_xd's */
    input logic [15:0] s_xd;
    input logic [5:0] s_xreg, s_xreg2;
+   input logic [11:0] s_xfop;
    output logic busy;
    output logic done;                    /* the verdict and lanes are d_pc's */
    output logic [31:0] d_pc;
@@ -73,6 +74,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    logic [3:0] r_len, n_len;
    logic r_xsel, n_xsel;
    logic [5:0] r_xreg, n_xreg, r_xreg2, n_xreg2;
+   logic [11:0] r_xfop, n_xfop;
    /* the row ROMs' read (registered) */
    logic [PLA_ROW_A:0] t_ra;
    logic [$bits(pla_row_t)-1:0] r_prow;
@@ -347,6 +349,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	n_xsel = r_xsel;
 	n_xreg = r_xreg;
 	n_xreg2 = r_xreg2;
+	n_xfop = r_xfop;
 	n_pu = r_pu;
 	n_iw = r_iw;
 	n_x = r_x;
@@ -400,6 +403,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	     t_pu.ik = t_xr.ik;
 	     t_pu.ioff = t_xr.ioff;
 	     t_pu.imm = (t_xr.imm_sel == 4'd0) ? t_xr.imm_c : pla_imm(t_xr.imm_sel, 8'd0, r_op);
+	     t_pu = fpop_sub(t_pu, r_xfop);
 	  end
 	else
 	  begin
@@ -623,6 +627,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	     n_xsel = s_xsel;
 	     n_xreg = s_xreg;
 	     n_xreg2 = s_xreg2;
+	     n_xfop = s_xfop;
 	     t_ra = s_xsel ? {1'b0, s_xd[PLA_ROW_A-1:0]} : s_base;
 	     n_k = 4'd0;
 	     n_m = 3'd0;
@@ -676,6 +681,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	r_xsel <= n_xsel;
 	r_xreg <= n_xreg;
 	r_xreg2 <= n_xreg2;
+	r_xfop <= n_xfop;
 	r_pu <= n_pu;
 	r_iw <= n_iw;
 	r_x <= n_x;

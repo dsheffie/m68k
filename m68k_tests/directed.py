@@ -4235,7 +4235,7 @@ def d2x(d):
 
 
 def t_fp_nan():
-    """the 68881's rules (q800sim's SoftFloat FPU, FE68K.md FP1): NaN operands
+    """the 68881's rules (FE68K.md FP1): NaN operands
     (quiet and signalling, both signs, payloads; loaded raw with FMOVEM.X so a
     signalling one stays signalling) through every opmode, two NaNs (the
     destination's wins), SNAN without OPERR; the default NaN (all ones) from

@@ -1624,7 +1624,7 @@ static inline bool movem_words(uisa_model::Machine &m, uint16_t op, uint32_t pc,
  * routine, which reads gsr itself and is right in both states (S4) */
 static inline bool sr_dependent(const uisa_model::Flow &f, const uisa_model::Flow &f_user) {
   return f_user.kind != f.kind or f_user.uops != f.uops or f_user.len != f.len or f_user.xreg != f.xreg or
-    f_user.xreg2 != f.xreg2 or f_user.mc_entry != f.mc_entry;
+    f_user.xreg2 != f.xreg2 or f_user.fop != f.fop or f_user.mc_entry != f.mc_entry;
 }
 /* CAS: CAS.B / .W / .L's PLA flow (one cas.N uop, flows.yaml cas) runs as the
  * millicode `cas` routine instead: the core has cas.32 only, and a flow with a
@@ -1819,6 +1819,10 @@ static inline std::string scope(const uisa_model::Flow &f0, const uisa_model::Fl
     if(u.rd == G_XREG2) u.rd = static_cast<uint8_t>(f.xreg2);
     if(u.rs1 == G_XREG2) u.rs1 = static_cast<uint8_t>(f.xreg2);
     if(u.rs2 == G_XREG2) u.rs2 = static_cast<uint8_t>(f.xreg2);
+    if(f.fop and u.op == uisa::UISA_FADD_R) {   /* (an FPU flow's op) */
+      u.op = f.fop;
+      u.rs1 = (uisa::OPS[u.op].fpregs & 4) ? u.rs1 : u.rs2;
+    }
     us.push_back(u);
   }
   std::vector<uint32_t> zero(us.size(), 0);

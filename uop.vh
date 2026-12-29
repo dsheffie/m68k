@@ -18,48 +18,12 @@ typedef enum logic [8:0]
    NOP = 'd75,
    II = 'd118,
    IRQ = 'd119,
-   /* FP arithmetic -- routed to the FP issue queue / fpu unit */
-   SP_ADD,
-   DP_ADD,
-   SP_SUB,
-   DP_SUB,
-   SP_MUL,
-   DP_MUL,
-   /* FP divide / sqrt: the iterative divider (uni_divider.sv) */
-   SP_DIV,
-   DP_DIV,
-   SP_SQRT,
-   DP_SQRT,
-   /* FP compares: all 16 C.cond predicates, cond[3:0] carried in uop.imm[6:3]
-    * (cc index in imm[2:0]); writes the FCR condition-code bit */
-   SP_CMP,
-   DP_CMP,
-   /* FP sign ops (single-cycle, bit-twiddle): abs / neg / mov */
-   SP_ABS,
-   DP_ABS,
-   SP_NEG,
-   DP_NEG,
-   SP_MOV,
-   DP_MOV,
-   /* FP converts -- single-cycle (fpu_f2i / fpu_i2f), share the FP writeback
-    * port with the multi-cycle fpu via r_fp_wb_bitvec.  f2i = FP->int, i2f = int->FP. */
-   TRUNC_W_S,  /* f2i, single src, W dst, RZ */
-   TRUNC_W_D,  /* f2i, double src, W dst, RZ */
-   CVT_S_W,    /* i2f, W src, single dst, the FPCR's RM */
-   CVT_D_W,    /* i2f, W src, double dst, the FPCR's RM */
-   CVT_S_D,    /* f2f, double src -> single dst (narrow, the FPCR's RM, E-trap on underflow/denorm) */
-   CVT_D_S,    /* f2f, single src -> double dst (widen, exact) */
-   /* f2i->W with selectable rounding (ROUND/CEIL/FLOOR/CVT.W); rm carried in imm:
-    * imm[2]=1 -> the FPCR's RM (CVT.W); else imm[1:0] = fixed rm (RN/RP/RM). src fmt by op. */
-   CVT_W_S,
-   CVT_W_D,
-   /* f2i->L (64-bit): ROUND/TRUNC/CEIL/FLOOR.L + CVT.L; same imm rm carrier
-    * (imm[1:0]=RZ for TRUNC.L).  dst_long=1.  src fmt by op. */
-   CVT_L_S,
-   CVT_L_D,
-   /* i2f from L (64-bit int -> float/double); src_long=1.  dst fmt by op. */
-   CVT_S_L,
-   CVT_D_L,
+   /* the FP queue's ops; imm[6:0] is the uisa op's fn (exec.sv) */
+   FP_PIPE,      /* the pipeline (fpu80.sv) */
+   FP_DIVSQ,     /* the iterative divide and square root (fpu80_div.sv) */
+   FP_MOV,       /* fmov.x: a register copied as it is, one cycle */
+   FP_EXC,       /* fexc: no operand and no result; CSR fflags posted to the FPSR at
+		  * its retirement */
    /* ARM-requested cache maintenance, injected by decode like an IRQ (see
     * core.sv ext_flush_req); the page's physical address rides in {jmp_imm, imm}.
     * Not architectural instructions: they never count as retired. */
@@ -90,7 +54,7 @@ typedef enum logic [8:0]
     * Loads and stores use the LSU's own ops (LB LBU LH LHU LW SB SH SW). */
    U_ALU,        /* single-cycle integer op (exec.sv uisa_alu) */
    U_MUL,        /* mul mulh mulhu: the multiplier, low or high word */
-   U_DIV,        /* div divu rem remu: uni_divider (a zero divisor completes in the ALU) */
+   U_DIV,        /* div divu rem remu: int_divider (a zero divisor completes in the ALU) */
    U_BR,         /* jal jalr b.<cond> bx, and call (a jal) / ret (a jalr) on the
 		  * renamed return stack (decode_uisa.sv): resolved in the ALU */
    U_CSR,        /* csrr (not serializing) / csrw csrs csrc (serializing, written at execute) */
@@ -261,7 +225,6 @@ typedef struct packed {
    logic 		       fp_srcB_valid;
    logic [`LG_PRF_ENTRIES-1:0] srcC;
    logic 		       srcC_valid;
-   logic 		       fp_srcC_valid;
    logic [`LG_PRF_ENTRIES-1:0] srcD;        /* a second store-data register (cas's compare value) */
    logic 		       srcD_valid;
    logic [`LG_PRF_ENTRIES-1:0] dst;
@@ -277,15 +240,9 @@ typedef struct packed {
    logic 		       bdst_valid;
    logic [15:0] 	       binc;
    logic 		       fp_dst_valid;
-   logic 		       fcr_dst_valid;
-
-   /* the FCR rename tags (fcr_src_valid / fcr_dst_valid) */
-   logic [`LG_FCR_PRF_ENTRIES-1:0] fcr_dst;
-   logic [`LG_FCR_PRF_ENTRIES-1:0] fcr_src;
    /* icc rename tags (flags_src_valid / flags_dst_valid; core.sv) */
    logic [`LG_ICC_PRF_ENTRIES-1:0] icc_src;
    logic [`LG_ICC_PRF_ENTRIES-1:0] icc_dst;
-   logic 			    fcr_src_valid;
    logic 			    flags_src_valid;   /* srcC is the NZVC version (flags RAT) */
    logic 			    flags_dst_valid;   /* dst also takes NZVC */
    /* uisa X, renamed apart from NZVC (machine.vh LG_X_PRF_ENTRIES) */

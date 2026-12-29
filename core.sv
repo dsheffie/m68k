@@ -40,7 +40,7 @@ import "DPI-C" function void pt_retire(input int rob_ptr);
 import "DPI-C" function void record_ds_restart(input int delay_cycles);
 import "DPI-C" function int check_insn_bytes(input longint pc, input int data);
 /* the co-sim checker's copy of the FP retire RAT (top.cc: the FP register compare) */
-import "DPI-C" function void fp_rrat_wr(input int arch, input int preg);
+import "DPI-C" function void fp_rrat_wr(input int arch, input int preg0, input int preg);
 
 
 `endif
@@ -172,18 +172,6 @@ module core(clk,
 	    retire_breg_two_ptr,
 	    retire_breg_two_data,
 	    retire_breg_two_valid,
-	    retire_fp_reg_ptr,
-	    retire_fp_reg_data,
-	    retire_fp_reg_valid,
-	    retire_fp_reg_two_ptr,
-	    retire_fp_reg_two_data,
-	    retire_fp_reg_two_valid,
-	    retire_fcr_reg_ptr,
-	    retire_fcr_reg_data,
-	    retire_fcr_reg_valid,
-	    retire_fcr_reg_two_ptr,
-	    retire_fcr_reg_two_data,
-	    retire_fcr_reg_two_valid,
 	    retire_valid,
 	    retire_two_valid,
 	    retire_pc,
@@ -483,24 +471,6 @@ module core(clk,
    output logic [`LG_PRF_ENTRIES-1:0] 	  retire_breg_two_ptr;
    output logic [`M_WIDTH-1:0]		  retire_breg_two_data;
    output logic 			  retire_breg_two_valid;
-   /* FP and FCR architectural writes, for the co-sim.  retire_reg_valid tests
-    * only valid_dst, so an FP register write was invisible to the checker --
-    * every FP value bug stayed silent until it leaked through a move or a store.
-    * rob_entry_t.data already carries the FP result (complete_bundle_2 writes
-    * it), and for a compare data[7:0] is the condition-code vector. */
-   output logic [4:0] 		  retire_fp_reg_ptr;
-   output logic [`FP_WIDTH-1:0] 	  retire_fp_reg_data;
-   output logic 		  retire_fp_reg_valid;
-   output logic [4:0] 		  retire_fp_reg_two_ptr;
-   output logic [`FP_WIDTH-1:0] 	  retire_fp_reg_two_data;
-   output logic 		  retire_fp_reg_two_valid;
-   output logic [4:0] 		  retire_fcr_reg_ptr;
-   output logic [`M_WIDTH-1:0] 	  retire_fcr_reg_data;
-   output logic 		  retire_fcr_reg_valid;
-   output logic [4:0] 		  retire_fcr_reg_two_ptr;
-   output logic [`M_WIDTH-1:0] 	  retire_fcr_reg_two_data;
-   output logic 		  retire_fcr_reg_two_valid;
-   
    output logic 			  retire_valid;
    output logic 			  retire_two_valid;
    
@@ -611,7 +581,6 @@ module core(clk,
    localparam ROB_ENTRIES = `ROB_ENTRIES;
    localparam ROB_POW2 = (ROB_ENTRIES == N_ROB_ENTRIES);
    localparam N_UQ_ENTRIES = (1<<`LG_UQ_ENTRIES);
-   localparam N_FCR_ENTRIES = (1<<`LG_FCR_PRF_ENTRIES);
 
    localparam N_DQ_ENTRIES = (1<<`LG_DQ_ENTRIES);
    localparam HI_EBITS = `M_WIDTH-32;
@@ -711,7 +680,6 @@ module core(clk,
       r.is_store = e.is_store;
       r.valid_dst = e.valid_dst;
       r.valid_fp_dst = e.valid_fp_dst;
-      r.valid_fcr_dst = e.valid_fcr_dst;
       r.valid_flags_dst = e.valid_flags_dst;
       r.icc_pdst = e.icc_pdst;
       r.old_icc_pdst = e.old_icc_pdst;
@@ -803,7 +771,6 @@ module core(clk,
       r.is_store = m.is_store;
       r.valid_dst = m.valid_dst;
       r.valid_fp_dst = m.valid_fp_dst;
-      r.valid_fcr_dst = m.valid_fcr_dst;
       r.valid_flags_dst = m.valid_flags_dst;
       r.icc_pdst = m.icc_pdst;
       r.old_icc_pdst = m.old_icc_pdst;
@@ -865,7 +832,7 @@ module core(clk,
    /* FP IEEE flags side-band (1W at FP completion / 2R at retire), mirroring
     * r_addrs: {denorm(E), V,Z,O,U,I} of each completed FP op, indexed by ROB ptr.
     * Read at retire to update fflags (gated by the fp_set_flags bit). */
-   logic [5:0] 		 r_fp_flags[ROB_ENTRIES-1:0];
+   fp_flags_t		 r_fp_flags[ROB_ENTRIES-1:0];
 
    
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_complete;
@@ -1110,23 +1077,8 @@ module core(clk,
    logic 			   t_free_fp_reg, t_free_fp_reg_two;
    logic [`LG_PRF_ENTRIES-1:0]      t_free_fp_reg_ptr, t_free_fp_reg_two_ptr;
 
-   /* ---- FCR rename domain (FP condition-code byte): scalar, mirrors HI/LO. ----
-    * One arch FCR; a compare RMWs it (read old via fcr_src, write new via fcr_dst).
-    * The FCR phys-reg ptr is carried in the uop fcr_src/fcr_dst fields and in the
-    * rob pdst/old_pdst fields (truncated to LG_FCR_PRF_ENTRIES), exactly like HI/LO. */
-   logic [N_FCR_ENTRIES-1:0]        n_fcr_prf_free, r_fcr_prf_free;
-   logic [N_FCR_ENTRIES-1:0]        n_retire_fcr_prf_free, r_retire_fcr_prf_free;
-   logic [`LG_FCR_PRF_ENTRIES-1:0]  r_fcr_alloc_rat, n_fcr_alloc_rat;
-   logic [`LG_FCR_PRF_ENTRIES-1:0]  r_fcr_retire_rat, n_fcr_retire_rat;
-   logic [`LG_FCR_PRF_ENTRIES-1:0]  n_fcr_prf_entry;
-   logic [`LG_FCR_PRF_ENTRIES:0]    t_fcr_ffs;
-   logic 			   t_enough_fcrprfs, t_enough_next_fcrprfs;
-   logic 			   t_free_fcr;
-   logic [`LG_FCR_PRF_ENTRIES-1:0]  t_free_fcr_ptr;
-
-   /* the retiring FP ops' IEEE flags, to exec's fflags CSR */
-   logic			   core_fflags_we;
-   logic [4:0]			   core_fflags;
+   /* the retiring FP ops' flags, to exec's CSRs */
+   logic			   t_fp_ret_valid, t_fp_ret_two_valid;
 
    logic [N_ROB_ENTRIES-1:0] 	    uq_wait, mq_wait, fp_uq_wait;
    /* DEBUG: ROB-indexed mem-op PC readback from exec (dbg_trace_index[14]=1 mode). */
@@ -2595,18 +2547,6 @@ module core(clk,
    	     retire_breg_two_ptr <= 'd0;
    	     retire_breg_two_data <= 'd0;
    	     retire_breg_two_valid <= 1'b0;
-   	     retire_fp_reg_ptr <= 'd0;
-   	     retire_fp_reg_data <= 'd0;
-   	     retire_fp_reg_valid <= 1'b0;
-   	     retire_fp_reg_two_ptr <= 'd0;
-   	     retire_fp_reg_two_data <= 'd0;
-   	     retire_fp_reg_two_valid <= 1'b0;
-   	     retire_fcr_reg_ptr <= 'd0;
-   	     retire_fcr_reg_data <= 'd0;
-   	     retire_fcr_reg_valid <= 1'b0;
-   	     retire_fcr_reg_two_ptr <= 'd0;
-   	     retire_fcr_reg_two_data <= 'd0;
-   	     retire_fcr_reg_two_valid <= 1'b0;
    	     retire_valid <= 1'b0;
 	     retire_two_valid <= 1'b0;
 	     
@@ -2642,18 +2582,6 @@ module core(clk,
    	     retire_breg_two_ptr <= t_rob_next_head.bldst;
    	     retire_breg_two_data <= r_rob_bdata[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
    	     retire_breg_two_valid <= t_rob_next_head.valid_bdst && t_retire_two;
-   	     retire_fp_reg_ptr <= t_rob_head.ldst[4:0];
-   	     retire_fp_reg_data <= t_rob_head.data;
-   	     retire_fp_reg_valid <= t_rob_head.valid_fp_dst && t_retire;
-   	     retire_fp_reg_two_ptr <= t_rob_next_head.ldst[4:0];
-   	     retire_fp_reg_two_data <= t_rob_next_head.data;
-   	     retire_fp_reg_two_valid <= t_rob_next_head.valid_fp_dst && t_retire_two;
-   	     retire_fcr_reg_ptr <= t_rob_head.ldst[4:0];
-   	     retire_fcr_reg_data <= t_rob_head.data[`M_WIDTH-1:0];
-   	     retire_fcr_reg_valid <= t_rob_head.valid_fcr_dst && t_retire;
-   	     retire_fcr_reg_two_ptr <= t_rob_next_head.ldst[4:0];
-   	     retire_fcr_reg_two_data <= t_rob_next_head.data[`M_WIDTH-1:0];
-   	     retire_fcr_reg_two_valid <= t_rob_next_head.valid_fcr_dst && t_retire_two;
 	     
    	     /* an injected ext_flush uop (XFLUSH/XPG_*) leaves the ROB like any cache op
    	      * but is NOT an architectural instruction -- it replaced the insn at .pc,
@@ -2868,8 +2796,8 @@ module core(clk,
 	
 	t_retire = 1'b0;
 	t_retire_two = 1'b0;
-	core_fflags_we = 1'b0;
-	core_fflags = 5'd0;
+	t_fp_ret_valid = 1'b0;
+	t_fp_ret_two_valid = 1'b0;
 	t_rat_copy = 1'b0;
 	t_clr_rob = 1'b0;
 	t_clr_dq = 1'b0;
@@ -2898,7 +2826,6 @@ module core(clk,
 			 !(t_uop.x_dst_valid && (r_x_prf_free == 'd0)) &&
 			 !(t_uop.u_dst_valid && (r_u_prf_free == 'd0));
 	t_enough_fprfs = !((t_uop.fp_dst_valid) && (t_uop.is_mem ? t_fp_b1_full : t_fp_b0_full));
-	t_enough_fcrprfs = !((t_uop.fcr_dst_valid) && (r_fcr_prf_free == 'd0));
 
 
 	t_enough_next_iprfs = !((t_uop2.dst_valid) && t_gpr_ffs2_full) &&
@@ -2914,8 +2841,6 @@ module core(clk,
 						       (t_uop.u_dst_valid && !w_u_two_free)));
 	/* one FP dst alloc per cycle: slot 1 FP-dst needs a free FP reg AND slot 0 not also FP-dst */
 	t_enough_next_fprfs = !((t_uop2.fp_dst_valid) && ((t_uop2.is_mem ? t_fp_b1_full : t_fp_b0_full) || t_uop.fp_dst_valid));
-	/* one FCR dst alloc per cycle: slot 1 FCR-dst serialized to slot 0 next cycle */
-	t_enough_next_fcrprfs = !(t_uop2.fcr_dst_valid);
 
 
 
@@ -3104,7 +3029,6 @@ module core(clk,
 					&& !t_dq_empty
 					&& t_enough_iprfs
 					&& t_enough_fprfs
-					&& t_enough_fcrprfs
 					&& !r_oldest_first_pending
 					&& !r_pending_fault;
 
@@ -3118,8 +3042,7 @@ module core(clk,
 					    && !t_rob_next_full
 					    && !t_uq_next_full
 					    && t_enough_next_iprfs
-					    && t_enough_next_fprfs
-					    && t_enough_next_fcrprfs;
+					    && t_enough_next_fprfs;
 
 			      //&& (t_uop2.op == NOP || t_uop2.op == J);
 			   end // else: !if(t_uop.serializing_op && !t_dq_empty)
@@ -3179,21 +3102,11 @@ module core(clk,
 				   & !w_flow_disc
 				   & !t_rob_next_head.is_ret
 				   & !t_rob_next_head.is_call
-				   & !t_rob_next_head.valid_fcr_dst 
 				   & ~single_step;
 `endif
-		    /* non-trapping FP ops retiring this cycle: accumulate IEEE flags
-		     * into fflags. */
-		    if(t_retire & t_rob_head.fp_set_flags)
-		      begin
-			 core_fflags_we = 1'b1;
-			 core_fflags = r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0];
-		      end
-		    if(t_retire_two & t_rob_next_head.fp_set_flags)
-		      begin
-			 core_fflags_we = 1'b1;
-			 core_fflags = core_fflags | r_fp_flags[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0];
-		      end
+		    /* FP ops retiring this cycle: exec's CSR file takes their flags */
+		    t_fp_ret_valid = t_retire & t_rob_head.fp_set_flags;
+		    t_fp_ret_two_valid = t_retire_two & t_rob_next_head.fp_set_flags;
 		 end // if (t_can_retire_rob_head)
 	       else if(!t_dq_empty)
 		 begin
@@ -3215,7 +3128,6 @@ module core(clk,
 				   && !t_dq_empty
 				   && t_enough_iprfs
 				   && t_enough_fprfs
-				   && t_enough_fcrprfs
 				   && !r_oldest_first_pending
 				   && !r_pending_fault;
 
@@ -3228,8 +3140,7 @@ module core(clk,
 				       && !t_rob_next_full
 				       && !t_uq_next_full
 				       && t_enough_next_iprfs
-				       && t_enough_next_fprfs
-				       && t_enough_next_fcrprfs;
+				       && t_enough_next_fprfs;
 
 		      end
 		 end
@@ -3319,8 +3230,7 @@ module core(clk,
 	       t_alloc = !t_rob_full && !t_uq_full
 			 && !t_dq_empty
 			 && t_enough_iprfs
-			 && t_enough_fprfs
-			 && t_enough_fcrprfs;
+			 && t_enough_fprfs;
 	       /* a serialized flow (decode marks its first uop serializing: a flow
 		* with a cas, uop.vh eoi) is allocated whole, one uop a
 		* cycle, up to its last (eoi = 1), and nothing else: the
@@ -3681,19 +3591,7 @@ module core(clk,
 
 
 
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_fcr_alloc_rat <= 'd0;
-	     r_fcr_retire_rat <= 'd0;
-	  end
-	else
-	  begin
-	     r_fcr_alloc_rat <= t_rat_copy ? r_fcr_retire_rat : n_fcr_alloc_rat;
-	     r_fcr_retire_rat <= n_fcr_retire_rat;
-	  end
-     end
+
 
    always_ff@(posedge clk)
      begin
@@ -3856,7 +3754,9 @@ module core(clk,
 	       begin
 		  if(n_fp_retire_rat[i] != r_fp_retire_rat[i])
 		    begin
-		       fp_rrat_wr(i, 32'(n_fp_retire_rat[i]));
+		       /* after slot 0 alone, and after both */
+		       fp_rrat_wr(i, 32'((t_retire & t_rob_head.valid_fp_dst & (t_rob_head.ldst[4:0] == 5'(i))) ?
+					 t_rob_head.pdst : r_fp_retire_rat[i]), 32'(n_fp_retire_rat[i]));
 		    end
 	       end
 	  end
@@ -3903,7 +3803,6 @@ module core(clk,
 	n_icc_alloc_rat = r_icc_alloc_rat;
 	n_x_alloc_rat = r_x_alloc_rat;
 	n_u_alloc_rat = r_u_alloc_rat;
-	n_fcr_alloc_rat = r_fcr_alloc_rat;
 	n_fp_alloc_rat = r_fp_alloc_rat;
 	
 	t_alloc_uop = t_uop;
@@ -3940,8 +3839,6 @@ module core(clk,
 	  begin
 	     t_alloc_uop.srcC = w_rat_rd2;   /* slot 2's port (allocates alone) */
 	  end
-	if(t_uop.fp_srcC_valid)
-	  t_alloc_uop.srcC = r_fp_alloc_rat[t_uop.srcC[4:0]];
 	if(t_uop.x_src_valid)
 	  begin
 	     t_alloc_uop.x_src = r_x_alloc_rat;
@@ -3949,11 +3846,6 @@ module core(clk,
 	if(t_uop.u_src_valid)
 	  begin
 	     t_alloc_uop.u_src = r_u_alloc_rat;
-	  end
-
-		if(t_uop.fcr_src_valid)
-	  begin
-	     t_alloc_uop.fcr_src = r_fcr_alloc_rat;
 	  end
 
 	//2nd uop begins here
@@ -3992,17 +3884,6 @@ module core(clk,
 	     t_alloc_uop2.u_src = t_uop.u_dst_valid ? w_u_entry : r_u_alloc_rat;
 	  end
 
-	if(t_uop2.fp_srcC_valid)
-	  t_alloc_uop2.srcC = (t_uop.fp_dst_valid && (t_uop2.srcC[4:0] == t_uop.dst[4:0])) ?
-			      n_fp_prf_entry : r_fp_alloc_rat[t_uop2.srcC[4:0]];
-
-	/* FCR source for slot 1, with bypass from a slot-0 FCR dst */
-	if(t_uop2.fcr_src_valid)
-	  begin
-	     t_alloc_uop2.fcr_src = t_uop.fcr_dst_valid ? n_fcr_prf_entry : r_fcr_alloc_rat;
-	  end
-	
-
 	if(t_alloc)
 	  begin
 	     if(t_uop.dst_valid)
@@ -4013,11 +3894,6 @@ module core(clk,
 		       n_alloc_rat[arch_idx(t_uop.dst)] = n_prf_entry;
 		    end
 		  t_alloc_uop.dst = n_prf_entry;
-	       end
-	     else if(t_uop.fcr_dst_valid)
-	       begin
-		  n_fcr_alloc_rat = n_fcr_prf_entry;
-		  t_alloc_uop.fcr_dst = n_fcr_prf_entry;
 	       end
 	     else if(t_uop.fp_dst_valid)
 	       begin
@@ -4121,19 +3997,15 @@ module core(clk,
 	n_icc_retire_rat = r_icc_retire_rat;
 	n_x_retire_rat = r_x_retire_rat;
 	n_u_retire_rat = r_u_retire_rat;
-	n_fcr_retire_rat = r_fcr_retire_rat;
 	n_fp_retire_rat = r_fp_retire_rat;
 	
 	
 	
-	t_free_fcr = 1'b0;
-	t_free_fcr_ptr = 'd0;
 	t_free_fp_reg = 1'b0;
 	t_free_fp_reg_ptr = 'd0;
 	t_free_fp_reg_two = 1'b0;
 	t_free_fp_reg_two_ptr = 'd0;
 
-	n_retire_fcr_prf_free = r_retire_fcr_prf_free;
 	n_retire_fp_prf_free = r_retire_fp_prf_free;
 	
 	n_branch_pc = {{HI_EBITS{1'b0}}, 32'd0};
@@ -4182,14 +4054,6 @@ module core(clk,
 		       t_rrat_idx0 = arch_idx(t_rob_head.ldst);
 		       t_rrat_val0 = t_rob_head.pdst;
 		    end
-	       end
-	     else if(t_rob_head.valid_fcr_dst)
-	       begin
-		  t_free_fcr = 1'b1;
-		  t_free_fcr_ptr = t_rob_head.old_pdst[`LG_FCR_PRF_ENTRIES-1:0];
-		  n_fcr_retire_rat = t_rob_head.pdst[`LG_FCR_PRF_ENTRIES-1:0];
-		  n_retire_fcr_prf_free[t_rob_head.pdst[`LG_FCR_PRF_ENTRIES-1:0]] = 1'b0;
-		  n_retire_fcr_prf_free[t_rob_head.old_pdst[`LG_FCR_PRF_ENTRIES-1:0]] = 1'b1;
 	       end
 	     else if(t_rob_head.valid_fp_dst)
 	       begin
@@ -4286,7 +4150,6 @@ module core(clk,
      begin
 	t_rob_tail.faulted  = 1'b0;
 	t_rob_tail.valid_dst  = 1'b0;
-	t_rob_tail.valid_fcr_dst = 1'b0;
 	t_rob_tail.valid_fp_dst = 1'b0;
 	t_rob_tail.ldst  = 'd0;
 	t_rob_tail.pdst  = 'd0;
@@ -4354,7 +4217,6 @@ module core(clk,
 	
 	t_rob_next_tail.faulted  = 1'b0;
 	t_rob_next_tail.valid_dst  = 1'b0;
-	t_rob_next_tail.valid_fcr_dst = 1'b0;
 	t_rob_next_tail.valid_fp_dst = 1'b0;
 	t_rob_next_tail.ldst  = 'd0;
 	t_rob_next_tail.pdst  = 'd0;
@@ -4441,12 +4303,6 @@ module core(clk,
 		  t_rob_tail.ldst = t_uop.dst;
 		  t_rob_tail.pdst = n_prf_entry;
 		  t_rob_tail.old_pdst = w_rat_old0;
-	       end
-	     else if(t_uop.fcr_dst_valid)
-	       begin
-		  t_rob_tail.valid_fcr_dst = 1'b1;
-		  t_rob_tail.pdst = {{(`LG_PRF_ENTRIES-`LG_FCR_PRF_ENTRIES){1'b0}}, n_fcr_prf_entry};
-		  t_rob_tail.old_pdst = {{(`LG_PRF_ENTRIES-`LG_FCR_PRF_ENTRIES){1'b0}}, r_fcr_alloc_rat};
 	       end
 	     else if(t_uop.fp_dst_valid)
 	       begin
@@ -5190,7 +5046,7 @@ module core(clk,
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].complete_cycle <= r_cycle;
 `endif
 		  end
-		  /* FP IEEE flags side-band (1W), read at retire (see core_fflags) */
+		  /* the FP flags side-band (1W), read at retire */
 		  r_fp_flags[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.fp_flags;
 	       end
 	     if(core_mem_rsp_valid)
@@ -5396,22 +5252,6 @@ module core(clk,
    
 
 
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     for(integer i = 0; i < N_FCR_ENTRIES; i = i + 1)
-	       begin
-		  r_fcr_prf_free[i] <= (i==0) ? 1'b0 : 1'b1;
-		  r_retire_fcr_prf_free[i] <= (i==0) ? 1'b0 : 1'b1;
-	       end
-	  end
-	else
-	  begin
-	     r_fcr_prf_free <= t_rat_copy ? r_retire_fcr_prf_free : n_fcr_prf_free;
-	     r_retire_fcr_prf_free <= n_retire_fcr_prf_free;
-	  end
-     end // always_ff@ (posedge clk)
    
    
 
@@ -5438,23 +5278,6 @@ module core(clk,
 
 
    
-   find_lowest_set_bit#(`LG_FCR_PRF_ENTRIES) ffs_fcr(.in(r_fcr_prf_free),
-						.y(t_fcr_ffs));
-   always_comb
-     begin
-	n_fcr_prf_free = r_fcr_prf_free;
-	n_fcr_prf_entry = t_fcr_ffs[`LG_FCR_PRF_ENTRIES-1:0];
-
-	if(t_alloc & t_uop.fcr_dst_valid)
-	  begin
-	     n_fcr_prf_free[n_fcr_prf_entry] = 1'b0;
-	  end
-	if(t_free_fcr)
-	  begin
-	     n_fcr_prf_free[t_free_fcr_ptr] = 1'b1;
-	  end
-     end // always_comb
-
    /* FP free-list banked to match fp_regfile: bank0 = low half (ptr MSB=0) = fpu-arith
     * results; bank1 = high half (MSB=1) = mem-pipe FP results (loads + mtc1).  Allocate
     * the (single, per the gating) fp dst from the bank matching its producing write port
@@ -5844,9 +5667,9 @@ module core(clk,
 	  end
 	if(!reset && (r_stall_dbg == 32'd5000))
 	  begin
-	     $display("[STALL] cyc %0d state %0d: dq head pc %x op %0d ser %b ii %b | rob_full %b uq_full %b iprf %b fprf %b fcrprf %b trap_inj %b dec_hold %b ds %b | dq %0d whole %b gflow_ser %b",
+	     $display("[STALL] cyc %0d state %0d: dq head pc %x op %0d ser %b ii %b | rob_full %b uq_full %b iprf %b fprf %b trap_inj %b dec_hold %b ds %b | dq %0d whole %b gflow_ser %b",
 		      r_cycle, r_state, t_uop.pc, t_uop.op, t_uop.serializing_op, (t_uop.op == II), t_rob_full, t_uq_full,
-		      t_enough_iprfs, t_enough_fprfs, t_enough_fcrprfs, fe_exc_pending, w_dec_hold, r_ds_done,
+		      t_enough_iprfs, t_enough_fprfs, fe_exc_pending, w_dec_hold, r_ds_done,
 		      r_dq_cnt, w_dq_head_whole, r_gflow_ser);
 	  end
      end
@@ -5913,7 +5736,10 @@ module core(clk,
 	else if(t_retire & !t_rob_head.mc)
 	  r_last_gpc <= t_rob_head.pc;
      end
-   wire [`M_WIDTH-1:0] w_afault_pc = t_rob_head.mc ? r_last_gpc : t_rob_head.pc;
+   /* the 68k instruction of each retirement slot's uop */
+   wire [`M_WIDTH-1:0] w_insn_pc = t_rob_head.mc ? r_last_gpc : t_rob_head.pc;
+   wire [`M_WIDTH-1:0] w_insn_two_pc = t_rob_next_head.mc ? w_insn_pc : t_rob_next_head.pc;
+   wire [`M_WIDTH-1:0] w_afault_pc = w_insn_pc;
    /* the SSW (q800sim cpu.cc fault()): TM = the access's FC (l1d.sv puts it
     * in mmu.at for FT_GUEST), SIZE (byte 01, word 10, long 00: a cas is
     * cas.32), RW = a read, ATC unless a bus error (no bus-error walks); MA never (no
@@ -6216,8 +6042,12 @@ module core(clk,
 	   .dbg_exec_snap(w_dbg_exec_snap),
 	   .clk(clk), 
 	   .reset(reset),
-	   .core_fflags_we(core_fflags_we),
-	   .core_fflags(core_fflags),
+	   .fp_ret_valid(t_fp_ret_valid),
+	   .fp_ret_flags(r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]]),
+	   .fp_ret_two_valid(t_fp_ret_two_valid),
+	   .fp_ret_pc(w_insn_pc[31:0]),
+	   .fp_ret_two_pc(w_insn_two_pc[31:0]),
+	   .fp_ret_two_flags(r_fp_flags[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]]),
 
 	   .divide_ready(t_divide_ready),
 `ifdef VERILATOR
@@ -6261,9 +6091,8 @@ module core(clk,
 	   .mem_rsp_dst_ptr_in(core_mem_rsp.dst_ptr),
 	   .mem_rsp_dst_valid_in(core_mem_rsp.dst_valid),
 	   .mem_rsp_fp_dst_in(core_mem_rsp.fp_dst),
-	   .mem_rsp_fp_merge(core_mem_rsp.fp_merge),
+	   .mem_rsp_fp_fmt(core_mem_rsp.fp_fmt),
 	   .mem_rsp_fp_hi(core_mem_rsp.fp_hi),
-	   .mem_rsp_fp_pres(core_mem_rsp.fp_pres),
 	   .mem_rsp_load_data(core_mem_rsp.data),
 	   .mem_rsp_rob_ptr(core_mem_rsp.rob_ptr),
 	   .mem_rsp_faulted(core_mem_rsp.bad_addr | core_mem_rsp.bus_err | core_mem_rsp.mmu.fault),
@@ -6483,7 +6312,7 @@ module core(clk,
 	  begin
 	     t_td_be0 = t_rob_full ? 3'd1 :
 			t_uq_full ? 3'd2 :
-			!(t_enough_iprfs & t_enough_fprfs & t_enough_fcrprfs) ? 3'd3 :
+			!(t_enough_iprfs & t_enough_fprfs) ? 3'd3 :
 			r_oldest_first_pending ? 3'd4 :
 			r_pending_fault ? 3'd5 : 3'd6;
 	  end
@@ -6491,7 +6320,7 @@ module core(clk,
 	  begin
 	     t_td_be1 = t_rob_next_full ? 3'd1 :
 			t_uq_next_full ? 3'd2 :
-			!(t_enough_next_iprfs & t_enough_next_fprfs & t_enough_next_fcrprfs) ? 3'd3 :
+			!(t_enough_next_iprfs & t_enough_next_fprfs) ? 3'd3 :
 			((t_uop.is_br & t_uop2.is_br) | t_uop.oldest_first | t_uop2.oldest_first | t_uop2.serializing_op) ? 3'd7 : 3'd6;
 	  end
      end // always_comb
@@ -6500,7 +6329,7 @@ module core(clk,
     * allocation stage is the dispatch point: 2 slots per cycle.  Each cycle report
     * the state, how many uops the decode queue OFFERS (0/1/2), how many allocated
     * and retired, and WHY an offered slot did not allocate:
-    *   1 ROB full  2 uop queue full  3 PRF/FP/FCR free list short
+    *   1 ROB full  2 uop queue full  3 PRF/FP free list short
     *   4 oldest-first pending  5 pending fault  6 other  7 pairing rule (slot 1 only:
     *   two branches, oldest-first or serializing second uop)
     * top.cc turns that into retiring / bad speculation / frontend / backend. */

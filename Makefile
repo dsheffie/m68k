@@ -13,10 +13,6 @@ FLOW_MAX := $(shell grep -m1 'define FLOW_MAX' machine.vh | awk '{print $$3}')
 # (B1: and the Quadra 800 board's devices)
 Q8_FLAGS = -std=c++17 -O2 -g -I$(Q800SIM) -Dstate_t=q8_state_t -Dbus_t=q8_bus_t -Dctx_t=q8_ctx_t -Dea_t=q8_ea_t \
 	-Desp_t=q8_esp_t -Descc_t=q8_escc_t -Dscsi_dev_t=q8_scsi_dev_t -Dscsi_req_t=q8_scsi_req_t
-# q800sim's FPU is Berkeley SoftFloat-3 (its softfloat submodule)
-Q8_SF_FLAGS = -I$(abspath $(Q800SIM))/softfloat/source/include -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN=1
-Q8_SF_LIB = $(Q800SIM)/softfloat/build/Linux-x86_64-GCC/softfloat.a
-Q8_FLAGS += $(Q8_SF_FLAGS)
 Q8_OBJ = q8_cpu.o q8_ops.o q8_fpu.o q8_disasm.o m68k_ref.o
 # ooo_core --m68k --q800 (docs/FE68K.md B1): q800sim's q800_t and its devices
 # behind m68k_board.hh, and a stand-in for its libslirp network (never enabled)
@@ -25,7 +21,7 @@ UISA_MODEL_FLAGS = -std=c++17 -O2 -g -I$(UISA_DIR)/model -I$(UISA_DIR)/build -DF
 FE68K_OBJ = fe68k.o uisa_machine.o
 OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
 
-SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe.sv dec68k.sv low68k.sv low68k_fn.vh lw68k.sv lf68k.sv lf68k_ref.sv lfe68k.sv lfe68k_tab.vh pla68k_frows.hex pla68k_xidx.hex pla68k_xdir.hex pla68k_xrows.hex pla68k_dvec.hex mc68k_sym.vh fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows_v.hex pla68k_crows_x.vh pla68k_crix.sv pla68k_crix.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv fe68k_blk.vh gdec68k.sv gdec68k.vh align68k.sv ptr68k.sv len68k.v rec68k.sv trn68k.sv mc68k_rom.hex cmap68k.sv pla68k_cmap_l1.hex pla68k_cmap_l2.hex machine.vh rob.vh uop.vh fp_compare.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv pla68k_frows_rom.sv pla68k_xrows_rom.sv rowbanks68k.py
+SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe.sv dec68k.sv low68k.sv low68k_fn.vh lw68k.sv lf68k.sv lf68k_ref.sv lfe68k.sv lfe68k_tab.vh pla68k_frows.hex pla68k_xidx.hex pla68k_xdir.hex pla68k_xrows.hex pla68k_fpop.vh pla68k_dvec.hex mc68k_sym.vh fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows_v.hex pla68k_crows_x.vh pla68k_crix.sv pla68k_crix.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu80.sv fpu80_div.sv fpu80_ld.sv fp_regfile.sv find_first_set.sv int_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv fe68k_blk.vh gdec68k.sv gdec68k.vh align68k.sv ptr68k.sv len68k.v rec68k.sv trn68k.sv mc68k_rom.hex cmap68k.sv pla68k_cmap_l1.hex pla68k_cmap_l2.hex machine.vh rob.vh uop.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv pla68k_frows_rom.sv pla68k_xrows_rom.sv rowbanks68k.py
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -60,7 +56,7 @@ endif
 
 OPT = -O3 -g -std=c++14 #-fomit-frame-pointer
 CXXFLAGS = -std=c++11 -g  $(OPT) -I$(VERILATOR_INC) -I$(VERILATOR_DPI_INC) #-DLINUX_SYSCALL_EMULATION=1
-LIBS =  $(Q8_SF_LIB) $(EXTRA_LD) -lpthread
+LIBS = $(EXTRA_LD) -lpthread
 
 # every C++ object rebuilds when machine.vh does
 $(filter-out verilated.o verilated_vcd_c.o,$(OBJ)): machine.vh
@@ -176,9 +172,6 @@ obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) -cc uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv --top-module core_l1d_l1i +define+PIPETRACE $(VFLAGS_EXTRA)
 	$(MAKE) CXX="$(CXX)" LINK="$(CXX)" OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
 
-$(Q8_SF_LIB):
-	$(MAKE) -C $(Q800SIM)/softfloat/build/Linux-x86_64-GCC
-
 # uisa: the generated decoder (uisa_pkg.sv), guest-op semantics in
 # SystemVerilog (uisa_gop.sv, tools/gen_sv.py), ISS op table (uisa.h) and
 # semantics (uisa_sem.inc) are copies of the uisa tree's build/ outputs (from
@@ -222,16 +215,23 @@ obj_pla/tb_pla68k : pla_tests/tb_pla68k.sv pla_tests/tb_pla68k.cc pla68k.vh pla6
 		-LDFLAGS "$(abspath uisa_machine.o)" -o tb_pla68k
 	$(MAKE) -C obj_pla -f Vtb_pla68k.mk
 
-# FP1: the FP datapath units against the host's double arithmetic (an AArch64
-# host: q800sim's), fp_tests/tb_fpu.{sv,cc}: make fp-unit && obj_fpu/tb_fpu 400000
-obj_fpu/tb_fpu : fp_tests/tb_fpu.sv fp_tests/tb_fpu.cc fpu_add.sv fpu_mul.sv fpu_f2f.sv uni_divider.sv fp_nan.vh uop.vh machine.vh
-	$(VERILATOR) -cc -Wno-fatal -Wno-lint -I. uisa_pkg.sv fp_tests/tb_fpu.sv fpu_add.sv fpu_mul.sv fpu_f2f.sv uni_divider.sv \
-		count_leading_zeros.sv --top-module tb_fpu --Mdir obj_fpu --exe fp_tests/tb_fpu.cc \
-		-CFLAGS "-O1 -std=c++17 $(Q8_SF_FLAGS)" -LDFLAGS "$(abspath $(Q8_SF_LIB))" -o tb_fpu
-	$(MAKE) -C obj_fpu -f Vtb_fpu.mk
+# the FPU's three units against uisa's model of the FP ops:
+# make fp-unit && for t in fpu80 div80 ld80 ; do obj_$t/tb 1000000 1 ; done
+FP_TB_FLAGS = -Wno-fatal -Wno-lint --exe $(abspath uisa_machine.o) \
+	-CFLAGS "-std=c++17 -O2 -I$(abspath $(UISA_DIR))/model -I$(abspath $(UISA_DIR))/build" -o tb
+obj_fpu80/tb : fpu80.sv count_leading_zeros.sv fp_tests/tb_fpu80.cc uisa_machine.o
+	$(VERILATOR) -cc fpu80.sv count_leading_zeros.sv --top-module fpu80 --Mdir obj_fpu80 fp_tests/tb_fpu80.cc $(FP_TB_FLAGS)
+	$(MAKE) CXX="$(CXX)" LINK="$(CXX)" -C obj_fpu80 -f Vfpu80.mk
+obj_div80/tb : fpu80.sv fpu80_div.sv count_leading_zeros.sv fp_tests/tb_div80.sv fp_tests/tb_div80.cc uisa_machine.o
+	$(VERILATOR) -cc fp_tests/tb_div80.sv fpu80.sv fpu80_div.sv count_leading_zeros.sv --top-module tb_div80 --Mdir obj_div80 \
+		fp_tests/tb_div80.cc $(FP_TB_FLAGS)
+	$(MAKE) CXX="$(CXX)" LINK="$(CXX)" -C obj_div80 -f Vtb_div80.mk
+obj_ld80/tb : fpu80_ld.sv count_leading_zeros.sv fp_tests/tb_ld80.cc uisa_machine.o
+	$(VERILATOR) -cc fpu80_ld.sv count_leading_zeros.sv --top-module fpu80_ld --Mdir obj_ld80 fp_tests/tb_ld80.cc $(FP_TB_FLAGS)
+	$(MAKE) CXX="$(CXX)" LINK="$(CXX)" -C obj_ld80 -f Vfpu80_ld.mk
 
 .PHONY : fp-unit
-fp-unit : obj_fpu/tb_fpu
+fp-unit : obj_fpu80/tb obj_div80/tb obj_ld80/tb
 
 gen_html : gen_html.cc pipeline_record.hh
 	$(CXX) -MMD $(CXXFLAGS) gen_html.cc $(LIBS) -o gen_html

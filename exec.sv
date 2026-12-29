@@ -26,8 +26,12 @@ module exec(clk, m68k_mode,
 	    gsr_s,
 	    rsto,
 	    reset,
-	    core_fflags_we,
-	    core_fflags,
+	    fp_ret_valid,
+	    fp_ret_flags,
+	    fp_ret_two_valid,
+	    fp_ret_two_flags,
+	    fp_ret_pc,
+	    fp_ret_two_pc,
 `ifdef VERILATOR
 	    clear_cnt,
 `endif
@@ -69,9 +73,8 @@ module exec(clk, m68k_mode,
 	    mem_rsp_dst_ptr_in,
 	    mem_rsp_dst_valid_in,
 	    mem_rsp_fp_dst_in,
-	    mem_rsp_fp_merge,
+	    mem_rsp_fp_fmt,
 	    mem_rsp_fp_hi,
-	    mem_rsp_fp_pres,
 	    mem_rsp_rob_ptr,
 	    mem_rsp_faulted,
 	    mem_rsp_load_data,
@@ -112,8 +115,14 @@ module exec(clk, m68k_mode,
        
    /* the IEEE flags {NV,DZ,OF,UF,NX} the FP ops retiring this cycle raised, ORed
     * into the fflags CSR */
-   input logic		      core_fflags_we;
-   input logic [4:0]	      core_fflags;
+   /* the FP ops retiring this cycle, oldest first (core.sv) */
+   input logic		      fp_ret_valid;
+   input fp_flags_t	      fp_ret_flags;
+   input logic		      fp_ret_two_valid;
+   input fp_flags_t	      fp_ret_two_flags;
+   /* their 68k instructions' addresses (FPIAR) */
+   input logic [31:0]	      fp_ret_pc;
+   input logic [31:0]	      fp_ret_two_pc;
 
    
 
@@ -190,9 +199,8 @@ module exec(clk, m68k_mode,
    input logic [`LG_PRF_ENTRIES-1:0] mem_rsp_dst_ptr_in;
    input logic 			     mem_rsp_dst_valid_in;
    input logic 			     mem_rsp_fp_dst_in;
-   input logic 			     mem_rsp_fp_merge;   /* fsethi / fsetlo: one half of the pair */
-   input logic 			     mem_rsp_fp_hi;
-   input logic [31:0]		     mem_rsp_fp_pres;
+   input logic [1:0]		     mem_rsp_fp_fmt;
+   input logic [47:0]		     mem_rsp_fp_hi;
    input logic [`MEM_WIDTH-1:0]	     mem_rsp_load_data;
    input logic [`LG_ROB_ENTRIES-1:0] mem_rsp_rob_ptr;
    input logic 			     mem_rsp_faulted;   /* the access trapped */
@@ -303,22 +311,17 @@ module exec(clk, m68k_mode,
       
    logic [N_INT_PRF_ENTRIES-1:0]  r_prf_inflight, n_prf_inflight;
 
-   /* FP register file: clustered/banked rf4r2w-style (fp_regfile, instanced below).
-    * All four read ports are SYNCHRONOUS (registered inside the module): rd0/rd1 =
-    * fpu operand reads (consumed one cycle later in the FP read stage); rd2 = fget's
-    * source (srcB); rd3 = FP store data (dq).  No flat r_fp_prf flop array anymore. */
-   logic [`FP_WIDTH-1:0] 	  w_fp_rawA, w_fp_rawB;     // fpu reads  (rd0/rd1): whole pairs
-   logic [`FP_WIDTH-1:0] 	  w_fp_srcA, w_fp_srcB;     // the operands: a single's half, low-justified
-   logic [`FP_WIDTH-1:0] 	  w_fp_srcC;                // the old pair of a single dst (rd3)
-   logic [`FP_WIDTH-1:0] 	  r_fp_rd_srcB; // mem read (rd2)
+   /* FP register file: clustered/banked (fp_regfile, instanced below).  The read
+    * ports are synchronous: rd0/rd1 = the FP queue's operands, rd2 = the mem
+    * pipe's (srcB). */
+   logic [`FP_WIDTH-1:0] 	  w_fp_srcA, w_fp_srcB;
+   logic [`FP_WIDTH-1:0] 	  r_fp_rd_srcB;
    logic [N_FP_PRF_ENTRIES-1:0]   r_fp_prf_inflight, n_fp_prf_inflight;
 
    logic 			  t_wr_int_prf;
-   /* FP1: the FP ops' rounding mode is the 68k FPCR's (uisa CSR 0x20 bits
-    * 5:4: 0 nearest, 1 toward zero, 2 toward -inf, 3 toward +inf), in the
-    * units' encoding (0 RN, 1 RZ, 2 RP, 3 RM).  A write of fpcr serializes
-    * (csrw), so it is stable per FP op.  Assigned after the CSR file (w_fpcr_rm). */
-   logic [1:0] w_fpcr_rm;
+   /* the FPCR's rounding mode and precision (CSR 0x20; assigned after the CSR
+    * file).  A write of it serializes (csrw), so they are stable per FP op */
+   logic [1:0] w_fpcr_rm, w_fpcr_prec;
    
    logic	t_overflow;
    logic	t_trap;
@@ -432,7 +435,7 @@ module exec(clk, m68k_mode,
    logic 	w_mwb_uwr, w_mwb_u;
    logic [`LG_U_PRF_ENTRIES-1:0] w_mwb_u_dst;
    logic [31:0] w_s_op2;	/* operand 2 (the datapath below) */
-   logic [127:0] w_div_y;	/* uni_divider: {remainder, quotient} */
+   logic [63:0] w_div_y;	/* int_divider: {remainder, quotient} */
    logic [(`M_WIDTH*2)-1:0] t_mul_result;
    
    logic [`LG_ROB_ENTRIES-1:0] t_rob_ptr_out;
@@ -444,14 +447,6 @@ module exec(clk, m68k_mode,
    /* divider */
    logic 	t_div_ready, t_signed_div, t_start_div;
    logic [`LG_ROB_ENTRIES-1:0] t_div_rob_ptr_out;
-   /* unified divider, FP side (uni_divider.sv).
-    * t_fdiv_pop = an FP div/sqrt pops from fp_uq THIS cycle (it starts NEXT cycle) */
-   logic 			    t_fdiv_pop, t_fdiv_start, t_fdiv_wb_used;
-   logic 			    w_fdiv_ready, w_fdiv_complete, w_fdiv_denorm;
-   logic [63:0] 		    w_fdiv_y;
-   logic [4:0] 			    w_fdiv_fflags;
-   logic [`LG_ROB_ENTRIES-1:0] 	    w_fdiv_rob_ptr;
-   logic [`LG_PRF_ENTRIES-1:0] 	    w_fdiv_dst_ptr;
    logic 			    t_div_complete;
 
    logic [N_ROB_ENTRIES-1:0] 	    r_uq_wait, r_mq_wait, r_fp_uq_wait;
@@ -939,8 +934,7 @@ module exec(clk, m68k_mode,
    logic [N_INT_SCHED_ENTRIES-1:0] t_alu_alloc2_entry;
    logic [N_INT_SCHED_ENTRIES-1:0] t_alu_sched_free2;
    logic t_alu_alloc2_srcA_match,
-	 t_alu_alloc2_srcB_match,
-	 t_alu_alloc2_fcr_match;
+	 t_alu_alloc2_srcB_match;
    
    logic [N_INT_SCHED_ENTRIES-1:0] t_alu_alloc_entry, t_alu_select_entry;
 
@@ -953,8 +947,7 @@ module exec(clk, m68k_mode,
    
 	
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_srcA_rdy,
-				   r_alu_srcB_rdy,
-				   r_alu_fcr_rdy;
+				   r_alu_srcB_rdy;
    /* srcC (movn/movz rt) ready, or no srcC */
    logic [N_INT_SCHED_ENTRIES-1:0] t_alu_srcC_ok;
 `ifdef ENABLE_INT_SRCC
@@ -985,8 +978,7 @@ module exec(clk, m68k_mode,
 `endif
 
    logic [N_INT_SCHED_ENTRIES-1:0] t_alu_srcA_match,
-				   t_alu_srcB_match,
-				   t_alu_fcr_match;
+				   t_alu_srcB_match;
    /* icc readers (flags_src_valid): the icc version they read is written */
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_icc_rdy, t_alu_icc_match;
    logic 			   t_alu_alloc_icc_match, t_alu_alloc2_icc_match;
@@ -1035,8 +1027,7 @@ module exec(clk, m68k_mode,
 
 
    logic t_alu_alloc_srcA_match,
-	 t_alu_alloc_srcB_match,
-	 t_alu_alloc_fcr_match;
+	 t_alu_alloc_srcB_match;
    
    wire [N_INT_SCHED_ENTRIES-1:0] w_alu_sched_oldest_ready;
    
@@ -1258,9 +1249,6 @@ module exec(clk, m68k_mode,
 						   (w_p2_valid & (w_p2_dst == uq.srcB))
 						   );
 
-	/* FCR source: wakes on the fpu compare writing the same FCR phys reg */
-	t_alu_alloc_fcr_match = uq.fcr_src_valid &&
-				(w_fpu_fcr_valid & (w_fpu_fcr_ptr == uq.fcr_src));
 
 	t_alu_alloc2_srcA_match = uq2.srcA_valid && (
 						     (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq2.srcA)) ||
@@ -1272,8 +1260,6 @@ module exec(clk, m68k_mode,
 						     (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq2.srcB)) ||
 						   (w_p2_valid & (w_p2_dst == uq2.srcB))
 						     );
-	t_alu_alloc2_fcr_match = uq2.fcr_src_valid &&
-				 (w_fpu_fcr_valid & (w_fpu_fcr_ptr == uq2.fcr_src));
 	t_alu_alloc_icc_match = uq.flags_src_valid &&
 				((t_iwb_flags & (t_iwb_icc_dst == uq.icc_src)) |
 				 (w_a1_flags & (w_a1_icc_dst == uq.icc_src)) |
@@ -1347,7 +1333,7 @@ module exec(clk, m68k_mode,
     * extb in a guest form (alu1_g_op) that read no flag (NZVC, X, u) and
     * write no X or u.  It may write NZVC.  Nothing that can fault, branch,
     * restart, serialize, wait for the ROB head, or use the multiplier,
-    * divider, CSRs, FCR or srcC.
+    * divider, CSRs or srcC.
     *
     * The pick (lean: no new find-first on ALU0's path, which is unchanged):
     * the candidates are the ready simple entries other than ALU0's (the
@@ -1458,7 +1444,7 @@ module exec(clk, m68k_mode,
       logic common;
       common = !u.oldest_first & !u.serializing_op & !u.must_restart &
 	       !u.u_src_valid & !u.u_dst_valid &
-	       !u.fcr_src_valid & !u.srcC_valid & !u.fp_srcA_valid & !u.fp_srcB_valid &
+	       !u.srcC_valid & !u.fp_srcA_valid & !u.fp_srcB_valid &
 	       !u.x_src_valid & !u.x_dst_valid & !u.flags_src_valid;
       alu1_ok = common &
 		(((u.op == U_ALU) & alu1_u_op(u.uisa_op) & !u.flags_dst_valid) |
@@ -1533,8 +1519,6 @@ module exec(clk, m68k_mode,
 						   (w_p2_valid & (w_p2_dst == r_alu_sched_uops[i].srcB))
 									 );
 		
-		t_alu_fcr_match[i] = r_alu_sched_uops[i].fcr_src_valid &&
-				     (w_fpu_fcr_valid & (w_fpu_fcr_ptr == r_alu_sched_uops[i].fcr_src));
 		t_alu_icc_match[i] = r_alu_sched_uops[i].flags_src_valid &&
 				     ((t_iwb_flags & (t_iwb_icc_dst == r_alu_sched_uops[i].icc_src)) |
 				      (w_a1_flags & (w_a1_icc_dst == r_alu_sched_uops[i].icc_src)) |
@@ -1559,11 +1543,10 @@ module exec(clk, m68k_mode,
 		//is_mult(r_alu_sched_uops[i].op);
 		
 		t_alu_entry_rdy[i] = r_alu_sched_valid[i] &&
-				     (is_div(r_alu_sched_uops[i].op) ?  (t_div_ready & !t_fdiv_pop & !r_wb_bitvec[1]) :  (is_mult(r_alu_sched_uops[i].op) ?  !r_wb_bitvec[`MUL_LAT+2] : !r_wb_bitvec[1]))
+				     (is_div(r_alu_sched_uops[i].op) ?  (t_div_ready & !r_wb_bitvec[1]) :  (is_mult(r_alu_sched_uops[i].op) ?  !r_wb_bitvec[`MUL_LAT+2] : !r_wb_bitvec[1]))
 				     ? (
 					(t_alu_srcA_match[i] |r_alu_srcA_rdy[i]) &
 					(t_alu_srcB_match[i] |r_alu_srcB_rdy[i]) &
-					(t_alu_fcr_match[i] |r_alu_fcr_rdy[i]) &
 					(t_alu_icc_match[i] |r_alu_icc_rdy[i]) &
 					(t_alu_x_match[i] |r_alu_x_rdy[i]) &
 					(t_alu_u_match[i] |r_alu_u_rdy[i]) &
@@ -1579,7 +1562,6 @@ module exec(clk, m68k_mode,
 		  begin
 		     r_alu_srcA_rdy[i] <= 1'b0;
 		     r_alu_srcB_rdy[i] <= 1'b0;
-		     r_alu_fcr_rdy[i] <= 1'b0;
 		     r_alu_icc_rdy[i] <= 1'b0;
 		     r_alu_x_rdy[i] <= 1'b0;
 		     r_alu_u_rdy[i] <= 1'b0;
@@ -1590,7 +1572,6 @@ module exec(clk, m68k_mode,
 		       begin //allocating to this entry
 			  r_alu_srcA_rdy[i] <= uq.srcA_valid ? (!r_prf_inflight[uq.srcA] | t_alu_alloc_srcA_match) : 1'b1;
 			  r_alu_srcB_rdy[i] <= uq.srcB_valid ? (!r_prf_inflight[uq.srcB] | t_alu_alloc_srcB_match) : 1'b1;
-			  r_alu_fcr_rdy[i] <= uq.fcr_src_valid ? (!r_fcr_prf_inflight[uq.fcr_src] | t_alu_alloc_fcr_match) : 1'b1;
 			  r_alu_icc_rdy[i] <= uq.flags_src_valid ? (!r_icc_inflight[uq.icc_src] | t_alu_alloc_icc_match) : 1'b1;
 			  r_alu_x_rdy[i] <= uq.x_src_valid ? (!r_x_inflight[uq.x_src] | t_alu_alloc_x_match) : 1'b1;
 			  r_alu_u_rdy[i] <= uq.u_src_valid ? (!r_u_inflight[uq.u_src] | t_alu_alloc_u_match) : 1'b1;
@@ -1599,7 +1580,6 @@ module exec(clk, m68k_mode,
 		       begin
 			  r_alu_srcA_rdy[i] <= uq2.srcA_valid ? (!r_prf_inflight[uq2.srcA] | t_alu_alloc2_srcA_match) : 1'b1;
 			  r_alu_srcB_rdy[i] <= uq2.srcB_valid ? (!r_prf_inflight[uq2.srcB] | t_alu_alloc2_srcB_match) : 1'b1;
-			  r_alu_fcr_rdy[i] <= uq2.fcr_src_valid ? (!r_fcr_prf_inflight[uq2.fcr_src] | t_alu_alloc2_fcr_match) : 1'b1;
 			  r_alu_icc_rdy[i] <= uq2.flags_src_valid ? (!r_icc_inflight[uq2.icc_src] | t_alu_alloc2_icc_match) : 1'b1;
 			  r_alu_x_rdy[i] <= uq2.x_src_valid ? (!r_x_inflight[uq2.x_src] | t_alu_alloc2_x_match) : 1'b1;
 			  r_alu_u_rdy[i] <= uq2.u_src_valid ? (!r_u_inflight[uq2.u_src] | t_alu_alloc2_u_match) : 1'b1;
@@ -1608,7 +1588,6 @@ module exec(clk, m68k_mode,
 		       begin
 			  r_alu_srcA_rdy[i] <= 1'b0;
 			  r_alu_srcB_rdy[i] <= 1'b0;
-			  r_alu_fcr_rdy[i] <= 1'b0;
 			  r_alu_icc_rdy[i] <= 1'b0;
 			  r_alu_x_rdy[i] <= 1'b0;
 			  r_alu_u_rdy[i] <= 1'b0;
@@ -1617,7 +1596,6 @@ module exec(clk, m68k_mode,
 		       begin
 			  r_alu_srcA_rdy[i] <= r_alu_srcA_rdy[i] | t_alu_srcA_match[i];
 			  r_alu_srcB_rdy[i] <= r_alu_srcB_rdy[i] | t_alu_srcB_match[i];
-			  r_alu_fcr_rdy[i] <= r_alu_fcr_rdy[i] | t_alu_fcr_match[i];
 			  r_alu_icc_rdy[i] <= r_alu_icc_rdy[i] | t_alu_icc_match[i];
 			  r_alu_x_rdy[i] <= r_alu_x_rdy[i] | t_alu_x_match[i];
 			  r_alu_u_rdy[i] <= r_alu_u_rdy[i] | t_alu_u_match[i];
@@ -1679,7 +1657,6 @@ module exec(clk, m68k_mode,
 		      !is_div(uq.op) && !is_mult(uq.op) && !uq.oldest_first && !r_wb_bitvec[1] &&
 		      (uq.srcA_valid ? (!r_prf_inflight[uq.srcA] | t_alu_alloc_srcA_match) : 1'b1) &&
 		      (uq.srcB_valid ? (!r_prf_inflight[uq.srcB] | t_alu_alloc_srcB_match) : 1'b1) &&
-		      (uq.fcr_src_valid ? (!r_fcr_prf_inflight[uq.fcr_src] | t_alu_alloc_fcr_match) : 1'b1) &&
 		      (uq.flags_src_valid ? (!r_icc_inflight[uq.icc_src] | t_alu_alloc_icc_match) : 1'b1) &&
 		      (uq.x_src_valid ? (!r_x_inflight[uq.x_src] | t_alu_alloc_x_match) : 1'b1) &&
 		      (uq.u_src_valid ? (!r_u_inflight[uq.u_src] | t_alu_alloc_u_match) : 1'b1)
@@ -1769,14 +1746,14 @@ module exec(clk, m68k_mode,
 	 );
 
    /* ---- multiply / divide writeback ----
-    * One divide is in flight (uni_divider): its rd and result rules are held
+    * One divide is in flight (int_divider): its rd and result rules are held
     * here from its start. */
    logic [`LG_PRF_ENTRIES-1:0] r_div_dst;
    logic [`LG_ICC_PRF_ENTRIES-1:0] r_div_icc_dst;
    wire [`LG_ICC_PRF_ENTRIES-1:0] w_mul_icc_dst;
    logic 		       r_div_dst_val, r_div_cc, r_div_signed, r_div_min_m1;
-   /* uisa div/rem: the 32-bit quotient or remainder, no saturation */
-   logic 		       r_div_uisa, r_div_rem;
+   /* uisa rem: the 32-bit remainder */
+   logic 		       r_div_rem;
    /* uisa guest divides (U_DIV with gform set): divu / divs, .16 (32 / 16 ->
     * remainder:quotient) or .32 (the quotient); an overflow keeps rd (the
     * dividend: rs1 is tied to rd) and N, Z, and sets V.  A zero divisor traps
@@ -1801,39 +1778,30 @@ module exec(clk, m68k_mode,
 	     r_div_cc <= int_uop.flags_dst_valid;
 	     r_div_icc_dst <= int_uop.icc_dst;
 	     r_div_signed <= t_signed_div;
-	     r_div_uisa <= (int_uop.op == U_DIV);
 	     r_div_rem <= (int_uop.uisa_op == uisa_pkg::UISA_REM) | (int_uop.uisa_op == uisa_pkg::UISA_REMU);
 	     r_div_g <= w_gdiv;
 	     r_div_g16 <= w_gdiv_16;
 	     r_div_a <= t_srcA[31:0];
 	     r_div_nz <= w_s_icc[3:2];
-	     r_div_min_m1 <= 1'b0;   /* (a 32-bit dividend: INT64_MIN / -1 cannot occur) */
+	     r_div_min_m1 <= t_signed_div & (t_srcA[31:0] == 32'h80000000) & (w_div_b == 32'hffffffff);
 	  end
      end // always_ff@ (posedge clk)
-   wire [63:0] w_div_q = w_div_y[63:0];
-   wire        w_div_ovf = r_div_signed ? (r_div_min_m1 | (w_div_q[63:31] != {33{w_div_q[63]}})) :
-		 (w_div_q[63:32] != 32'd0);
-   /* guest: the quotient does not fit (.16: 16 bits, .32: 32 bits; divu.32 never) */
-   wire        w_gdiv_ovf = r_div_g16 ? (r_div_signed ? (w_div_q[63:15] != {49{w_div_q[63]}}) : (w_div_q[63:16] != 48'd0)) :
-	       (r_div_signed ? (w_div_q[63:31] != {33{w_div_q[63]}}) : (w_div_q[63:32] != 32'd0));
-   wire [31:0] w_gdiv_rd = w_gdiv_ovf ? r_div_a : r_div_g16 ? {w_div_y[79:64], w_div_q[15:0]} : w_div_q[31:0];
+   wire [31:0] w_div_q = w_div_y[31:0];
+   /* guest: the quotient does not fit (.16: 16 bits; .32: only -2^31 / -1) */
+   wire        w_gdiv_ovf = !r_div_g16 ? r_div_min_m1 :
+	       r_div_signed ? (w_div_q[31:15] != {17{w_div_q[31]}}) : (w_div_q[31:16] != 16'd0);
+   wire [31:0] w_gdiv_rd = w_gdiv_ovf ? r_div_a : r_div_g16 ? {w_div_y[47:32], w_div_q[15:0]} : w_div_q;
    /* {N, Z, V, C}: N and Z of the quotient (its 16 bits for .16), kept on overflow */
    wire [3:0]  w_gdiv_icc = w_gdiv_ovf ? {r_div_nz, 2'b10} :
 	       r_div_g16 ? {w_div_q[15], (w_div_q[15:0] == 16'd0), 2'b00} :
-	       {w_div_q[31], (w_div_q[31:0] == 32'd0), 2'b00};
-   wire [31:0] w_div_rd = r_div_g ? w_gdiv_rd :
-	       r_div_uisa ? (r_div_rem ? w_div_y[95:64] : w_div_q[31:0]) :
-		 !w_div_ovf ? w_div_q[31:0] :
-		 !r_div_signed ? 32'hffffffff :
-		 (r_div_min_m1 | !w_div_q[63]) ? 32'h7fffffff :
-		 32'h80000000;
-   wire [3:0]  w_div_icc = r_div_g ? w_gdiv_icc : {w_div_rd[31], (w_div_rd == 32'd0), w_div_ovf, 1'b0};
+	       {w_div_q[31], (w_div_q == 32'd0), 2'b00};
+   wire [31:0] w_div_rd = r_div_g ? w_gdiv_rd : r_div_rem ? w_div_y[63:32] : w_div_q;
    wire        w_mul_wb = t_mul_complete & w_mul_dst_val;
    wire        w_div_wb = t_div_complete & r_div_dst_val;
 
    /* integer writeback port 0 (and its wakeup / forwarding): the ALU, or a
     * multiply or divide completing.  They are exclusive -- r_wb_bitvec reserves
-    * the multiplier's slot, and uni_divider drains only into a free one. */
+    * the multiplier's slot, and int_divider drains only into a free one. */
    always_comb
      begin
 	t_iwb = (r_start_int & t_wr_int_prf) | w_mul_wb | w_div_wb;
@@ -1844,7 +1812,7 @@ module exec(clk, m68k_mode,
 	t_iwb_flags = (r_start_int & t_wr_flags) | (t_mul_complete & w_mul_cc) | (t_div_complete & r_div_cc);
 	t_iwb_icc_dst = t_mul_complete ? w_mul_icc_dst : t_div_complete ? r_div_icc_dst : int_uop.icc_dst;
 	t_iwb_icc = t_mul_complete ? {t_mul_result[31], (t_mul_result[31:0] == 32'd0), w_mul_v, 1'b0} :
-		    t_div_complete ? w_div_icc :
+		    t_div_complete ? w_gdiv_icc :
 		    t_icc_out;
 	t_iwb_x = t_x_out;
 	t_iwb_x_dst = int_uop.x_dst;
@@ -1868,8 +1836,7 @@ module exec(clk, m68k_mode,
     * early and holds the result until a writeback slot is free (no multiply
     * or ALU op completing). The DIV32/64_LAT reservation above is the
     * backstop that guarantees a free slot by the worst-case latency. */
-   /* 64 bits wide whatever M_WIDTH is: the FP divides need it */
-   uni_divider #(.LG_W(6))
+   int_divider
    d0 (
        .clk(clk),
        .reset(reset),
@@ -1882,32 +1849,15 @@ module exec(clk, m68k_mode,
 	* entry never completes -> head wedge.  (rv64core's `r_start_int |
 	* t_mul_complete` guard.) */
        .wb_slot_used(t_mul_complete | r_start_int),
-       .is_32b(1'b0),
-       /* the 32-bit rs1, sign- or zero-extended */
-       .srcA({{32{t_signed_div & t_srcA[31]}}, t_srcA[31:0]}),
-       .srcB(t_signed_div ? {{32{w_div_b[31]}}, w_div_b} : {32'd0, w_div_b}),
+       .srcA(t_srcA[31:0]),
+       .srcB(w_div_b),
        .rob_ptr_in(int_uop.rob_ptr),
        .is_signed_div(t_signed_div),
        .start_div(t_start_div),
        .y(w_div_y),
        .rob_ptr_out(t_div_rob_ptr_out),
        .complete(t_div_complete),
-       .ready(t_div_ready),
-       .fp_opcode(r_fp_iss_uop.op),
-       .fp_start(t_fdiv_start),
-       .fp_src_a(w_fp_srcA),
-       .fp_src_b(w_fp_srcB),
-       .fp_rm(w_fpcr_rm),
-       .fp_rob_ptr_in(r_fp_iss_uop.rob_ptr),
-       .fp_dst_ptr_in(r_fp_iss_uop.dst),
-       .fp_wb_slot_used(t_fdiv_wb_used),
-       .fp_ready(w_fdiv_ready),
-       .fp_complete(w_fdiv_complete),
-       .fp_y(w_fdiv_y),
-       .fp_fflags(w_fdiv_fflags),
-       .fp_denorm(w_fdiv_denorm),
-       .fp_rob_ptr_out(w_fdiv_rob_ptr),
-       .fp_dst_ptr_out(w_fdiv_dst_ptr)
+       .ready(t_div_ready)
        );
    
    assign divide_ready = t_div_ready;
@@ -2016,14 +1966,30 @@ module exec(clk, m68k_mode,
 	  end
      end // always_ff@ (posedge clk)
 
-   /* FP register file -- clustered/banked (Henry Wong scheme), like the int PRF.
-    * Bank by physical-ptr MSB: bank 0 (fpu-arith results, write port 0) / bank 1
-    * (mem-pipe FP results = fsethi / fsetlo, write port 1).  The free-list allocates
-    * fp dsts into the bank matching their producing write port (core.sv), so the
-    * MSB is meaningful.  4 synchronous read ports: rd0/rd1 = fpu operands (address
-    * = combinational FP-UQ head; consumed a cycle later in the FP read stage),
-    * rd2 = the mem pipe's read (fgethi / fgetlo's source, fsethi / fsetlo's old
-    * pair), aligned with mem_uq; rd3 = a single destination's old pair.  read-before-write on a same-cycle collision is a
+   /* What follows an op down the pipeline (fpu80.sv) to its writeback. */
+   typedef struct packed {
+      logic valid;
+      logic wr;			/* writes an FP register */
+      logic [`LG_FP_PRF_ENTRIES-1:0] dst;
+      logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
+      logic post;		/* fexc */
+      logic sets_fpsr;
+      logic sets_fflags;
+   } fp_op_t;
+   fp_op_t r_fp1, r_fp2, r_fp3, r_fp4, r_fp5, r_fpdv, r_fpmv;
+   logic [79:0] r_fpmv_y;
+   /* the op writing back: a move, else the pipeline's */
+   wire fp_op_t w_fp_done = r_fpmv.valid ? r_fpmv : r_fp5;
+   wire [79:0] w_fpu_y;
+   /* the mem pipe's result being written */
+   logic r_fpld_valid;
+   logic [`LG_FP_PRF_ENTRIES-1:0] r_fpld_dst;
+   wire [79:0] w_fpld_y;
+
+   /* the FP register file (fp_regfile.sv).  Bank 0 / write port 0: the FP
+    * queue's results; bank 1 / write port 1: the mem pipe's.  rd0/rd1: the FP
+    * queue head's operands, a cycle later; rd2: fget's and fsetlo's old value,
+    * aligned with mem_uq.  Read-before-write on a same-cycle collision is a
     * non-issue: inflight pop-gating never lets a source be read the cycle it is
     * written. */
    fp_regfile #(.WIDTH(`FP_WIDTH), .LG_DEPTH(`LG_FP_PRF_ENTRIES))
@@ -2032,24 +1998,29 @@ module exec(clk, m68k_mode,
 	  .rdptr0(fp_uq.srcA[`LG_FP_PRF_ENTRIES-1:0]),
 	  .rdptr1(fp_uq.srcB[`LG_FP_PRF_ENTRIES-1:0]),
 	  .rdptr2(t_picked_mem_uop.srcB[`LG_FP_PRF_ENTRIES-1:0]),
-	  .rdptr3(fp_uq.srcC[`LG_FP_PRF_ENTRIES-1:0]),
-	  /* bank0 write port shared by fpu-arith result and single-cycle convert
-	   * (mutually exclusive by r_fp_wb_bitvec) */
-	  .wrptr0(w_fp_wb0_ptr[`LG_FP_PRF_ENTRIES-1:0]),
-	  .wrptr1(mem_rsp_dst_ptr[`LG_FP_PRF_ENTRIES-1:0]),
-	  .wen0(w_fdiv_complete | w_fpu_result_valid | r_cvt_valid),
-	  .wen1(mem_rsp_dst_valid & mem_rsp_fp_dst),
-	  .wr0(w_fp_wb0_data),
-	  /* fsethi / fsetlo: splice the 32 bits into the fp_hi half, keep fp_pres. */
-	  .wr1(mem_rsp_fp_merge
-	       ? (mem_rsp_fp_hi ? {mem_rsp_load_data[31:0], mem_rsp_fp_pres}
-				: {mem_rsp_fp_pres, mem_rsp_load_data[31:0]})
-	       : mem_rsp_load_data),
-	  .rd0(w_fp_rawA),
-	  .rd1(w_fp_rawB),
-	  .rd2(r_fp_rd_srcB),
-	  .rd3(w_fp_srcC)
+	  .wrptr0(w_fp_done.dst),
+	  .wrptr1(r_fpld_dst),
+	  .wen0(w_fp_done.valid & w_fp_done.wr),
+	  .wen1(r_fpld_valid),
+	  .wr0(r_fpmv.valid ? r_fpmv_y : w_fpu_y),
+	  .wr1(w_fpld_y),
+	  .rd0(w_fp_srcA),
+	  .rd1(w_fp_srcB),
+	  .rd2(r_fp_rd_srcB)
 	  );
+
+   /* An FP result of the mem pipe (fset*, fcvt.x.*) has a cycle of its own to
+    * become the register's value, then is written */
+   logic [1:0] 			  r_fpld_fmt;
+   logic [79:0] 		  r_fpld_d;
+   always_ff@(posedge clk)
+     begin
+	r_fpld_valid <= !reset & mem_rsp_dst_valid & mem_rsp_fp_dst;
+	r_fpld_dst <= mem_rsp_dst_ptr[`LG_FP_PRF_ENTRIES-1:0];
+	r_fpld_fmt <= mem_rsp_fp_fmt;
+	r_fpld_d <= {mem_rsp_fp_hi, mem_rsp_load_data[31:0]};
+     end // always_ff@ (posedge clk)
+   fpu80_ld fpld(.fmt(r_fpld_fmt), .d(r_fpld_d), .y(w_fpld_y));
 
    
    always_comb
@@ -2080,23 +2051,20 @@ module exec(clk, m68k_mode,
 	if(uq_push_two && uq_uop_two.fp_dst_valid)
 	  n_fp_prf_inflight[uq_uop_two.dst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b1;
 
-	if(mem_rsp_dst_valid)
+	if(mem_rsp_dst_valid & !mem_rsp_fp_dst)
 	  begin
-	     if(mem_rsp_fp_dst)
-	       n_fp_prf_inflight[mem_rsp_dst_ptr[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
-	     else
-	       n_prf_inflight[mem_rsp_dst_ptr] = 1'b0;
+	     n_prf_inflight[mem_rsp_dst_ptr] = 1'b0;
+	  end
+	/* the FP results: the mem pipe's, the FP queue's */
+	if(r_fpld_valid)
+	  begin
+	     n_fp_prf_inflight[r_fpld_dst] = 1'b0;
+	  end
+	if(w_fp_done.valid & w_fp_done.wr)
+	  begin
+	     n_fp_prf_inflight[w_fp_done.dst] = 1'b0;
 	  end
 
-	/* the unified divider's FP result clears its FP-dst inflight bit */
-	if(w_fdiv_complete)
-	  n_fp_prf_inflight[w_fdiv_dst_ptr[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
-	/* FP arithmetic result clears the FP-dst inflight bit */
-	if(w_fpu_result_valid)
-	  n_fp_prf_inflight[w_fpu_dst_ptr[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
-	/* single-cycle convert result clears its FP-dst inflight bit */
-	if(r_cvt_valid)
-	  n_fp_prf_inflight[r_cvt_dst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
 	if(t_iwb)
 	  begin
 	     n_prf_inflight[t_iwb_dst] = 1'b0;
@@ -2111,12 +2079,10 @@ module exec(clk, m68k_mode,
    // FP execution pipe (in-order FP UQ -> fpu -> port 2)
    // =================================================================
    localparam N_FP_UQ_ENTRIES   = (1<<`LG_FP_UQ_ENTRIES);
-   localparam N_FCR_PRF_ENTRIES = (1<<`LG_FCR_PRF_ENTRIES);
 
    /* FP issue queue: a normal circular queue, issued strictly in-order (no
-    * scheduler).  Sources wake on r_fp_prf_inflight /
-    * r_fcr_prf_inflight; the fpu is fixed-latency so FP completes 1/cycle on its
-    * own ROB port (complete_bundle_2) with no shared writeback-bitvec. */
+    * scheduler).  Sources wake on r_fp_prf_inflight.  FP completes 1/cycle on its
+    * own ROB port (complete_bundle_2). */
    uop_t r_fp_uq[N_FP_UQ_ENTRIES];
    uop_t fp_uq;
    logic t_fp_uq_empty, t_fp_uq_full, t_fp_uq_next_full;
@@ -2125,118 +2091,116 @@ module exec(clk, m68k_mode,
    logic [`LG_FP_UQ_ENTRIES:0] r_fp_uq_next_tail_ptr, n_fp_uq_next_tail_ptr;
    logic t_push_one_fp, t_push_two_fp, t_pop_fp_uq;
 
-   /* renamed FCR (FP condition-code byte) physical register file */
-   logic [7:0] r_fcr_prf[N_FCR_PRF_ENTRIES-1:0];
-   logic [N_FCR_PRF_ENTRIES-1:0] r_fcr_prf_inflight, n_fcr_prf_inflight;
 
-   /* fpu outputs */
-   wire [63:0] w_fpu_result;
-   wire [4:0]  w_fpu_fflags;
-   wire        w_fpu_denorm;
-   wire        w_fpu_result_valid, w_fpu_fcr_valid;
-   wire [`LG_PRF_ENTRIES-1:0]     w_fpu_dst_ptr;
-   wire [`LG_FCR_PRF_ENTRIES-1:0] w_fpu_fcr_ptr;
-   wire [`LG_ROB_ENTRIES-1:0]     w_fpu_rob_ptr;
-
-   /* single-cycle FP convert (fpu_f2i / fpu_i2f) -- shares the bank0 write port +
-    * complete_bundle_2 with the multi-cycle fpu, arbitrated by r_fp_wb_bitvec.
-    * Latency from pop: convert = 2 (read stage + 1), fpu = FPU_LAT+1; reserve each
-    * op's writeback slot at pop, gate the head on the matching slot. */
+   /* The writeback slots: bit i, a result is written (and completes) i cycles
+    * from now.  From its pop a pipeline op takes FPU_LAT + 1 cycles (the
+    * register read, then the pipeline), fmov.x and fexc 2; the head waits for its
+    * slot.  The divider's result enters the pipeline at its third stage, three
+    * cycles from its writeback. */
    localparam FP_WB_BITS = `FPU_LAT + 2;
+   localparam FP_DV_DIST = 3;
    logic [FP_WB_BITS-1:0] r_fp_wb_bitvec, n_fp_wb_bitvec;
-   wire [63:0] w_f2i_out, w_i2f_out, w_f2f_out;
-   wire [4:0]  w_f2i_fflags, w_i2f_fflags, w_f2f_fflags;
-   wire        w_f2f_denorm;
-   logic        r_cvt_valid;
-   logic [`LG_PRF_ENTRIES-1:0] r_cvt_dst;
-   logic [`LG_ROB_ENTRIES-1:0] r_cvt_rob;
-   logic [63:0] r_cvt_result;
-   logic [4:0]  r_cvt_fflags;
-   logic        r_cvt_denorm;   
-   /* head-op (fp_uq) and issue-op (r_fp_iss_uop) convert classification */
-   wire w_head_is_cvt = (fp_uq.op == TRUNC_W_S) || (fp_uq.op == TRUNC_W_D) ||
-			(fp_uq.op == CVT_S_W)   || (fp_uq.op == CVT_D_W)   ||
-			(fp_uq.op == CVT_S_D)   || (fp_uq.op == CVT_D_S)   ||
-			(fp_uq.op == CVT_W_S)   || (fp_uq.op == CVT_W_D)   ||
-			(fp_uq.op == CVT_L_S)   || (fp_uq.op == CVT_L_D)   ||
-			(fp_uq.op == CVT_S_L)   || (fp_uq.op == CVT_D_L);
-   wire w_iss_is_f2f  = (r_fp_iss_uop.op == CVT_S_D)   || (r_fp_iss_uop.op == CVT_D_S);
-   wire w_iss_is_f2i  = (r_fp_iss_uop.op == TRUNC_W_S) || (r_fp_iss_uop.op == TRUNC_W_D) ||
-			(r_fp_iss_uop.op == CVT_W_S)   || (r_fp_iss_uop.op == CVT_W_D)   ||
-			(r_fp_iss_uop.op == CVT_L_S)   || (r_fp_iss_uop.op == CVT_L_D);
-   wire w_iss_is_i2f  = (r_fp_iss_uop.op == CVT_S_W)   || (r_fp_iss_uop.op == CVT_D_W)   ||
-			(r_fp_iss_uop.op == CVT_S_L)   || (r_fp_iss_uop.op == CVT_D_L);
-   wire w_iss_is_cvt  = w_iss_is_f2i | w_iss_is_i2f | w_iss_is_f2f;
-   /* abs/neg/mov: single-cycle bit-twiddle, ride the same single-cycle path as
-    * converts (bank0 writeback, complete at pop+2 via r_fp_wb_bitvec). */
-   wire w_head_is_signop = (fp_uq.op == SP_ABS) || (fp_uq.op == DP_ABS) ||
-			   (fp_uq.op == SP_NEG) || (fp_uq.op == DP_NEG) ||
-			   (fp_uq.op == SP_MOV) || (fp_uq.op == DP_MOV);
-   wire w_iss_is_signop  = (r_fp_iss_uop.op == SP_ABS) || (r_fp_iss_uop.op == DP_ABS) ||
-			   (r_fp_iss_uop.op == SP_NEG) || (r_fp_iss_uop.op == DP_NEG) ||
-			   (r_fp_iss_uop.op == SP_MOV) || (r_fp_iss_uop.op == DP_MOV);
-   /* convert and signop are single-cycle (bitvec dist 2, fpu bypassed) */
-   wire w_head_is_sc = w_head_is_cvt | w_head_is_signop;
-   wire w_head_is_ds = (fp_uq.op == SP_DIV) || (fp_uq.op == DP_DIV) ||
-		       (fp_uq.op == SP_SQRT) || (fp_uq.op == DP_SQRT);
-   wire w_iss_is_ds  = (r_fp_iss_uop.op == SP_DIV) || (r_fp_iss_uop.op == DP_DIV) ||
-		       (r_fp_iss_uop.op == SP_SQRT) || (r_fp_iss_uop.op == DP_SQRT);
-   /* writeback distance from pop: convert 2, fpu FPU_LAT+1 */
-   localparam LG_FP_WB = $clog2(FP_WB_BITS);
-   wire [LG_FP_WB-1:0] w_head_wb_dist = w_head_is_sc ? LG_FP_WB'(2) : LG_FP_WB'(`FPU_LAT+1);
-   wire w_iss_is_sc  = w_iss_is_cvt  | w_iss_is_signop;
-   /* abs.* clears the sign, neg.* flips it, mov.* copies; single zero-extends low 32 */
-   wire w_signop_dbl = (r_fp_iss_uop.op == DP_ABS) || (r_fp_iss_uop.op == DP_NEG) || (r_fp_iss_uop.op == DP_MOV);
-   wire w_signop_abs = (r_fp_iss_uop.op == SP_ABS) || (r_fp_iss_uop.op == DP_ABS);
-   wire w_signop_neg = (r_fp_iss_uop.op == SP_NEG) || (r_fp_iss_uop.op == DP_NEG);
-   wire [63:0] w_signop_out = w_signop_dbl ?
-       (w_signop_abs ? {1'b0,           w_fp_srcA[62:0]} :
-        w_signop_neg ? {~w_fp_srcA[63], w_fp_srcA[62:0]} : w_fp_srcA) :
-       {32'd0, (w_signop_abs ? {1'b0,           w_fp_srcA[30:0]} :
-                w_signop_neg ? {~w_fp_srcA[31], w_fp_srcA[30:0]} : w_fp_srcA[31:0])};
 
-   logic t_fpu_srcA_rdy, t_fpu_srcB_rdy, t_fpu_fcr_rdy, t_fpu_srcs_rdy;
-   /* registered FP read/issue stage: the cycle after a head pops, the fp_regfile
-    * presents its operands (w_fp_srcA/B) and these carry the issued uop's metadata,
-    * so the fpu sees registered operands + metadata together (synchronous RF read
-    * costs +1 FP issue latency; inflight gating keeps it correct, no bypass). */
+   /* the issue stage: the head popped the cycle before, its operands
+    * (w_fp_srcA/B) just read */
    uop_t       r_fp_iss_uop;
    logic       r_fp_iss_valid;
-   logic [7:0] r_fp_iss_fcr;
+   wire [6:0]  w_fp_fn = r_fp_iss_uop.imm[6:0];
+   wire        w_iss_is_dv = r_fp_iss_valid & (r_fp_iss_uop.op == FP_DIVSQ);
+   wire        w_iss_is_mv = r_fp_iss_valid & ((r_fp_iss_uop.op == FP_MOV) | (r_fp_iss_uop.op == FP_EXC));
+   wire        w_head_is_dv = (fp_uq.op == FP_DIVSQ);
+   wire        w_head_is_mv = (fp_uq.op == FP_MOV) | (fp_uq.op == FP_EXC);
 
-   /* FP registers are 64-bit pairs: a double is the whole pair, a single one
-    * half of it.  An operand's part
-    * (decode's fsel, jmp_imm[2:1] for srcA, [4:3] for srcB) is picked here; a
-    * single goes to the units low-justified, as they expect. */
-   function automatic logic [63:0] fp_part(input logic [63:0] pair, input logic [1:0] sel);
-      begin
-	 fp_part = (sel == 2'd1) ? {32'd0, pair[31:0]} :
-		   (sel == 2'd2) ? {32'd0, pair[63:32]} : pair;
-      end
-   endfunction // fp_part
-   assign w_fp_srcA = fp_part(w_fp_rawA, r_fp_iss_uop.jmp_imm[2:1]);
-   assign w_fp_srcB = fp_part(w_fp_rawB, r_fp_iss_uop.jmp_imm[4:3]);
+   fp_op_t t_fp_iss;
+   always_comb
+     begin
+	t_fp_iss.valid = r_fp_iss_valid;
+	t_fp_iss.wr = r_fp_iss_uop.fp_dst_valid;
+	t_fp_iss.dst = r_fp_iss_uop.dst[`LG_FP_PRF_ENTRIES-1:0];
+	t_fp_iss.rob_ptr = r_fp_iss_uop.rob_ptr;
+	t_fp_iss.post = (r_fp_iss_uop.op == FP_EXC);
+	/* the conversions for a store (fcvt.l.x and up) */
+	t_fp_iss.sets_fflags = (r_fp_iss_uop.op == FP_PIPE) & (w_fp_fn >= 7'd60);
+	t_fp_iss.sets_fpsr = !t_fp_iss.post & !t_fp_iss.sets_fflags & (r_fp_iss_uop.op != FP_MOV);
+     end // always_comb
 
-   /* A single destination writes half its pair: at issue, keep the other half of
-    * the old pair (srcC) by the destination register; the bank0 writeback (fpu,
-    * divider or the single-cycle path, any latency) merges the result into it. */
-   logic [N_INT_PRF_ENTRIES-1:0] r_fp_mrg_v;
-   logic [N_INT_PRF_ENTRIES-1:0] r_fp_mrg_hi;
-   logic [31:0] 	     r_fp_mrg_keep[N_INT_PRF_ENTRIES-1:0];
+   /* the pipeline's results and the divider's request for its third stage */
+   wire [3:0]  w_fpu_cc;
+   wire [5:0]  w_fpu_exc;
+   wire        w_dv_ready, w_dv_done;
+   wire        w_dv_ack = w_dv_done & !r_fp_wb_bitvec[FP_DV_DIST];
+   wire        w_dv_as_is, w_dv_sign;
+   wire signed [17:0] w_dv_exp;
+   wire [67:0] w_dv_sig;
+   wire [1:0]  w_dv_kind, w_dv_prec, w_dv_range, w_dv_rm;
+   wire [5:0]  w_dv_exc;
+
    always_ff@(posedge clk)
      begin
-	if(r_fp_iss_valid)
+	/* NOT flushed on t_flash_clear: an FP op already popped must run to
+	 * completion so it clears its r_rob_inflight bit -- otherwise
+	 * EXCEPTION_DRAIN (which waits for r_rob_inflight==0 with flash_clear held
+	 * high the whole drain) deadlocks. */
+	r_fp1 <= t_fp_iss;
+	r_fp1.valid <= !reset & r_fp_iss_valid & !w_iss_is_dv & !w_iss_is_mv;
+	r_fpmv <= t_fp_iss;
+	r_fpmv.valid <= !reset & w_iss_is_mv;
+	r_fpmv_y <= w_fp_srcA;
+	if(w_iss_is_dv)
 	  begin
-	     r_fp_mrg_v[r_fp_iss_uop.dst] <= r_fp_iss_uop.jmp_imm[5];
-	     r_fp_mrg_hi[r_fp_iss_uop.dst] <= r_fp_iss_uop.jmp_imm[0];
-	     r_fp_mrg_keep[r_fp_iss_uop.dst] <= r_fp_iss_uop.jmp_imm[0] ? w_fp_srcC[31:0] : w_fp_srcC[63:32];
+	     r_fpdv <= t_fp_iss;
 	  end
+	r_fp2 <= reset ? '0 : r_fp1;
+	r_fp3 <= reset ? '0 : w_dv_ack ? r_fpdv : r_fp2;
+	r_fp4 <= reset ? '0 : r_fp3;
+	r_fp5 <= reset ? '0 : r_fp4;
      end // always_ff@ (posedge clk)
-   wire [`LG_PRF_ENTRIES-1:0] w_fp_wb0_ptr = w_fdiv_complete ? w_fdiv_dst_ptr : w_fpu_result_valid ? w_fpu_dst_ptr : r_cvt_dst;
-   wire [63:0] w_fp_wb0_res = w_fdiv_complete ? w_fdiv_y : w_fpu_result_valid ? w_fpu_result : r_cvt_result;
-   wire [63:0] w_fp_wb0_data = !r_fp_mrg_v[w_fp_wb0_ptr] ? w_fp_wb0_res :
-			       r_fp_mrg_hi[w_fp_wb0_ptr] ? {w_fp_wb0_res[31:0], r_fp_mrg_keep[w_fp_wb0_ptr]} :
-			       {r_fp_mrg_keep[w_fp_wb0_ptr], w_fp_wb0_res[31:0]};
+
+   fpu80 fpu(.clk(clk),
+	     .fn(w_fp_fn),
+	     .a(w_fp_srcA),
+	     .b(w_fp_srcB),
+	     .rm(w_fpcr_rm),
+	     .prec(w_fpcr_prec),
+	     .dv_valid(w_dv_ack),
+	     .dv_as_is(w_dv_as_is),
+	     .dv_sign(w_dv_sign),
+	     .dv_exp(w_dv_exp),
+	     .dv_sig(w_dv_sig),
+	     .dv_kind(w_dv_kind),
+	     .dv_exc(w_dv_exc),
+	     .dv_prec(w_dv_prec),
+	     .dv_range(w_dv_range),
+	     .dv_rm(w_dv_rm),
+	     .y(w_fpu_y),
+	     .cc(w_fpu_cc),
+	     .exc(w_fpu_exc)
+	     );
+
+   fpu80_div fdiv(.clk(clk),
+		  .reset(reset),
+		  /* ds_done: the faulting instruction has retired, so an op still
+		   * here is dead */
+		  .flush(ds_done),
+		  .start(w_iss_is_dv),
+		  .fn(w_fp_fn),
+		  .a(w_fp_srcA),
+		  .b(w_fp_srcB),
+		  .rm(w_fpcr_rm),
+		  .prec(w_fpcr_prec),
+		  .ack(w_dv_ack),
+		  .ready(w_dv_ready),
+		  .done(w_dv_done),
+		  .dv_as_is(w_dv_as_is),
+		  .dv_sign(w_dv_sign),
+		  .dv_exp(w_dv_exp),
+		  .dv_sig(w_dv_sig),
+		  .dv_kind(w_dv_kind),
+		  .dv_exc(w_dv_exc),
+		  .dv_prec(w_dv_prec),
+		  .dv_range(w_dv_range),
+		  .dv_rm(w_dv_rm)
+		  );
 
    // ---- FP UQ pointers / full-empty / push-pop bookkeeping ----
    always_comb
@@ -2295,189 +2259,54 @@ module exec(clk, m68k_mode,
      end
 
    // ---- in-order issue: wake on source inflight bits, pop when ready ----
+   wire w_fp_srcA_rdy = fp_uq.fp_srcA_valid ? !r_fp_prf_inflight[fp_uq.srcA[`LG_FP_PRF_ENTRIES-1:0]] : 1'b1;
+   wire w_fp_srcB_rdy = fp_uq.fp_srcB_valid ? !r_fp_prf_inflight[fp_uq.srcB[`LG_FP_PRF_ENTRIES-1:0]] : 1'b1;
    always_comb
      begin
-	t_fpu_srcA_rdy = fp_uq.fp_srcA_valid ? !r_fp_prf_inflight[fp_uq.srcA[`LG_FP_PRF_ENTRIES-1:0]] : 1'b1;
-	t_fpu_srcB_rdy = fp_uq.fp_srcB_valid ? !r_fp_prf_inflight[fp_uq.srcB[`LG_FP_PRF_ENTRIES-1:0]] : 1'b1;
-	t_fpu_fcr_rdy  = fp_uq.fcr_src_valid ? !r_fcr_prf_inflight[fp_uq.fcr_src] : 1'b1;
-	t_fpu_srcs_rdy = t_fpu_srcA_rdy && t_fpu_srcB_rdy && t_fpu_fcr_rdy;
-	/* a single destination's old pair */
-	if(fp_uq.fp_srcC_valid && r_fp_prf_inflight[fp_uq.srcC[`LG_FP_PRF_ENTRIES-1:0]])
+	t_pop_fp_uq = !t_fp_uq_empty && !t_flash_clear && w_fp_srcA_rdy && w_fp_srcB_rdy &&
+		      (w_head_is_dv ? (w_dv_ready & !w_iss_is_dv) :
+		       w_head_is_mv ? !r_fp_wb_bitvec[2] : !r_fp_wb_bitvec[`FPU_LAT+1]);
+     end
+
+   /* the writeback slots move down each cycle; what is reserved now, at a
+    * distance from now, is one nearer in the next */
+   always_comb
+     begin
+	n_fp_wb_bitvec = {1'b0, r_fp_wb_bitvec[FP_WB_BITS-1:1]};
+	if(t_pop_fp_uq & !w_head_is_dv)
 	  begin
-	     t_fpu_srcs_rdy = 1'b0;
-	  end
-	/* writeback slot for the head op (convert=2, fpu arith/compare=FPU_LAT+1 from pop)
-	 * must be free, else stall a cycle (mixed-latency shared FP writeback port). */
-	/* div.s/div.d/sqrt.s/sqrt.d run on the unified divider (d0), not fpu0.
-	 * Variable latency, one op in flight, shared with the INTEGER divides: the
-	 * head pops only when d0 is free (w_fdiv_ready), starts from the issue stage
-	 * the next cycle, and drains into the FP writeback port / complete_bundle_2
-	 * in the first cycle neither fpu0 nor the convert path is using them -- so it
-	 * takes no r_fp_wb_bitvec reservation. */
-	t_pop_fp_uq = !t_fp_uq_empty && !t_flash_clear && t_fpu_srcs_rdy &&
-		      (w_head_is_ds ? w_fdiv_ready
-				    : !r_fp_wb_bitvec[w_head_wb_dist]);
-	t_fdiv_pop     = t_pop_fp_uq & w_head_is_ds;
-	t_fdiv_start   = r_fp_iss_valid & w_iss_is_ds;
-	t_fdiv_wb_used = w_fpu_result_valid | w_fpu_fcr_valid | r_cvt_valid;
-     end
-
-   /* FP writeback reservation: shift down each cycle; on pop, reserve dist-1 (next-cycle
-    * frame). gate above reads [dist]. arith/compare fpu dist=FPU_LAT+1, convert dist=2. */
-   always_comb
-     begin
-	integer i;
-	for(i = 0; i < FP_WB_BITS-1; i = i + 1)
-	  n_fp_wb_bitvec[i] = r_fp_wb_bitvec[i+1];
-	n_fp_wb_bitvec[FP_WB_BITS-1] = 1'b0;
-	if(t_pop_fp_uq)
-	  n_fp_wb_bitvec[w_head_wb_dist - LG_FP_WB'(1)] = 1'b1;
-     end
-   always_ff@(posedge clk)
-     begin
-	/* NOT flushed on t_flash_clear: an FP op already in the pipeline (popped from
-	 * fp_uq) must run to completion so it clears its r_rob_inflight bit -- otherwise
-	 * EXCEPTION_DRAIN (which waits for r_rob_inflight==0 with flash_clear held high
-	 * the whole drain) deadlocks (r_fp_uq_wait drops the *waiting* ops;
-	 * the in-flight pipe drains naturally).  fpu0's internal pipe likewise only resets. */
-	if(reset)
-	  r_fp_wb_bitvec <= 'd0;
-	else
-	  r_fp_wb_bitvec <= n_fp_wb_bitvec;
-     end
-
-   /* FP read/issue stage register: aligns with the fp_regfile rd0/rd1 latency.
-    * NOT flushed on t_flash_clear -- a just-popped op must reach fpu0 and complete
-    * so its r_rob_inflight clears (see r_fp_wb_bitvec note).  t_pop_fp_uq is gated by
-    * !t_flash_clear, so no NEW op enters; this only lets the one caught op proceed. */
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  r_fp_iss_valid <= 1'b0;
-	else
-	  r_fp_iss_valid <= t_pop_fp_uq;
-     end
-   always_ff@(posedge clk)
-     begin
-	r_fp_iss_uop <= fp_uq;
-	r_fp_iss_fcr <= r_fcr_prf[fp_uq.fcr_src];
-     end
-
-   fpu #(.LG_PRF_WIDTH(`LG_PRF_ENTRIES),
-	 .LG_ROB_WIDTH(`LG_ROB_ENTRIES),
-	 .LG_FCR_WIDTH(`LG_FCR_PRF_ENTRIES),
-	 .FPU_LAT(`FPU_LAT))
-   fpu0(
-	.clk(clk),
-	.reset(reset),
-	.pc(64'(r_fp_iss_uop.pc)),
-	.opcode(r_fp_iss_uop.op),
-	.start(r_fp_iss_valid & ~w_iss_is_sc & ~w_iss_is_ds),   /* converts + sign-ops bypass the fpu (single-cycle path); div/sqrt -> d0 */
-	.src_a(w_fp_srcA),
-	.src_b(w_fp_srcB),
-	.src_fcr(r_fp_iss_fcr),
-	.rm(w_fpcr_rm),
-	.rob_ptr_in(r_fp_iss_uop.rob_ptr),
-	.dst_ptr_in(r_fp_iss_uop.dst),
-	.fcr_ptr_in(r_fp_iss_uop.fcr_dst),
-	.fcr_sel(r_fp_iss_uop.imm[2:0]),
-	.cmp_cond(r_fp_iss_uop.imm[6:3]),   /* C.cond predicate */
-	.val(w_fpu_result_valid),
-	.cmp_val(w_fpu_fcr_valid),
-	.y(w_fpu_result),
-	.fflags(w_fpu_fflags),
-	.denorm(w_fpu_denorm),
-	.rob_ptr_out(w_fpu_rob_ptr),
-	.dst_ptr_out(w_fpu_dst_ptr),
-	.fcr_ptr_out(w_fpu_fcr_ptr)
-	);
-
-   /* single-cycle FP convert: combinational on the issue-stage operand (w_fp_srcA),
-    * result registered one cycle -> writes bank0 / completes at pop+2.  TRUNC.W = RZ;
-    * CVT.S.W/CVT.D.W use the FPCR's RM.  fmt: source-double for f2i, dest-double for i2f. */
-   /* TRUNC.W -> RZ; ROUND/CEIL/FLOOR.W -> fixed rm in imm[1:0]; CVT.W -> the FPCR's
-    * (imm[2]).  fmt = source-double (TRUNC_W_D / CVT_W_D). */
-   wire w_f2i_src_d = (r_fp_iss_uop.op == TRUNC_W_D) || (r_fp_iss_uop.op == CVT_W_D) ||
-		      (r_fp_iss_uop.op == CVT_L_D);
-   wire w_f2i_dst_l = (r_fp_iss_uop.op == CVT_L_S) || (r_fp_iss_uop.op == CVT_L_D);
-   wire [1:0] w_f2i_rm = ((r_fp_iss_uop.op == TRUNC_W_S) || (r_fp_iss_uop.op == TRUNC_W_D)) ? 2'b01
-			 : r_fp_iss_uop.imm[2] ? w_fpcr_rm
-			 : r_fp_iss_uop.imm[1:0];
-   fpu_f2i f2i0(.in(w_fp_srcA),
-		.fmt(w_f2i_src_d),
-		.dst_long(w_f2i_dst_l),
-		.rm(w_f2i_rm),
-		.out(w_f2i_out), .fflags(w_f2i_fflags));
-   fpu_i2f i2f0(.in(w_fp_srcA),
-		.src_long((r_fp_iss_uop.op == CVT_S_L) || (r_fp_iss_uop.op == CVT_D_L)),
-		.fmt((r_fp_iss_uop.op == CVT_D_W) || (r_fp_iss_uop.op == CVT_D_L)),
-		.rm(w_fpcr_rm),
-		.out(w_i2f_out), .fflags(w_i2f_fflags));
-   /* FP<->FP convert: CVT.D.S widens (to_double=1, exact); CVT.S.D narrows (rounds
-    * per the FPCR). */
-   fpu_f2f f2f0(.in(w_fp_srcA),
-		.to_double(r_fp_iss_uop.op == CVT_D_S),
-		.rm(w_fpcr_rm),
-		.out(w_f2f_out), .denorm(w_f2f_denorm), .fflags(w_f2f_fflags));
-   always_ff@(posedge clk)
-     begin
-	/* NOT flushed on t_flash_clear: the single-cycle convert in flight must complete
-	 * so its r_rob_inflight clears (see r_fp_wb_bitvec note). */
-	if(reset)
-	  r_cvt_valid <= 1'b0;
-	else
-	  r_cvt_valid <= r_fp_iss_valid & w_iss_is_sc;
-     end
-   always_ff@(posedge clk)
-     begin
-	r_cvt_result <= w_iss_is_signop ? w_signop_out :
-			w_iss_is_f2f    ? w_f2f_out :
-			w_iss_is_f2i    ? w_f2i_out : w_i2f_out;
-	r_cvt_fflags <= w_iss_is_signop ? 5'd0 :
-			w_iss_is_f2f    ? w_f2f_fflags :
-			w_iss_is_f2i    ? w_f2i_fflags : w_i2f_fflags;
-	r_cvt_denorm <= w_iss_is_f2f ? w_f2f_denorm : 1'b0;
-	r_cvt_dst    <= r_fp_iss_uop.dst;
-	r_cvt_rob    <= r_fp_iss_uop.rob_ptr;
-     end
-
-   /* the single FP completion this cycle (fpu, divider or convert -- mutually
-    * exclusive) carries {denorm, fflags}.  denorm (an op with no datapath)
-    * faults; the IEEE flags only accumulate (fflags CSR) */
-   wire [4:0] w_fp_cmpl_fflags = w_fdiv_complete ? w_fdiv_fflags : (w_fpu_result_valid | w_fpu_fcr_valid) ? w_fpu_fflags : r_cvt_fflags;
-   wire       w_fp_cmpl_denorm = w_fdiv_complete ? w_fdiv_denorm : (w_fpu_result_valid | w_fpu_fcr_valid) ? w_fpu_denorm : r_cvt_denorm;
-   wire       w_fp_fault = w_fp_cmpl_denorm;
-
-   // ---- FCR PRF: inflight tracking + write ----
-   always_comb
-     begin
-	n_fcr_prf_inflight = r_fcr_prf_inflight;
-	if(uq_push && uq_uop.fcr_dst_valid)
-	  n_fcr_prf_inflight[uq_uop.fcr_dst] = 1'b1;
-	if(uq_push_two && uq_uop_two.fcr_dst_valid)
-	  n_fcr_prf_inflight[uq_uop_two.fcr_dst] = 1'b1;
-	if(w_fpu_fcr_valid)
-	  n_fcr_prf_inflight[w_fpu_fcr_ptr] = 1'b0;
-     end
-   always_ff@(posedge clk)
-     begin
-	if(reset || t_flash_clear)
-	  r_fcr_prf_inflight <= 'd0;
-	else
-	  r_fcr_prf_inflight <= ds_done ? 'd0 : n_fcr_prf_inflight;
-     end
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     for(integer i = 0; i < N_FCR_PRF_ENTRIES; i = i + 1)
+	     if(w_head_is_mv)
 	       begin
-		  r_fcr_prf[i] <= 8'd0;
+		  n_fp_wb_bitvec[1] = 1'b1;
+	       end
+	     else
+	       begin
+		  n_fp_wb_bitvec[`FPU_LAT] = 1'b1;
 	       end
 	  end
-	else if(w_fpu_fcr_valid)
-	  r_fcr_prf[w_fpu_fcr_ptr] <= w_fpu_result[7:0];
-     end
+	if(w_dv_ack)
+	  begin
+	     n_fp_wb_bitvec[FP_DV_DIST-1] = 1'b1;
+	  end
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	/* (not flushed either) */
+	r_fp_wb_bitvec <= reset ? 'd0 : n_fp_wb_bitvec;
+	r_fp_iss_valid <= !reset & t_pop_fp_uq;
+	r_fp_iss_uop <= fp_uq;
+     end // always_ff@ (posedge clk)
+`ifdef VERILATOR
+   always_ff@(negedge clk)
+     begin
+	if(!reset & ((r_fpmv.valid & r_fp5.valid) | (w_dv_ack & r_fp2.valid) | (w_iss_is_dv & !w_dv_ready)))
+	  begin
+	     $display("[FPWB] cyc=%0d collision: move %b pipe %b, divider ack %b stage %b, start %b", r_cycle,
+		      r_fpmv.valid, r_fp5.valid, w_dv_ack, r_fp2.valid, w_iss_is_dv);
+	     $stop;
+	  end
+     end // always_ff@ (negedge clk)
+`endif
 
    // ---- FP completion -> ROB port 2 ----
    always_ff@(posedge clk)
@@ -2485,27 +2314,27 @@ module exec(clk, m68k_mode,
 	if(reset)
 	  complete_valid_2 <= 1'b0;
 	else
-	  /* NOT gated by !ds_done: an in-flight FP op must be allowed to COMPLETE during
-	   * EXCEPTION_DRAIN (ds_done held high the whole drain) so it clears its
-	   * r_rob_inflight bit -- otherwise the drain's r_rob_inflight==0 exit never fires
-	   * and the machine deadlocks. */
-	  complete_valid_2 <= (w_fpu_result_valid || w_fpu_fcr_valid || r_cvt_valid || w_fdiv_complete);
+	  /* NOT gated by !ds_done: an in-flight FP op must COMPLETE during
+	   * EXCEPTION_DRAIN (see r_fp1) */
+	  complete_valid_2 <= w_fp_done.valid;
      end
    always_ff@(posedge clk)
      begin
-	/* port-2 source mux: fpu arith/compare, else the single-cycle convert.
-	 * r_fp_wb_bitvec guarantees these never assert in the same cycle. */
-	complete_bundle_2.rob_ptr <= w_fdiv_complete ? w_fdiv_rob_ptr : (w_fpu_result_valid || w_fpu_fcr_valid) ? w_fpu_rob_ptr : r_cvt_rob;
+	complete_bundle_2.rob_ptr <= w_fp_done.rob_ptr;
 	complete_bundle_2.complete <= 1'b1;
-	complete_bundle_2.faulted <= w_fp_fault;   
+	complete_bundle_2.faulted <= 1'b0;
 	complete_bundle_2.restart_pc <= 'd0;
 	complete_bundle_2.is_ii <= 1'b0;
 	complete_bundle_2.take_br <= 1'b0;
 	complete_bundle_2.br_go <= 1'b0;
 	complete_bundle_2.overflow <= 1'b0;
 	complete_bundle_2.trap <= 1'b0;
-	complete_bundle_2.fp_flags <= {w_fp_cmpl_denorm, w_fp_cmpl_fflags};
-	complete_bundle_2.data <= w_fdiv_complete ? w_fdiv_y : (w_fpu_result_valid || w_fpu_fcr_valid) ? w_fpu_result : r_cvt_result;
+	complete_bundle_2.fp_flags.post <= w_fp_done.post;
+	complete_bundle_2.fp_flags.sets_fpsr <= w_fp_done.sets_fpsr;
+	complete_bundle_2.fp_flags.sets_fflags <= w_fp_done.sets_fflags;
+	complete_bundle_2.fp_flags.cc <= w_fpu_cc;
+	complete_bundle_2.fp_flags.exc <= w_fpu_exc;
+	complete_bundle_2.data <= 'd0;   /* (an FP result stays in its register file) */
 	complete_bundle_2.fwd_sel <= 2'b00;   /* FP/convert port: no int srcA mux */
 	complete_bundle_2.fwd_selB <= 2'b00;
 	complete_bundle_2.srcB_val <= 32'd0;
@@ -2640,6 +2469,50 @@ module exec(clk, m68k_mode,
    wire 	w_csr_wr = w_u_exec & (int_uop.op == U_CSR) & ((int_uop.uisa_op == uisa_pkg::UISA_CSRW) |
 								  (int_uop.uisa_op == uisa_pkg::UISA_CSRS) |
 								  (int_uop.uisa_op == uisa_pkg::UISA_CSRC));
+   /* The FPSR (CSR 0x21) and fflags (0x23, laid out as the FPSR's exception
+    * byte) after a retired FP op.  An instruction replaces the condition codes and
+    * the exception byte and ORs the accrued exceptions, as the 68881 does; fexc
+    * posts fflags, and keeps the condition codes.
+    *	exceptions: BSUN 15, SNAN 14, OPERR 13, OVFL 12, UNFL 11, DZ 10, INEX2 9,
+    *	INEX1 8; accrued: IOP 7, OVFL 6, UNFL 5, DZ 4, INEX 3 */
+   function automatic logic [31:0] fpsr_after(input logic [31:0] fpsr, input logic [31:0] fflags,
+					      input logic valid, input fp_flags_t f);
+      logic [7:0] x;
+      logic [4:0] a;
+      begin
+	 x = f.post ? fflags[15:8] : {1'b0, f.exc, 1'b0};
+	 a = {x[7] | x[6] | x[5], x[4], x[3] & x[1], x[2], x[4] | x[1] | x[0]};
+	 fpsr_after = !(valid & (f.post | f.sets_fpsr)) ? fpsr :
+		      {fpsr[31:28], (f.post ? fpsr[27:24] : f.cc), fpsr[23:16], x, fpsr[7:3] | a, fpsr[2:0]};
+      end
+   endfunction // fpsr_after
+   function automatic logic [31:0] fflags_after(input logic [31:0] fflags, input logic valid, input fp_flags_t f);
+      begin
+	 fflags_after = (valid & f.sets_fflags) ? {17'd0, f.exc, 9'd0} : fflags;
+      end
+   endfunction // fflags_after
+   logic      r_fpret0_v, r_fpret1_v;
+   fp_flags_t r_fpret0, r_fpret1;
+   /* one that is a whole 68k instruction's effect also sets FPIAR and fpused */
+   wire	      w_fpret0_insn = fp_ret_valid & (fp_ret_flags.post | fp_ret_flags.sets_fpsr);
+   wire	      w_fpret1_insn = fp_ret_two_valid & (fp_ret_two_flags.post | fp_ret_two_flags.sets_fpsr);
+   logic      r_fpret_insn;
+   logic [31:0] r_fpret_iar;
+   always_ff@(posedge clk)
+     begin
+	r_fpret0_v <= !reset & fp_ret_valid;
+	r_fpret1_v <= !reset & fp_ret_two_valid;
+	r_fpret0 <= fp_ret_flags;
+	r_fpret1 <= fp_ret_two_flags;
+	r_fpret_insn <= !reset & (w_fpret0_insn | w_fpret1_insn);
+	r_fpret_iar <= w_fpret1_insn ? fp_ret_two_pc : fp_ret_pc;
+     end // always_ff@ (posedge clk)
+   wire        w_fpret_any = r_fpret0_v | r_fpret1_v;
+   wire [31:0] w_fpsr_0 = fpsr_after(r_csr[8'h21], r_csr[8'h23], r_fpret0_v, r_fpret0);
+   wire [31:0] w_fflags_0 = fflags_after(r_csr[8'h23], r_fpret0_v, r_fpret0);
+   wire [31:0] w_fpsr_new = fpsr_after(w_fpsr_0, w_fflags_0, r_fpret1_v, r_fpret1);
+   wire [31:0] w_fflags_new = fflags_after(w_fflags_0, r_fpret1_v, r_fpret1);
+
    generate
       for(genvar i = 0; i < 256; i = i + 1)
 	begin : csr_file
@@ -2666,12 +2539,16 @@ module exec(clk, m68k_mode,
 		  begin
 		     r_csr[i] <= w_csr_new;
 		  end
-		else if(core_fflags_we && (i == 'h23))
+		else if(w_fpret_any && ((i == 'h21) || (i == 'h23)))
 		  begin
-		     /* FP1: fflags, the IEEE flags ({NV,DZ,OF,UF,NX}, the units'
-		      * order) the retiring FP ops raised (core.sv core_fflags).  A
-		      * csrw (serializing) never retires beside an FP op */
-		     r_csr[i] <= r_csr[i] | {27'd0, core_fflags};
+		     /* the FP ops that retired.  A csrw (serializing) never
+		      * retires beside one */
+		     r_csr[i] <= (i == 'h21) ? w_fpsr_new : w_fflags_new;
+		  end
+		else if(r_fpret_insn && ((i == 'h22) || (i == 'h24)))
+		  begin
+		     /* FPIAR and fpused, from an op that set the FPSR */
+		     r_csr[i] <= (i == 'h22) ? r_fpret_iar : 32'd1;
 		  end
 		else if(g_fault_wr.valid && ((i == 'h41) || (i == 'h48)))
 		  begin
@@ -2704,6 +2581,20 @@ module exec(clk, m68k_mode,
 	     rtl_csr_wr(32'(w_csr_idx), int'(w_csr_new));
 	  end
      end
+   /* ... and of the FPSR, FPIAR and fpused after each retirement slot of this cycle, ahead of
+    * the register (r_fpret*) */
+   import "DPI-C" function void rtl_fpsr_ret(input int v0, input int v1, input int insn0, input int insn1, input int pc0, input int pc1);
+   wire [31:0] w_chk_fpsr0 = fpsr_after(w_fpsr_new, w_fflags_new, fp_ret_valid, fp_ret_flags);
+   wire [31:0] w_chk_fflags0 = fflags_after(w_fflags_new, fp_ret_valid, fp_ret_flags);
+   wire [31:0] w_chk_fpsr1 = fpsr_after(w_chk_fpsr0, w_chk_fflags0, fp_ret_two_valid, fp_ret_two_flags);
+   always_ff@(posedge clk)
+     begin
+	if(!reset && (fp_ret_valid | fp_ret_two_valid))
+	  begin
+	     rtl_fpsr_ret(int'(w_chk_fpsr0), int'(w_chk_fpsr1), {31'd0, w_fpret0_insn}, {31'd0, w_fpret1_insn},
+			  int'(fp_ret_pc), int'(fp_ret_two_pc));
+	  end
+     end // always_ff@ (posedge clk)
 `endif
 
    assign rsto = r_csr[8'h25][0];
@@ -2722,8 +2613,8 @@ module exec(clk, m68k_mode,
    assign g_mmu_regs.dtt1 = r_csr[8'h08];
    assign g_mmu_regs.urp = r_csr[8'h0a];
    assign g_mmu_regs.srp = r_csr[8'h0b];
-   /* FP1: the FPCR's rounding mode in the units' encoding (above) */
-   assign w_fpcr_rm = {r_csr[8'h20][5], r_csr[8'h20][5] ^ r_csr[8'h20][4]};
+   assign w_fpcr_rm = r_csr[8'h20][5:4];
+   assign w_fpcr_prec = r_csr[8'h20][7:6];
    wire 	w_tlbflush = w_u_exec & (int_uop.op == U_CSR) & (int_uop.uisa_op == uisa_pkg::UISA_TLBFLUSH);
    wire 	w_mmu_csr_wr = w_csr_wr & (((w_csr_idx >= 8'h04) & (w_csr_idx <= 8'h08)) |
 					   (w_csr_idx == 8'h0a) | (w_csr_idx == 8'h0b));
@@ -3785,9 +3676,8 @@ module exec(clk, m68k_mode,
 	t_mem_tail.rob_ptr = mem_uq.rob_ptr;
 	t_mem_tail.dst_valid = 1'b0;
 	t_mem_tail.fp_dst = 1'b0;
-	t_mem_tail.fp_merge = 1'b0;
-	t_mem_tail.fp_hi = 1'b0;
-	t_mem_tail.fp_pres = 32'd0;
+	t_mem_tail.fp_fmt = mem_uq.jmp_imm[1:0];
+	t_mem_tail.fp_hi = 48'd0;
 	t_mem_tail.dst_ptr = mem_uq.dst;
 	t_mem_tail.is_store = 1'b0;
 	t_mem_tail.is_atomic = 1'b0;
@@ -3894,16 +3784,19 @@ module exec(clk, m68k_mode,
 	    end
 	  FSET:
 	    begin
-	       /* FP1 fsethi / fsetlo (uisa_uop.sv): the integer srcA into the
-		* jmp_imm[0] half of the FP pair (high when set), the other half
-		* kept from the old pair (srcB).  A MEM_MOV: the l1d echoes the data, no access */
+	       /* an FP register from integer ones (uisa_uop.sv): a MEM_MOV, the l1d
+		* echoes {fp_hi, addr}, no access; fpu80_ld.sv then makes the
+		* register's value of it, in the format jmp_imm[1:0].
+		*	fsethi		{rs1[31:16], rs2, 0}
+		*	fsetlo		{the old value's upper bits, rs1}
+		*	fcvt.x.l/.s	{x, rs1, x};  fcvt.x.d {x, rs1, rs2} */
 	       t_mem_tail.op = MEM_MOV;
-	       t_mem_tail.addr = `REQ_ADDR_WIDTH'(t_mem_srcA);
+	       t_mem_tail.addr = mem_uq.jmp_imm[2] ? `REQ_ADDR_WIDTH'(t_mem_srcA) :
+				 (mem_uq.jmp_imm[1:0] == 2'd0) ? 'd0 : `REQ_ADDR_WIDTH'(t_mem_srcC);
+	       t_mem_tail.fp_hi = mem_uq.jmp_imm[2] ? r_fp_rd_srcB[79:32] :
+				  (mem_uq.jmp_imm[1:0] == 2'd0) ? {t_mem_srcA[31:16], t_mem_srcC} : {16'd0, t_mem_srcA};
 	       t_mem_tail.dst_valid = 1'b1;
 	       t_mem_tail.fp_dst = 1'b1;
-	       t_mem_tail.fp_merge = 1'b1;
-	       t_mem_tail.fp_hi = mem_uq.jmp_imm[0];
-	       t_mem_tail.fp_pres = mem_uq.jmp_imm[0] ? r_fp_rd_srcB[31:0] : r_fp_rd_srcB[63:32];
 	       t_mem_tail.cached = 1'b1;
 	       t_mem_tail.mapped = 1'b0;
 	       t_mem_tail.guest = 1'b0;
@@ -3913,10 +3806,12 @@ module exec(clk, m68k_mode,
 	    end
 	  FGET:
 	    begin
-	       /* FP1 fgethi / fgetlo: a half of the FP pair (srcB) to the
-		* integer rd, echoed as a MEM_MOV */
+	       /* a word of an FP register (srcB) to the integer rd, echoed as a
+		* MEM_MOV: fgetlo 0, fgethi 1, fgetex 2 */
 	       t_mem_tail.op = MEM_MOV;
-	       t_mem_tail.addr = mem_uq.jmp_imm[0] ? `REQ_ADDR_WIDTH'(r_fp_rd_srcB[63:32]) : `REQ_ADDR_WIDTH'(r_fp_rd_srcB[31:0]);
+	       t_mem_tail.addr = (mem_uq.jmp_imm[1:0] == 2'd0) ? `REQ_ADDR_WIDTH'(r_fp_rd_srcB[31:0]) :
+				 (mem_uq.jmp_imm[1:0] == 2'd1) ? `REQ_ADDR_WIDTH'(r_fp_rd_srcB[63:32]) :
+				 `REQ_ADDR_WIDTH'({r_fp_rd_srcB[79:64], 16'd0});
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
 	       t_mem_tail.cached = 1'b1;
 	       t_mem_tail.mapped = 1'b0;
@@ -4275,7 +4170,7 @@ module exec(clk, m68k_mode,
      end
 
    /* icc versions in flight: set when the writer enters the uop queue, cleared
-    * at its writeback (as the FCR versions) */
+    * at its writeback */
    always_comb
      begin
 	n_icc_inflight = r_icc_inflight;
@@ -4814,12 +4709,8 @@ module exec(clk, m68k_mode,
 	       $display("[STALEEXEC] cyc=%0d MUL complete rob=%0d ep=%0d cur=%0d", r_cycle, t_rob_ptr_out, r_dbg_ep[t_rob_ptr_out], clear_cnt);
 	     if(t_div_complete && (r_dbg_ep[t_div_rob_ptr_out] != clear_cnt))
 	       $display("[STALEEXEC] cyc=%0d DIV complete rob=%0d ep=%0d cur=%0d", r_cycle, t_div_rob_ptr_out, r_dbg_ep[t_div_rob_ptr_out], clear_cnt);
-	     if((w_fpu_result_valid || w_fpu_fcr_valid) && (r_dbg_ep[w_fpu_rob_ptr] != clear_cnt))
-	       $display("[STALEEXEC] cyc=%0d FPU complete rob=%0d ep=%0d cur=%0d", r_cycle, w_fpu_rob_ptr, r_dbg_ep[w_fpu_rob_ptr], clear_cnt);
-	     if(r_cvt_valid && (r_dbg_ep[r_cvt_rob] != clear_cnt))
-	       $display("[STALEEXEC] cyc=%0d CVT complete rob=%0d ep=%0d cur=%0d", r_cycle, r_cvt_rob, r_dbg_ep[r_cvt_rob], clear_cnt);
-	     if(w_fdiv_complete && (r_dbg_ep[w_fdiv_rob_ptr] != clear_cnt))
-	       $display("[STALEEXEC] cyc=%0d FDIV complete rob=%0d ep=%0d cur=%0d", r_cycle, w_fdiv_rob_ptr, r_dbg_ep[w_fdiv_rob_ptr], clear_cnt);
+	     if(w_fp_done.valid && (r_dbg_ep[w_fp_done.rob_ptr] != clear_cnt))
+	       $display("[STALEEXEC] cyc=%0d FP complete rob=%0d ep=%0d cur=%0d", r_cycle, w_fp_done.rob_ptr, r_dbg_ep[w_fp_done.rob_ptr], clear_cnt);
 	     if(r_sd_go && (r_dbg_ep[r_sd_rob] != clear_cnt))
 	       $display("[STALEEXEC] cyc=%0d SD capture rob=%0d ep=%0d cur=%0d", r_cycle, r_sd_rob, r_dbg_ep[r_sd_rob], clear_cnt);
 	     if(mem_rsp_valid && (r_dbg_ep[mem_rsp_rob_ptr] != clear_cnt))

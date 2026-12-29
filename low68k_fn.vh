@@ -106,3 +106,16 @@
 					  input logic [5:0] x1, input logic [5:0] x2);
       xreg_of = (sel == 3'd5) ? x1 : (sel == 3'd6) ? x2 : pla_reg(sel, c, o);
    endfunction
+
+`include "pla68k_fpop.vh"
+   /* an FPU variant's op for its row's fadd.r (f: {valid, one operand, op});
+    * a one-operand op's source is the row's rs2 */
+   function automatic pla_uop_t fpop_sub(input pla_uop_t u, input logic [11:0] f);
+      pla_uop_t t;
+      logic hit;
+      hit = f[11] && !u.idx && (u.op == 10'(UISA_FADD_R));
+      t = u;
+      t.op = hit ? f[9:0] : u.op;
+      t.rs1 = (hit && f[10]) ? u.rs2 : u.rs1;
+      fpop_sub = t;
+   endfunction // fpop_sub
