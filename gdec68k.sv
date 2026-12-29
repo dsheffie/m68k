@@ -42,8 +42,9 @@
  *   out.inc    N6b: not known only because the opword's flow depends on its
  *              extension words, the length otherwise settled: an XSEL
  *              opword low68k may resolve
- *   out.fixed  N8g: the length ROM's length is the opword's whatever its
- *              extension words (not inc), even with the window short of it
+ *   out.fixed  N8g: the length ROM gives the opword's length (inc or not:
+ *              the word that selects an inc opword's flow leaves it as it
+ *              is), even with the window short of it
  *   out.blen   N8k: the brief length (without full-format words'
  *              displacements)
  *   out.map    the opword's PLA map entry (pla68k_map.hex), read with the
@@ -172,7 +173,7 @@ module gdec68k(input logic clk,
 		 !t_rsvd && ((t_sx ? t_soff : t_doff) == t_blen - 6'd2) && (t_len <= 6'd10);
 	out.fpla = t_fpla;
 	out.known = (!t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22)) || t_xpla;
-	out.fixed = !t_inc && (t_blen != 6'd0) && (t_len <= 6'd22);
+	out.fixed = (t_blen != 6'd0) && (t_len <= 6'd22);
 	out.blen = t_blen[4:0];
 	out.full = t_full;
 	out.len = t_len[4:0];

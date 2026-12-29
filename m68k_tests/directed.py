@@ -3114,6 +3114,52 @@ def t_fe_cut():
     return c
 
 
+# opwords whose flow the next word selects (gdec68k's inc): each with operands
+# in d1, d2, fp0, fp1 or at a0
+INC_OPS = [
+    [0xf200, 0x00a2], [0xf200, 0x0018], [0xf201, 0x6080], [0xf201, 0x4080],   # FADD.X, FABS.X, FMOVE.L FP1,D1, FMOVE.L D1,FP1
+    [0xf210, 0x44a2], [0xf228, 0x44a2, 0x0010], [0xf228, 0x6480, 0x0010],     # FADD.S (a0) and d16(a0), FMOVE.S FP1,d16(a0)
+    [0x4c01, 0x2000], [0x4c01, 0x2c03], [0x4c28, 0x2000, 0x0010],             # MULU.L, MULS.L (64 bits), MULU.L d16(a0)
+    [0x4c41, 0x2002], [0x4c41, 0x2003],                                       # DIVU.L
+    [0xe9c1, 0x2108], [0xefc1, 0x2108], [0xe9e8, 0x2108, 0x0010], [0xefe8, 0x2108, 0x0010],   # BFEXTU, BFINS
+    [0x04d0, 0x2000], [0x0e90, 0x2000], [0xf620, 0x9000],                     # CMP2.L, MOVES.L, MOVE16
+]
+
+
+def t_fe_cut_inc():
+    """t_fe_cut for the opwords whose flow the next word selects: that word is
+    a BRA.S, entered in turn there and at the opword"""
+    c = setup_regs()
+    ops = [0x4c28, 0x4c68, 0xe9e8, 0xefe8, 0xf228]   # MULU.L, DIVU.L, BFEXTU, BFINS, FMOVE.L FP0 with d16(a0)
+    for k in range(40):
+        c += [move("w", imm(15, "w"), Dn(5)), move("l", imm(0x12345, "l"), d16(16, 0)),   # (no divide by 0)
+              bra_l("ci%d" % k, "w"), Align(16), Label("ci%d" % k), bit_i("btst", 0, Dn(5)), bcc("ne", "cn%d" % k, "w")]
+        c += [divu(imm(1, "w"), 4)] * 6 + [nop()] * (6 + k // 5)
+        c += [[ops[k % 5]], Label("cn%d" % k), [0x6004, 0x0010], addq("l", 1, Dn(3)),
+              addq("l", 1, Dn(2)), dbcc("f", 5, "ci%d" % k)]
+    return c
+
+
+def t_fe_cut_smc():
+    """code rewritten in place (t_smc's contract) where the predictor still has
+    the old code's RTS: at each word but the last of each INC_OPS instruction,
+    from several parcels of a line.  The fetched block ends inside the new
+    instruction, and the front end must drop the prediction"""
+    c = setup_regs()
+    n = 0
+    for op in INC_OPS:
+        for j in range(len(op) - 1):
+            for k in range(3):
+                f = "cs%d" % n
+                c += [moveq(9, 1), bra_l(f + "go", "w"), Align(16)] + [nop()] * ((3 * n) % 8) + [Label(f)]
+                c += [op, nop(), rts(), Label(f + "go"), lea_pc(f, 3)]
+                c += [move("w", imm(0x4e75, "w"), d16(2 * j, 3)), cpush("bc", "all")]
+                c += [jsr(d16(2 * j, 3))] * 3
+                c += [move("w", imm(op[j], "w"), d16(2 * j, 3)), cpush("bc", "all"), jsr(ind(3)), jsr(ind(3))]
+                n += 1
+    return c
+
+
 def t_fe_odd():
     """fetch at an odd address, on the wrong path only (ptr68k's odd stop):
     48 cold BNE.S, always taken, each behind a divide; the fall-through is a
@@ -4962,6 +5008,8 @@ TESTS = {
     "q8_fp_restore": ("halt", t_q8_fp_restore, {"_q800": "fprestore", "_restore": RS_CKPT, "_console": r"DONE",
                                                   "_q800sim": {"re": r"((?: \w+)+)\r\nDONE", "until": "DONE"}}),
     "fe_cut": ("halt", t_fe_cut, {"det_cut": (">=", 8)}),
+    "fe_cut_inc": ("halt", t_fe_cut_inc, {}),
+    "fe_cut_smc": ("halt", t_fe_cut_smc, {}),
     "fe_odd": ("halt", t_fe_odd, {"det_odd": (">=", 8)}),
     "unc_wrongpath": ("halt", t_unc_wrongpath, {"reruns": 0, "dev_reads": 1, "dev_writes": 0, "mis": (">=", 8)}),
 }
