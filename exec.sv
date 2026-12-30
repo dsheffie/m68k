@@ -2122,6 +2122,8 @@ module exec(clk, m68k_mode,
 						(r_fp_iss_uop.op == FP_COND));
    wire        w_head_is_dv = (fp_uq.op == FP_DIVSQ);
    wire        w_head_is_cond = (fp_uq.op == FP_COND);
+   /* (condition 0, f, reads no codes: FMOVEM's, and FNOP) */
+   wire        w_head_reads_cc = w_head_is_cond & (fp_uq.srcA[4:0] != 5'd0);
    wire        w_head_is_mv = (fp_uq.op == FP_MOV) | (fp_uq.op == FP_EXC) | w_head_is_cond;
    /* the head writes the FPSR's condition codes */
    wire        w_head_sets_cc = (fp_uq.op == FP_DIVSQ) | ((fp_uq.op == FP_PIPE) & (fp_uq.imm[6:0] < 7'd60));
@@ -2374,7 +2376,7 @@ module exec(clk, m68k_mode,
    always_comb
      begin
 	t_pop_fp_uq = !t_fp_uq_empty && !t_flash_clear && w_fp_srcA_rdy && w_fp_srcB_rdy &&
-		      !(w_head_is_cond & (r_fpcc_n != 'd0)) &&
+		      !(w_head_reads_cc & (r_fpcc_n != 'd0)) &&
 		      (w_head_is_dv ? (w_dv_ready & !w_iss_is_dv) :
 		       w_head_is_mv ? !r_fp_wb_bitvec[2] : !r_fp_wb_bitvec[`FPU_LAT+1]);
      end
@@ -2424,7 +2426,7 @@ module exec(clk, m68k_mode,
     * condition codes may be in flight, counted here from the pipeline itself */
    always_ff@(negedge clk)
      begin
-	if(!reset & r_fp_iss_valid & (r_fp_iss_uop.op == FP_COND) &
+	if(!reset & r_fp_iss_valid & (r_fp_iss_uop.op == FP_COND) & (r_fp_iss_uop.srcA[4:0] != 5'd0) &
 	   ((r_fp1.valid & r_fp1.sets_fpsr) | (r_fp2.valid & r_fp2.sets_fpsr) | (r_fp3.valid & r_fp3.sets_fpsr) |
 	    (r_fp4.valid & r_fp4.sets_fpsr) | (r_fp5.valid & r_fp5.sets_fpsr) | !w_dv_ready | w_dv_done))
 	  begin

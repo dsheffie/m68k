@@ -3278,6 +3278,8 @@ module core(clk,
 			 else
 			   begin
 			      t_retire = 1'b1;
+			      /* (an FP uop's flags: ACTIVE's rule) */
+			      t_fp_ret_valid = t_rob_head.fp_set_flags;
 			   end
 		      end
 		 end

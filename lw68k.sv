@@ -12,15 +12,15 @@
  * cycle from its own copy of the row ROMs (registered: block RAM), then
  * makes low68k's passes over the rows one row a cycle:
  *   RD    the row (pla_sub, or the XSEL row), scan_full's offsets, gpushr;
- *   IMM   the immediate and index word at the row's adjusted offset;
- *   SCAN  the fold source (a gpcaddi this flow set) and from_sp;
- *   DROP  a folded gpcaddi of a temp nothing else reads;
+ *   IMM   the immediate and index word at the row's adjusted offset, and
+ *         the fold source (a gpcaddi this flow set) and from_sp;
+ *   DROP  a folded gpcaddi of a temp nothing else reads (only when one is);
  *   EXP   the row's slots (lower_idx's forms), one lane a cycle out.
  * Then done holds the verdict (lok, lmulti) and the lanes for d_pc until
  * the next start or a flush.  Its flows keep their base updates' addis (no S7
  * fold), as the long-flow engine's do.
  *
- * The rare path's cycles: a 14-row flow is about 4 x 14 + 16 cycles. */
+ * About 3 cycles a row. */
 module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s_xd, s_xreg, s_xreg2, s_xfop,
 	     busy, done, d_pc, lok, lmulti, n, u);
    input logic clk;
@@ -61,7 +61,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    initial $readmemh(`PLA_FROWS_HEX, rows);
    initial $readmemh(`PLA_XROWS_HEX, xrows);
 
-   typedef enum logic [2:0] {S_IDLE, S_RD, S_IMM, S_SCAN, S_DROP, S_EXP, S_DONE} st_t;
+   typedef enum logic [2:0] {S_IDLE, S_RD, S_IMM, S_DROP, S_EXP, S_DONE} st_t;
 
    st_t r_st, n_st;
    logic [3:0] r_k, n_k;                 /* the row */
@@ -90,6 +90,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    logic [3:0] r_fj[NI], n_fj[NI];       /* (fold_src) */
    logic r_fsp[NI], n_fsp[NI];
    logic r_drop[NI], n_drop[NI];
+   logic r_fany, n_fany;                 /* a row folds one (else no DROP pass) */
    /* scan_full */
    logic [1:0] r_fn, n_fn;
    logic [4:0] r_fo[2], n_fo[2], r_fb[2], n_fb[2];
@@ -110,7 +111,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
    logic t_sbad;
    logic [2:0] t_scls;
    logic [2:0] t_nm;
-   logic t_nmv;
+   logic t_nmv, t_more;
 
    assign busy = (r_st != S_IDLE) && (r_st != S_DONE);
    assign done = (r_st == S_DONE);
@@ -309,10 +310,12 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	/* the row's next valid slot at or after r_m */
 	t_nmv = 1'b0;
 	t_nm = 3'd0;
+	t_more = 1'b0;
 	for(int m = 4; m >= 0; m--)
 	  begin
 	     if((3'(m) >= r_m) && t_s[m].v)
 	       begin
+		  t_more = t_nmv;   /* (one after it, already seen) */
 		  t_nmv = 1'b1;
 		  t_nm = 3'(m);
 	       end
@@ -361,6 +364,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	n_fj = r_fj;
 	n_fsp = r_fsp;
 	n_drop = r_drop;
+	n_fany = r_fany;
 	n_fn = r_fn;
 	n_fo = r_fo;
 	n_fb = r_fb;
@@ -493,15 +497,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 		 begin
 		    n_imm[k] = n_imm[k] + {30'd0, r_w[10:9]};
 		 end
-	       n_k = r_k + 4'd1;
-	       if(r_k + 4'd1 == r_len)
-		 begin
-		    n_k = 4'd0;
-		    n_st = S_SCAN;
-		 end
-	    end
-	  S_SCAN:
-	    begin
+	       /* SCAN, beside it: the rows (RD) are all in */
 	       n_fv[k] = 1'b0;
 	       n_fj[k] = 4'd0;
 	       n_fsp[k] = 1'b0;
@@ -529,11 +525,12 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 		 begin
 		    n_bad = 1'b1;   /* a branch that is not the last uop */
 		 end
+	       n_fany = r_fany || n_fv[k];
 	       n_k = r_k + 4'd1;
 	       if(r_k + 4'd1 == r_len)
 		 begin
 		    n_k = 4'd0;
-		    n_st = S_DROP;
+		    n_st = n_fany ? S_DROP : S_EXP;
 		 end
 	    end
 	  S_DROP:
@@ -591,7 +588,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 		    n_nst = r_nst + (at.is_store ? 6'd1 : 6'd0);
 		    n_m = t_nm + 3'd1;
 		 end
-	       if(!t_nmv || (t_nm == 3'd4))
+	       if(!t_more)
 		 begin
 		    n_m = 3'd0;
 		    n_k = r_k + 4'd1;
@@ -639,6 +636,11 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	     n_fextra = 6'd0;
 	     n_resv = 1'b0;
 	     n_push = 1'b0;
+	     n_fany = 1'b0;
+	     for(int i = 0; i < NI; i++)
+	       begin
+		  n_drop[i] = 1'b0;
+	       end
 	     n_bad = 1'b0;
 	     n_stored = 1'b0;
 	     n_cls = BC_NONE;
@@ -694,6 +696,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	r_fj <= n_fj;
 	r_fsp <= n_fsp;
 	r_drop <= n_drop;
+	r_fany <= n_fany;
 	r_fn <= n_fn;
 	r_fo <= n_fo;
 	r_fb <= n_fb;

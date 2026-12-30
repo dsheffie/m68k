@@ -672,6 +672,12 @@ module fe(clk,
    logic 	 w_ltake, w_lf_busy, w_lf_busy_n;
    logic [1:0] 	 w_lf_np, w_lf_go;
    fe_lane_t 	 w_lf_lanes[2][4];
+   /* MOVEM's unit (lf68k) and FMOVEM's (lx68k) share the hand port (w_lf_*):
+    * one is busy at a time */
+   logic 	 w_fmhere, w_fmxst, w_fmtake, w_wktake, w_lx_wbusy, w_mm_busy, w_mm_busy_n, w_lx_busy, w_lx_busy_n, w_lx_v;
+   logic [1:0] 	 w_mm_np;
+   fe_lane_t 	 w_mm_lanes[2][4], w_lx_lanes[4];
+   logic [2:0] 	 w_mm_plen[2], w_lx_plen;
    logic [2:0] 	 w_lf_plen[2];
    logic [2:0] 	 w_occ_free;
    pla_rec_t 	 w_dt_rec;
@@ -2450,18 +2456,35 @@ module fe(clk,
 `ifdef PLA_ONLY
 	w_ltake = 1'b0;
 `endif
+	/* FMOVEM.X with its list in the instruction, not indexed, and FMOVE.X
+	 * to memory (lx68k); an MA re-run goes as every other form does */
+	w_fmxst = (w_lw_w[15:10] == 6'b011010);
+	w_fmhere = w_gd_v && w_gd_inc && ((w_rc_op & 16'hffc0) == 16'hf200) && !w_mahere &&
+		   (((w_lw_w[15:14] == 2'b11) && !w_lw_w[11] && (w_lw_w[7:0] != 8'd0)) || w_fmxst) &&
+		   ((w_rc_op[5:3] == 3'd2) || (w_rc_op[5:3] == 3'd5) || (w_rc_op[5:3] == (w_lw_w[13] ? 3'd4 : 3'd3)) ||
+		    (w_fmxst && (w_rc_op[5:3] == 3'd3)) ||
+		    ((w_rc_op[5:3] == 3'd7) && (w_rc_op[2:0] <= (w_lw_w[13] ? 3'd1 : 3'd2))));
+	w_fmtake = m68k_mode && w_fmhere && (r_al_n >= w_gd_len) && (r_h2_own == 7'd0) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy &&
+		   !w_ipend && !w_ashere && !w_lfe_busy;
+`ifdef PLA_ONLY
+	w_fmhere = 1'b0;
+	w_fmtake = 1'b0;
+`endif
 	/* N8i: the engine's 68k take: an MA re-run's flow, or a flow low68k
 	 * lowers that is more than one ICQ instruction (or more than two
 	 * pieces) */
 	w_etake = m68k_mode && w_gd_v && w_gd_known2 && ((w_gd_route2 == 2'd0) || (w_gd_route2 == 2'd1)) &&
 		  ((w_gd_map.kind == 3'd1) || w_lw_xsel) && w_wk_here && w_wk_lok && r_lw_lok && (r_lw_lok_pc == r_gd_pc2) &&
 		  (r_al_n >= w_gd_len) && (w_mahere || (!w_gd_pla && w_lw_rdy && !w_lw_ok && !w_ltake)) && (r_h2_own == 7'd0) && (w_hn == 2'd0) && !w_h2_rs &&
-		  !w_lf_busy && !w_lfe_busy && !w_ipend && !w_ashere && !w_ucand && !w_h2_take && !w_stake &&
+		  !w_lf_busy && !w_lfe_busy && !w_ipend && !w_ashere && !w_ucand && !w_h2_take && !w_stake && !w_fmhere &&
 		  !((w_rc_op & 16'hfb80) == 16'h4880);
 `ifdef PLA_ONLY
 	w_etake = 1'b0;
 `endif
-	w_take = w_h2_take || w_stake || w_ltake || w_etake;
+	/* a walked flow of one ICQ instruction, not to be split: lx68k hands it
+	 * as it is */
+	w_wktake = w_etake && !w_mahere && !w_wk_lmulti && (w_vf_cls == 3'd0);
+	w_take = w_h2_take || w_stake || w_ltake || w_etake || w_fmtake;
 	/* N7a: an exception decode raises (route out, class trap, the vector
 	 * ROM's vector), steered to its handler when the cache has it */
 	w_dxtake = m68k_mode && !w_rq_full && w_gd_v && w_gd_known && (w_gd_route == 2'd3) && (w_gd_cls == 4'd9) && (dvec_rom[w_rc_op] != 8'd0) &&
@@ -2496,7 +2519,7 @@ module fe(clk,
 	w_e1take = m68k_mode && !w_rq_full && w_gd_v && w_gd_known2 && (w_gd_route2 == 2'd2) &&
 		   (w_gd_mce_v || w_rte || (w_gd_inc && w_lw_xdef)) && (r_h2_own == 7'd0) &&
 		   w_al10 && (w_occ_free >= 3'd2) && (w_hn == 2'd0) && !w_h2_rs && !w_lf_busy &&
-		   !w_ipend && !w_ashere && !w_lfe_busy;
+		   !w_ipend && !w_ashere && !w_lfe_busy && !w_fmhere;
 `ifdef PLA_ONLY
 	w_e1take = 1'b0;
 `endif
@@ -2521,13 +2544,14 @@ module fe(clk,
 	 * W0: an inc opword's default routine too, whose length gdec68k now sizes) */
 	w_mnpc = (w_gd_full && (w_utake || w_ztake || (w_e1take && w_gd_inc))) ? r_gd_pc2 + {27'd0, w_gd_blen} : w_rc_npc;
 	/* N8g: the drop (no take this cycle) */
-	w_ecand = ((w_gd_route2 == 2'd2) && (w_gd_mce_v || w_rte || (w_gd_inc && w_lw_xdef))) || w_ucand ||
+	w_ecand = ((w_gd_route2 == 2'd2) && !w_fmhere && (w_gd_mce_v || w_rte || (w_gd_inc && w_lw_xdef))) || w_ucand ||
 		  (w_ashere && !r_as_acc);
 	/* (the length ROM's fixed length; a routine entry the ROM says, RTE, the
-	 * uncached move, the zero-divide assist need 10 bytes) */
+	 * uncached move, the zero-divide assist need 10 bytes.  An inc opword's
+	 * next word selects a flow or the routine: w_ecand, once low68k says) */
 	w_drop = m68k_mode && w_gd_v && r_al_taken_end && !r_al_fault_end &&
 		 ((w_gd_fixed && (r_al_n < w_gd_len)) ||
-		  ((((w_gd_route == 2'd2) && (w_gd_mce_v || w_rte)) || w_ucand || (w_ashere && !r_as_acc) || w_ecand) &&
+		  ((((w_gd_route == 2'd2) && !w_gd_inc && (w_gd_mce_v || w_rte)) || w_ucand || (w_ashere && !r_as_acc) || w_ecand) &&
 		   (r_al_n < 5'd10))) && (r_h2_own == 7'd0) && (w_hn == 2'd0) &&
 		 !w_h2_rs && !w_lf_busy && !w_ipend && !(w_ashere && r_as_acc) && !w_take && !w_mtake && !w_xtake && !w_rq_full;
 	w_drop_k = ({1'b0, r_al_n} <= r_al_n0) ? 2'd0 : ({1'b0, r_al_n} <= r_al_n0 + r_al_n1) ? 2'd1 : 2'd2;
@@ -2992,9 +3016,9 @@ module fe(clk,
 		      (w_lw_xsel && ((w_lw_rdy && w_lw_lok) ? w_lw_lmulti : (w_wk_here && w_wk_lmulti))) ? 2'd1 : 2'd0;
 	/* the walker lowers an instruction the engine may take: an MA re-run's,
 	 * or a flow low68k does not hand in one cycle, once its words are in */
-	w_wk_cand = m68k_mode && w_gd_v && ((w_gd_map.kind == 3'd1) || w_lw_xsel) && (w_mahere || (!w_gd_pla && w_lw_rdy && !w_lw_ok)) &&
+	w_wk_cand = m68k_mode && w_gd_v && !w_fmhere && ((w_gd_map.kind == 3'd1) || w_lw_xsel) && (w_mahere || (!w_gd_pla && w_lw_rdy && !w_lw_ok)) &&
 		    (r_al_n >= w_gd_len) && !((w_rc_op & 16'hfb80) == 16'h4880);
-	w_wk_start = w_wk_cand && !w_lfe_in_busy && !((w_wk_busy || w_wk_done) && (w_wk_pc == r_gd_pc2));
+	w_wk_start = w_wk_cand && !w_lfe_in_busy && !w_lx_wbusy && !((w_wk_busy || w_wk_done) && (w_wk_pc == r_gd_pc2));
 	w_gd_cls2 = w_gd_known ? w_gd_cls : 4'd0;
      end
 `ifndef PLA_ONLY
@@ -3039,8 +3063,26 @@ module fe(clk,
 `ifndef PLA_ONLY
    lf68k lf(.clk(clk), .reset(reset || !m68k_mode), .flush(n_rs_new), .take(w_ltake), .ma(w_mahere), .op(w_rc_op),
 	    .mask(w_lw_w[15:0]), .e16(w_lw_w[31:16]), .e32({w_lw_w[31:16], w_lw_w[47:32]}), .w(w_lw_w), .pc(r_gd_pc2), .npc(w_rc_npc),
-	    .frec({1'b1, w_vf_frec}), .tag(r_next_tag), .go(w_lf_go), .busy(w_lf_busy), .busy_n(w_lf_busy_n),
-	    .n_pieces(w_lf_np), .lanes(w_lf_lanes), .plen(w_lf_plen), .ma_rdy(w_lf_rdy), .ul_ra(w_lfe_in_ra), .ul_rd(w_lf_ul_rd), .un(w_lf_un));
+	    .frec({1'b1, w_vf_frec}), .tag(r_next_tag), .go(w_mm_busy ? w_lf_go : 2'd0), .busy(w_mm_busy), .busy_n(w_mm_busy_n),
+	    .n_pieces(w_mm_np), .lanes(w_mm_lanes), .plen(w_mm_plen), .ma_rdy(w_lf_rdy), .ul_ra(w_lfe_in_ra), .ul_rd(w_lf_ul_rd), .un(w_lf_un));
+   lx68k lx(.clk(clk), .reset(reset || !m68k_mode), .flush(n_rs_new), .take(w_fmtake || w_wktake), .take_wk(w_wktake),
+	    .wk_u(w_wk_u), .wk_n(w_wk_n), .wk_busy(w_lx_wbusy), .op(w_rc_op), .cmd(w_lw_w[15:0]),
+	    .e16(w_lw_w[31:16]), .e32({w_lw_w[31:16], w_lw_w[47:32]}), .pc(r_gd_pc2), .npc(w_rc_npc), .frec({1'b1, w_vf_frec}),
+	    .tag(r_next_tag), .go(w_lx_busy && (w_lf_go != 2'd0)), .busy(w_lx_busy), .busy_n(w_lx_busy_n), .v(w_lx_v),
+	    .lanes(w_lx_lanes), .plen(w_lx_plen));
+   assign w_lf_busy = w_mm_busy || w_lx_busy;
+   assign w_lf_busy_n = w_mm_busy_n || w_lx_busy_n;
+   assign w_lf_np = w_lx_busy ? {1'b0, w_lx_v} : w_mm_np;
+   always_comb
+     begin
+	w_lf_lanes = w_mm_lanes;
+	w_lf_plen = w_mm_plen;
+	if(w_lx_busy)
+	  begin
+	     w_lf_lanes[0] = w_lx_lanes;
+	     w_lf_plen[0] = w_lx_plen;
+	  end
+     end
    /* N8i: the long-flow engine; its pieces go as lf68k's (two at most) */
 `else
    /* PLA_ONLY: no MOVEM unit */
@@ -3087,7 +3129,7 @@ module fe(clk,
    /* the engine's input: lf68k's MOVEM, low68k's flow, or the routine word */
    always_comb
      begin
-	w_lfe_start = w_lf_rdy || w_etake || w_wtake;
+	w_lfe_start = w_lf_rdy || (w_etake && !w_wktake) || w_wtake;
 	w_es_u0 = '0;
 	w_es_src = 2'd2;
 	w_es_n = 6'd0;
@@ -4636,6 +4678,12 @@ module fe(clk,
 		  fe68k_h3(int'(r_mcw_a), w_m2_gexit ? -1 : int'(w_mrd_pc), w_m2_gctl ? int'(t_bpu_hand) : 0, w_m2_gctl ? 1 : 0,
 			   int'(r_next_tag[31:0]),
 			   int'(r_next_tag[63:32]), 2 + int'(w_e3_n));
+	       end
+	     if(!reset && w_fmtake && (w_h2_take || w_stake || w_ltake || w_etake || w_mtake || w_xtake || w_itake))
+	       begin
+		  $display("FE LX: two takes of %x: h2 %b s %b l %b e %b m %b x %b i %b", r_gd_pc2, w_h2_take, w_stake, w_ltake, w_etake,
+			   w_mtake, w_xtake, w_itake);
+		  $stop;
 	       end
 	     if(!reset && (w_btake || w_rtake || w_ptake || w_wtake))
 	       begin

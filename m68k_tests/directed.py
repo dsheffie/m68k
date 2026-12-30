@@ -3126,6 +3126,9 @@ INC_OPS = [
     [0x4c41, 0x2002], [0x4c41, 0x2003],                                       # DIVU.L
     [0xe9c1, 0x2108], [0xefc1, 0x2108], [0xe9e8, 0x2108, 0x0010], [0xefe8, 0x2108, 0x0010],   # BFEXTU, BFINS
     [0x04d0, 0x2000], [0x0e90, 0x2000], [0xf620, 0x9000],                     # CMP2.L, MOVES.L, MOVE16
+    [0xf210, 0xd081], [0xf228, 0xf081, 0x0010], [0xf210, 0xd810], [0xf210, 0xa800],   # FMOVEM.X both ways, list in D1, FPSR
+    [0xf210, 0x6880], [0xf210, 0x4880], [0xf230, 0x4880, 0x1010],             # FMOVE.X FP1,(a0), (a0),FP1, 16(a0,d1.w),FP1
+    [0xf23c, 0x4480, 0x3f80, 0x0000], [0xf23c, 0x5480, 0x3ff0, 0x0000, 0x0000, 0x0000],   # FMOVE.S, .D immediate
 ]
 
 
@@ -4461,6 +4464,47 @@ def t_fp_cond():
     return c
 
 
+def t_fp_movem_hw():
+    """FMOVEM.X with its list in the instruction (lx68k.sv), every mode it
+    takes and those left to the routine (indexed, a list in Dn, an empty
+    list), lists of 0 to 8 registers, FP ops in flight before and dependent
+    ones right after; FMOVE.D and .X to and from (An), (An)+, -(An) and
+    indexed; and short FP instructions just before a taken branch (the
+    branch's prediction must be kept while the FP one waits for its words)"""
+    c = setup_regs() + fp_setup()
+    def rev(x): return int("{:08b}".format(x)[::-1], 2)
+    for i, lst in enumerate((0xff, 0x01, 0x80, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xaa, 0x55, 0x00, 0xfe, 0x18)):
+        c += aregs() + [moveq(8, 3)]
+        c += [fop_r(FP_DIV, 1, 2), fop_r(FP_ADD, 2, 3), fmovem_x(lst, True, pre(0)), fop_r(FP_MUL, 3, 4),
+              fmovem_x(rev(lst), False, post(0)), fop_r(FP_ADD, 4, 5), fmovem_x(lst, True, absl(BUF + 0x300)),
+              fmovem_x(lst, True, ind(1)), fmovem_x(rev(lst), False, d16(0, 1)),
+              fmovem_x(lst, True, d16(0x40, 1)), fop_r(FP_SUB, 0, 7), fmovem_x(lst, False, absl(BUF + 0x300)),
+              fmovem_x(lst, True, idx(4, 1, 3, True)), fmovem_x(lst, False, idx(4, 1, 3, True)),
+              fmovem_x(lst, False, (7, 2, [0x0010])),     # (d16,pc): the code itself, as data
+              fmovem_x(lst, True, pre(7)), fmovem_ctl(["sr"], True, Dn(4)), fmovem_x(rev(lst), False, post(7))]
+        c += [fmove_out("d", i % 8, pre(2)), fmove_out("d", (i + 1) % 8, post(2)), fmove_out("d", (i + 2) % 8, idx(8, 2, 3, True)),
+              fmove_out("x", (i + 3) % 8, pre(3)), fop_ea(FP_ADD, "x", post(3), i % 8), fmove_out("x", (i + 5) % 8, idx(0x20, 2, 3, True)),
+              fop_ea(FP_MOVE, "x", idx(0x20, 2, 3, True), (i + 6) % 8), fop_ea(FP_MOVE, "d", idx(8, 2, 3, True), (i + 7) % 8)]
+    # odd and word-aligned addresses, across lines and pages
+    for off in (0x1ffd, 0x1ffe, 0x2ff1, 0x2ffa, 0x105, 0x20e):
+        A = lambda x: movea("l", imm(BUF + off + x, "l"), 6)
+        c += [A(0), fmovem_x(0xe1, True, ind(6)), fmovem_x(0x87, False, post(6)), A(48), fmovem_x(0x87, True, pre(6)),
+              fmovem_x(0xe1, False, ind(6)), fmove_out("x", 1, post(6)), fmove_out("x", 2, ind(6)), fmove_out("x", 3, pre(6)),
+              fmove_out("d", 4, pre(6)), fmove_out("d", 5, post(6)), fmove_out("x", 6, idx(-4, 6, 3, True)),
+              fop_ea(FP_MOVE, "x", post(6), 7), fmovem_x(0x03, False, d16(-12, 6))]
+    # each short FP instruction, a dbf after it, at each alignment
+    c += aregs()
+    ins = (lambda: fop_ea(FP_MOVE, "l", ind(1), 0), lambda: fop_ea(FP_ADD, "x", ind(1), 1), lambda: fmove_out("d", 2, ind(2)),
+           lambda: fmovem_x(0x81, True, ind(2)), lambda: fmovem_x(0x81, False, ind(2)), lambda: fmovem_ctl(["sr"], True, ind(2)),
+           lambda: fscc(4, ind(2)), lambda: fmovem_x(0, True, ind(2), dyn=0))
+    for k, f in enumerate(ins):
+        for pad in range(4):
+            c += [moveq(6, 5), moveq(0x42, 0)] + [nop()] * pad + [Label("mh%d_%d" % (k, pad)), f(), dbcc("f", 5, "mh%d_%d" % (k, pad))]
+    c += [fmovem_x(0xff, True, absl(BUF + 0x300))]
+    c += [move("l", absl(BUF + 0x300 + 4 * i), Dn(i % 7)) for i in range(24)]
+    return c
+
+
 def t_fp_bcc():
     """FBcc's condition codes ahead of retirement (exec.sv r_fpcc): behind a
     divide or a square root still in flight, behind a younger compare that
@@ -4542,6 +4586,10 @@ def t_fp_fault(p8k=False):
         c += brk(pgd(1 if k < 4 or k == 6 else 2), W(1 if k < 4 or k == 6 else 2)) + [ins]
     c += brk(pgd(2), W(2)) + [movea("l", imm(va(2, -0x18), "l"), 5), fmovem_x(0xff, True, ind(5))]
     c += brk(pgd(2), W(2)) + [movea("l", imm(va(2, 0x30), "l"), 5), fmovem_x(0xff, True, pre(5))]
+    for off, f in ((4, lambda: fmove_out("x", 3, pre(5))), (4, lambda: fmove_out("d", 4, pre(5))), (-4, lambda: fmove_out("x", 5, post(5))),
+                   (-4, lambda: fmove_out("d", 6, post(5))), (-8, lambda: fmovem_x(0x18, True, ind(5)))):
+        c += brk(pgd(2), W(2)) + [movea("l", imm(va(2, off), "l"), 5), f(), move("l", An(5), Dn(3))]
+    c += brk(pgd(2), 0) + [movea("l", imm(va(2, -0x18), "l"), 5), fmovem_x(0x3c, False, post(5)), move("l", An(5), Dn(3))]
     c += brk(pgd(1), W(1)) + [fmovem_ctl(["cr", "sr", "iar"], True, d16(0x40, 2))]
     c += brk(pgd(1), W(1)) + [fsave(d16(0x60, 2))]
     c += brk(pgd(1), W(1)) + [fscc(0x0f, d16(0x70, 2))]
@@ -4769,6 +4817,7 @@ TESTS = {
     "fp_movem": ("halt", t_fp_movem),
     "fp_cond": ("halt", t_fp_cond),
     "fp_bcc": ("halt", t_fp_bcc),
+    "fp_movem_hw": ("halt", t_fp_movem_hw),
     "fp_denorm": ("halt", t_fp_denorm),
     "fp_fault": ("halt", t_fp_fault, {"acc_faults": (">=", 20), "acc_faults_mc": (">=", 20)}),
     "fp_fault8k": ("halt", lambda: t_fp_fault(True), {"acc_faults": (">=", 20)}),

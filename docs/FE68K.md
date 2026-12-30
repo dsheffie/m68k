@@ -10339,7 +10339,6 @@ seven bits (`FP_OPMODE`, `pla68k_fpop.vh`; flows.yaml `fpu:`).
 | memory source, D | 4-5 |
 | memory source, X | 6-7 |
 | a store | 4-9 |
-
 | an immediate source, L W B S | 3 |
 | an immediate source, D | 4 |
 | FBcc (FNOP) | 2 |
@@ -10370,10 +10369,59 @@ that runs ahead of retirement (exec.sv `r_fpcc`).
   rs1 field (`gen_pla68k.py` RS1_CC), so all of FBcc is 4 rows. The row ROM has
   4,002 of 4,096.
 
-Still routines: FScc, FDBcc, FTRAPcc, FMOVEM, FSAVE, FRESTORE, packed decimal,
+**FMOVEM.** `lx68k.sv` is a sequencer beside MOVEM's (`lf68k.sv`), on the same
+hand port, one piece of at most 4 uops a cycle. It takes FMOVEM.X with a list in
+the instruction and an address that is not indexed. Each register is one ICQ
+instruction. A store is `fgetex`, `fgethi`, `fgetlo` and three stores. A load
+goes to f8-f15 first, and `fmov.x` copies them to FP0-FP7 after the last one, so
+an access fault leaves every register as it was. The base is written last. The
+routine keeps the indexed modes, a list in Dn, an empty list, the control
+registers and an MA re-run.
+
+The unit has two more uses, both for flows too long for low68k's one step:
+
+- FMOVE.X to memory, not indexed. It is 8 uops, and the base update in an ICQ
+  instruction of its own.
+- A flow the row walker lowered to one ICQ instruction, 4 uops a cycle. The
+  long-flow engine copies a uop a cycle, and is now only for what it must cut
+  or split.
+
+The row walker itself (`lw68k.sv`) takes about 3 cycles a row instead of 6: the
+fold scan runs beside the immediate pass, the drop pass is skipped when nothing
+folds, and a row's last lane no longer costs an extra cycle.
+
+`fcond` with condition 0 (never) reads no condition codes and does not wait for
+them; FMOVEM ends with one, to mark the FPU used.
+
+Cycles for one more instruction in a loop, simulated:
+
+| | before | now |
+|---|---|---|
+| FMOVEM.X, save and restore 1 register | 473 | 23 |
+| 2 registers | 576 | 36 |
+| 8 registers | 971 | 145 |
+| FMOVE.X store, (An), (d16,An), (xxx).L | 32 | 10 |
+| FMOVE.X store, (An)+, -(An) | 83 | 10 |
+| FMOVE.X load, (An)+, indexed | 29 | 11-12 |
+| FMOVE.D store, (An)+, -(An), indexed | 29 | 5-6 |
+
+**A lost prediction.** An opword like F210 is a routine's entry until its command
+word says otherwise, and a routine needs 10 bytes of window. When a predicted
+branch ended the window sooner (an FP instruction just before a `dbf`),
+`w_drop` dropped the prediction to read past the branch, and the branch then
+mispredicted every time, about 35 cycles. It now waits for the command word.
+
+**FP flags of a re-run.** A misaligned access across a page re-runs its
+instruction serialized, and all but its last uop retire in
+WAIT_FOR_SERIALIZE_AND_RESTART. That state did not hand the FP flags to exec.sv,
+so such an FP store lost its FPIAR and exception bits.
+
+Still routines: FScc, FDBcc, FTRAPcc, FSAVE, FRESTORE, packed decimal,
 X immediates, and what a 68040 leaves to software. FMOVECR has a flow when its
 opword's effective address field is a Dn, as assemblers write it (F200).
 
 Directed tests: `fp_formats` (every immediate format), `fp_cond` (all 32
 conditions), `fp_bcc` (FBcc behind divides, behind a compare that passes one,
-after FPSR writes, with mispredicts), and `addr_error` (odd targets).
+after FPSR writes, with mispredicts), `addr_error` (odd targets), and
+`fp_movem_hw` (every FMOVEM.X mode and list size, misaligned and across pages,
+and each short FP instruction in front of a `dbf`).
