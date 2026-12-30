@@ -2023,7 +2023,8 @@ def t_acc_fault(p8k=False):
         to CCR / SR from memory, a register-operand bitfield read across two
         pages, DIVU.L 64-bit, a memory-indirect pointer's load (a fault
         inside a call); immediate bitfields (byte-wise long flows) across two
-        pages, reads and writes (BFCHG: the stores before the fault commit)
+        pages, reads and writes (BFSET, BFINS: the stores before the fault
+        commit; BFCHG checks both pages first)
       - user state: an S-only page, a W page, an invalid page (TM 1)
     and the areas are read back at the end"""
     pg = 0x2000 if p8k else 0x1000
@@ -2110,15 +2111,19 @@ def t_acc_fault(p8k=False):
     # bitfields over two pages: a register offset / width read (millicode,
     # the field's longwords aligned) and immediate byte-wise long flows (a
     # field ending in its third byte: byte accesses), the field's last part
-    # on the faulting page.  BFCHG on a W page: q800sim writes the first page's
-    # bytes before the fault, and the restart toggles them back (so must the
-    # core: the stores before the faulting one commit)
+    # on the faulting page.  BFSET / BFINS on a W page write the first page's
+    # bytes before the fault, as q800sim does.  BFCHG must not: the restart
+    # would toggle them back
     c += [movea("l", imm(va(5, -4), "l"), 3), movea("l", imm(va(5, -2), "l"), 4), moveq(6, 1), moveq(30, 2)]
     c += brk(pgd(5), 0) + [bf_r("bfextu", ind(3), 1, 2, 3)]
-    # (not a register-operand BFINS / BFCHG / ... on a faulting page: the
-    # uisa routine bfwrite writes the CCR, and byte 4, before its other
-    # stores, so a fault there leaves the flags changed where q800sim
-    # restores them: FE68K.md W5)
+    # register-operand BFCHG / BFCLR / BFSET / BFINS (uisa's bfwrite) over two
+    # pages with the first or the second one bad, then inside one bad page:
+    # the fault comes before the flags or any byte change
+    for op in ("bfchg", "bfclr", "bfset", "bfins"):
+        c += brk(pgd(4), good[pgd(4)] | 4) + [bf_r(op, ind(3), 1, 2, 3)]
+        c += brk(pgd(4), 0) + [bf_r(op, ind(3), 1, 2, 3)]
+        c += brk(pgd(5), good[pgd(5)] | 4) + [bf_r(op, d16(8, 3), 1, 2, 3)]
+        c += brk(pgd(5), good[pgd(5)] | 4) + [bf_r(op, ind(3), 1, 2, 3)]
     c += brk(pgd(5), 0) + [bf("bfextu", ind(4), 3, 18, 0)]
     c += brk(pgd(5), good[pgd(5)] | 4) + [bf("bfset", ind(4), 1, 22)]
     c += brk(pgd(5), good[pgd(5)] | 4) + [bf("bfins", ind(4), 4, 17, 4)]

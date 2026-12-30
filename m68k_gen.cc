@@ -1132,9 +1132,6 @@ std::string afault_rounds(m68k_ref &ref, gen_bus &bus, uint32_t at, uint64_t &st
      * the bus sees it: h_acc cannot map it) */
     const uint32_t fa = static_cast<uint32_t>((bus.byte(sp + 20) << 24) | (bus.byte(sp + 21) << 16) |
 					      (bus.byte(sp + 22) << 8) | bus.byte(sp + 23));
-    /* uisa bfwrite writes the CCR before its stores (and byte 4 before the
-     * others): a fault on one of them leaves the flags changed where
-     * q800sim restores them (FE68K.md W5) */
     const uint16_t ssw = static_cast<uint16_t>((bus.byte(sp + 12) << 8) | bus.byte(sp + 13));
     /* (W6, --itlb: an instruction fetch fault -- TM program space -- on a
      * code page break_page broke.  Every instruction at the frontier takes
@@ -1148,9 +1145,6 @@ std::string afault_rounds(m68k_ref &ref, gen_bus &bus, uint32_t at, uint64_t &st
      * core needs them aligned) */
     if((sp & 3) != 0 and not g_misalign and not ifetch) return "an access fault with the stack pointer not 4-aligned";
     if(not in_data(fa, 1) and not ifetch) return "an access fault outside the data regions";
-    if(mc_entry == static_cast<int32_t>(fe68k::MC_SYM_bfwrite) and not(ssw & 0x100)) {
-      return "a write fault in bfwrite (it writes the CCR first)";
-    }
     /* CAS: a CAS2 write fault -- q800sim writes (Rn1), then faults on (Rn2)
      * and restarts the instruction, which reads (Rn1) again; the routine
      * writes (Rn2)'s old value back first, so it faults before writing

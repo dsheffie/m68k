@@ -2750,21 +2750,19 @@ access and keeps the writes before a fault. The core matches this:
 - A flow's store order is q800sim's. MOVEM goes register by register.
   Byte-wise bitfield read-modify-writes read every byte, then write
   ascending, as q800sim's `bitfield()` does.
-- The checker sees the difference: a byte-wise BFCHG across a page whose
-  second page is write-protected. q800sim toggles the first page's bytes,
-  faults, and toggles them back on the restart, so a core that dropped
-  those stores ends with different memory and flags (mutant `disc` below).
-  A MOVEM's lost stores would be invisible unless the handler read them,
-  because the restart rewrites the same bytes.
-- Remaining gap: the uisa routine `bfwrite` (BFINS / BFCHG / BFCLR / BFSET
-  with a register offset or width, on memory). It writes the CCR (`bw_op`'s
-  `wrccr`) and then stores byte 4 before bytes 0-3. A fault on one of its
-  stores therefore leaves the flags changed where q800sim restores them, and
-  memory differs during the handler. That breaks uisa millicode rule 2
-  ("faults before commits") and needs a fix in the uisa tree, which W5 does
-  not change: store first, ascending, then `wrccr`. A read fault in
-  `bfwrite` and every fault in `bitfield` are fine. The directed test and
-  the generator avoid write faults in `bfwrite`.
+- The checker sees the difference: a byte-wise BFSET across a page whose
+  second page is write-protected. q800sim sets the first page's bytes and
+  faults, so a core that dropped those stores shows the handler different
+  memory (mutant `disc` below). A MOVEM's lost stores would be invisible
+  unless the handler read them, because the restart rewrites the same bytes.
+- BFCHG cannot work that way: the restart would toggle the first page's bytes
+  back. It checks both pages before it stores anything. A field of more than
+  one byte therefore runs uisa's `bfwrite`, with an immediate offset too, and
+  only a one-byte field has a PLA flow. q800sim checks at the same point.
+- `bfwrite` (also BFINS / BFCLR / BFSET with a register offset or width, or a
+  5-byte field) probes the first and last byte's pages, and takes the fault by
+  storing a byte back unchanged, before the flags or memory change. The
+  directed test and the generator cover write faults in it.
 
 **The verdict and the gating holes (`l1d.sv`).**
 - A fault from a walk started before the safe point is provisional
@@ -2876,7 +2874,7 @@ millicode, K double, F bitfield SIZE fixups", which `run_m68k.py` sums
     as usual.
   - Rejected: a fault outside the data regions; a PLA bitfield fault with a
     memory-indirect EA (above); a stack pointer not
-    4-aligned at the fault (below); a write fault in `bfwrite`.
+    4-aligned at the fault (below).
   - The interrupt-stack window must be on pages that can take a frame
     (`stack_page_ok` in `irq_safe`). `data_addr` picks such pages, and the
     breaker never breaks the interrupt stack's pages.
@@ -2927,7 +2925,7 @@ Mutants, each caught and reverted:
 | FA (and EA) = VA - the access size (the last byte of the previous page for a later-page MOVEM fault) | both: `d5` 0x40000fff vs 0x40001000 |
 | frame pc = the faulting uop's pc (the millicode pc) | both: `M68K DESYNC` (the restart at a millicode address) |
 | a wrong-path fault taken: a mispredicted branch at the head whose next ROB entry has a guest fault enters ARCH_FAULT on it | `acc_wrongpath`: DESYNC at the first cold BNE |
-| no partial-store commit (`t_disc_st_commit` = 0) | both: CCR after the byte-wise BFCHG / BFSET on a W page |
+| no partial-store commit (`t_disc_st_commit` = 0) | both: CCR after the byte-wise BFCHG / BFSET on a W page (since BFCHG checks first: `acc_fault` only, by BFSET) |
 | the return stack not emptied on the assist | both: return-stack overflow stop in the sixth memory-indirect fault |
 | fills from stale walks kept | `acc_fault`: `ATC FILL MISMATCH` |
 | no bitfield SSW patch | `acc_fault` / `8k` / `_xflush`: `d6` 0x545 vs 0x525 |
@@ -2978,9 +2976,7 @@ For B1-B4 and B8:
   write-back and returns through RTE, restarting the instruction, as in
   q800sim. Every field it reads comes from the frame built here.
 - The kernel's bitops on 68020+ use BFSET / BFCLR / BFCHG with a register
-  offset on memory (as I recall; to be checked): the `bfwrite` gap. A fault there needs an unmapped
-  bitmap page; kernel bitmaps are always mapped, so this is a userland risk
-  (rare).
+  offset on memory (as I recall; to be checked), which is `bfwrite`.
 - Every fault costs a second walk at the head (provisional verdicts and the
   re-walk of writes to W / M-clear entries). Faults are rare (page faults),
   so this should not show in boot windows; ATC misses will (W4's note).
