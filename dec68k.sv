@@ -169,7 +169,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
       begin
 	 u = pla_xsub(row, rec.op, rec.w[15:0]);   /* (T3: an XSEL variant's selects 5 / 6) */
 	 /* T2: an idx row's field uop (pla68k_cf.vh xk) */
-	 x = pla_xword(u.ioff, rec.op, rec.w);
+	 x = pla_xword(u.ioff[2:0], rec.op, rec.w);
 	 if((xk == 2'd1) || (xk == 2'd2)) u.op = 10'(pla_xop(xk, x));
 	 if((xk == 2'd1) && !x[11]) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
 	 if((xk == 2'd1) && x[11]) u.rs2 = pla_xreg(x);
@@ -186,8 +186,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 l.rd = u.rd;
 	 l.rs1 = u.rs1;
 	 l.rs2 = u.rs2;
-	 l.imm = pla_resolve(u.ik, u.ioff, u.imm, rec.op, rec.w);
-	 if(xk == 2'd3) l.imm = pla_xbd(u.ioff, rec.op, rec.w, x);   /* (T4: addi rd, rd, bd) */
+	 l.imm = pla_resolve(u.ik, u.ioff[2:0], u.imm, rec.op, rec.w);
+	 if(xk == 2'd3) l.imm = pla_xbd(u.ioff[2:0], rec.op, rec.w, x);   /* (T4: addi rd, rd, bd) */
 	 if((xk == 2'd1) && pla_xbs(x)) l.imm = {30'd0, x[10:9]};
 	 if(ipc == 2'd1) l.imm = l.imm + rec.pc;
 	 if(ipc == 2'd2) l.imm = l.imm - rec.pc;

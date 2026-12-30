@@ -112,6 +112,8 @@ module uop_seq(clk, reset, ack0, ack1, dq_clear, restart_valid,
       begin
 	 if(op == 10'(uisa_pkg::UISA_GBCC_T))
 	   pla_lower_op = uisa_pkg::UISA_JAL;
+	 else if(op == 10'(uisa_pkg::UISA_GB_U))
+	   pla_lower_op = uisa_pkg::UISA_B_U;
 	 else if(op == 10'(uisa_pkg::UISA_GBZ))
 	   pla_lower_op = uisa_pkg::UISA_B_EQ;
 	 else if(op == 10'(uisa_pkg::UISA_GBNZ))
@@ -137,7 +139,7 @@ module uop_seq(clk, reset, ack0, ack1, dq_clear, restart_valid,
 	 l.rd = u.rd;
 	 l.rs1 = u.rs1;
 	 l.rs2 = u.rs2;
-	 l.imm = pla_resolve(u.ik, u.ioff, u.imm, rec.op, rec.w);
+	 l.imm = pla_resolve(u.ik, u.ioff[2:0], u.imm, rec.op, rec.w);
 	 l.pc = rec.pc;
 	 l.npc = rec.npc;
 	 l.eoi = last;

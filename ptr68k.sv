@@ -3,7 +3,9 @@
  * before the loop, so the loop is one 32:1 pick.
  *
  *   L1     a line's eight parcels, each sized as if an instruction began
- *          there (len68k: the brief-format length, from the opword alone);
+ *          there (len68k: the brief-format length, from the opword alone;
+ *          an FPU immediate's by its command word's format too, gdec68k's
+ *          rule: with that word not there, the instruction is over the end);
  *          every parcel's full-format extra, as if it were an index word
  *   L2     each parcel's length with its index words, and its successor:
  *          the slot and parcel of the instruction after it -> the table
@@ -179,8 +181,8 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
    /* ---- L1 ---- */
    logic [127:0] t_l1_w, t_l1_nw;
    logic [2:0] 	 t_l1_s1, t_l1_s2;
-   logic [15:0]  t_op[8], t_x[16];
-   logic [2:0] 	 w_l[8];
+   logic [15:0]  t_op[8], t_x[16], t_cmd[8];
+   logic [2:0] 	 w_l[8], t_l[8];
    logic [7:0] 	 w_ix, w_b6;
    logic [4:0] 	 t_l1_lim;
    logic [2:0] 	 t_l1_last;
@@ -227,6 +229,18 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	end
    endgenerate
 
+   /* (beside the block above: the sizer's lengths come from its t_op) */
+   always_comb
+     begin
+	for(int i = 0; i < 8; i++)
+	  begin
+	     t_cmd[i] = t_x[i + 1];
+	     t_l[i] = ((t_op[i] != 16'hf23c) || (t_cmd[i][15:13] != 3'd2)) ? w_l[i] :
+		      (t_cmd[i][12:10] == 3'd5) ? 3'd6 :
+		      ((t_cmd[i][12:10] == 3'd4) || (t_cmd[i][12:10] == 3'd6)) ? 3'd3 : w_l[i];
+	  end
+     end // always_comb
+
    logic 	 r1_v, r1_tk;
    logic [2:0] 	 r1_slot, r1_last;
    logic [1:0] 	 r1_why;   /* r1_why: why nothing follows lim */
@@ -251,7 +265,7 @@ module ptr68k #(parameter BLK_W = 543) (input logic clk,
 	  end
 	for(int i = 0; i < 8; i++)
 	  begin
-	     r1_l[i] <= w_l[i];
+	     r1_l[i] <= t_l[i];
 	     r1_mv[i] <= (t_op[i][15:14] == 2'b00) && (t_op[i][13:12] != 2'b00);
 	     /* the source's and the destination's index words, gdec68k's rule */
 	     r1_sx[i] <= (w_ix[i] || (w_b6[i] && (w_l[i] >= 3'd3))) && ((t_op[i][5:3] == 3'd6) || (t_op[i][5:0] == 6'b111011));

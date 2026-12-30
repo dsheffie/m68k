@@ -142,6 +142,7 @@ case uisa::UISA_GBCC_GE: { if ((nin == vin)) GNPC_SET(GPC_INSN + b); } break;
 case uisa::UISA_GBCC_LT: { if ((nin != vin)) GNPC_SET(GPC_INSN + b); } break;
 case uisa::UISA_GBCC_GT: { if ((!zin && (nin == vin))) GNPC_SET(GPC_INSN + b); } break;
 case uisa::UISA_GBCC_LE: { if ((zin || (nin != vin))) GNPC_SET(GPC_INSN + b); } break;
+case uisa::UISA_GB_U: { if (uin) GNPC_SET(GPC_INSN + b); } break;
 case uisa::UISA_GBZ: { if (a == 0) GNPC_SET(GPC_INSN + b); } break;
 case uisa::UISA_GBNZ: { if (a != 0) GNPC_SET(GPC_INSN + b); } break;
 case uisa::UISA_GJR: { GNPC_SET(a + b); } break;

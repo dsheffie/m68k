@@ -1319,6 +1319,11 @@ static inline lowered lower(const uisa_model::uisa_fuop *f, const uint32_t *imm,
       L.cls = BC_COND;
       L.direct = true;
       break;
+    case UISA_GB_U:
+      L.u.push_back(low_uop{UISA_B_U, 0, 0, 0, b});
+      L.cls = BC_COND;
+      L.direct = true;
+      break;
     case UISA_GJR:
       if(fold_src[static_cast<size_t>(k)] >= 0) {
 	/* the gpcaddi's pc + b1, plus b: pc-relative b1 + b */

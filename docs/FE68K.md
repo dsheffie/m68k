@@ -10340,7 +10340,40 @@ seven bits (`FP_OPMODE`, `pla68k_fpop.vh`; flows.yaml `fpu:`).
 | memory source, X | 6-7 |
 | a store | 4-9 |
 
-Still routines: FBcc, FScc, FDBcc, FTRAPcc, FMOVEM, FSAVE, FRESTORE, packed
-decimal, an immediate source (F23C, whose length its command word gives), and
-what a 68040 leaves to software. FMOVECR has a flow when its opword's
-effective address field is a Dn, as assemblers write it (F200).
+| an immediate source, L W B S | 3 |
+| an immediate source, D | 4 |
+| FBcc (FNOP) | 2 |
+
+**Immediates.** An F23C instruction's length is its command word's: 8 bytes for
+L and S, 6 for W and B, 12 for D. `ptr68k` and `gdec68k` look at that word, and
+the flow reads the constant from the instruction. X and P stay in the routine,
+which works out their length itself (the table says 8).
+
+**FBcc.** `fcond cc, disp` puts the condition in the predicate u, and the
+branch on it is millicode's `b.u`: predicted, renamed and recovered like any
+other. `fcond` issues from the FP queue and reads a copy of the condition codes
+that runs ahead of retirement (exec.sv `r_fpcc`).
+
+- **This relies on the FP queue issuing in order.** There is one copy, not a
+  renamed one. When `fcond` is at the queue's head every older FP op has issued
+  and no younger one has, so it only waits until none that sets the codes is in
+  flight. They finish out of order (a divide after younger ops), so only the
+  last one issued writes the copy. Were FP to issue out of order, the codes
+  would have to be renamed as NZVC is. A simulation check stops the run if
+  `fcond` issues with such an op in flight.
+- A restart reloads the copy from the retired FPSR; the core has drained.
+- A signaling condition on a NaN sets BSUN and the accrued IOP at retirement.
+  FBcc marks the FPU used and leaves FPIAR alone. One with an odd target is an
+  address error, taken or not, and changes none of these, so `fcond` is given
+  the displacement.
+- `fcond`'s condition is the opword's low five bits, a select of the PLA row's
+  rs1 field (`gen_pla68k.py` RS1_CC), so all of FBcc is 4 rows. The row ROM has
+  4,002 of 4,096.
+
+Still routines: FScc, FDBcc, FTRAPcc, FMOVEM, FSAVE, FRESTORE, packed decimal,
+X immediates, and what a 68040 leaves to software. FMOVECR has a flow when its
+opword's effective address field is a Dn, as assemblers write it (F200).
+
+Directed tests: `fp_formats` (every immediate format), `fp_cond` (all 32
+conditions), `fp_bcc` (FBcc behind divides, behind a compare that passes one,
+after FPSR writes, with mispredicts), and `addr_error` (odd targets).

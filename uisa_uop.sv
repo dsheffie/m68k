@@ -511,6 +511,15 @@ module uisa_uop #(
 			end
 		      default:
 			begin
+			   if(t_dec.writes_u)
+			     begin
+				t_u.op = FP_COND;
+				/* (the condition is a number, in a source field that
+				 * is not valid, so rename leaves it) */
+				t_u.srcA = w_rs1;
+				t_u.imm = t_dec.imm[15:0];
+				t_u.u_dst_valid = 1'b1;
+			     end
 			end
 		    endcase // case (t_dec.op)
 		 end

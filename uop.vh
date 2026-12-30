@@ -24,6 +24,8 @@ typedef enum logic [8:0]
    FP_MOV,       /* fmov.x: a register copied as it is, one cycle */
    FP_EXC,       /* fexc: no operand and no result; CSR fflags posted to the FPSR at
 		  * its retirement */
+   FP_COND,      /* fcond: u = an FP condition, the number in srcA[4:0] (no
+		  * register: srcA_valid is clear); imm the FBcc's displacement */
    /* ARM-requested cache maintenance, injected by decode like an IRQ (see
     * core.sv ext_flush_req); the page's physical address rides in {jmp_imm, imm}.
     * Not architectural instructions: they never count as retired. */

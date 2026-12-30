@@ -721,7 +721,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 					  imm: 32'hfffffffc, bwb: 1'b0, binc: 16'd0};
 		    end
 		  /* (gen_pla68k.py's lowerer renamed the guest branches in the ROM:
-		   * gbcc.t is jal, gbz / gbnz b.eq / b.ne, gbcc.<c> bcc.<c>) */
+		   * gbcc.t is jal, gbz / gbnz b.eq / b.ne, gb.u b.u, gbcc.<c> bcc.<c>) */
 		  else if((r_op[k] == UISA_GBCC_T) || (r_op[k] == UISA_JAL))
 		    begin
 		       t_s[5 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
@@ -759,7 +759,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 			    t_direct = 1'b0;
 			 end
 		    end
-		  else if(((r_op[k] >= UISA_GBCC_T) && (r_op[k] <= UISA_GBCC_LE)) ||
+		  else if((r_op[k] == UISA_B_U) || ((r_op[k] >= UISA_GBCC_T) && (r_op[k] <= UISA_GBCC_LE)) ||
 			  ((r_op[k] > UISA_BCC_T) && (r_op[k] <= uisa_op_t'(UISA_BCC_T + (UISA_GBCC_LE - UISA_GBCC_T)))))
 		    begin
 		       t_s[5 * k] = '{v: 1'b1, op: (r_op[k] >= UISA_GBCC_T) ? uisa_op_t'(UISA_BCC_T + (r_op[k] - UISA_GBCC_T)) :

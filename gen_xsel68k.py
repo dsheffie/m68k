@@ -9,7 +9,7 @@ name registers the extension word gives.  This writes:
   pla68k_xidx.hex   opword -> its XSEL index + 1 (0: not an XSEL opword)
   pla68k_xdir.hex   index * 16 + variant -> {len[15:12], base[11:0]} (len 0: none)
   pla68k_xrows.hex  the variants' rows: pla68k.vh pla_row_t with a 32-bit
-                    constant (85 bits: low68k.sv xrow_t), as gen_pla68k's
+                    constant (86 bits: low68k.sv xrow_t), as gen_pla68k's
                     (REG_FN / IMM_FN of the opword; sel 5 / 6: G_XREG / G_XREG2),
                     guest branches renamed (gen_pla68k.py lowerer)
   pla68k_fpop.vh    fp_opmode: the op an FPU variant's fadd.r stands for, by
@@ -116,8 +116,8 @@ def main():
     def row_bits(row):
         o, ik, ioff, rd, rs1, rs2, imm = row
         idx = 1 if o == G.PSEUDO_IDX else 0
-        assert 0 <= ik < 256 and 0 <= ioff < 8, row
-        f = [(idx, 1), (0 if idx else o, 10), (ik, 8), (ioff, 3)]
+        assert 0 <= ik < 256 and 0 <= ioff < 16, row
+        f = [(idx, 1), (0 if idx else o, 10), (ik, 8), (ioff, 4)]
         for e in (rd, rs1, rs2):
             s_, c = enc_reg(e)
             f += [(s_, 3), (c, 6)]

@@ -126,7 +126,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	  end
      end
 
-   function automatic logic [4:0] adj_off(input logic [2:0] ioff, input logic [1:0] fn, input logic [4:0] fo0,
+   function automatic logic [4:0] adj_off(input logic [3:0] ioff, input logic [1:0] fn, input logic [4:0] fo0,
 					  input logic [4:0] fb0, input logic [4:0] fo1, input logic [4:0] fb1);
       adj_off = 5'(ioff) + (((fn > 2'd0) && (5'(ioff) > fo0)) ? fb0 : 5'd0) + (((fn > 2'd1) && (5'(ioff) > fo1)) ? fb1 : 5'd0);
    endfunction
@@ -290,7 +290,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 		       t_scls = r_fsp[k] ? BC_RET : BC_IND;
 		    end
 	       end
-	     else if(((opk >= UISA_GBCC_T) && (opk <= UISA_GBCC_LE)) ||
+	     else if((opk == UISA_B_U) || ((opk >= UISA_GBCC_T) && (opk <= UISA_GBCC_LE)) ||
 		     ((opk > UISA_BCC_T) && (opk <= uisa_op_t'(UISA_BCC_T + (UISA_GBCC_LE - UISA_GBCC_T)))))
 	       begin
 		  t_s[0] = '{v: 1'b1, op: (opk >= UISA_GBCC_T) ? uisa_op_t'(UISA_BCC_T + (opk - UISA_GBCC_T)) : opk, rd: 6'd0,

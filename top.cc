@@ -510,14 +510,18 @@ static bool g_rtl_csr_written[256] = {false};
  * is after both of the cycle's retirement slots */
 static uint32_t g_rtl_fpsr_fin = 0;
 static bool g_rtl_fpsr_pend = false;
-static bool g_rtl_fpiar_pend = false;
+static bool g_rtl_fpiar_pend = false, g_rtl_fpused_pend = false;
 static uint32_t g_rtl_fpiar_fin = 0;
 extern "C" void rtl_fpsr_ret(int v0, int v1, int insn0, int insn1, int pc0, int pc1) {
-  if(insn0) {
+  /* insn*: bit 0 sets FPIAR and fpused, bit 1 (fcond) only fpused */
+  if(insn0 & 1) {
     g_rtl_csr[0x22] = static_cast<uint32_t>(pc0);
+  }
+  if(insn0) {
     g_rtl_csr[0x24] = 1;
   }
-  g_rtl_fpiar_pend = insn1 != 0;
+  g_rtl_fpiar_pend = (insn1 & 1) != 0;
+  g_rtl_fpused_pend = insn1 != 0;
   g_rtl_fpiar_fin = static_cast<uint32_t>(pc1);
   g_rtl_csr[0x21] = static_cast<uint32_t>(v0);
   g_rtl_fpsr_fin = static_cast<uint32_t>(v1);
@@ -2726,8 +2730,11 @@ int main(int argc, char **argv) {
       }
       if(g_rtl_fpiar_pend) {
 	g_rtl_csr[0x22] = g_rtl_fpiar_fin;
-	g_rtl_csr[0x24] = 1;
 	g_rtl_fpiar_pend = false;
+      }
+      if(g_rtl_fpused_pend) {
+	g_rtl_csr[0x24] = 1;
+	g_rtl_fpused_pend = false;
       }
     };
     if(tb->retire_valid) {

@@ -1724,6 +1724,9 @@ def t_addr_error():
         ("rte0", push(0x0010, "w") + push(0x1234b, "l") + push(0x2015, "w"), [0x4e73], pop(8)),
         ("rte2", push(0, "l") + push(0x2010, "w") + push(0x1234d, "l") + push(0x0015, "w"), [0x4e73], pop(12)),
         ("fbt", [], [0xf28f, 0x0101], []), ("fbf", [], [0xf2c0, 0x0000, 0x0101], []),
+        # a signaling condition on a NaN: the address error comes first, no BSUN
+        ("fbsf", [fop_ea(FP_TST, "d", fpimm("d", 0x7ff8000000000000), 0)], [0xf290, 0x0101], [fmovem_ctl(["sr"], True, Dn(7))]),
+        ("fbst", [], [0xf2df, 0x0000, 0x0101], [fmovem_ctl(["sr"], True, Dn(7))]),
         ("fdbf", [moveq(3, 0)], [0xf248, 0x0000, 0x0101], []), ("fdbt", [moveq(3, 0)], [0xf248, 0x000f, 0x0101], [])]
     c = [move("l", imm(0x81235, "l"), absl(ODD))]
     for sr in (0x2000, 0xa000, 0x2000):
@@ -4458,6 +4461,46 @@ def t_fp_cond():
     return c
 
 
+def t_fp_bcc():
+    """FBcc's condition codes ahead of retirement (exec.sv r_fpcc): behind a
+    divide or a square root still in flight, behind a younger compare that
+    finishes before an older divide, just after a write of the FPSR, after
+    ops that leave the codes alone (FMOVE out, FMOVEM), and in a loop whose
+    FBcc and Bcc mispredict with FP ops in flight (the codes then come back
+    from the retired FPSR); signaling conditions on a NaN set BSUN"""
+    ONE, TWO, NAN = 0x3ff0000000000000, 0x4000000000000000, 0x7ff8000000000000
+    n = [0]
+    def br(cond, size="w"):
+        """FBcc over an addq: d0 counts the ones not taken"""
+        n[0] += 1
+        return [fbcc(cond, 4 if size == "w" else 6, size), addq("l", 1, Dn(0))]
+    c = setup_regs() + [moveq(0, 0), fop_ea(FP_MOVE, "d", fpimm("d", ONE), 0), fop_ea(FP_MOVE, "d", fpimm("d", TWO), 1),
+                        fop_ea(FP_MOVE, "d", fpimm("d", NAN), 2), fop_ea(FP_MOVE, "d", fpimm("d", 0xc008000000000000), 3)]
+    for cond in (0x01, 0x0e, 0x02, 0x04, 0x05, 0x0c, 0x12, 0x14, 0x1b, 0x1e, 0x08, 0x18):
+        # the codes of the divide / square root itself
+        c += [fop_r(FP_MOVE, 3, 4), fop_r(FP_DIV, 1, 4)] + br(cond)
+        c += [fop_r(FP_SQRT, 1, 5)] + br(cond, "l")
+        # an older divide (negative), younger ops done before it
+        c += [fop_r(FP_MOVE, 3, 4), fop_r(FP_DIV, 1, 4), fop_r(FP_CMP, 0, 1)] + br(cond)
+        c += [fop_r(FP_MOVE, 0, 4), fop_r(FP_DIV, 1, 4), fop_r(FP_TST, 2, 0)] + br(cond, "l") + br(cond ^ 0x10)
+        c += [fop_r(FP_DIV, 1, 4), fop_r(FP_DIV, 3, 5), fop_r(FP_ADD, 0, 6), fop_r(FP_CMP, 1, 0)] + br(cond) + br(cond)
+        # written by FMOVE to the FPSR
+        for sr in (0, 0x04000000, 0x08000000, 0x01000000, 0x0f000000):
+            c += [fmovem_ctl(["sr"], False, imm(sr, "l"))] + br(cond)
+        # a store and FMOVEM between the compare and the branch
+        c += [fop_r(FP_CMP, 0, 1), fmove_out("s", 1, absl(BUF + 0x40)), fmovem_x(0x18, True, absl(BUF + 0x80))] + br(cond)
+        c += [fmovem_ctl(["sr"], True, Dn(4))]
+    # an xorshift decides each compare's outcome; the Bcc on another of its bits
+    c += [move("l", imm(0x1d872b41, "l"), Dn(6)), move("w", imm(300, "w"), Dn(5)), Label("fb_top"),
+          move("l", Dn(6), Dn(1)), shift_i("ls", True, "l", 5, 1), eor("l", 1, Dn(6)),
+          move("l", Dn(6), Dn(1)), shift_i("ls", False, "l", 7, 1), eor("l", 1, Dn(6)),
+          fop_ea(FP_MOVE, "l", Dn(6), 5), fop_r(FP_DIV, 1, 5), bit_i("btst", 3, Dn(6)), bcc("ne", "fb_a"),
+          fop_r(FP_TST, 2, 0), fop_r(FP_DIV, 3, 5), addq("l", 1, Dn(2)), Label("fb_a")]
+    c += br(0x04) + [fop_ea(FP_CMP, "l", Dn(6), 0)] + br(0x12) + br(0x0a) + [fop_r(FP_TST, 5, 0)] + br(0x1d)
+    c += [dbcc("f", 5, "fb_top"), fmovem_ctl(["sr", "iar"], True, absl(BUF + 0x200)), move("l", absl(BUF + 0x200), Dn(3))]
+    return c
+
+
 def t_fp_fault(p8k=False):
     """FP1: access faults in the FPU routines (W5's assist; acc_fault's
     environment): operand loads from an invalid page (FMOVE.D / .X, FADD.S,
@@ -4725,6 +4768,7 @@ TESTS = {
     "fp_formats": ("halt", t_fp_formats),
     "fp_movem": ("halt", t_fp_movem),
     "fp_cond": ("halt", t_fp_cond),
+    "fp_bcc": ("halt", t_fp_bcc),
     "fp_denorm": ("halt", t_fp_denorm),
     "fp_fault": ("halt", t_fp_fault, {"acc_faults": (">=", 20), "acc_faults_mc": (">=", 20)}),
     "fp_fault8k": ("halt", lambda: t_fp_fault(True), {"acc_faults": (">=", 20)}),

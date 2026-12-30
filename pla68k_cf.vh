@@ -296,11 +296,11 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
    uop_t u;
    begin
       s = pla_xsub(c.f, rec.op, rec.w[15:0]);   /* (T3: an XSEL variant's selects 5 / 6) */
-      imm = pla_resolve(s.ik, s.ioff, s.imm, rec.op, rec.w);
+      imm = pla_resolve(s.ik, s.ioff[2:0], s.imm, rec.op, rec.w);
       if(c.ipc == 2'd1) imm = imm + rec.pc;
       if(c.ipc == 2'd2) imm = imm - rec.pc;
-      x = pla_xword(s.ioff, rec.op, rec.w);
-      if(c.xk == 2'd3) imm = pla_xbd(s.ioff, rec.op, rec.w, x);
+      x = pla_xword(s.ioff[2:0], rec.op, rec.w);
+      if(c.xk == 2'd3) imm = pla_xbd(s.ioff[2:0], rec.op, rec.w, x);
       pred = plast & rec.pred;
       u = c.t;
       u.srcA = cf_reg(c.r_srcA, c.t.srcA, s);

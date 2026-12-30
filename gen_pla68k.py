@@ -59,6 +59,8 @@ REG_FN = [
     ("r9", lambda op: 32 + b(op, 11, 9)),     # Dn, bits 11:9
     ("a9", lambda op: 40 + b(op, 11, 9)),     # An, bits 11:9
 ]
+# rs1 only: an FBcc's condition (fcond's cc).  5 and 6 are gen_xsel68k.py's
+RS1_CC = 7
 # immediate functions (32-bit).  Index = sel - 1
 IMM_FN = [
     ("q", quick),                                                   # ADDQ / SUBQ / shift count: 1-8
@@ -100,7 +102,8 @@ def lowerer(opnum):
     """lowering's opcode renames (fe68k_scope.hh lower), applied in the ROM so
     decode has no rename logic: the guest branches become core branches"""
     gt, gle, bt = opnum["UISA_GBCC_T"], opnum["UISA_GBCC_LE"], opnum["UISA_BCC_T"]
-    ren = {gt: opnum["UISA_JAL"], opnum["UISA_GBZ"]: opnum["UISA_B_EQ"], opnum["UISA_GBNZ"]: opnum["UISA_B_NE"]}
+    ren = {gt: opnum["UISA_JAL"], opnum["UISA_GBZ"]: opnum["UISA_B_EQ"], opnum["UISA_GBNZ"]: opnum["UISA_B_NE"],
+           opnum["UISA_GB_U"]: opnum["UISA_B_U"]}
     for o in range(gt + 1, gle + 1):
         ren[o] = bt + (o - gt)
     return lambda o: ren.get(o, o)
@@ -132,6 +135,9 @@ def build(F, opnum):
         for k in range(n):
             for fi, fns in FIELDS:
                 ex[(k, fi)] = explain({op: U[F["start"][op] + k][fi] for op in ops}, fns)
+                if fi == 2 and U[F["start"][ops[0]] + k][0] == "UISA_FCOND":
+                    assert all(U[F["start"][op] + k][2] == b(op, 4, 0) for op in ops)
+                    ex[(k, fi)] = (RS1_CC,)
         split = [kf for kf, e in ex.items() if e is None]
         for op in ops:
             row = []
@@ -158,7 +164,7 @@ def sub(row, op):
     o, ik, ioff, rd, rs1, rs2, imm = row
 
     def reg(e):
-        return e[1] if e[0] == "c" else REG_FN[e[0] - 1][1](op)
+        return e[1] if e[0] == "c" else b(op, 4, 0) if e[0] == RS1_CC else REG_FN[e[0] - 1][1](op)
 
     def im(e):
         return e[1] & 0xFFFFFFFF if e[0] == "c" else IMM_FN[e[0] - 1][1](op)
@@ -281,7 +287,7 @@ def main():
          "   logic [5:0] rs1;",
          "   logic [5:0] rs2;",
          "   logic [7:0] ik;",
-         "   logic [2:0] ioff;",
+         "   logic [3:0] ioff;    // (8: an FPU .D immediate's second long, an XSEL row's only)",
          "   logic [31:0] imm;",
          "} pla_uop_t;",
          "",
@@ -315,10 +321,10 @@ def main():
           "   u.idx = r.idx;",
           "   u.op = r.op;",
           "   u.rd = pla_reg(r.rd_sel, r.rd_c, op);",
-          "   u.rs1 = pla_reg(r.rs1_sel, r.rs1_c, op);",
+          "   u.rs1 = (r.rs1_sel == 3'd%d) ? {1'b0, op[4:0]} : pla_reg(r.rs1_sel, r.rs1_c, op);   // (fcond's cc)" % RS1_CC,
           "   u.rs2 = pla_reg(r.rs2_sel, r.rs2_c, op);",
           "   u.ik = r.ik;",
-          "   u.ioff = r.ioff;",
+          "   u.ioff = {1'b0, r.ioff};",
           "   u.imm = pla_imm(r.imm_sel, r.imm_c, op);",
           "   pla_sub = u;",
           "endfunction",

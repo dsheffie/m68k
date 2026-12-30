@@ -5,7 +5,7 @@
       logic       idx;
       logic [9:0] op;
       logic [7:0] ik;
-      logic [2:0] ioff;
+      logic [3:0] ioff;
       logic [2:0] rd_sel;
       logic [5:0] rd_c;
       logic [2:0] rs1_sel;

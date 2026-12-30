@@ -683,7 +683,7 @@ function automatic logic [31:0] mc_xdef_entry(input logic [11:0] i);
     12'd670: mc_xdef_entry = 32'h00001c34;
     12'd671: mc_xdef_entry = 32'h00001c34;
     12'd672: mc_xdef_entry = 32'h00001c34;
-    12'd673: mc_xdef_entry = 32'h00000000;
+    12'd673: mc_xdef_entry = 32'h00001c34;
     12'd674: mc_xdef_entry = 32'h00000000;
     12'd675: mc_xdef_entry = 32'h00000000;
     12'd676: mc_xdef_entry = 32'h00000000;
@@ -691,6 +691,7 @@ function automatic logic [31:0] mc_xdef_entry(input logic [11:0] i);
     12'd678: mc_xdef_entry = 32'h00000000;
     12'd679: mc_xdef_entry = 32'h00000000;
     12'd680: mc_xdef_entry = 32'h00000000;
+    12'd681: mc_xdef_entry = 32'h00000000;
     default: mc_xdef_entry = 32'h0;
   endcase
 endfunction

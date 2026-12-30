@@ -45,6 +45,9 @@
  *   out.fixed  N8g: the length ROM gives the opword's length (inc or not:
  *              the word that selects an inc opword's flow leaves it as it
  *              is), even with the window short of it
+ *              (an FPU immediate's length is by its format, in the command
+ *              word: F23C's .D is 12 bytes, .W and .B 6, and 6 until the
+ *              command word is here; .X and .P are a routine's)
  *   out.blen   N8k: the brief length (without full-format words'
  *              displacements)
  *   out.map    the opword's PLA map entry (pla68k_map.hex), read with the
@@ -127,7 +130,8 @@ module gdec68k(input logic clk,
       ext_rsvd = w[8] && ((w[5:4] == 2'd0) || w[3] || (w[2:0] == 3'b100) || (w[6] && w[2]));   /* (uisa Machine::full_disp_bytes) */
    endfunction
 
-   logic [15:0] t_op, t_sw, t_dw;
+   logic [15:0] t_op, t_sw, t_dw, t_cmd;
+   logic 	t_fpimm;
    logic 	t_sx, t_dx, t_mv, t_inc, t_short, t_rsvd, t_full, t_xpla, t_fpla;
    logic [15:0] t_fw;
    logic [5:0] 	t_soff, t_doff, t_blen, t_len;
@@ -142,7 +146,10 @@ module gdec68k(input logic clk,
 	out.xmap = r_xq;
 	out.v = r_v;
 	t_op = (t_op == 16'h4e72) ? 16'h46fc : t_op;
-	t_blen = {1'b0, w_q[11:7]};
+	t_cmd = r_b[159:144];
+	t_fpimm = (t_op == 16'hf23c) && ((r_n < 5'd4) || (t_cmd[15:13] == 3'd2));
+	t_blen = (t_fpimm && ((r_n < 5'd4) || (t_cmd[12:10] == 3'd4) || (t_cmd[12:10] == 3'd6))) ? 6'd6 :
+		 (t_fpimm && (t_cmd[12:10] == 3'd5)) ? 6'd12 : {1'b0, w_q[11:7]};
 	t_inc = w_q[6];
 	t_mv = (t_op[15:14] == 2'b00) && (t_op[13:12] != 2'b00);
 	/* (W0: an opword whose flow its extension words select, inc -- MULL /

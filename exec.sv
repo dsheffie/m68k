@@ -991,6 +991,9 @@ module exec(clk, m68k_mode,
     * one only once its version is written (!r_u_inflight) and reads the value
     * at issue (a false one makes no access: t_mem_kill) */
    localparam N_U_PRF_ENTRIES = (1<<`LG_U_PRF_ENTRIES);
+   /* fcond's, from the FP queue */
+   logic 			   w_fwb_uwr, w_fwb_u;
+   logic [`LG_U_PRF_ENTRIES-1:0]   w_fwb_u_dst;
    logic 			   r_u_prf[N_U_PRF_ENTRIES-1:0];
    logic [N_U_PRF_ENTRIES-1:0] 	   r_u_inflight, n_u_inflight;
    wire 			   w_s_u = r_u_prf[int_uop.u_src];
@@ -1271,9 +1274,9 @@ module exec(clk, m68k_mode,
 	t_alu_alloc_x_match = uq.x_src_valid && (w_iwb_xwr & (t_iwb_x_dst == uq.x_src));
 	t_alu_alloc2_x_match = uq2.x_src_valid && (w_iwb_xwr & (t_iwb_x_dst == uq2.x_src));
 	t_alu_alloc_u_match = uq.u_src_valid && ((w_iwb_uwr & (t_iwb_u_dst == uq.u_src)) |
-						 (w_mwb_uwr & (w_mwb_u_dst == uq.u_src)));
+						 (w_mwb_uwr & (w_mwb_u_dst == uq.u_src)) | (w_fwb_uwr & (w_fwb_u_dst == uq.u_src)));
 	t_alu_alloc2_u_match = uq2.u_src_valid && ((w_iwb_uwr & (t_iwb_u_dst == uq2.u_src)) |
-						   (w_mwb_uwr & (w_mwb_u_dst == uq2.u_src)));
+						   (w_mwb_uwr & (w_mwb_u_dst == uq2.u_src)) | (w_fwb_uwr & (w_fwb_u_dst == uq2.u_src)));
 `ifdef ENABLE_INT_SRCC
 	t_alu_alloc_srcC_match = uq.srcC_valid && (
 						   (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq.srcC)) ||
@@ -1527,7 +1530,7 @@ module exec(clk, m68k_mode,
 				   (w_iwb_xwr & (t_iwb_x_dst == r_alu_sched_uops[i].x_src));
 		t_alu_u_match[i] = r_alu_sched_uops[i].u_src_valid &&
 				   ((w_iwb_uwr & (t_iwb_u_dst == r_alu_sched_uops[i].u_src)) |
-				    (w_mwb_uwr & (w_mwb_u_dst == r_alu_sched_uops[i].u_src)));
+				    (w_mwb_uwr & (w_mwb_u_dst == r_alu_sched_uops[i].u_src)) | (w_fwb_uwr & (w_fwb_u_dst == r_alu_sched_uops[i].u_src)));
 `ifdef ENABLE_INT_SRCC
 		t_alu_srcC_match[i] = r_alu_sched_uops[i].srcC_valid && (
 									 (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == r_alu_sched_uops[i].srcC)) ||
@@ -1975,12 +1978,20 @@ module exec(clk, m68k_mode,
       logic post;		/* fexc */
       logic sets_fpsr;
       logic sets_fflags;
+      logic used;		/* fcond (rob.vh fp_flags_t) */
+      logic bsun;
+      logic wr_u;		/* fcond: writes u version u_dst with u */
+      logic u;
+      logic [`LG_U_PRF_ENTRIES-1:0] u_dst;
    } fp_op_t;
    fp_op_t r_fp1, r_fp2, r_fp3, r_fp4, r_fp5, r_fpdv, r_fpmv;
    logic [79:0] r_fpmv_y;
    /* the op writing back: a move, else the pipeline's */
    wire fp_op_t w_fp_done = r_fpmv.valid ? r_fpmv : r_fp5;
    wire [79:0] w_fpu_y;
+   assign w_fwb_uwr = w_fp_done.valid & w_fp_done.wr_u;
+   assign w_fwb_u_dst = w_fp_done.u_dst;
+   assign w_fwb_u = w_fp_done.u;
    /* the mem pipe's result being written */
    logic r_fpld_valid;
    logic [`LG_FP_PRF_ENTRIES-1:0] r_fpld_dst;
@@ -2107,9 +2118,100 @@ module exec(clk, m68k_mode,
    logic       r_fp_iss_valid;
    wire [6:0]  w_fp_fn = r_fp_iss_uop.imm[6:0];
    wire        w_iss_is_dv = r_fp_iss_valid & (r_fp_iss_uop.op == FP_DIVSQ);
-   wire        w_iss_is_mv = r_fp_iss_valid & ((r_fp_iss_uop.op == FP_MOV) | (r_fp_iss_uop.op == FP_EXC));
+   wire        w_iss_is_mv = r_fp_iss_valid & ((r_fp_iss_uop.op == FP_MOV) | (r_fp_iss_uop.op == FP_EXC) |
+						(r_fp_iss_uop.op == FP_COND));
    wire        w_head_is_dv = (fp_uq.op == FP_DIVSQ);
-   wire        w_head_is_mv = (fp_uq.op == FP_MOV) | (fp_uq.op == FP_EXC);
+   wire        w_head_is_cond = (fp_uq.op == FP_COND);
+   wire        w_head_is_mv = (fp_uq.op == FP_MOV) | (fp_uq.op == FP_EXC) | w_head_is_cond;
+   /* the head writes the FPSR's condition codes */
+   wire        w_head_sets_cc = (fp_uq.op == FP_DIVSQ) | ((fp_uq.op == FP_PIPE) & (fp_uq.imm[6:0] < 7'd60));
+
+   /* The FPSR's condition codes {N, Z, I, NAN} ahead of retirement, for fcond.
+    *
+    * THIS RELIES ON THE FP QUEUE ISSUING IN ORDER (t_pop_fp_uq takes only the
+    * head).  There is one copy, not a renamed one.  When fcond is the head, every
+    * older FP op has issued and no younger one has, so the codes it wants are
+    * those of the last op issued that sets them.  Completion is not in order (a
+    * divide finishes after younger pipeline ops), hence:
+    *	- fcond waits until no such op is in flight (r_fpcc_n == 0);
+    *	- only the last one issued (r_fpcc_rob) writes r_fpcc.
+    * Were FP to issue out of order, the codes would have to be renamed, as NZVC
+    * is (r_icc_prf).
+    *
+    * A restart (ds_done) reloads it from the retired FPSR: the core has drained,
+    * so nothing older is still to write it. */
+   logic [3:0] r_fpcc, n_fpcc;
+   logic       w_fpcc_csrw;			/* a csrw of the FPSR, and its codes */
+   logic [3:0] w_fpcc_csr, w_fpcc_ret;		/* the retired FPSR's (both below) */
+   logic [`LG_ROB_ENTRIES:0] r_fpcc_n, n_fpcc_n;
+   logic [`LG_ROB_ENTRIES-1:0] r_fpcc_rob, n_fpcc_rob;
+   wire        w_fpcc_issue = t_pop_fp_uq & w_head_sets_cc;
+   wire        w_fpcc_done = w_fp_done.valid & w_fp_done.sets_fpsr;
+   always_comb
+     begin
+	n_fpcc = r_fpcc;
+	n_fpcc_n = r_fpcc_n;
+	n_fpcc_rob = r_fpcc_rob;
+	if(w_fpcc_issue)
+	  begin
+	     n_fpcc_rob = fp_uq.rob_ptr;
+	  end
+	if(w_fpcc_issue & !w_fpcc_done)
+	  begin
+	     n_fpcc_n = r_fpcc_n + 'd1;
+	  end
+	else if(!w_fpcc_issue & w_fpcc_done)
+	  begin
+	     n_fpcc_n = r_fpcc_n - 'd1;
+	  end
+	if(w_fpcc_done & (w_fp_done.rob_ptr == r_fpcc_rob))
+	  begin
+	     n_fpcc = w_fpu_cc;
+	  end
+	if(w_fpcc_csrw)
+	  begin
+	     n_fpcc = w_fpcc_csr;
+	  end
+	if(ds_done)
+	  begin
+	     n_fpcc = w_fpcc_ret;
+	     n_fpcc_n = 'd0;
+	  end
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	/* (through reset too: the FPSR's reset value) */
+	r_fpcc <= reset ? w_fpcc_ret : n_fpcc;
+	r_fpcc_n <= reset ? 'd0 : n_fpcc_n;
+	r_fpcc_rob <= reset ? 'd0 : n_fpcc_rob;
+     end // always_ff@ (posedge clk)
+   /* the conditions 0-15 (uisa.yaml fp_conds); 16-31 repeat them, signaling */
+   wire        w_fpcc_n = r_fpcc[3];
+   wire        w_fpcc_z = r_fpcc[2];
+   wire        w_fpcc_nan = r_fpcc[0];
+   logic       t_fcond;
+   always_comb
+     begin
+	t_fcond = 1'b0;
+	case(r_fp_iss_uop.srcA[3:0])
+	  4'd0: t_fcond = 1'b0;
+	  4'd1: t_fcond = w_fpcc_z;
+	  4'd2: t_fcond = !(w_fpcc_nan | w_fpcc_z | w_fpcc_n);
+	  4'd3: t_fcond = w_fpcc_z | !(w_fpcc_nan | w_fpcc_n);
+	  4'd4: t_fcond = w_fpcc_n & !(w_fpcc_nan | w_fpcc_z);
+	  4'd5: t_fcond = w_fpcc_z | (w_fpcc_n & !w_fpcc_nan);
+	  4'd6: t_fcond = !(w_fpcc_nan | w_fpcc_z);
+	  4'd7: t_fcond = !w_fpcc_nan;
+	  4'd8: t_fcond = w_fpcc_nan;
+	  4'd9: t_fcond = w_fpcc_nan | w_fpcc_z;
+	  4'd10: t_fcond = w_fpcc_nan | !(w_fpcc_n | w_fpcc_z);
+	  4'd11: t_fcond = w_fpcc_nan | w_fpcc_z | !w_fpcc_n;
+	  4'd12: t_fcond = w_fpcc_nan | (w_fpcc_n & !w_fpcc_z);
+	  4'd13: t_fcond = w_fpcc_nan | w_fpcc_z | w_fpcc_n;
+	  4'd14: t_fcond = !w_fpcc_z;
+	  default: t_fcond = 1'b1;
+	endcase // case (r_fp_iss_uop.srcA[3:0])
+     end // always_comb
 
    fp_op_t t_fp_iss;
    always_comb
@@ -2121,7 +2223,14 @@ module exec(clk, m68k_mode,
 	t_fp_iss.post = (r_fp_iss_uop.op == FP_EXC);
 	/* the conversions for a store (fcvt.l.x and up) */
 	t_fp_iss.sets_fflags = (r_fp_iss_uop.op == FP_PIPE) & (w_fp_fn >= 7'd60);
-	t_fp_iss.sets_fpsr = !t_fp_iss.post & !t_fp_iss.sets_fflags & (r_fp_iss_uop.op != FP_MOV);
+	t_fp_iss.wr_u = (r_fp_iss_uop.op == FP_COND);
+	t_fp_iss.u = t_fcond;
+	t_fp_iss.u_dst = r_fp_iss_uop.u_dst;
+	/* (an odd displacement: the branch is an address error, and this changes
+	 * nothing the guest sees) */
+	t_fp_iss.used = t_fp_iss.wr_u & !r_fp_iss_uop.imm[0];
+	t_fp_iss.bsun = t_fp_iss.used & r_fp_iss_uop.srcA[4] & w_fpcc_nan;
+	t_fp_iss.sets_fpsr = !t_fp_iss.post & !t_fp_iss.sets_fflags & (r_fp_iss_uop.op != FP_MOV) & !t_fp_iss.wr_u;
      end // always_comb
 
    /* the pipeline's results and the divider's request for its third stage */
@@ -2259,11 +2368,13 @@ module exec(clk, m68k_mode,
      end
 
    // ---- in-order issue: wake on source inflight bits, pop when ready ----
+   /* (r_fpcc above, fcond's condition codes, relies on this order) */
    wire w_fp_srcA_rdy = fp_uq.fp_srcA_valid ? !r_fp_prf_inflight[fp_uq.srcA[`LG_FP_PRF_ENTRIES-1:0]] : 1'b1;
    wire w_fp_srcB_rdy = fp_uq.fp_srcB_valid ? !r_fp_prf_inflight[fp_uq.srcB[`LG_FP_PRF_ENTRIES-1:0]] : 1'b1;
    always_comb
      begin
 	t_pop_fp_uq = !t_fp_uq_empty && !t_flash_clear && w_fp_srcA_rdy && w_fp_srcB_rdy &&
+		      !(w_head_is_cond & (r_fpcc_n != 'd0)) &&
 		      (w_head_is_dv ? (w_dv_ready & !w_iss_is_dv) :
 		       w_head_is_mv ? !r_fp_wb_bitvec[2] : !r_fp_wb_bitvec[`FPU_LAT+1]);
      end
@@ -2308,6 +2419,21 @@ module exec(clk, m68k_mode,
      end // always_ff@ (negedge clk)
 `endif
 
+`ifdef VERILATOR
+   /* fcond's reliance on in-order issue: when one issues, no op that sets the
+    * condition codes may be in flight, counted here from the pipeline itself */
+   always_ff@(negedge clk)
+     begin
+	if(!reset & r_fp_iss_valid & (r_fp_iss_uop.op == FP_COND) &
+	   ((r_fp1.valid & r_fp1.sets_fpsr) | (r_fp2.valid & r_fp2.sets_fpsr) | (r_fp3.valid & r_fp3.sets_fpsr) |
+	    (r_fp4.valid & r_fp4.sets_fpsr) | (r_fp5.valid & r_fp5.sets_fpsr) | !w_dv_ready | w_dv_done))
+	  begin
+	     $display("[FPCC] cyc=%0d fcond issued with the condition codes in flight", r_cycle);
+	     $stop;
+	  end
+     end // always_ff@ (negedge clk)
+`endif
+
    // ---- FP completion -> ROB port 2 ----
    always_ff@(posedge clk)
      begin
@@ -2332,6 +2458,8 @@ module exec(clk, m68k_mode,
 	complete_bundle_2.fp_flags.post <= w_fp_done.post;
 	complete_bundle_2.fp_flags.sets_fpsr <= w_fp_done.sets_fpsr;
 	complete_bundle_2.fp_flags.sets_fflags <= w_fp_done.sets_fflags;
+	complete_bundle_2.fp_flags.used <= w_fp_done.used;
+	complete_bundle_2.fp_flags.bsun <= w_fp_done.bsun;
 	complete_bundle_2.fp_flags.cc <= w_fpu_cc;
 	complete_bundle_2.fp_flags.exc <= w_fpu_exc;
 	complete_bundle_2.data <= 'd0;   /* (an FP result stays in its register file) */
@@ -2482,7 +2610,8 @@ module exec(clk, m68k_mode,
       begin
 	 x = f.post ? fflags[15:8] : {1'b0, f.exc, 1'b0};
 	 a = {x[7] | x[6] | x[5], x[4], x[3] & x[1], x[2], x[4] | x[1] | x[0]};
-	 fpsr_after = !(valid & (f.post | f.sets_fpsr)) ? fpsr :
+	 fpsr_after = (valid & f.bsun) ? {fpsr[31:16], 1'b1, fpsr[14:8], 1'b1, fpsr[6:0]} :
+		      !(valid & (f.post | f.sets_fpsr)) ? fpsr :
 		      {fpsr[31:28], (f.post ? fpsr[27:24] : f.cc), fpsr[23:16], x, fpsr[7:3] | a, fpsr[2:0]};
       end
    endfunction // fpsr_after
@@ -2496,7 +2625,7 @@ module exec(clk, m68k_mode,
    /* one that is a whole 68k instruction's effect also sets FPIAR and fpused */
    wire	      w_fpret0_insn = fp_ret_valid & (fp_ret_flags.post | fp_ret_flags.sets_fpsr);
    wire	      w_fpret1_insn = fp_ret_two_valid & (fp_ret_two_flags.post | fp_ret_two_flags.sets_fpsr);
-   logic      r_fpret_insn;
+   logic      r_fpret_insn, r_fpret_used;	/* (fcond sets fpused only) */
    logic [31:0] r_fpret_iar;
    always_ff@(posedge clk)
      begin
@@ -2505,6 +2634,8 @@ module exec(clk, m68k_mode,
 	r_fpret0 <= fp_ret_flags;
 	r_fpret1 <= fp_ret_two_flags;
 	r_fpret_insn <= !reset & (w_fpret0_insn | w_fpret1_insn);
+	r_fpret_used <= !reset & (w_fpret0_insn | w_fpret1_insn | (fp_ret_valid & fp_ret_flags.used) |
+				  (fp_ret_two_valid & fp_ret_two_flags.used));
 	r_fpret_iar <= w_fpret1_insn ? fp_ret_two_pc : fp_ret_pc;
      end // always_ff@ (posedge clk)
    wire        w_fpret_any = r_fpret0_v | r_fpret1_v;
@@ -2512,6 +2643,9 @@ module exec(clk, m68k_mode,
    wire [31:0] w_fflags_0 = fflags_after(r_csr[8'h23], r_fpret0_v, r_fpret0);
    wire [31:0] w_fpsr_new = fpsr_after(w_fpsr_0, w_fflags_0, r_fpret1_v, r_fpret1);
    wire [31:0] w_fflags_new = fflags_after(w_fflags_0, r_fpret1_v, r_fpret1);
+   assign w_fpcc_csrw = w_csr_wr & (w_csr_idx == 8'h21);
+   assign w_fpcc_csr = w_csr_new[27:24];
+   assign w_fpcc_ret = w_fpsr_new[27:24];
 
    generate
       for(genvar i = 0; i < 256; i = i + 1)
@@ -2545,10 +2679,14 @@ module exec(clk, m68k_mode,
 		      * retires beside one */
 		     r_csr[i] <= (i == 'h21) ? w_fpsr_new : w_fflags_new;
 		  end
-		else if(r_fpret_insn && ((i == 'h22) || (i == 'h24)))
+		else if(r_fpret_insn && (i == 'h22))
 		  begin
-		     /* FPIAR and fpused, from an op that set the FPSR */
-		     r_csr[i] <= (i == 'h22) ? r_fpret_iar : 32'd1;
+		     /* FPIAR, from an op that set the FPSR */
+		     r_csr[i] <= r_fpret_iar;
+		  end
+		else if(r_fpret_used && (i == 'h24))
+		  begin
+		     r_csr[i] <= 32'd1;
 		  end
 		else if(g_fault_wr.valid && ((i == 'h41) || (i == 'h48)))
 		  begin
@@ -2591,7 +2729,8 @@ module exec(clk, m68k_mode,
      begin
 	if(!reset && (fp_ret_valid | fp_ret_two_valid))
 	  begin
-	     rtl_fpsr_ret(int'(w_chk_fpsr0), int'(w_chk_fpsr1), {31'd0, w_fpret0_insn}, {31'd0, w_fpret1_insn},
+	     rtl_fpsr_ret(int'(w_chk_fpsr0), int'(w_chk_fpsr1), {30'd0, fp_ret_valid & fp_ret_flags.used, w_fpret0_insn},
+			  {30'd0, fp_ret_two_valid & fp_ret_two_flags.used, w_fpret1_insn},
 			  int'(fp_ret_pc), int'(fp_ret_two_pc));
 	  end
      end // always_ff@ (posedge clk)
@@ -4063,6 +4202,10 @@ module exec(clk, m68k_mode,
 	       begin
 		  r_u_prf[w_mwb_u_dst] <= w_mwb_u;
 	       end
+	     if(w_fwb_uwr)
+	       begin
+		  r_u_prf[w_fwb_u_dst] <= w_fwb_u;
+	       end
 	  end
      end // always_ff@ (posedge clk)
 `ifdef VERILATOR
@@ -4133,6 +4276,10 @@ module exec(clk, m68k_mode,
 	  begin
 	     flags_prf_wr(2, 32'(w_mwb_u_dst), 32'(w_mwb_u));
 	  end
+	if(!reset && w_fwb_uwr)
+	  begin
+	     flags_prf_wr(2, 32'(w_fwb_u_dst), 32'(w_fwb_u));
+	  end
      end
 `endif
 
@@ -4155,6 +4302,10 @@ module exec(clk, m68k_mode,
 	if(w_mwb_uwr)
 	  begin
 	     n_u_inflight[w_mwb_u_dst] = 1'b0;
+	  end
+	if(w_fwb_uwr)
+	  begin
+	     n_u_inflight[w_fwb_u_dst] = 1'b0;
 	  end
      end
    always_ff@(posedge clk)

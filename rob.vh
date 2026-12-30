@@ -191,6 +191,8 @@ typedef struct packed {
    logic post;			/* fexc: CSR fflags are the exceptions */
    logic sets_fpsr;
    logic sets_fflags;		/* the exceptions go to CSR fflags instead */
+   logic used;			/* fcond: only CSR fpused is set, and with */
+   logic bsun;			/* ... bsun, BSUN and the accrued IOP */
    logic [3:0] cc;		/* {N, Z, I, NAN} */
    logic [5:0] exc;		/* {SNAN, OPERR, OVFL, UNFL, DZ, INEX2} */
 } fp_flags_t;

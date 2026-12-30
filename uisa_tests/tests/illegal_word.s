@@ -6,6 +6,6 @@ _start:
         la x2, Lbad
         jalr x0, x2, 0
         gexit
-Lbad:   gexit                         ; overwritten below with 0xc4000000 (major 49: unassigned; 48 is FP since FP1)
+Lbad:   gexit                         ; overwritten below with 0xcc000000 (major 51: unassigned; 48-50 are FP)
 .data 0x1014
-.word 0xc4000000
+.word 0xcc000000
