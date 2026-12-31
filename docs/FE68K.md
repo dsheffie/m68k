@@ -10425,3 +10425,51 @@ conditions), `fp_bcc` (FBcc behind divides, behind a compare that passes one,
 after FPSR writes, with mispredicts), `addr_error` (odd targets), and
 `fp_movem_hw` (every FMOVEM.X mode and list size, misaligned and across pages,
 and each short FP instruction in front of a `dbf`).
+
+### Status: richer uops (2026-12-31)
+
+Uops that do more of a 68k instruction at once, picked by matching the data path
+against the formal spec. None needs a new register file port. FE is the lowering
+(`fe68k_scope.hh`, and `pla_tests/gen_cf.cc` for the fast path's core rows: a
+change must be made in both, or only the slow path gets it).
+
+| Uop | 68k | Was | How |
+|---|---|---|---|
+| `ld.8.f`, `ld.16.f`, `ld.8u.f`, `ld.16u.f` | MOVE.B / .W and TST from memory | load, `mov.N` | flags from the response, as `ld.32.f`; the merging forms read the old register through srcC and the L1D merges |
+| `st.8.f`, `st.16.f`, `st.32.f` | MOVE and CLR to memory | `mov.N`, store | flags from the store data |
+| `ld.32`, `ld.16s` to An | MOVEA (An)+,An | load, `add` | flow table only |
+| `gdb.<cc>` | DBcc | 4 to 6 | ALU0 branches on the old count and writes the new one |
+| `gpushr` | BSR, JSR | `addi`, store | the store's data is its immediate, its address srcA + binc |
+| load with a base update to another register | UNLK | `add`, `addi`, load | the update's register is bdst; its old mapping is read on srcB's RAT port |
+| load with `idx` | loads from (d8,An,Xn), (bd,An,Xn) | `slli` or `sext16`, `add`, load | the index is srcC; a 3:2 row in front of the AGU's adder |
+
+**Store flags.** The flag file's write port 2 is the load response's. A store's
+flags wait in a 3-entry queue (`r_stf_*`, exec.sv) for a cycle no load uses it,
+and store data stops being picked while the queue might be full. The store
+completes when its flags are written, so a flush never leaves a live entry.
+
+**Indexed loads that stay as they were:** a merging load (MOVE.B / MOVE.W
+(d8,An,Xn),Dn), which needs srcC for its old register, and stores, read-modify-
+writes, LEA, PEA, JMP and JSR.
+
+**UNLK A7** only loads A7. Its flow is the template's `a7reg`, chosen by {A}
+alone: JSR (d8,A7,Xn) has A7 in the same opword field (`a7_jsr_idx`).
+
+**Shorter flows, no new uops:** RTD, MULU.L / MULS.L with a 64-bit product, and
+DIVU.L / DIVS.L with a 32-bit quotient.
+
+Cycles, against the shorter flows alone:
+
+| | CoreMark | Dhrystone | SimCity, two windows |
+|---|---|---|---|
+| loads with flags | -2.83% | -4.27% | -1.69%, -0.58% |
+| + stores with flags, pops into An | -3.74% | -4.27% | -2.62%, -1.05% |
+| + `gdb`, `gpushr` | -3.63% | -4.57% | -3.03%, -2.60% |
+| + UNLK | -3.63% | -4.57% | -3.16%, -2.64% |
+| + indexed loads | -3.63% | -4.57% | -3.31%, -2.67% |
+
+CoreMark lost 0.1% with `gdb` and `gpushr`; not explained.
+
+Synthesized for a ZU7EV with a 256 KB L2: 163,044 LUTs (167,314 without), routed
+at 110 MHz (111 without). The indexed AGU is not among the slowest paths. Not
+yet built for F2, and the netlist has not been run against the source.

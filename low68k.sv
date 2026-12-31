@@ -109,7 +109,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
       uisa_dec_t a;
       a = uisa_attrs(o);
       fold_mem_ok = (a.is_load != a.is_store) && !is_wb(o) && !a.reads_u && !a.writes_u && !bwb && !a.lock_begin &&
-		    !a.lock_end && !a.is_probe && (a.cti == 4'd0);
+		    !a.lock_end && !a.is_probe && (a.cti == 4'd0) && (o != UISA_GPUSHR);
    endfunction
    function automatic logic fold_reg_ok(input logic [5:0] r);
       fold_reg_ok = (r >= 6'd1) && (r <= 6'd47);
@@ -715,10 +715,8 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		  else if(r_op[k] == UISA_GPUSHR)
 		    begin
 		       t_bad1 = t_bad1 || (r_rd[k] != r_rs1[k]);
-		       t_s[5 * k] = '{v: 1'b1, op: UISA_ADDI, rd: TMP, rs1: 6'd0, rs2: 6'd0, imm: pc + b, bwb: 1'b0,
+		       t_s[5 * k] = '{v: 1'b1, op: UISA_GPUSHR, rd: r_rs1[k], rs1: r_rs1[k], rs2: 6'd0, imm: pc + b, bwb: 1'b0,
 				      binc: 16'd0};
-		       t_s[5 * k + 1] = '{v: 1'b1, op: UISA_ST_32_PRE_GD, rd: r_rs1[k], rs1: r_rs1[k], rs2: TMP,
-					  imm: 32'hfffffffc, bwb: 1'b0, binc: 16'd0};
 		    end
 		  /* (gen_pla68k.py's lowerer renamed the guest branches in the ROM:
 		   * gbcc.t is jal, gbz / gbnz b.eq / b.ne, gb.u b.u, gbcc.<c> bcc.<c>) */
@@ -765,6 +763,13 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		       t_s[5 * k] = '{v: 1'b1, op: (r_op[k] >= UISA_GBCC_T) ? uisa_op_t'(UISA_BCC_T + (r_op[k] - UISA_GBCC_T)) :
 				      r_op[k], rd: 6'd0, rs1: 6'd0,
 				      rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
+		       t_cls = BC_COND;
+		       t_direct = 1'b1;
+		    end
+		  else if((r_op[k] >= UISA_GDB_T) && (r_op[k] <= UISA_GDB_LE))
+		    begin
+		       t_s[5 * k] = '{v: 1'b1, op: r_op[k], rd: r_rd[k], rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0,
+				      binc: 16'd0};
 		       t_cls = BC_COND;
 		       t_direct = 1'b1;
 		    end

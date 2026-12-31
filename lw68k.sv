@@ -257,8 +257,7 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	     else if(opk == UISA_GPUSHR)
 	       begin
 		  t_sbad = (pk.rd != pk.rs1);
-		  t_s[0] = '{v: 1'b1, op: UISA_ADDI, rd: TMP, rs1: 6'd0, rs2: 6'd0, imm: r_pc + b, bwb: 1'b0, binc: 16'd0};
-		  t_s[1] = '{v: 1'b1, op: UISA_ST_32_PRE_GD, rd: pk.rs1, rs1: pk.rs1, rs2: TMP, imm: 32'hfffffffc, bwb: 1'b0,
+		  t_s[0] = '{v: 1'b1, op: UISA_GPUSHR, rd: pk.rs1, rs1: pk.rs1, rs2: 6'd0, imm: r_pc + b, bwb: 1'b0,
 			     binc: 16'd0};
 	       end
 	     else if((opk == UISA_GBCC_T) || (opk == UISA_JAL))
@@ -296,6 +295,11 @@ module lw68k(clk, reset, flush, start, s_op, s_w, s_pc, s_base, s_len, s_xsel, s
 	       begin
 		  t_s[0] = '{v: 1'b1, op: (opk >= UISA_GBCC_T) ? uisa_op_t'(UISA_BCC_T + (opk - UISA_GBCC_T)) : opk, rd: 6'd0,
 			     rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
+		  t_scls = BC_COND;
+	       end
+	     else if((opk >= UISA_GDB_T) && (opk <= UISA_GDB_LE))
+	       begin
+		  t_s[0] = '{v: 1'b1, op: opk, rd: pk.rd, rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
 		  t_scls = BC_COND;
 	       end
 	     else if(opat.cti != 4'd0)

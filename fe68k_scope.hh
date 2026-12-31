@@ -91,10 +91,20 @@ struct low_uop {
    * bit 3 piece, bit 2 not the first byte, bits 1:0 the whole access's SSW
    * SIZE) */
   uint8_t mis = 0;
+  /* fold_idx: a load indexed by rs2: {valid, .L, scale[1:0]} (uop.vh idx) */
+  uint8_t ix = 0;
+  /* the idx (lowered::xs) this uop is of, or -1 */
+  int8_t xid = -1;
+};
+/* an idx fold_idx may fold: temp t = b (0: none) + X, ix its .L / scale, + bd */
+struct low_idx {
+  uint8_t t, b, X, ix;
+  uint32_t bd;
 };
 
 struct lowered {
   std::vector<low_uop> u;
+  std::vector<low_idx> xs;
   int n_core = 0;
   int cls = BC_NONE;     /* the last uop's branch class */
   bool direct = false;   /* its target is pc + its imm (jal, bcc, b.ne / b.eq) */
@@ -546,7 +556,7 @@ static inline bool fold_reg_ok(int r) { return r >= 1 and r <= 47; }
 static inline bool fold_mem_ok(const low_uop &u) {
   const uisa::opinfo &o = uisa::OPS[u.op];
   return (o.is_load != o.is_store) and o.wb == 0 and not o.reads_u and not o.writes_u and not u.bwb and
-    not o.lock_begin and not o.lock_end and not o.is_probe and o.cti == uisa::CTI_NONE;
+    not o.lock_begin and not o.lock_end and not o.is_probe and o.cti == uisa::CTI_NONE and u.op != uisa::UISA_GPUSHR;
 }
 static inline bool fold_addi(const low_uop &u, int b, int32_t *k) {
   if(u.op != uisa::UISA_ADDI or u.rd != b or u.rs1 != b) {
@@ -559,6 +569,71 @@ static inline bool fold_addi(const low_uop &u, int b, int32_t *k) {
   *k = v;
   return true;
 }
+/* an idx and the load after it at its temp, which nothing reads later: one
+ * load, indexed (uop.vh idx).  A merging load (ld.8.f / ld.16.f) keeps its
+ * index uops: its old register has the core's one extra operand */
+static inline void fold_idx(lowered &L, int *n = nullptr) {
+  std::vector<low_uop> out;
+  std::vector<size_t> ends;
+  size_t lo = 0;
+  for(size_t c = 0; c < L.ends.size(); c++) {
+    const size_t hi = L.ends[c];
+    for(size_t i = lo; i <= hi; i++) {
+      const int x = L.u[i].xid;
+      size_t j = i;
+      while(x >= 0 and j <= hi and L.u[j].xid == x) {
+	++j;
+      }
+      bool ok = x >= 0 and j <= hi;
+      if(ok) {
+	const low_uop &l = L.u[j];
+	const uisa::opinfo &o = uisa::OPS[l.op];
+	const low_idx &I = L.xs[static_cast<size_t>(x)];
+	ok = fold_mem_ok(l) and o.is_load and o.writes_rd and not o.reads_rd and l.rs1 == I.t and l.rs2 == 0 and I.t >= 27 and I.t <= 31;
+	for(size_t k = j + 1; k < L.u.size() and ok and l.rd != I.t; k++) {
+	  const uisa::opinfo &q = uisa::OPS[L.u[k].op];
+	  if((q.reads_rs1 and L.u[k].rs1 == I.t) or ((q.reads_rs2 or q.wb != 0) and L.u[k].rs2 == I.t) or
+	     (q.reads_rd and L.u[k].rd == I.t)) {
+	    ok = false;
+	  }
+	  if(q.writes_rd and L.u[k].rd == I.t) {
+	    break;
+	  }
+	}
+      }
+      if(ok) {
+	const low_idx &I = L.xs[static_cast<size_t>(x)];
+	low_uop m = L.u[j];
+	m.rs1 = I.b;
+	m.rs2 = I.X;
+	m.ix = I.ix;
+	m.imm += I.bd;
+	out.push_back(m);
+	i = j;
+	if(n) ++*n;
+	continue;
+      }
+      out.push_back(L.u[i]);
+      if(x >= 0) {      /* (its other uops as they are) */
+	for(++i; i < j; i++) {
+	  out.push_back(L.u[i]);
+	}
+	--i;
+      }
+    }
+    ends.push_back(out.size() - 1);
+    lo = hi + 1;
+  }
+  L.u.swap(out);
+  L.ends.swap(ends);
+}
+/* UNLK: addi b, s, k ; ld.32 rd, -k(b) with b another of A0-A7 than s and rd:
+ * a load at 0(s) whose base update names b in rs2 (uisa_uop.sv) */
+static inline bool fold_other(const low_uop &a, const low_uop &m) {
+  return a.op == uisa::UISA_ADDI and m.op == uisa::UISA_LD_32_GD and not m.bwb and
+    a.rd >= 40 and a.rd <= 47 and a.rs1 != a.rd and fold_reg_ok(a.rs1) and m.rs1 == a.rd and m.rd != a.rd and
+    (a.imm + m.imm) == 0 and static_cast<int32_t>(a.imm) >= -32768 and static_cast<int32_t>(a.imm) <= 32767;
+}
 /* fold L's base updates (above); the number folded, by kind (post / pre) */
 static inline void fold_bwb(lowered &L, int *n_post = nullptr, int *n_pre = nullptr) {
   std::vector<low_uop> out;
@@ -569,6 +644,18 @@ static inline void fold_bwb(lowered &L, int *n_post = nullptr, int *n_pre = null
     for(size_t i = lo; i <= hi; i++) {
       low_uop u = L.u[i];
       int32_t k = 0;
+      if(i < hi and fold_other(u, L.u[i + 1])) {
+	low_uop m = L.u[i + 1];
+	m.rs1 = u.rs1;
+	m.rs2 = u.rd;
+	m.imm = 0;
+	m.bwb = true;
+	m.binc = static_cast<int16_t>(u.imm);
+	out.push_back(m);
+	++i;
+	if(n_post) ++*n_post;
+	continue;
+      }
       if(i < hi and fold_mem_ok(u) and fold_reg_ok(u.rs1) and
 	 not(uisa::OPS[u.op].is_load and u.rd == u.rs1) and fold_addi(L.u[i + 1], u.rs1, &k)) {
 	u.bwb = true;
@@ -619,7 +706,8 @@ static inline void fold_bwb(lowered &L, int *n_post = nullptr, int *n_pre = null
  *
  *   ld.32 rd, d(b)   ->  ld.8u T0, d(b) ; ld.8u T1, d+1(b) ; slli T0, T0, 8 ;
  *                        or T0, T0, T1 ; ... ; or rd, T0, T1          (10)
- *                        (ld.32.f: then mov.32 x0, rd, MOVE.L's flags)
+ *                        (ld.32.f: then mov.32 x0, rd, MOVE.L's flags;
+ *                        ld.16.f: the last or to T0, then mov.16 rd, T0)
  *   ld.16s rd, d(b)  ->  ld.8s T0, d(b) ; ld.8u T1, d+1(b) ; slli T0, T0, 8 ;
  *                        or rd, T0, T1                                (4)
  *   st.32 rd, d(b)   ->  srli T0, rd, 24 ; srli T1, rd, 16 ; srli T2, rd, 8 ;
@@ -697,6 +785,12 @@ static inline uint16_t mis_byte_op(uint16_t op, bool sgn) {
 /* the pieces of one access u (mis_splittable) appended to out */
 static inline void mis_split_one(const low_uop &u, std::vector<low_uop> &out) {
   using namespace uisa;
+  if(u.op == UISA_GPUSHR) {
+    /* (the constant to the front end's temporary, then a writeback store) */
+    out.push_back(low_uop{UISA_ADDI, static_cast<uint8_t>(FE_TMP), 0, 0, u.imm});
+    mis_split_one(low_uop{UISA_ST_32_PRE_GD, u.rs1, u.rs1, static_cast<uint8_t>(FE_TMP), static_cast<uint32_t>(-4)}, out);
+    return;
+  }
   const opinfo &o = OPS[u.op];
   const int n = o.mem_bytes;
   const uint8_t sz = (n == 2) ? 2 : 0;   /* SSW SIZE: W 10, L 00 */
@@ -718,18 +812,23 @@ static inline void mis_split_one(const low_uop &u, std::vector<low_uop> &out) {
     out.push_back(p);
   };
   if(o.is_load) {
-    /* ld.32.f (writes NZVC): MOVE.L's flags from the value, by a flags-only
-     * guest mov.32 after the combine, as the flow was before the fold
+    /* ld.N.f (writes NZVC): MOVE's flags from the value, by a flags-only
+     * guest mov after the combine (ld.16.f: the merging mov.16), as the flow was before the fold
      * (mis_sink moves it past the flow's last access) */
     for(int i = 0; i < n; i++) {
       piece(mis_byte_op(u.op, i == 0 and o.load_signed), i == 0 ? MIS_T0 : MIS_T1, i);
       if(i > 0) {
 	out.push_back(low_uop{UISA_SLLI, MIS_T0, MIS_T0, 0, 8});
-	out.push_back(low_uop{UISA_OR, static_cast<uint8_t>(i + 1 == n ? u.rd : MIS_T0), MIS_T0, MIS_T1, 0});
+	out.push_back(low_uop{UISA_OR, static_cast<uint8_t>((i + 1 == n and not o.reads_rd) ? u.rd : MIS_T0), MIS_T0, MIS_T1, 0});
       }
     }
     if(o.writes_nzvc) {
-      out.push_back(low_uop{UISA_MOV_32, 0, 0, u.rd, 0});
+      if(o.reads_rd) {
+	out.push_back(low_uop{UISA_MOV_16, u.rd, u.rd, MIS_T0, 0});
+      }
+      else {
+	out.push_back(low_uop{static_cast<uint16_t>(n == 2 ? UISA_MOV_16Z : UISA_MOV_32), 0, 0, u.rd, 0});
+      }
     }
     return;
   }
@@ -742,6 +841,10 @@ static inline void mis_split_one(const low_uop &u, std::vector<low_uop> &out) {
   }
   for(int i = 0; i < n; i++) {
     piece(mis_byte_op(u.op, false), (i + 1 < n) ? tb[i] : data, i);
+  }
+  if(o.writes_nzvc) {
+    /* st.N.f: MOVE's flags, by a flags-only guest mov after the pieces */
+    out.push_back(low_uop{static_cast<uint16_t>(n == 2 ? UISA_MOV_16Z : UISA_MOV_32), 0, 0, u.rd, 0});
   }
   if(o.wb != 0) {
     out.push_back(low_uop{UISA_ADDI, u.rs1, u.rs1, 0, static_cast<uint32_t>(upd)});
@@ -1090,6 +1193,7 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
   }
   /* rd = (a constant | a register base) + Xn * scale, with cadd added to a
    * constant base */
+  const size_t u0 = L.u.size();
   auto base_plus_x = [&](uint32_t cadd) {
     if(konst) {
       uint8_t src = X;
@@ -1116,8 +1220,19 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
       }
     }
   };
+  /* fold_idx's record, of the words the core rows index loads by
+   * (gen_cf.cc xk 4 / 5) */
+  auto note = [&](uint8_t b, uint32_t bd) {
+    for(size_t i = u0; i < L.u.size(); i++) {
+      L.u[i].xid = static_cast<int8_t>(L.xs.size());
+    }
+    L.xs.push_back(low_idx{rd, b, X, static_cast<uint8_t>(8 | (lng ? 4 : 0) | sh), bd});
+  };
   if(not full) {
     base_plus_x(0);
+    if(not konst) {
+      note(rs1, 0);
+    }
     return "";
   }
   if(iis == 0) {
@@ -1127,6 +1242,9 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
     }
     else {
       base_plus_x(I.bd);
+      if(lng and (bs or not konst)) {
+	note(bs ? 0 : rs1, I.bd);
+      }
     }
     return "";
   }
@@ -1304,9 +1422,9 @@ static inline lowered lower(const uisa_model::uisa_fuop *f, const uint32_t *imm,
 	L.why = "gpushr with rd != rs1";
 	return L;
       }
-      L.u.push_back(low_uop{UISA_ADDI, static_cast<uint8_t>(FE_TMP), 0, 0, pc + b});
-      L.u.push_back(low_uop{UISA_ST_32_PRE_GD, u.rs1, u.rs1, static_cast<uint8_t>(FE_TMP),
-			    static_cast<uint32_t>(-4)});
+      /* one core uop: the store's data is the immediate, the return address,
+       * its address and the base's update rs1 - 4 (uisa_uop.sv st_const) */
+      L.u.push_back(low_uop{UISA_GPUSHR, u.rs1, u.rs1, 0, pc + b});
       break;
     case UISA_GBCC_T:
       L.u.push_back(low_uop{UISA_JAL, 0, 0, 0, b});
@@ -1346,6 +1464,11 @@ static inline lowered lower(const uisa_model::uisa_fuop *f, const uint32_t *imm,
     default:
       if(u.op >= UISA_GBCC_T and u.op <= UISA_GBCC_LE) {
 	L.u.push_back(low_uop{static_cast<uint16_t>(UISA_BCC_T + (u.op - UISA_GBCC_T)), 0, 0, 0, b});
+	L.cls = BC_COND;
+	L.direct = true;
+      }
+      else if(u.op >= UISA_GDB_T and u.op <= UISA_GDB_LE) {
+	L.u.push_back(low_uop{u.op, u.rd, 0, 0, b});
 	L.cls = BC_COND;
 	L.direct = true;
       }

@@ -3567,7 +3567,7 @@ module fe(clk,
 				       .dec(fe_fields_dec(w_s[g].fl.op, w_s[g].fl.rd, w_s[g].fl.rs1, w_s[g].fl.rs2, w_s[g].fl.imm)),
 				       .raw_insn(w_s[g].fl.tag[31:0]),
 				       .pc(w_s[g].fl.pc), .npc(w_s[g].fl.npc), .pred(w_s[g].fl.pred), .pred_target(w_s[g].fl.ptgt),
-				       .bpu_idx(w_s[g].fl.bpu), .fold(!no_fold), .bwb(w_s[g].fl.bwb), .binc(w_s[g].fl.binc),
+				       .bpu_idx(w_s[g].fl.bpu), .fold(!no_fold), .bwb(w_s[g].fl.bwb), .binc(w_s[g].fl.binc), .ix(w_s[g].fl.ix),
 				       .csp((g == 0) ? w_csp0 : w_csp1), .crack(w_s[g].fl.mc ? mc_crack : 6'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 				       .fetch_cycle(64'd0),
@@ -3700,7 +3700,7 @@ module fe(clk,
 				       .raw_insn(r_hp_l[F][K].tag[31:0]),
 				       .pc(r_hp_l[F][K].pc), .npc(r_hp_l[F][K].npc), .pred(r_hp_l[F][K].pred),
 				       .pred_target(r_hp_l[F][K].ptgt), .bpu_idx(r_hp_l[F][K].bpu), .fold(!no_fold),
-				       .bwb(r_hp_l[F][K].bwb), .binc(r_hp_l[F][K].binc),
+				       .bwb(r_hp_l[F][K].bwb), .binc(r_hp_l[F][K].binc), .ix(r_hp_l[F][K].ix),
 				       .csp(3'd1), .crack(r_hp_l[F][K].mc ? mc_crack : 6'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 				       .fetch_cycle(64'd0),
@@ -4441,6 +4441,7 @@ module fe(clk,
 	 x.bwb = ((f15 >> 16) & 1) != 0;
 	 x.binc = 16'(f15);
 	 x.mis = 4'(f15 >> 17);
+	 x.ix = 4'(f15 >> 24);
 	 x.ifault = ((f15 >> 21) & 1) != 0;
 	 x.isup = ((f15 >> 22) & 1) != 0;
 	 x.stop = ((f15 >> 23) & 1) != 0;

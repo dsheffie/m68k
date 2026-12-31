@@ -148,6 +148,7 @@ module uisa_uop #(
 		   crack,
 		   fold,
 		   bwb,
+		   ix,
 		   binc,
 `ifdef ENABLE_CYCLE_ACCOUNTING
 		   fetch_cycle,
@@ -185,6 +186,7 @@ module uisa_uop #(
     * binc.  The front end never sets bwb on a load whose rd is its rs1. */
    input logic			fold;
    input logic			bwb;
+   input logic [3:0]		ix;	/* {valid, .L, scale}: a load indexed by rs2 (uop.vh idx) */
    input logic [15:0]		binc;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    input logic [63:0]		fetch_cycle;
@@ -276,7 +278,12 @@ module uisa_uop #(
 	   UISA_LD_16U_H, UISA_LD_16U_GD, UISA_LD_16U_GP, UISA_LD_16U_GA: mem_op = LHU;
 	   UISA_LD_16S_H, UISA_LD_16S_GD, UISA_LD_16S_GP, UISA_LD_16S_GA: mem_op = LH;
 	   UISA_LD_32_H, UISA_LD_32_GD, UISA_LD_32_GP, UISA_LD_32_GA: mem_op = LW;
-	   UISA_LD_32_F_H, UISA_LD_32_F_GD, UISA_LD_32_F_GP, UISA_LD_32_F_GA: mem_op = LW;   /* + NZVC (exec.sv w_mwb_icc*) */
+	   /* the loads that also write NZVC (exec.sv w_mwb_icc*) */
+	   UISA_LD_8_F_H, UISA_LD_8_F_GD, UISA_LD_8_F_GP, UISA_LD_8_F_GA,
+	   UISA_LD_8U_F_H, UISA_LD_8U_F_GD, UISA_LD_8U_F_GP, UISA_LD_8U_F_GA: mem_op = LBU;
+	   UISA_LD_16_F_H, UISA_LD_16_F_GD, UISA_LD_16_F_GP, UISA_LD_16_F_GA,
+	   UISA_LD_16U_F_H, UISA_LD_16U_F_GD, UISA_LD_16U_F_GP, UISA_LD_16U_F_GA: mem_op = LHU;
+	   UISA_LD_32_F_H, UISA_LD_32_F_GD, UISA_LD_32_F_GP, UISA_LD_32_F_GA: mem_op = LW;
 	   /* CAS: the locked sequence (TAS, CAS, CAS2 millicode): ldl.N is the
 	    * plain load, stu.N the plain store, unlock a NOP (below).  The lock
 	    * holds off other bus masters, and the core has none (SCSI is the
@@ -291,6 +298,11 @@ module uisa_uop #(
 	   UISA_ST_8_H, UISA_ST_8_GD, UISA_ST_8_GP, UISA_ST_8_GA: mem_op = SB;
 	   UISA_ST_16_H, UISA_ST_16_GD, UISA_ST_16_GP, UISA_ST_16_GA: mem_op = SH;
 	   UISA_ST_32_H, UISA_ST_32_GD, UISA_ST_32_GP, UISA_ST_32_GA: mem_op = SW;
+	   /* the stores that also write NZVC (exec.sv r_stf_*) */
+	   UISA_ST_8_F_H, UISA_ST_8_F_GD, UISA_ST_8_F_GP, UISA_ST_8_F_GA: mem_op = SB;
+	   UISA_ST_16_F_H, UISA_ST_16_F_GD, UISA_ST_16_F_GP, UISA_ST_16_F_GA: mem_op = SH;
+	   UISA_GPUSHR: mem_op = SW;
+	   UISA_ST_32_F_H, UISA_ST_32_F_GD, UISA_ST_32_F_GP, UISA_ST_32_F_GA: mem_op = SW;
 	   default: mem_op = II;
 	 endcase // case (o)
       end
@@ -613,6 +625,23 @@ module uisa_uop #(
 		    t_u.cond = t_dec.cond;
 		    t_u.flags_src_valid = 1'b1;
 		 end
+	       UISA_GDB_T, UISA_GDB_F, UISA_GDB_HI, UISA_GDB_LS, UISA_GDB_CC, UISA_GDB_CS,
+	       UISA_GDB_NE, UISA_GDB_EQ, UISA_GDB_VC, UISA_GDB_VS, UISA_GDB_PL, UISA_GDB_MI,
+	       UISA_GDB_GE, UISA_GDB_LT, UISA_GDB_GT, UISA_GDB_LE:
+		 begin
+		    /* 68k DBcc: count Dn.W down and branch, one uop (exec.sv
+		     * w_u_db); DBF (cond F) waits for no flags */
+		    t_u.op = U_BR;
+		    t_u.is_int = 1'b1;
+		    t_u.is_br = 1'b1;
+		    t_u.br_type = BT_COND;
+		    t_u.cond = t_dec.cond;
+		    t_u.flags_src_valid = (t_dec.op != UISA_GDB_F);
+		    t_u.srcA = w_rd;
+		    t_u.srcA_valid = 1'b1;
+		    t_u.dst = w_rd;
+		    t_u.dst_valid = w_wr_rd;
+		 end
 	       UISA_B_U, UISA_B_NU:
 		 begin
 		    /* branch on the millicode predicate u (cond 6 b.u, 7 b.nu),
@@ -930,20 +959,51 @@ module uisa_uop #(
 			 t_u.srcA = w_rs1;
 			 t_u.srcA_valid = 1'b1;
 			 t_u.srcB = w_rd;
-			 t_u.srcB_valid = t_dec.is_store;
+			 /* ld.8.f / ld.16.f: the old rd, whose upper bits stay, is
+			  * renamed as srcB (core.sv then moves it to srcC, the LSU's
+			  * operand port that only indexed accesses use) */
+			 t_u.srcB_valid = t_dec.is_store | t_dec.reads_rd;
+			 t_u.ld_mrg = t_dec.is_load & t_dec.reads_rd;
 			 t_u.dst = w_rd;
 			 t_u.dst_valid = t_dec.is_load & (t_dec.rd != 6'd0);
-			 /* ld.32.f: the load also writes NZVC, from its data at the
-			  * response (exec.sv w_mwb_icc*); it needs a register result */
-			 t_u.flags_dst_valid = t_dec.writes_nzvc & t_dec.is_load & (t_dec.rd != 6'd0);
+			 /* ld.N.f: the load also writes NZVC, from its data at the
+			  * response (exec.sv w_mwb_icc*); it needs a register result.
+			  * st.N.f: from the store data (exec.sv r_stf_*) */
+			 t_u.flags_dst_valid = t_dec.writes_nzvc & (t_dec.is_store | (t_dec.rd != 6'd0));
+			 if(ix[3])
+			   begin
+			      t_u.srcB = w_rs2;
+			      t_u.srcB_valid = 1'b1;
+			      t_u.idx = 1'b1;
+			      t_u.idx_l = ix[2];
+			      t_u.idx_sh = ix[1:0];
+			   end
 			 /* S7: the 68k front end's folded base update ((An)+ and
 			  * -(An): rs1 is A0-A7, registers 40-47, as core.sv's RATs
 			  * assume) */
 			 if(bwb && (t_dec.rs1 != 6'd0))
 			   begin
-			      t_u.bdst = w_rs1;
+			      /* (UNLK: a load's rs2, when it has one, names the
+			       * register updated; srcB, not read, looks up its old
+			       * mapping, core.sv w_rat_bold0) */
+			      t_u.bdst = (t_dec.is_load && (t_dec.rs2 != 6'd0)) ? w_rs2 : w_rs1;
 			      t_u.bdst_valid = 1'b1;
 			      t_u.binc = binc;
+			      if(t_dec.is_load && (t_dec.rs2 != 6'd0))
+				begin
+				   t_u.srcB = w_rs2;
+				end
+			   end
+			 /* gpushr (a 68k call): the store's data is the immediate, the
+			  * return address; its address, and the base's update, rs1 - 4 */
+			 if(t_dec.op == UISA_GPUSHR)
+			   begin
+			      t_u.srcB_valid = 1'b0;
+			      t_u.st_const = 1'b1;
+			      t_u.usp = 2'd1;
+			      t_u.bdst = w_rs1;
+			      t_u.bdst_valid = 1'b1;
+			      t_u.binc = 16'hfffc;
 			   end
 		      end
 		    else

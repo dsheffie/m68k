@@ -577,7 +577,14 @@ struct machine {
     else if(o.is_load) {
       uint32_t v = load(a + d.imm, o.mem_bytes);
       if(o.load_signed) v = static_cast<uint32_t>(SX(v, 8 * o.mem_bytes));
-      R[d.rd] = v;
+      const uint32_t keep = o.reads_rd ? ~MSK(8 * o.mem_bytes) : 0;   /* ld.8.f, ld.16.f */
+      R[d.rd] = (R[d.rd] & keep) | v;
+      if(o.writes_nzvc) {
+	N = (v >> (8 * o.mem_bytes - 1)) & 1;
+	Z = (v == 0);
+	V = false;
+	C = false;
+      }
     }
     else if(o.is_store and o.wb == 1) {
       /* st.N.pre: [rs1 + imm] = rs2; rd = rs1 + imm (the uisa model's step()) */
@@ -590,7 +597,14 @@ struct machine {
       R[d.rd] = a + d.imm;
     }
     else if(o.is_store) {
+      const uint32_t v = R[d.rd] & MSK(8 * o.mem_bytes);
       store(a + d.imm, o.mem_bytes, R[d.rd]);
+      if(o.writes_nzvc) {   /* st.N.f */
+	N = (v >> (8 * o.mem_bytes - 1)) & 1;
+	Z = (v == 0);
+	V = false;
+	C = false;
+      }
     }
     else if(o.gform != GF_NONE) {
       /* a guest op: the reference ISS's (the uisa tree's compiler/tests/iss.h) */

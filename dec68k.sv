@@ -159,7 +159,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    pla68k_crows rows1(.clk(clk), .en(1'b1), .a0(t_ra[2]), .a1(t_ra[3]), .q0(w_row[2]), .q1(w_row[3]));
 
    /* the step-th uop of a PLA record, from its row */
-   function automatic fe_lane_t pla_lane(input pla_row_t row, input logic [1:0] xk, input logic [1:0] ipc,
+   function automatic fe_lane_t pla_lane(input pla_row_t row, input logic [2:0] xk, input logic [1:0] ipc,
 					 input logic bwb, input logic post,
 					 input pla_rec_t rec, input logic [2:0] step, input logic plast);
       fe_lane_t l;
@@ -170,15 +170,15 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 u = pla_xsub(row, rec.op, rec.w[15:0]);   /* (T3: an XSEL variant's selects 5 / 6) */
 	 /* T2: an idx row's field uop (pla68k_cf.vh xk) */
 	 x = pla_xword(u.ioff[2:0], rec.op, rec.w);
-	 if((xk == 2'd1) || (xk == 2'd2)) u.op = 10'(pla_xop(xk, x));
-	 if((xk == 2'd1) && !x[11]) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
-	 if((xk == 2'd1) && x[11]) u.rs2 = pla_xreg(x);
-	 if((xk == 2'd2) && x[11]) begin u.rd = 6'd0; u.rs1 = 6'd0; u.rs2 = 6'd0; end
+	 if((xk == 3'd1) || (xk == 3'd2)) u.op = 10'(pla_xop(xk, x));
+	 if((xk == 3'd1) && !x[11]) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
+	 if((xk == 3'd1) && x[11]) u.rs2 = pla_xreg(x);
+	 if((xk == 3'd2) && x[11]) begin u.rd = 6'd0; u.rs1 = 6'd0; u.rs2 = 6'd0; end
 	 /* (T4: a suppressed base: slli rd, Xn, scale; addi rd, Xn, bd for scale 1) */
-	 if((xk == 2'd1) && pla_xbs(x)) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
-	 if((xk == 2'd3) && pla_xbs(x) && (x[10:9] == 2'd0)) u.rs1 = pla_xreg(x);
-	 /* (T2: the row's place, as pla_cfill's plast -- a gpushr's two rows
-	  * and a dropped gpcaddi put the field steps out of step) */
+	 if((xk == 3'd1) && pla_xbs(x)) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
+	 if((xk == 3'd3) && pla_xbs(x) && (x[10:9] == 2'd0)) u.rs1 = pla_xreg(x);
+	 /* (T2: the row's place, as pla_cfill's plast -- a dropped
+	  * gpcaddi puts the field steps out of step) */
 	 last = plast;
 	 l = '0;
 	 l.valid = 1'b1;
@@ -187,8 +187,17 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 l.rs1 = u.rs1;
 	 l.rs2 = u.rs2;
 	 l.imm = pla_resolve(u.ik, u.ioff[2:0], u.imm, rec.op, rec.w);
-	 if(xk == 2'd3) l.imm = pla_xbd(u.ioff[2:0], rec.op, rec.w, x);   /* (T4: addi rd, rd, bd) */
-	 if((xk == 2'd1) && pla_xbs(x)) l.imm = {30'd0, x[10:9]};
+	 if((xk == 3'd3) || (xk == 3'd5)) l.imm = pla_xbd(u.ioff[2:0], rec.op, rec.w, x);   /* (T4: addi rd, rd, bd) */
+	 if(xk >= 3'd4)
+	   begin
+	      l.rs2 = pla_xreg(x);
+	      l.ix = {1'b1, x[11:9]};
+	      if((xk == 3'd5) && pla_xbs(x))
+		begin
+		   l.rs1 = 6'd0;
+		end
+	   end
+	 if((xk == 3'd1) && pla_xbs(x)) l.imm = {30'd0, x[10:9]};
 	 if(ipc == 2'd1) l.imm = l.imm + rec.pc;
 	 if(ipc == 2'd2) l.imm = l.imm - rec.pc;
 	 /* (S7: a folded row holds its base update's immediate; a post one's
@@ -238,7 +247,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	  begin
 	     /* (a writeback store's second row, and an idx's second and
 	      * third (T2: xk 2, T4: xk 3), are the field uop of the row before) */
-	     if(w_row[r].wb2 || (w_row[r].xk == 2'd2) || (w_row[r].xk == 2'd3))
+	     if(w_row[r].wb2 || (w_row[r].xk == 3'd2) || (w_row[r].xk == 3'd3))
 	       fs = fs - 3'd1;
 	     t_fs[r] = fs;
 	     fs = fs + 3'd1;

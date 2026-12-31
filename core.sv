@@ -945,6 +945,8 @@ module core(clk,
 
    logic 				  t_core_store_data_ptr_valid;
    logic [`LG_ROB_ENTRIES-1:0] 		  t_core_store_data_ptr;
+   logic 				  t_core_store_data_flags, t_core_store_flags_valid;
+   logic [`LG_ROB_ENTRIES-1:0] 		  t_core_store_flags_ptr;
  		  
    logic 				  t_rob_head_complete, t_rob_next_head_complete;
    
@@ -2076,9 +2078,10 @@ module core(clk,
    /* S7: a folded base update's displaced mapping (uop.vh bdst): bdst is
     * srcA's register (uisa_uop.sv; an illegal tie clears bdst_valid), so it is
     * the srcA read -- slot 1's rd0, slot 2's rd2 (a uop that borrows rd2 for
-    * srcC/srcD allocates alone).  (Were two more 64:1 RAT read ports.) */
-   wire [`LG_PRF_ENTRIES-1:0] w_rat_bold0 = w_rat_rd0;
-   wire [`LG_PRF_ENTRIES-1:0] w_rat_bold1 = w_rat_rd2;
+    * srcC/srcD allocates alone).  (Were two more 64:1 RAT read ports.)
+    * UNLK's names another register: the load's srcB field, not a source. */
+   wire [`LG_PRF_ENTRIES-1:0] w_rat_bold0 = (t_uop.bdst == t_uop.srcA) ? w_rat_rd0 : w_rat_rd1;
+   wire [`LG_PRF_ENTRIES-1:0] w_rat_bold1 = (t_uop2.bdst == t_uop2.srcA) ? w_rat_rd2 : w_rat_rd3;
 `ifdef VERILATOR
    always_ff@(negedge clk)
      begin
@@ -2088,14 +2091,14 @@ module core(clk,
 	     $display("core: a base update's register %0d / %0d is not A0-A7", t_uop.bdst, t_uop2.bdst);
 	     $stop;
 	  end
-	if(!reset && t_alloc && t_uop.bdst_valid && (t_uop.bdst != t_uop.srcA))
+	if(!reset && t_alloc && t_uop.bdst_valid && (t_uop.bdst != t_uop.srcA) && (t_uop.srcB_valid || (t_uop.bdst != t_uop.srcB)))
 	  begin
-	     $display("core: slot 1's bdst %0d is not its srcA %0d", t_uop.bdst, t_uop.srcA);
+	     $display("core: slot 1's bdst %0d is not its srcA %0d or srcB", t_uop.bdst, t_uop.srcA);
 	     $stop;
 	  end
-	if(!reset && t_alloc_two && t_uop2.bdst_valid && ((t_uop2.bdst != t_uop2.srcA) || w_uop_cd))
+	if(!reset && t_alloc_two && t_uop2.bdst_valid && (((t_uop2.bdst != t_uop2.srcA) && (t_uop2.srcB_valid || (t_uop2.bdst != t_uop2.srcB))) || w_uop_cd))
 	  begin
-	     $display("core: slot 2's bdst %0d is not its srcA %0d (cd %b)", t_uop2.bdst, t_uop2.srcA, w_uop_cd);
+	     $display("core: slot 2's bdst %0d is not its srcA %0d or srcB (cd %b)", t_uop2.bdst, t_uop2.srcA, w_uop_cd);
 	     $stop;
 	  end
      end
@@ -3841,6 +3844,13 @@ module core(clk,
 	  begin
 	     t_alloc_uop.srcC = w_rat_rd2;   /* slot 2's port (allocates alone) */
 	  end
+	/* a merging load's old register: renamed as srcB, read as srcC */
+	if(t_uop.ld_mrg | t_uop.idx)
+	  begin
+	     t_alloc_uop.srcC = w_rat_rd1;
+	     t_alloc_uop.srcC_valid = 1'b1;
+	     t_alloc_uop.srcB_valid = 1'b0;
+	  end
 	if(t_uop.x_src_valid)
 	  begin
 	     t_alloc_uop.x_src = r_x_alloc_rat;
@@ -3876,6 +3886,12 @@ module core(clk,
 	  begin
 	     t_alloc_uop2.icc_src = t_uop.flags_dst_valid ? w_icc_entry : r_icc_alloc_rat;
 	     t_alloc_uop2.srcC_valid = 1'b0;
+	  end
+	if(t_uop2.ld_mrg | t_uop2.idx)
+	  begin
+	     t_alloc_uop2.srcC = t_alloc_uop2.srcB;
+	     t_alloc_uop2.srcC_valid = 1'b1;
+	     t_alloc_uop2.srcB_valid = 1'b0;
 	  end
 	if(t_uop2.x_src_valid)
 	  begin
@@ -4432,13 +4448,13 @@ module core(clk,
 		  r_rob_is_mem[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.is_mem;
 		  r_rob_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_fold_uop;
 		  /* a store waits for its data */
-		  r_rob_sd_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop.is_mem & t_uop.srcB_valid);
+		  r_rob_sd_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop.is_mem & ((t_uop.srcB_valid & !t_uop.ld_mrg & !t_uop.idx) | (t_uop.is_store & t_uop.flags_dst_valid)));
 	       end
 	     if(t_alloc_two)
 	       begin
 		  r_rob_is_mem[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_mem;
 		  r_rob_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_fold_uop2;
-		  r_rob_sd_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop2.is_mem & t_uop2.srcB_valid);
+		  r_rob_sd_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop2.is_mem & ((t_uop2.srcB_valid & !t_uop2.ld_mrg & !t_uop2.idx) | (t_uop2.is_store & t_uop2.flags_dst_valid)));
 	       end
 	     if(t_complete_valid_1)
 	       begin
@@ -4462,9 +4478,14 @@ module core(clk,
 		  r_rob_complete[core_mem_rsp.rob_ptr] <= 1'b1;
 	       end
 
-	     if(t_core_store_data_ptr_valid)
+	     if(t_core_store_data_ptr_valid & !t_core_store_data_flags)
 	       begin
 		  r_rob_sd_complete[t_core_store_data_ptr] <= 1'b1;
+	       end
+	     /* st.N.f: once its flags are written */
+	     if(t_core_store_flags_valid)
+	       begin
+		  r_rob_sd_complete[t_core_store_flags_ptr] <= 1'b1;
 	       end
 	  end
      end // always_ff@ (posedge clk)
@@ -6090,6 +6111,9 @@ module core(clk,
 	   .mem_req_ack(core_mem_req_ack),
 	   .core_store_data_ptr_valid(t_core_store_data_ptr_valid),
 	   .core_store_data_ptr(t_core_store_data_ptr),
+	   .core_store_data_flags(t_core_store_data_flags),
+	   .core_store_flags_valid(t_core_store_flags_valid),
+	   .core_store_flags_ptr(t_core_store_flags_ptr),
 	   .mem_rsp_dst_ptr_in(core_mem_rsp.dst_ptr),
 	   .mem_rsp_dst_valid_in(core_mem_rsp.dst_valid),
 	   .mem_rsp_fp_dst_in(core_mem_rsp.fp_dst),

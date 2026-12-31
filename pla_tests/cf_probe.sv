@@ -58,7 +58,7 @@ module cf_probe(input logic [PLA_ROW_W-1:0] row,
    uisa_uop #(.GUEST_JR(1)) c (.xflush(1'b0), .xflush_op(II), .iacc_exc(1'b0), .iacc_mmu('0),
 			       .gidx_valid(1'b0), .gidx(5'd0), .dec(d), .raw_insn(32'd0),
 			       .pc(pc), .npc(npc), .pred(pred), .pred_target(ptgt),
-			       .bpu_idx(bpu), .fold(fold_en), .bwb(fmode != 2'd0), .binc(imm[15:0]),
+			       .bpu_idx(bpu), .fold(fold_en), .bwb(fmode != 2'd0), .binc(imm[15:0]), .ix(4'd0),
 			       .csp(3'd1), .crack(6'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 			       .fetch_cycle(64'd0),

@@ -36,8 +36,11 @@
  *          slli rd, Xn, scale, a nop when the scale is 1, and 3 addi rd,
  *          rd, bd -- addi rd, Xn, bd when the scale is 1.  dec68k skips the
  *          nop row (pla_xnop): one at most
+ *          An idx whose temp only the load after it reads is no row: the
+ *          load is indexed (uop.vh idx), 4 for a brief word, 5 for a full
+ *          one (bd its displacement, no base when BS)
  *   ipc    T2: the immediate is pc-relative lowering's (fe68k_scope.hh
- *          lower): 1 the pc added (gpcaddi / gpushr's addi rd, x0, pc + b),
+ *          lower): 1 the pc added (gpcaddi, and the data a gpushr stores),
  *          2 the pc subtracted (gjr x0, b's jal x0, b - pc) */
 typedef struct packed {
    pla_row_t   f;
@@ -52,7 +55,7 @@ typedef struct packed {
    logic       i_imm;
    logic       i_jmp;
    logic       i_binc;
-   logic [1:0] xk;
+   logic [2:0] xk;
    logic [1:0] ipc;
    uop_t       t;
 } pla_crow_t;
@@ -90,14 +93,14 @@ endfunction
 /* T2 / T4: an idx row that is no uop (dec68k skips it): a brief .L index's
  * 2; a full word's 1 for a suppressed base and scale 1, its 3 for a register
  * base and bd 0 (bd: pla_xbd) */
-function automatic logic pla_xnop(input logic [1:0] xk, input logic [15:0] x, input logic [31:0] bd);
-   pla_xnop = ((xk == 2'd2) && x[11]) || ((xk == 2'd1) && pla_xbs(x) && (x[10:9] == 2'd0)) ||
-	      ((xk == 2'd3) && !pla_xbs(x) && (bd == 32'd0));
+function automatic logic pla_xnop(input logic [2:0] xk, input logic [15:0] x, input logic [31:0] bd);
+   pla_xnop = ((xk == 3'd2) && x[11]) || ((xk == 3'd1) && pla_xbs(x) && (x[10:9] == 2'd0)) ||
+	      ((xk == 3'd3) && !pla_xbs(x) && (bd == 32'd0));
 endfunction
 function automatic logic [5:0] pla_xreg(input logic [15:0] x);
    pla_xreg = 6'd32 + {2'd0, x[15], x[14:12]};
 endfunction
-function automatic uisa_pkg::uisa_op_t pla_xop(input logic [1:0] xk, input logic [15:0] x);
+function automatic uisa_pkg::uisa_op_t pla_xop(input logic [2:0] xk, input logic [15:0] x);
    uisa_pkg::uisa_op_t sa;
    begin
       case(x[10:9])
@@ -106,9 +109,9 @@ function automatic uisa_pkg::uisa_op_t pla_xop(input logic [1:0] xk, input logic
 	2'd2: sa = uisa_pkg::UISA_SH2ADD;
 	default: sa = uisa_pkg::UISA_SH3ADD;
       endcase
-      if((xk == 2'd1) && pla_xbs(x))
+      if((xk == 3'd1) && pla_xbs(x))
 	pla_xop = uisa_pkg::UISA_SLLI;   /* (T4) */
-      else if(xk == 2'd1)
+      else if(xk == 3'd1)
 	pla_xop = x[11] ? sa : uisa_pkg::UISA_SEXT16;
       else
 	pla_xop = x[11] ? uisa_pkg::UISA_ADD : sa;
@@ -300,7 +303,7 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
       if(c.ipc == 2'd1) imm = imm + rec.pc;
       if(c.ipc == 2'd2) imm = imm - rec.pc;
       x = pla_xword(s.ioff[2:0], rec.op, rec.w);
-      if(c.xk == 2'd3) imm = pla_xbd(s.ioff[2:0], rec.op, rec.w, x);
+      if((c.xk == 3'd3) || (c.xk == 3'd5)) imm = pla_xbd(s.ioff[2:0], rec.op, rec.w, x);
       pred = plast & rec.pred;
       u = c.t;
       u.srcA = cf_reg(c.r_srcA, c.t.srcA, s);
@@ -312,17 +315,17 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
       if(c.i_imm) u.imm = imm[15:0];
       if(c.i_jmp) u.jmp_imm = imm[31:16];
       if(c.i_binc) u.binc = imm[15:0];
-      if((c.xk == 2'd1) || (c.xk == 2'd2))
+      if((c.xk == 3'd1) || (c.xk == 3'd2))
 	begin
 	   u.uisa_op = pla_xop(c.xk, x);
-	   if((c.xk == 2'd1) && !x[11])
+	   if((c.xk == 3'd1) && !x[11])
 	     u.srcA = `LG_PRF_ENTRIES'(pla_xreg(x));
-	   if((c.xk == 2'd1) && x[11])
+	   if((c.xk == 3'd1) && x[11])
 	     begin
 		u.srcB = `LG_PRF_ENTRIES'(pla_xreg(x));
 		u.srcB_valid = 1'b1;
 	     end
-	   if((c.xk == 2'd1) && pla_xbs(x))
+	   if((c.xk == 3'd1) && pla_xbs(x))
 	     begin
 		/* (T4: slli rd, Xn, scale) */
 		u.srcA = `LG_PRF_ENTRIES'(pla_xreg(x));
@@ -330,7 +333,7 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
 		u.srcB_valid = 1'b0;
 		u.imm = {14'd0, x[10:9]};
 	     end
-	   if((c.xk == 2'd2) && x[11])
+	   if((c.xk == 3'd2) && x[11])
 	     begin
 		/* (uisa_uop's rd = x0 ALU op) */
 		u.op = NOP;
@@ -343,8 +346,20 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
 		u.dst_valid = 1'b0;
 	     end
 	end
+      if(c.xk >= 3'd4)
+	begin
+	   u.idx = 1'b1;
+	   u.idx_l = x[11];
+	   u.idx_sh = x[10:9];
+	   u.srcB = `LG_PRF_ENTRIES'(pla_xreg(x));
+	   u.srcB_valid = 1'b1;
+	   if((c.xk == 3'd5) && pla_xbs(x))
+	     begin
+		u.srcA = '0;
+	     end
+	end
       /* (T4: a suppressed base and scale 1: addi rd, Xn, bd) */
-      if((c.xk == 2'd3) && pla_xbs(x) && (x[10:9] == 2'd0))
+      if((c.xk == 3'd3) && pla_xbs(x) && (x[10:9] == 2'd0))
 	u.srcA = `LG_PRF_ENTRIES'(pla_xreg(x));
       u.pc = rec.pc;
       u.npc = rec.npc;

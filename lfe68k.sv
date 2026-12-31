@@ -205,7 +205,7 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 
    /* ---- the split's step k of input uop u (fe68k_scope.hh mis_split_one):
     * the output uop, and whether it is the last ---- */
-   function automatic logic [64:0] split_step(input lfe_u_t u, input logic [5:0] k);
+   function automatic logic [64:0] split_acc(input lfe_u_t u, input logic [5:0] k);
       uisa_dec_t o;
       logic [4:0] n;
       logic [1:0] wbf;
@@ -265,12 +265,16 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 		  end
 		else
 		  begin
-		     p.op = UISA_OR; p.rd = (i == nm1) ? u.rd : MIS_T0; p.rs1 = MIS_T0; p.rs2 = MIS_T1;
+		     p.op = UISA_OR; p.rd = ((i == nm1) && !o.reads_rd) ? u.rd : MIS_T0; p.rs1 = MIS_T0; p.rs2 = MIS_T1;
 		  end
+	     end
+	   else if(o.reads_rd)
+	     begin
+		p.op = UISA_MOV_16; p.rd = u.rd; p.rs1 = u.rd; p.rs2 = MIS_T0;   /* ld.16.f */
 	     end
 	   else
 	     begin
-		p.op = UISA_MOV_32; p.rs2 = u.rd;
+		p.op = (n == 5'd2) ? UISA_MOV_16Z : UISA_MOV_32; p.rs2 = u.rd;
 	     end
 	   tot = (ta ? 6'd1 : 6'd0) + 6'd1 + n3m3 + (nz ? 6'd1 : 6'd0);
 	end
@@ -288,13 +292,39 @@ module lfe68k(clk, reset, flush, start, s_ma, s_pla, s_mc, s_n, in_ra, in_u, in_
 		p.op = uisa_op_t'(lfe_byte_u(u.op)); p.rd = (i < nm1) ? MIS_T0 + i : data; p.rs1 = b;
 		p.imm = d + i32; p.mis = 4'd8 | ((i != 6'd0) ? 4'd4 : 4'd0) | sz;
 	     end
+	   else if(nz)
+	     begin
+		p.op = (n == 5'd2) ? UISA_MOV_16Z : UISA_MOV_32; p.rs2 = u.rd;   /* st.N.f */
+	     end
 	   else
 	     begin
 		p.op = UISA_ADDI; p.rd = u.rs1; p.rs1 = u.rs1; p.imm = 32'(upd);
 	     end
-	   tot = (ta ? 6'd1 : 6'd0) + n2m1 + ((wbf != 2'd0) ? 6'd1 : 6'd0);
+	   tot = (ta ? 6'd1 : 6'd0) + n2m1 + (((wbf != 2'd0) || nz) ? 6'd1 : 6'd0);
 	end
-      split_step = {(k + 6'd1 == tot), p};
+      split_acc = {(k + 6'd1 == tot), p};
+   endfunction
+   /* (a push: its constant to the front end's temporary, then a writeback store) */
+   function automatic logic [64:0] split_step(input lfe_u_t u, input logic [5:0] k);
+      logic push;
+      logic [5:0] ka;
+      logic [64:0] s;
+      lfe_u_t v, c;
+      push = (u.op == UISA_GPUSHR);
+      ka = push ? (k - 6'd1) : k;
+      v = u;
+      if(push)
+	begin
+	   v.op = UISA_ST_32_PRE_GD;
+	   v.rs2 = 6'd31;
+	   v.imm = 32'hfffffffc;
+	end
+      c = '0;
+      c.op = UISA_ADDI;
+      c.rd = 6'd31;
+      c.imm = u.imm;
+      s = split_acc(v, ka);
+      split_step = (push && (k == 6'd0)) ? {1'b0, c} : s;
    endfunction
 
    /* the reads of an entry at the loop indices */

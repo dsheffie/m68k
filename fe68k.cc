@@ -153,6 +153,7 @@ struct fuop {
   uint8_t irq = 0;
   /* S7: the folded base update (fe68k_scope.hh fold_bwb; FO_BWB) */
   bool bwb = false;
+  uint8_t ix = 0;   /* an indexed load (low_uop::ix) */
   int16_t binc = 0;
   /* MA: a byte piece of a split misaligned access (fe68k_scope.hh
    * split_mis; FO_BWB bits 20:17, uop.vh mis) */
@@ -1013,8 +1014,7 @@ static bool pla_low_shape(uint16_t opword, const std::vector<uisa_model::uisa_fu
       continue;
     }
     if(u.op == UISA_GPUSHR) {
-      if(u.rd != u.rs1 or not want(UISA_ADDI, FE_TMP, 0, 0, pc + imms[k]) or
-	 not want(UISA_ST_32_PRE_GD, u.rs1, u.rs1, FE_TMP, static_cast<uint32_t>(-4))) {
+      if(u.rd != u.rs1 or not want(UISA_GPUSHR, u.rs1, u.rs1, 0, pc + imms[k])) {
 	return false;
       }
       continue;
@@ -1279,7 +1279,7 @@ struct kfile {
     }
     const opinfo &o = OPS[u.op];
     if(u.bwb and u.rs1 != 0) {
-      k &= ~(1ull << u.rs1);
+      k &= ~(1ull << ((o.is_load and u.rs2 != 0) ? u.rs2 : u.rs1));
     }
     if(not o.writes_rd or u.rd == 0) {
       return;
@@ -3186,6 +3186,7 @@ struct model {
     bool cov_fold = false;
     if(g_fold and L.why.empty() and L.chunk_why.empty() and not L.ends.empty()) {
       int np = 0, nq = 0;
+      fold_idx(L, &np);
       fold_bwb(L, &np, &nq);
       cov_fold = (np + nq > 0);
       pla_rec = pla_rec and not cov_fold;
@@ -3420,6 +3421,7 @@ struct model {
       x.bwb = u.bwb;
       x.binc = u.binc;
       x.mis = u.mis;
+      x.ix = u.ix;
       if(pla_rec) {
 	x.pla = true;
 	x.popw = opword;
@@ -4899,7 +4901,7 @@ std::string uop_text(uint32_t tag) {
    * folds: uisa_uop.sv fold), written as AArch64 writes its indexed forms
    * (index_text) */
   if(u.bwb) {
-    t = index_text(t, u.rs1, u.rs1, static_cast<int32_t>(u.imm), u.binc, static_cast<int32_t>(u.imm) == u.binc);
+    t = index_text(t, u.rs1, (uisa::OPS[u.op].is_load and u.rs2 != 0) ? u.rs2 : u.rs1, static_cast<int32_t>(u.imm), u.binc, static_cast<int32_t>(u.imm) == u.binc);
   }
   else if(g_fold and uisa::OPS[u.op].wb != 0 and u.rd != 0) {
     const int32_t k = static_cast<int32_t>(u.imm);
@@ -5537,7 +5539,7 @@ static int fuop_field(fe68k::fuop &u, int f) {
   case FO_MC: return u.mc;
   case FO_END: return u.end;
   case FO_BWB: return (u.bwb ? ((1 << 16) | (static_cast<int>(u.binc) & 0xffff)) : 0) | (static_cast<int>(u.mis & 15) << 17) |
-		      (u.ifault ? (1 << 21) : 0) | (u.isup ? (1 << 22) : 0) | (u.stop ? (1 << 23) : 0);
+		      (u.ifault ? (1 << 21) : 0) | (u.isup ? (1 << 22) : 0) | (u.stop ? (1 << 23) : 0) | ((u.ix & 15) << 24);
   case FO_TAG:
     fe68k::tag_uop(u);
     return static_cast<int>(static_cast<uint32_t>(u.tag));

@@ -2183,7 +2183,7 @@ endfunction
 	    end
 	  MEM_LBU:
 	    begin
-	       t_rsp_data2 = {56'd0, t_sh2[7:0]};
+	       t_rsp_data2 = {32'd0, r_req2.ld_mrg ? r_req2.data[31:8] : 24'd0, t_sh2[7:0]};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LH:
@@ -2193,7 +2193,7 @@ endfunction
 	    end
 	  MEM_LHU:
 	    begin
-	       t_rsp_data2 = {48'd0, bswap16(t_sh2[15:0])};
+	       t_rsp_data2 = {32'd0, r_req2.ld_mrg ? r_req2.data[31:16] : 16'd0, bswap16(t_sh2[15:0])};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LW:
@@ -2247,7 +2247,7 @@ endfunction
 	    end
 	  MEM_LBU:
 	    begin
-	       t_rsp_data = {56'd0, t_sh[7:0]};
+	       t_rsp_data = {32'd0, r_req.ld_mrg ? r_req.data[31:8] : 24'd0, t_sh[7:0]};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LH:
@@ -2257,7 +2257,7 @@ endfunction
 	    end
 	  MEM_LHU:
 	    begin
-	       t_rsp_data = {48'd0, bswap16(t_sh[15:0])};
+	       t_rsp_data = {32'd0, r_req.ld_mrg ? r_req.data[31:16] : 16'd0, bswap16(t_sh[15:0])};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LW:

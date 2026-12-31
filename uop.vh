@@ -227,6 +227,17 @@ typedef struct packed {
    logic 		       fp_srcB_valid;
    logic [`LG_PRF_ENTRIES-1:0] srcC;
    logic 		       srcC_valid;
+   /* a load that keeps its register's upper bits (uisa ld.8.f / ld.16.f, 68k
+    * MOVE.B / MOVE.W to Dn): the old register is srcB at decode and srcC
+    * after rename; the l1d merges it into the response */
+   logic 		       ld_mrg;
+   /* an indexed load (68k (d8,An,Xn)): the address is srcA + index << idx_sh
+    * + the displacement, the index srcB at decode and srcC after rename
+    * (as ld_mrg's register), sign-extended from 16 bits unless idx_l */
+   logic 		       idx;
+   logic 		       idx_l;
+   logic [1:0] 		       idx_sh;
+   logic 	  st_const;   /* a store of its immediate at srcA + binc (gpushr) */
    logic [`LG_PRF_ENTRIES-1:0] srcD;        /* a second store-data register (cas's compare value) */
    logic 		       srcD_valid;
    logic [`LG_PRF_ENTRIES-1:0] dst;

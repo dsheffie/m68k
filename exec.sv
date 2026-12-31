@@ -70,6 +70,9 @@ module exec(clk, m68k_mode,
 	    //tell rob store data has been read
 	    core_store_data_ptr,
 	    core_store_data_ptr_valid,
+	    core_store_data_flags,
+	    core_store_flags_valid,
+	    core_store_flags_ptr,
 	    mem_rsp_dst_ptr_in,
 	    mem_rsp_dst_valid_in,
 	    mem_rsp_fp_dst_in,
@@ -194,6 +197,9 @@ module exec(clk, m68k_mode,
    
    output logic [`LG_ROB_ENTRIES-1:0] core_store_data_ptr;
    output logic 		      core_store_data_ptr_valid;
+   output logic 		      core_store_data_flags;    /* (a st.N.f: complete at the next two) */
+   output logic 		      core_store_flags_valid;
+   output logic [`LG_ROB_ENTRIES-1:0] core_store_flags_ptr;
    
    
    input logic [`LG_PRF_ENTRIES-1:0] mem_rsp_dst_ptr_in;
@@ -1015,15 +1021,82 @@ module exec(clk, m68k_mode,
    assign w_mwb_uwr = w_mwb_probe & r_mem_sched_uops[w_mwb_idx].u_dst_valid;
    assign w_mwb_u_dst = r_mem_sched_uops[w_mwb_idx].u_dst;
    assign w_mwb_u = (r_mem_sched_uops[w_mwb_idx].u_src_valid ? r_u_prf[r_mem_sched_uops[w_mwb_idx].u_src] : 1'b1) & w_mwb_ok;
-   /* ld.32.f (uisa_uop.sv): a load that also writes NZVC, MOVE.L's flags from
-    * its data (N = bit 31, Z = zero, V = C = 0), written with the PRF at the
+   /* ld.N.f (uisa_uop.sv): a load that also writes NZVC, MOVE's flags from
+    * its data (N = its top bit, Z = zero, V = C = 0), written with the PRF at the
     * response.  A load holds its LSU slot until its data returns (lsu_hold),
     * so the slot is still the load's; a stale response has no dst_valid
     * (l1d.sv w_rsp_stale).  A third icc write port beside ALU0's and ALU1's. */
-   wire 			   w_mwb_iccwr = mem_rsp_dst_valid & ~mem_rsp_fp_dst & mem_rsp_lsu_hold &
+   wire 			   w_mwb_ld_iccwr = mem_rsp_dst_valid & ~mem_rsp_fp_dst & mem_rsp_lsu_hold &
 					 r_mem_sched_valid[w_mwb_idx] & r_mem_sched_uops[w_mwb_idx].flags_dst_valid;
-   wire [`LG_ICC_PRF_ENTRIES-1:0]  w_mwb_icc_dst = r_mem_sched_uops[w_mwb_idx].icc_dst;
-   wire [3:0] 			   w_mwb_icc = {w_mem_rsp_int_data[31], (w_mem_rsp_int_data[31:0] == 32'd0), 2'b00};
+   /* st.N.f: a store that also writes NZVC, MOVE's flags from its data.  They
+    * are taken as the data is captured (r_sd_go) and written through this same
+    * port in a cycle no load uses it: r_stf_* holds up to three, oldest first
+    * (t_sd_go stops while there might be no room).  The store completes only
+    * when its flags are written (core.sv r_rob_sd_complete), so a flush drops
+    * only entries that never retire. */
+   logic [2:0] 			   r_stf_valid, n_stf_valid;
+   logic [3:0] 			   r_stf_icc[2:0], n_stf_icc[2:0];
+   logic [`LG_ICC_PRF_ENTRIES-1:0] r_stf_dst[2:0], n_stf_dst[2:0];
+   logic [`LG_ROB_ENTRIES-1:0] 	   r_stf_rob[2:0], n_stf_rob[2:0];
+   logic 			   r_sd_flags;
+   wire 			   w_stf_pop = r_stf_valid[0] & !w_mwb_ld_iccwr;
+   wire 			   w_stf_hold = r_stf_valid[2] | (r_stf_valid[1] & r_sd_flags);
+   wire 			   w_mwb_iccwr = w_mwb_ld_iccwr | r_stf_valid[0];
+   wire [`LG_ICC_PRF_ENTRIES-1:0]  w_mwb_icc_dst = w_mwb_ld_iccwr ? r_mem_sched_uops[w_mwb_idx].icc_dst : r_stf_dst[0];
+   wire 			   w_mwb_b = (r_mem_sched_uops[w_mwb_idx].op == LBU);
+   wire 			   w_mwb_w = (r_mem_sched_uops[w_mwb_idx].op == LHU);
+   wire 			   w_mwb_n = w_mwb_b ? w_mem_rsp_int_data[7] :
+				   w_mwb_w ? w_mem_rsp_int_data[15] : w_mem_rsp_int_data[31];
+   /* (the bits above the byte or word are a merging load's old register) */
+   wire 			   w_mwb_z = (w_mem_rsp_int_data[7:0] == 8'd0) &
+				   (w_mwb_b | (w_mem_rsp_int_data[15:8] == 8'd0)) &
+				   (w_mwb_b | w_mwb_w | (w_mem_rsp_int_data[31:16] == 16'd0));
+   wire [3:0] 			   w_mwb_icc = w_mwb_ld_iccwr ? {w_mwb_n, w_mwb_z, 2'b00} : r_stf_icc[0];
+
+   wire [31:0] 			   w_stf_data = r_sd_zero ? 32'd0 : w_mem_srcB[31:0];
+   wire 			   w_stf_b = (r_mem_sched_uops[r_sd_idx].op == SB);
+   wire 			   w_stf_w = (r_mem_sched_uops[r_sd_idx].op == SH);
+   wire 			   w_stf_n = w_stf_b ? w_stf_data[7] : w_stf_w ? w_stf_data[15] : w_stf_data[31];
+   wire 			   w_stf_z = (w_stf_data[7:0] == 8'd0) &
+				   (w_stf_b | (w_stf_data[15:8] == 8'd0)) &
+				   (w_stf_b | w_stf_w | (w_stf_data[31:16] == 16'd0));
+   always_comb
+     begin
+	n_stf_valid = w_stf_pop ? {1'b0, r_stf_valid[2:1]} : r_stf_valid;
+	n_stf_icc[0] = w_stf_pop ? r_stf_icc[1] : r_stf_icc[0];
+	n_stf_icc[1] = w_stf_pop ? r_stf_icc[2] : r_stf_icc[1];
+	n_stf_icc[2] = r_stf_icc[2];
+	n_stf_dst[0] = w_stf_pop ? r_stf_dst[1] : r_stf_dst[0];
+	n_stf_dst[1] = w_stf_pop ? r_stf_dst[2] : r_stf_dst[1];
+	n_stf_dst[2] = r_stf_dst[2];
+	n_stf_rob[0] = w_stf_pop ? r_stf_rob[1] : r_stf_rob[0];
+	n_stf_rob[1] = w_stf_pop ? r_stf_rob[2] : r_stf_rob[1];
+	n_stf_rob[2] = r_stf_rob[2];
+	if(r_sd_flags)
+	  begin
+	     /* the first free entry after the pop */
+	     for(integer i = 0; i < 3; i = i + 1)
+	       begin
+		  if(!n_stf_valid[i] & ((i == 0) ? 1'b1 : n_stf_valid[(i == 0) ? 0 : (i - 1)]))
+		    begin
+		       n_stf_icc[i] = {w_stf_n, w_stf_z, 2'b00};
+		       n_stf_dst[i] = r_mem_sched_uops[r_sd_idx].icc_dst;
+		       n_stf_rob[i] = r_sd_rob;
+		    end
+	       end
+	     n_stf_valid = {n_stf_valid[1:0], 1'b1};
+	  end
+	core_store_data_flags = r_sd_flags;
+	core_store_flags_valid = w_stf_pop;
+	core_store_flags_ptr = r_stf_rob[0];
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	r_stf_valid <= (reset | t_flash_clear) ? 3'd0 : n_stf_valid;
+	r_stf_icc <= n_stf_icc;
+	r_stf_dst <= n_stf_dst;
+	r_stf_rob <= n_stf_rob;
+     end // always_ff@ (posedge clk)
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_u_rdy, t_alu_u_match;
    logic 			   t_alu_alloc_u_match, t_alu_alloc2_u_match;
 
@@ -2582,6 +2655,12 @@ module exec(clk, m68k_mode,
    wire [31:0] w_bx_mask = (w_u_imm[9:5] == 5'd0) ? 32'hffffffff : ~(32'hffffffff << w_u_imm[9:5]);
    wire [31:0] w_bx_target = r_int_pc[31:0] + 32'd4 + (((t_srcA[31:0] >> w_u_imm[4:0]) & w_bx_mask) << 2);
    wire [31:0] w_u_br_target = r_int_pc[31:0] + w_u_imm;
+   /* gdb.<c> (68k DBcc), the one conditional branch with a register result:
+    * unless the condition holds, Dn.W - 1, and taken if the old Dn.W is not 0 */
+   wire        w_u_db = (int_uop.br_type == BT_COND) & int_uop.dst_valid;
+   wire        w_db_stop = int_uop.flags_src_valid & t_gop_cond;
+   wire [15:0] w_db_dec = w_db_stop ? 16'd0 : 16'hffff;
+   wire [15:0] w_db_cnt = t_srcA[15:0] + w_db_dec;
 
    /* The CSRs.  Every op that writes them is serializing (csrw/csrs/csrc): it
     * is allocated into an empty ROB and so executes non-speculatively, alone;
@@ -2926,7 +3005,8 @@ module exec(clk, m68k_mode,
 		 /* b.u / b.nu (cond 6 / 7): on the millicode predicate u */
 		 default:
 		   begin
-		      t_br_go = int_uop.u_src_valid ? (w_s_u ^ int_uop.cond[0]) :
+		      t_br_go = w_u_db ? (!w_db_stop & (t_srcA[15:0] != 16'd0)) :
+				int_uop.u_src_valid ? (w_s_u ^ int_uop.cond[0]) :
 				int_uop.flags_src_valid ? t_gop_cond :   /* bcc.<c>: a guest condition */
 				u_br_taken(int_uop.cond, t_srcA[31:0], t_srcB[31:0]);
 		      t_pc = t_br_go ? `M_WIDTH'(w_u_br_target) : t_npc;
@@ -2947,7 +3027,8 @@ module exec(clk, m68k_mode,
 	       t_fault = t_odd_tgt;
 	       t_take_br = (t_pc != t_npc);
 	       t_mispred_br = (t_pc != r_int_ptgt);
-	       t_result = t_odd_tgt ? `M_WIDTH'(`UISA_TT_GADDR) : t_npc;
+	       t_result = t_odd_tgt ? `M_WIDTH'(`UISA_TT_GADDR) :
+			  w_u_db ? `M_WIDTH'({t_srcA[31:16], w_db_cnt}) : t_npc;
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
@@ -3051,20 +3132,27 @@ module exec(clk, m68k_mode,
      end // always_comb
 
 
-   /* base + offset, where the offset is the index register of an indexed access
-    * (srcC, imm 0) and the immediate otherwise.  A 2:1 select on a registered bit in front of a two-input add:
-    * a three-input (carry-save) add here cost ~2.7 ns in front of the DTLB match
-    * (WNS +5.016 -> +2.309 at 50 MHz).  index = $0 -> srcC_valid = 0 ->
-    * imm, which is 0 for these ops. */
+   /* base + scaled index + displacement: a 3:2 row in front of the add
+    * (uop.vh idx) */
 `ifdef ENABLE_INT_SRCC
-   wire [`M_WIDTH-1:0] w_mem_off = mem_uq.srcC_valid ? t_mem_srcC : {mem_uq.jmp_imm[15:0],mem_uq.imm};
+   wire [`M_WIDTH-1:0] w_mem_off = mem_uq.st_const ? {{(`M_WIDTH-16){mem_uq.binc[15]}}, mem_uq.binc} :
+				   {mem_uq.jmp_imm[15:0],mem_uq.imm};
+   wire [`M_WIDTH-1:0] w_ix_ext = {mem_uq.idx_l ? t_mem_srcC[31:16] : {16{t_mem_srcC[15]}}, t_mem_srcC[15:0]};
+   wire [`M_WIDTH-1:0] w_ix = !mem_uq.idx ? {`M_WIDTH{1'b0}} :
+			      (mem_uq.idx_sh == 2'd0) ? w_ix_ext :
+			      (mem_uq.idx_sh == 2'd1) ? {w_ix_ext[30:0], 1'b0} :
+			      (mem_uq.idx_sh == 2'd2) ? {w_ix_ext[29:0], 2'd0} : {w_ix_ext[28:0], 3'd0};
+   wire [`M_WIDTH-1:0] w_agu_s = t_mem_srcA ^ w_ix ^ w_mem_off;
+   wire [`M_WIDTH-1:0] w_agu_c = {(t_mem_srcA[30:0] & w_ix[30:0]) | (t_mem_srcA[30:0] & w_mem_off[30:0]) |
+				  (w_ix[30:0] & w_mem_off[30:0]), 1'b0};
+   wire [`M_WIDTH-1:0] w_agu = w_agu_s + w_agu_c;
 `else
    /* the displacement: the full 32-bit immediate {jmp_imm, imm} (a uisa
     * encoding's is a sign-extended 12 bits; a 68k flow's from the front end,
     * fe.sv, can be any 32-bit value: abs.L, d16 + k, ...) */
    wire [`M_WIDTH-1:0] w_mem_off = {mem_uq.jmp_imm[15:0],mem_uq.imm};
-`endif
    wire [`M_WIDTH-1:0] w_agu = t_mem_srcA + w_mem_off;
+`endif
    /* S7: the folded base update, beside the AGU (above) */
 `ifdef ENABLE_FOLD
    assign w_bwb_valid = r_mem_ready & !r_mem_uq_commit & mem_uq.bdst_valid;
@@ -3342,7 +3430,7 @@ module exec(clk, m68k_mode,
 	t_mem_kill = t_mem_issue_addr & t_picked_mem_uop.u_src_valid & !r_u_prf[t_picked_mem_uop.u_src] &
 		     (t_picked_mem_uop.op != U_PROBE);
 	/* store / merge-load data capture: the store-data PRF read port (port 3) */
-	t_sd_go = (|t_mem_sd_rdy) & !r_sd_std_ph2;
+	t_sd_go = (|t_mem_sd_rdy) & !r_sd_std_ph2 & !w_stf_hold;
 	t_sd_src = r_sd_std_ph2 ? r_mem_sched_uops[r_sd_idx].srcD :
 		   r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].srcB;
 	t_mem_alloc_entry = 'd0;
@@ -3574,12 +3662,14 @@ module exec(clk, m68k_mode,
 	if(reset)
 	  begin
 	     r_sd_go <= 1'b0;
+	     r_sd_flags <= 1'b0;
 	     r_sd_std_ph2 <= 1'b0;
 	  end
 	else
 	  begin
 	     r_sd_go <= (t_sd_go & !r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].srcD_valid) |
 			r_sd_std_ph2;
+	     r_sd_flags <= t_sd_go & r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].flags_dst_valid;
 	     r_sd_std_ph2 <= t_sd_go & r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].srcD_valid;
 	  end
 	if(r_sd_std_ph2)
@@ -3607,6 +3697,8 @@ module exec(clk, m68k_mode,
 	lsu_sb.data_valid = r_sd_go;
 	lsu_sb.data_idx = r_sd_idx;
 	lsu_sb.data =
+		      r_mem_sched_uops[r_sd_idx].st_const ? {32'd0, r_mem_sched_uops[r_sd_idx].jmp_imm[15:0],
+							     r_mem_sched_uops[r_sd_idx].imm} :
 		      r_sd_zero ? 64'd0 :
 		      /* cas: {swap value, compare value} */
 		      r_sd_std ? {r_sd_hi, w_mem_srcB[31:0]} :
@@ -3822,7 +3914,9 @@ module exec(clk, m68k_mode,
 	t_mem_tail.dst_ptr = mem_uq.dst;
 	t_mem_tail.is_store = 1'b0;
 	t_mem_tail.is_atomic = 1'b0;
-	t_mem_tail.data = 'd0;
+	/* a merging load's old register (its low bits unused) */
+	t_mem_tail.data = `MEM_WIDTH'(t_mem_srcC);
+	t_mem_tail.ld_mrg = mem_uq.ld_mrg;
 	t_mem_tail.bad_addr = 1'b0;
 	/* a guest access: untranslated past here (mapped = 0, PA = VA), its
 	 * cacheability from its CM (w_g_*); hidden space: cached and mapped */
@@ -4158,7 +4252,7 @@ module exec(clk, m68k_mode,
 	       begin
 		  r_icc_prf[w_a1_icc_dst] <= w_a1_icc;
 	       end
-	     /* ld.32.f's, at its response (w_mwb_icc*) */
+	     /* ld.N.f's, at its response (w_mwb_icc*) */
 	     if(w_mwb_iccwr)
 	       begin
 		  r_icc_prf[w_mwb_icc_dst] <= w_mwb_icc;

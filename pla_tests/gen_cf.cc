@@ -245,6 +245,7 @@ int main(int argc, char **argv) {
   std::set<int> hasx;                            // T2: the templates with transformed rows
   std::map<int, std::vector<uint64_t>> ffr;      // field base -> its field rows
   int ntx = 0;
+  int nidxld = 0;
   int nfold[3] = {}, nalias = 0;   // S7: folded updates by kind; templates' updates an opword's registers rule out
   int nroute[NREG + 3] = {}, npser = 0, nwb = 0;
   for (auto &kv : tm) {
@@ -261,8 +262,7 @@ int main(int argc, char **argv) {
     //    uops: the idx row's rd / rs1 functions and ioff, no immediate;
     //  - gpcaddi rd, b: addi rd, x0, b with ipc 1 (the fill adds the pc), or
     //    no row when a gjr folds it and nothing else reads its temp;
-    //  - gpushr rs1, b (rd = rs1): addi x31, x0, b (ipc 1) ; st.32.pre.gd
-    //    x31, -4(rs1);
+    //  - gpushr rs1, b (rd = rs1): one row, its immediate the data (ipc 1);
     //  - gjr through a gpcaddi's register (its own immediate 0): jal x0 with
     //    the gpcaddi's immediate; gjr x0, b: jal x0, b with ipc 2 (the fill
     //    subtracts the pc).
@@ -341,6 +341,28 @@ int main(int argc, char **argv) {
         // would lose the base to the .W sext16 row: low68k's constant fold;
         // T2a's pla_low_shape rejects a PC base for the opwords' records)
         if (isx && rdk(r) == rs1k(r)) xbad = true;
+        // an indexed load (fold_idx, fe68k_scope.hh): the next row, a load at
+        // the idx's temp, which nothing reads after it
+        if (pr->fold_en && j + 1 < t.len && rdk(r) != rs1k(r)) {
+          const uint64_t l = fr[j + 1];
+          const int lo = op_of(l), tk = rdk(r);
+          bool ok = lo >= 0 && uisa::OPS[lo].is_load && !uisa::OPS[lo].is_store && uisa::OPS[lo].writes_rd &&
+                    !uisa::OPS[lo].reads_rd && !uisa::OPS[lo].reads_u && !uisa::OPS[lo].writes_u &&
+                    !uisa::OPS[lo].lock_begin && !uisa::OPS[lo].is_probe && uisa::OPS[lo].wb == 0 &&
+                    uisa::OPS[lo].cti == uisa::CTI_NONE && rs1k(l) == tk && (tk >> 6) == 0 && (tk & 63) >= 27 &&
+                    (tk & 63) <= 31 && fld(l, 39, 3) == fld(r, 39, 3);
+          for (int i = j + 2; i < t.len && ok && !writes(fr[j + 1], tk); i++) {
+            if (reads(fr[i], tk)) ok = false;
+            if (writes(fr[i], tk)) break;
+          }
+          if (ok) {
+            const uint64_t m = (l & ~M_RS1 & ~M_RS2) | (r & M_RS1);
+            frs.push_back({m, isf ? probe_of(m) : m, isf ? 5 : 4, 0});
+            nidxld++;
+            j++;
+            continue;
+          }
+        }
         const uint64_t keep = (7ull << 39) | M_RD | M_RS1;   // ioff, rd, rs1
         const uint64_t a = (r & keep) | (static_cast<uint64_t>(OP_SEXT16) << 50);
         const uint64_t b = (r & keep) | (static_cast<uint64_t>(OP_ADD) << 50) | (static_cast<uint64_t>(rdk(r)) << 12);
@@ -363,10 +385,7 @@ int main(int argc, char **argv) {
         continue;
       }
       if (o == uisa::UISA_GPUSHR && rdk(r) == rs1k(r)) {
-        const uint64_t a = with_op((r & ~M_RD & ~M_RS1 & ~M_RS2) | (creg(31) << 30), uisa::UISA_ADDI);
-        const uint64_t st = with_op((r & ~M_IMMS & ~M_RS2) | (creg(31) << 12) | 0xfcull, uisa::UISA_ST_32_PRE_GD);
-        frs.push_back({a, probe_of(a), 0, 1});
-        frs.push_back({st, st, 0, 0});
+        frs.push_back({r, probe_of(r), 0, 1});
         continue;
       }
       if (o == uisa::UISA_GJR && fold[j] >= 0 && fld(r, 42, 8) == 0 && fld(r, 0, 12) == 0) {
@@ -387,6 +406,28 @@ int main(int argc, char **argv) {
     // but the addi may be anywhere after (post) or before (pre) the access
     // when no row between touches the base: an instruction commits whole.
     // For every opword of the template, by its own registers.
+    // UNLK: addi b, s, k ; ld.32 rd, -k(b), b not s or rd: one row, the load
+    // at 0(s) with b in rs2 (fold_other)
+    for (int i = 0; pr->fold_en && i + 1 < static_cast<int>(frs.size()); i++) {
+      const uint64_t a = frs[i].row, m = frs[i + 1].row;
+      if (frs[i].xk || frs[i].ipc || frs[i + 1].xk || frs[i + 1].ipc || op_of(a) != uisa::UISA_ADDI ||
+          op_of(m) != uisa::UISA_LD_32_GD || rdk(a) == rs1k(a) || rdk(a) != rs1k(m)) {
+        continue;
+      }
+      bool ok = true;
+      for (int op : t.ops) {
+        sample s, q;
+        run(a, op, 0, false, 0, s);
+        run(m, op, 0, false, 0, q);
+        ok &= s.rd >= 40 && s.rd <= 47 && s.rs1 != s.rd && s.rs1 != 0 && q.rd != s.rd && s.imm + q.imm == 0 &&
+              (m & M_IMMS) != 0 && fld(a, 42, 8) == 0;
+      }
+      if (!ok) continue;
+      const uint64_t r = (m & ~M_IMMS & ~M_RS1 & ~M_RS2) | (a & M_IMMS) | (a & M_RS1) | (static_cast<uint64_t>(rdk(a)) << 12);
+      frs[i] = {r, r, 0, 0, 1};
+      frs.erase(frs.begin() + i + 1);
+      nfold[1]++;
+    }
     for (int i = 0; pr->fold_en && i < static_cast<int>(frs.size()); i++) {
       auto plain = [&](const frow &f) { return f.xk == 0 && f.ipc == 0 && f.fmode == 0; };
       if (!plain(frs[i]) || op_of(frs[i].row) != uisa::UISA_ADDI || fld(frs[i].row, 42, 8) != 0 ||
@@ -557,7 +598,7 @@ int main(int argc, char **argv) {
         std::string c = bits_u(row, ROW_W) + (p ? "1" : "0") + (pser ? "1" : "0");
         for (int f = 0; f < NREG; f++) c += bits_u(static_cast<uint64_t>(route[f]), 2);
         for (int f = 0; f < 3; f++) c += iroute[f] ? "1" : "0";
-        c += bits_u(static_cast<uint64_t>(xk), 2);
+        c += bits_u(static_cast<uint64_t>(xk), 3);
         c += bits_u(static_cast<uint64_t>(ipc), 2);
         c += T;
         crow.push_back(c);
@@ -836,6 +877,7 @@ int main(int argc, char **argv) {
          "%zu distinct, %zu core rows of %d bits (%d in synthesis)\n",
          seq.size(), core_total, nwb, npser, uniq.size(), rom.size(), cw, cw - sim_only);
   printf("gen_cf: %d templates with T2's transformed rows\n", ntx);
+  printf("gen_cf: %d indexed loads folded\n", nidxld);
   printf("gen_cf: %d post and %d pre base updates folded, %d not (an opword's registers)\n", nfold[1], nfold[2], nalias);
   printf("gen_cf: %d XSEL keys are PLA records (T3)\n", nxk);
   printf("gen_cf: %d full-format variants, %d opwords' full-format index words (T4)\n", nfv, nfop);

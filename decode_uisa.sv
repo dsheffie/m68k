@@ -53,6 +53,12 @@ module decode_uisa(
    always_comb
      begin
 	t_dec = uisa_decode(insn);
+	/* the guest uops of the 68k front end's that the core runs as they are
+	 * (uisa_uop.sv): illegal in a native program, as every guest branch is */
+	if((t_dec.op == UISA_GPUSHR) | ((t_dec.op >= UISA_GDB_T) & (t_dec.op <= UISA_GDB_LE)))
+	  begin
+	     t_dec.op = UISA_ILLEGAL;
+	  end
      end
 
    uisa_uop u (
@@ -74,6 +80,7 @@ module decode_uisa(
 	       .fold(fold),
 	       .bwb(1'b0),
 	       .binc(16'd0),
+	       .ix(4'd0),
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	       .fetch_cycle(fetch_cycle),
 `endif

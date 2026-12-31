@@ -25,6 +25,7 @@ typedef struct packed {
                           * 64 bits so it never wraps (2^32 uops is a day of a Linux boot) */
    logic       bwb;      /* S7: folded base update, by binc */
    logic [15:0] binc;
+   logic [3:0] ix;       /* an indexed load: valid, .L, scale (uop.vh idx); its index is rs2 */
    logic [3:0] mis;      /* MA: a byte piece of a split misaligned access */
    logic       ifault;   /* W6: a fetch-fault uop, its FC's S */
    logic       isup;

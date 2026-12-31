@@ -320,7 +320,8 @@ typedef struct packed {
     * (fpu80_ld.sv makes the register's value of it, exec.sv) */
    logic [1:0]		       fp_fmt;
    logic [47:0]		       fp_hi;
-   logic [(`MEM_WIDTH-1):0]    data;
+   logic [(`MEM_WIDTH-1):0]    data;     /* a store's; a merging load's old register */
+   logic 		       ld_mrg;   /* uop.vh ld_mrg: an LBU / LHU keeps data's upper bits */
    logic [(`M_WIDTH-1):0]      pc;   /* un-guarded for synth: store-tracer PC watchpoint (be birth catch) */
    /* simple load (LW LB LBU LH LHU): its LSU entry stays until
     * the data returns, so the l1d may block it instead of replaying it */
