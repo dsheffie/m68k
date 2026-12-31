@@ -254,7 +254,9 @@ decode's own output. The core's ack was cheap all along; what it waited on
   grew from 4 to 8 entries (`LG_DQ_ENTRIES` 3) so that a whole instruction
   can be reserved a cycle ahead; with 4 entries IPC was 0.17372.
 
-### Prior art: Henry Wong's x86 soft core
+### The design we started from: Henry Wong's x86 soft core
+
+Our front end is this design, retargeted to the 68k ISA and a narrower decode.
 
 Source: H. Wong, *A Superscalar Out-of-Order x86 Soft Processor for FPGA*,
 PhD thesis, University of Toronto, 2017. Fig 5.1 is the whole pipeline,

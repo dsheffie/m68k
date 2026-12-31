@@ -10,8 +10,12 @@ Run 68k code on the out-of-order RTL back end (`core`), with the 68k front end
 written first as a cycle-driven C++ model behind a DPI shim. The model's
 interface to the RTL is the one a real RTL front end would have
 ("anatomically correct" signals), so the C++ can later be replaced block by
-block. Henry Wong's x86 thesis is used for data and pitfalls, not for
-structure.
+block.
+
+The front end is Henry Wong's design (*A Superscalar Out-of-Order x86 Soft
+Processor for FPGA*, PhD thesis, University of Toronto, 2017), retargeted to
+the 68k ISA and a narrower decode, one instruction a cycle. FE68K_RTL.md
+"Henry Wong's x86 soft core" describes his pipeline and what we take from it.
 
 ## What already exists
 

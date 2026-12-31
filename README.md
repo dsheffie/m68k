@@ -3,6 +3,12 @@ See https://dsheffie.github.io/m68k-project/ for more details
 
 An out-of-order 68040-compatible core in SystemVerilog, with an FPU and an MMU.
 
+It is part of a project that asks whether modern computer science ideas can make CISC
+easier to build, starting with millicode compiled from a high-level language
+(https://github.com/dsheffie/uisa).  The 68k front end is infrastructure for that, in an
+area where the author has little to no experience or interest; the design is Henry Wong's
+(see Acknowledgments).
+
 ## Building
 The simulation needs clang 16, Verilator 5.052, Python 3 with PyYAML, Boost
 (program_options, serialization), Capstone, libslirp, GLib, CMake, flex and bison.
@@ -40,8 +46,9 @@ its early parts describe designs that were replaced later.
 Processors are well documented; whole machines are not, and we have few of the real
 ones.  Thank you to the people whose work this core and its simulators learned from:
 
-- Henry Wong, whose thesis *A Superscalar Out-of-Order x86 Soft Processor for FPGA*
-  shaped the 68k front end.
+- Henry Wong.  The 68k front end is his design, from the thesis *A Superscalar
+  Out-of-Order x86 Soft Processor for FPGA*, retargeted to the 68k and a narrower decode
+  (one instruction a cycle).  The banked register files are his scheme too.
 - **QEMU** and its authors, whose Quadra 800 machine was a reference for the
   simulators here.
 - **Previous** (Andreas Grabher and contributors) and the UAE, WinUAE, Hatari and ARAnyM
