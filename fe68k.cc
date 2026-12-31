@@ -739,6 +739,14 @@ struct line_mem : uisa_model::Mem {
   uint32_t probe(int, uint32_t, bool) override { return 0; }
 };
 
+/* the SSW patch's template words: ld.16u.gd x10, 0(a7) and st.16.gd x10, 0(a7) */
+static const uint32_t SSW_LD_WORD = 0x60abd000, SSW_ST_WORD = 0x70abd000;
+
+/* a millicode pc in the exception and interrupt entry routines */
+static inline bool mc_in_exc(uint32_t mpc) {
+  return mpc >= MC_BASE + MC_SYM_exception and mpc < MC_BASE + MC_SYM_trap;
+}
+
 /* the predecode class of a decoded instruction: its lowered branch class
  * (BC_*) or its routine, and the opword */
 static uint8_t pd_class(uint16_t op, int route, int32_t mc_entry, int cls) {
@@ -759,7 +767,7 @@ static uint8_t pd_class(uint16_t op, int route, int32_t mc_entry, int cls) {
   }
 }
 
-/* B5: STOP #imm runs as MOVE #imm,SR (millicode to_sr: the privilege check,
+/* B5: STOP #imm runs as MOVE #imm,SR (millicode move_sr: the privilege check,
  * set_sr from the extension word, the same 4-byte length); its gexit carries
  * fuop.stop and the core waits in STOPPED once it retires.  q800sim's
  * STOP fetches its extension word before the privilege check (decode_one's
@@ -1159,7 +1167,7 @@ static int32_t mce_rom(uint16_t op) {
 	 p.cls == p0.cls and p.route == p0.route;
     e = x;
   }
-  if(not ok or static_cast<uint32_t>(e) == MC_SYM_rte or static_cast<uint32_t>(e) == MC_SYM_rte_fmt1) {
+  if(not ok or static_cast<uint32_t>(e) == MC_SYM_rte) {
     e = -1;
   }
   cache[op] = e;
@@ -1242,7 +1250,7 @@ struct mc_rec {
    * into the routine sends it again: it is idempotent) */
   bool fix_ssw = false;
   bool fix_out = false;
-  bool stop = false;     /* B5: the instruction is a STOP (its routine is to_sr) */
+  bool stop = false;     /* B5: the instruction is a STOP (its routine is move_sr) */
 };
 
 /* M3: the registers whose value decode knows (the entry registers x1-x4
@@ -2732,7 +2740,7 @@ struct model {
       }
       const uint16_t aop = (run.size() >= 2) ? run16(0) : 0;
       /* (not when the fault is on a memory-indirect EA's pointer, a long
-       * read in q800sim too: in millicode that load is ea.s's (the faulting
+       * read in q800sim too: in millicode that load is ea.c's (the faulting
        * uop's pc, assist_upc); a PLA flow's cannot be told from the field's
        * accesses, so a full-format memory-indirect EA is left alone) */
       const bool ea_upc = assist_mc and assist_upc >= MC_BASE + MC_SYM_get_ext and assist_upc < MC_BASE + MC_SYM_dbcc;
@@ -4026,17 +4034,17 @@ struct model {
        * stored (its SSW at 12(a7)): ld.16u.gd / andi / ori / st.16.gd x5,
        * each its own ICQ instruction at the gexit's pc (millicode words,
        * not serializing); x5 is dead at the gexit.  The load and store are
-       * made from the routine's own words (rte's first load, exc_frame's
-       * first store), so the operand fields are the ROM's */
+       * made from words (SSW_LD_WORD, SSW_ST_WORD), so the operand fields
+       * are decode's */
       if(q.size() + 4 > UOPQ_MAX) {
 	return false;
       }
       uint32_t lw = 0, sw = 0;
-      (void)mc_read(MC_BASE + MC_SYM_rte_frame, lw);      /* ld.16u.gd x10, 0(a7) */
-      (void)mc_read(MC_BASE + MC_SYM_exc_frame, sw);      /* st.16.gd x10, 0(a7) */
+      lw = SSW_LD_WORD;
+      sw = SSW_ST_WORD;
       dec_t ld = decode(lw), st = decode(sw);
       if(ld.op != UISA_LD_16U_GD or st.op != UISA_ST_16_GD or ld.rd != 10) {
-	std::cerr << "fe68k: the SSW patch's template words moved in the ROM\n";
+	std::cerr << "fe68k: the SSW patch's template words are not what uisa encodes\n";
 	abort();
       }
       const uint8_t a7 = ld.rs1;
@@ -4143,10 +4151,10 @@ struct model {
       u.imm = 0;
       u.end = true;
       u.irq = static_cast<uint8_t>(r.irq);
-      /* B5: the core waits after it (STOPPED): the routine's own exit (the
-       * common `exit`), not the gexit of an exception it raised (the
-       * privilege violation's, exception.s), which runs in the same record */
-      u.stop = r.stop and mpc == MC_SYM_exit + 4;
+      /* B5: the core waits after it (STOPPED): the routine's own exit, not
+       * the gexit of an exception it raised (the
+       * privilege violation's, exception.c), which runs in the same record */
+      u.stop = r.stop and not mc_in_exc(mpc);
       be.cls = BC_EXIT;
       be.vec = r.vec;
       be.ras_push = r.ras_push;
@@ -4520,7 +4528,7 @@ struct model {
       assist_armed = false;
       /* W5: 2 / 3: the access-fault assist (3: the faulting uop was
        * millicode at exc_upc; in the exception / interrupt code of
-       * exception.s -- `exception` up to `trap` -- it is a double fault) */
+       * exception.c -- `exception` up to `trap` -- it is a double fault) */
       assist_acc = (exc_req >= 2);
       assist_double = (exc_req == 3) and exc_upc >= MC_BASE + MC_SYM_exception and exc_upc < MC_BASE + MC_SYM_trap;
       assist_mc = (exc_req == 3);
@@ -5317,11 +5325,11 @@ extern "C" int fe68k_mc_image(int i);
  * store's rd, 2 its rs2 (as decode_mc makes them from the ROM's words) */
 extern "C" int fe68k_ssw_patch(int which) {
   uint32_t lw = 0, sw = 0;
-  lw = static_cast<uint32_t>(fe68k_mc_image(static_cast<int>(fe68k::MC_SYM_rte_frame / 4)));
-  sw = static_cast<uint32_t>(fe68k_mc_image(static_cast<int>(fe68k::MC_SYM_exc_frame / 4)));
+  lw = fe68k::SSW_LD_WORD;
+  sw = fe68k::SSW_ST_WORD;
   const uisa::dec_t ld = uisa::decode(lw), st = uisa::decode(sw);
   if(ld.op != uisa::UISA_LD_16U_GD or ld.rd != 10 or st.op != uisa::UISA_ST_16_GD) {
-    std::cerr << "fe68k: the SSW patch's template words moved in the ROM\n";
+    std::cerr << "fe68k: the SSW patch's template words are not what uisa encodes\n";
     abort();
   }
   const bool st_rs2 = (st.rs2 == 10);
@@ -6102,7 +6110,7 @@ extern "C" int fe68k_mc_ctl(int i) {
   uint32_t w = 0;
   const uint32_t a = MC_BASE + 4 * static_cast<uint32_t>(i);
   const int c = fe68k::mc_read(a, w) ? fe68k::mc_ctl(w) : 0;
-  return (c == fe68k::MCC_EXIT and a == fe68k::MC_SYM_exit + 4) ? fe68k::MCC_EXIT_STOP : c;
+  return (c == fe68k::MCC_EXIT and not fe68k::mc_in_exc(a)) ? fe68k::MCC_EXIT_STOP : c;
 }
 
 /* E2: gen_ild68k's millicode ROM image (fe68k_mc.hh MC_IMAGE) */

@@ -1120,7 +1120,7 @@ the front end's.
 ### A. Exceptions
 
 **Entry.**  Three ways in, all ending in the uisa `exception` routine
-(`exception.s`: x1 = vector, x2 = the pc to stack, x3 = the instruction's
+(`exception.c`: x1 = vector, x2 = the pc to stack, x3 = the instruction's
 address; formats 0 and 2), which runs to its gexit at the handler as part
 of the 68k instruction that raised it (one record, one `insn_end`: the
 reference steps once, as q800sim's `exec_one` runs the instruction and
@@ -1165,7 +1165,7 @@ hand-built and the exceptions' own, and the format error.
 **The frame's alignment (uisa change).**  A frame's PC sits at offset 2 and
 the format 2 address at offset 8: with an even stack pointer one of them is
 always at a longword-misaligned address, and the core requires natural
-alignment.  `exception.s` now stores those longwords, and RTE loads the PC,
+alignment.  `exception.c` now stores those longwords, and RTE loads the PC,
 as two words (the 68040's stack pointer is only word-aligned in general).
 
 ### Supervisor / user state and the A7 bank
@@ -1386,7 +1386,7 @@ divw entered), and the L1I (a store to code not seen until CINV of its line).
   and `--crack 47`, and in each mode every test's `total_cycle` matches
   `ooo_core.pre_s6` (156 of 156; `long_flow_len9` ends at its checker), with
   the final binary.  `make test` in the uisa tree passes after the
-  `exception.s` change.
+  `exception.c` change.
 - **m68k, existing tests:** all earlier directed tests and `fe68k_unit`
   (`mc_div_zero` replaced: a zero divide is an exception now); the S5
   programs (`m68k_gen --s5`, byte-identical to the pre-S6 generator's for
@@ -2667,9 +2667,9 @@ walk: `GFAULT_WALK` / `GFAULT_WP`) and a TTR's W on a store (exec.sv's
   68k pc is that of the last retired non-millicode uop (`r_last_gpc`, the
   instruction's entry sequence). That pc is also the restart pc.
 - The millicode return stack is emptied (`r_arch_csp` = 0). A routine can
-  fault inside a call: ea.s `ea_full_mem` loads a memory-indirect pointer at
+  fault inside a call: ea.c `ea_full` loads a memory-indirect pointer at
   depth 1.
-- Double fault: a fault whose millicode pc is in exception.s's exception
+- Double fault: a fault whose millicode pc is in exception.c's exception
   and interrupt code (`exception` up to `trap`, by the new `be_exc_upc`)
   makes the front end stop ("double fault"). q800sim halts there. Only
   memory is compared at that stop, as at any stop inside a routine (the
@@ -2681,7 +2681,7 @@ its frame:
 
 | CSR | Value | q800sim frame slot |
 |---|---|---|
-| 0x41 fault_addr | the VA (ROB data) | FA, and WB3A (exception.s stores both from it) |
+| 0x41 fault_addr | the VA (ROB data) | FA, and WB3A (exception.c stores both from it) |
 | 0x48 fault_ea | the VA | EA |
 | 0x42 fault_status | SSW = TM (the access's FC) \| SIZE (B 01, W 10, L 00) \| RW (a read) \| ATC | SSW |
 | 0x43 fault_pc | the 68k pc | (not in the frame: x2 carries it) |
@@ -2715,7 +2715,7 @@ its frame:
   - No patch when the fault is on a memory-indirect EA's pointer: that is
     a long read in q800sim too.
     - In millicode, the front end knows this from the faulting uop's pc
-      (`exc_upc` inside ea.s, `get_ext` up to `dbcc`). The
+      (`exc_upc` inside ea.c, `get_ext` up to `dbcc`). The
       `afault --irq` campaign found the case (BFFFO ([d8,A0,Xn],od) with its
       pointer's page invalid), and mutant `eaupc` checks it.
     - A PLA bitfield flow with a full-format memory-indirect EA cannot tell
@@ -2941,7 +2941,7 @@ The head-only rule still keeps a wrong-path fault out of the handler; only
 an older cas changing a descriptor would show it, and no test does that.
 
 Deviations and notes:
-- The format 7 frame needs a 4-aligned stack pointer. exception.s
+- The format 7 frame needs a 4-aligned stack pointer. exception.c
   (`exc_fmt7`) stores the frame's longwords with `st.32.gd` at longword
   offsets, and the core requires natural alignment, so an access fault taken
   with a7 = 2 mod 4 stops the core (misaligned access). Formats 0 / 2 store
@@ -3793,8 +3793,8 @@ interrupts where the RTL's own timing puts them.
 **The design** (the MIPS predecessor's: the core's main state machine halts
 and leaves on a wake event). The wait is the core's; the front end no longer
 holds decode.
-- A STOP still runs as MOVE #imm,SR (`to_sr`). Its gexit at the routine's
-  own exit (millicode `exit`, 0x3ec; not the gexit of the privilege
+- A STOP still runs as MOVE #imm,SR (`move_sr`). Its gexit at the routine's
+  own exit (any outside `exception` up to `trap`; not the gexit of the privilege
   violation it may raise, which runs in the same routine record) carries a
   new uop bit, `uop.vh m68k_stop`: `fe68k.cc fuop.stop` -> `FO_BWB` bit 23
   -> `fe_lane_t.stop` -> `fe_cslot_t.stop` -> `set_flow` -> the core's
@@ -6743,11 +6743,11 @@ at the 68k pc). The front end now also learns of it:
 
 So the first execution of each pc pays one B0 fault, later executions none.
 
-**3. The uncached routines (`millicode/uncached.s`).** Each millicode word
+**3. The uncached routines (`millicode/uncached.c`).** Each millicode word
 is its own ICQ instruction, and a one-uop `ld` / `st` waits for the ROB head
 and never traps (B0's rule), so a routine's accesses each happen exactly
 once, in order. The routine:
-1. decodes the operands and computes every EA with `ea.s` `ea_addr`
+1. decodes the operands and computes every EA with `ea.c` `ea_addr`
    (saving the source's (An)+ / -(An) update for later; `commit_an`
    conventions);
 2. probes every access, first and last byte (`probe.r.us` /
@@ -6812,7 +6812,7 @@ tables as `MC_ENTRY` is.
 | Step | What | Check |
 |---|---|---|
 | U1 | `core.sv`: B0 reported to the front end (`exc_req` 6); `fe68k.cc`: `unc_pred` trained, not yet used | regression; the model's table matches `M68K_RERUN_HIST`'s pcs |
-| U2 | `uncached.s` `unc_move` and `dispatch.yaml` `uncached:`; the front end enters it on the armed B0 assist (fault path only) | `q8_mis_devfirst`, `q8_mis_devfirst8k`, new: a device read then a store across a true page boundary; a store into an invalid page after a device read (the frame, two reads as q800sim); Mac 2.75B past va 0xd3ffe |
+| U2 | `uncached.c` `unc_move` and `dispatch.yaml` `uncached:`; the front end enters it on the armed B0 assist (fault path only) | `q8_mis_devfirst`, `q8_mis_devfirst8k`, new: a device read then a store across a true page boundary; a store into an invalid page after a device read (the frame, two reads as q800sim); Mac 2.75B past va 0xd3ffe |
 | U3 | decode enters the routine on an `unc_pred` hit | IPC on Mac 70M / 2.45B / 2.75B; B0 re-runs fall to about one per pc |
 | U4 | `unc_read`, `unc_rmw` | directed tests per op class (flags, (An)+, -(An), RMW on a WP page); the windows |
 | U5 | `unc_pred` in RTL, shadowed against the model | the shadow strict; IPC unchanged |
@@ -6843,7 +6843,7 @@ tables as `MC_ENTRY` is.
 - `fe68k.cc`: `unc_pred` (64 entries, trained, not yet read), the armed
   uncached assist, `unc_entry`; `FE68K_NO_UNC` (A/B), `FE68K_UNC_LO` /
   `_HI` (a pc range, for bisecting).
-- uisa `millicode/uncached.s` `unc_move`: `ea.s` for the EAs, the
+- uisa `millicode/uncached.c` `unc_move`: `ea.c` for the EAs, the
   destination after an (An)+ / -(An) source on the same An (base, brief
   index, full-format index; `brk 7` only for a pre-indexed `[bd,Xi]` with
   the base suppressed and Xi the updated An).
@@ -10227,7 +10227,7 @@ the stop for a varying-length out-of-slice opword.
 `reset` (4e70) is privileged and changes nothing in the processor: a 68040
 drives its RSTO pin for 512 bus clocks, for whatever the board hangs on it.
 
-- **The routine**: `reset_insn` (the uisa tree's `millicode/system.s`). User
+- **The routine**: `reset_insn` (the uisa tree's `millicode/system.c`). User
   state takes the privilege violation. Otherwise a `cpush` that names no cache
   waits for the older stores, `csrw` sets the new CSR `rsto` (0x25, bit 0), a
   loop of 512 chained decrements runs, and a second `csrw` clears it. Both `csrw`s serialize,
@@ -10278,7 +10278,7 @@ time.
   it).
 - Exceptions the FPCR enables (vectors 48-54) are still not taken.
 - The front end needed no change: the routine raises vectors 128 + 11 and
-  128 + 55, whose bit 7 tells `exception.s` to stack an address, and which
+  128 + 55, whose bit 7 tells `exception.c` to stack an address, and which
   predict no handler.
 - `fpd_gen` now has FRESTORE in it and is 5,000 words of the ROM's 7,763 (of
   8,192). The scope analysis (`fe68k_mc.hh` `mc_scope_calc`) could no longer
