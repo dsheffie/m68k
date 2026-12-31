@@ -1,7 +1,7 @@
 # Inclusive L2 with back-invalidate probes: protocol spec (inclusive-l2-v2)
 
 This is the RTL-facing summary of what the Murphi models established.
-- **Model:** `formal/murphi/r9999_incl.m`, generated from `r9999_main.m` (the model of main `27ad537`) by `gen/make_incl.py` with `gen/{rsp_inline,tagonly,presence,dmasnoop}.py`. Edit the generators, not the `.m`.
+- **Model:** `formal/murphi/r9999_incl.m`, generated from `r9999_main.m` (the model of main `3b78e9b`) by `gen/make_incl.py` with `gen/{rsp_inline,tagonly,presence,dmasnoop}.py`. Edit the generators, not the `.m`.
 - **Runners:** `run_main.sh`, `run_incl.sh`, `run_snp.sh` (`BIG=1 MEM=<MB>` for hash compaction).
 - **Rumur** (`apt install rumur`) reads the same files: 3x faster, no compaction.
 

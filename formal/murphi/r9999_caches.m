@@ -1,6 +1,6 @@
 -- r9999_caches.m -- Murphi model of the r9999 (MIPS) cache hierarchy vs DMA / CACHE ops
--- Source: ~/code/r9999 origin/main @ 266335f (same cache/L2 code as rdchk-reader-agreement
--- a55703a, the wb-shadow tree 266335f and the henry submodule; the branch only adds a
+-- Source: ~/code/r9999 origin/main @ d0481b8 (same cache/L2 code as rdchk-reader-agreement
+-- fd026cc, the wb-shadow tree d0481b8 and the henry submodule; the branch only adds a
 -- tied-off dma_inval port and formal hooks).
 --   l1d.sv  direct-mapped, write-back, write-allocate, BLOCKING (one request in flight)
 --   l2.sv   direct-mapped, write-back, write-allocate, serial FSM; a cacheable MEM_SW

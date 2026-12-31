@@ -24,13 +24,14 @@ OBJ += $(Q8_OBJ) $(Q8_BOARD_OBJ) $(FE68K_OBJ)
 SV_SRC = uisa_pkg.sv uisa_gop.sv core_l1d_l1i.sv core.sv fe_uisa.sv fe.sv dec68k.sv low68k.sv low68k_fn.vh lw68k.sv lf68k.sv lx68k.sv lf68k_ref.sv lfe68k.sv lfe68k_tab.vh pla68k_frows.hex pla68k_xidx.hex pla68k_xdir.hex pla68k_xrows.hex pla68k_fpop.vh pla68k_dvec.hex mc68k_sym.vh fe_seq.vh pla68k_crows.sv pla68k.vh pla68k_cf.vh pla68k_imm.vh pla68k_map.hex pla68k_crows_v.hex pla68k_crows_x.vh pla68k_crix.sv pla68k_crix.hex uisa_uop.sv free_fifo.sv mmu040.sv atc040.sv exec.sv decode_uisa.sv uisa_alu.sv uisa_csr.vh mul.sv fpu80.sv fpu80_div.sv fpu80_ld.sv fp_regfile.sv find_first_set.sv int_divider.sv l1d.sv l1i.sv l1i68k.sv itlb68k.sv bp68k.sv fetch68k.sv fe68k_blk.vh gdec68k.sv gdec68k.vh align68k.sv ptr68k.sv len68k.v rec68k.sv trn68k.sv mc68k_rom.hex cmap68k.sv pla68k_cmap_l1.hex pla68k_cmap_l2.hex machine.vh rob.vh uop.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv pla68k_frows_rom.sv pla68k_xrows_rom.sv rowbanks68k.py
 
 ifeq ($(UNAME_S),Linux)
+	VERILATOR_PREFIX ?= $(HOME)/local/verilator-5.052
 	CXX = clang++-16 -flto
 	MAKE = make
-	VERILATOR_SRC = /home/dsheffie/local/verilator-5.052/share/verilator/include/verilated.cpp
-	VERILATOR_VCD = /home/dsheffie/local/verilator-5.052/share/verilator/include/verilated_vcd_c.cpp
-	VERILATOR_INC = /home/dsheffie/local/verilator-5.052/share/verilator/include
-	VERILATOR_DPI_INC = /home/dsheffie/local/verilator-5.052/share/verilator/include/vltstd/
-	VERILATOR = /home/dsheffie/local/verilator-5.052/bin/verilator
+	VERILATOR_SRC = $(VERILATOR_PREFIX)/share/verilator/include/verilated.cpp
+	VERILATOR_VCD = $(VERILATOR_PREFIX)/share/verilator/include/verilated_vcd_c.cpp
+	VERILATOR_INC = $(VERILATOR_PREFIX)/share/verilator/include
+	VERILATOR_DPI_INC = $(VERILATOR_PREFIX)/share/verilator/include/vltstd/
+	VERILATOR = $(VERILATOR_PREFIX)/bin/verilator
 	EXTRA_LD = -lcapstone -lboost_program_options  -lboost_serialization -latomic
 endif
 
@@ -44,12 +45,13 @@ ifeq ($(UNAME_S),FreeBSD)
 endif
 
 ifeq ($(UNAME_S),Darwin)
+	VERILATOR_PREFIX ?= $(HOME)/local
 	CXX = clang++ -I/opt/local/include -flto
-	VERILATOR_SRC = /Users/dsheffie/local/share/verilator/include/verilated.cpp
-	VERILATOR_INC = /Users/dsheffie/local/share/verilator/include
-	VERILATOR_VCD = /Users/dsheffie/local/share/verilator/include/verilated_vcd_c.cpp
-	VERILATOR_DPI_INC = /Users/dsheffie/local/share/verilator/include/vltstd/
-	VERILATOR = /Users/dsheffie/local/bin/verilator
+	VERILATOR_SRC = $(VERILATOR_PREFIX)/share/verilator/include/verilated.cpp
+	VERILATOR_INC = $(VERILATOR_PREFIX)/share/verilator/include
+	VERILATOR_VCD = $(VERILATOR_PREFIX)/share/verilator/include/verilated_vcd_c.cpp
+	VERILATOR_DPI_INC = $(VERILATOR_PREFIX)/share/verilator/include/vltstd/
+	VERILATOR = $(VERILATOR_PREFIX)/bin/verilator
 	EXTRA_LD = -L/opt/local/lib -lboost_program_options-mt -lboost_serialization-mt -lcapstone
 endif
 
@@ -141,7 +143,7 @@ uisa_machine.o: $(UISA_DIR)/model/uisa_machine.cc $(UISA_DIR)/build/uisa_flows.i
 # opword table (S6: the exception and interrupt entries' code bounds, the
 # zero-divide assist's divw)
 fe68k_mcsym.inc: $(UISA_DIR)/build/uisa_millicode.map
-	awk 'BEGIN { print "// generated from $(UISA_DIR)/build/uisa_millicode.map by the Makefile: do not edit" } \
+	awk 'BEGIN { print "// generated from the uisa tree, build/uisa_millicode.map, by the Makefile: do not edit" } \
 	     { if ($$2 !~ /[.]/ && !($$2 in s)) { s[$$2] = 1; printf "static const uint32_t MC_SYM_%s = 0x%s;\n", $$2, $$1 } }' $< > $@
 
 fe68k.o: fe68k.cc fe68k.hh fe68k_scope.hh fe68k_mc.hh fe68k_mcsym.inc machine.vh $(UISA_DIR)/build/uisa_millicode.inc

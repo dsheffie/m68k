@@ -343,7 +343,7 @@ What we take from it:
    words and compares against `FLOW_UOPS` / `FLOW_KIND` / `FLOW_ILEN`.
 5. **Every slice passes the full gate** before the next starts: uisa_tests ×
    3 modes, the 128 directed tests, the random campaigns, the Linux
-   checkpoint, and an out-of-context synthesis on zen5 to track LUTs against
+   checkpoint, and an out-of-context synthesis to track LUTs against
    the budget.
 
 ### Order: from the core outward
@@ -378,7 +378,7 @@ largest unknown in LUTs, until last.
 
 ### Area tracking
 
-After each slice, run the zen5 synthesis and record the front end's share
+After each slice, run the synthesis and record the front end's share
 next to the back end's. The budget is the risk: the back end is 58.4k LUTs
 today and the part has 70.5k. If R3–R5 show the decode logic will not fit,
 the options are, in order: trim the back end (the 5.6k `free_fifo` instance

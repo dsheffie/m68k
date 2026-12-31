@@ -4,10 +4,10 @@ def rep(old,new,cnt=1):
     global s
     n=s.count(old); assert n==cnt,(n,old[:100]); s=s.replace(old,new)
 
-rep('''-- r9999_main.m -- Murphi model of the r9999 cache hierarchy at r9999 main 27ad537
+rep('''-- r9999_main.m -- Murphi model of the r9999 cache hierarchy at r9999 main 3b78e9b
 -- (mem-sched merged; branch inclusive-l2-v2 starts here).  Step 1 of the inclusive-L2
 -- work: model WHAT EXISTS, with explicit in-flight messages, then add L2->L1 messages.''',
-'''-- r9999_incl.m -- r9999 cache hierarchy (main 27ad537) + an INCLUSIVE L2 with L2->L1
+'''-- r9999_incl.m -- r9999 cache hierarchy (main 3b78e9b) + an INCLUSIVE L2 with L2->L1
 -- back-invalidate probes (branch inclusive-l2-v2, step 2).  INCL=0 reproduces main
 -- (r9999_main.m, but with per-L1 request/response slots -- see below).
 -- GENERATED from r9999_main.m by gen/make_incl.py; edit the generator, not this file.''')

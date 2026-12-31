@@ -1,4 +1,4 @@
--- r9999_main.m -- Murphi model of the r9999 cache hierarchy at r9999 main 27ad537
+-- r9999_main.m -- Murphi model of the r9999 cache hierarchy at r9999 main 3b78e9b
 -- (mem-sched merged; branch inclusive-l2-v2 starts here).  Step 1 of the inclusive-L2
 -- work: model WHAT EXISTS, with explicit in-flight messages, then add L2->L1 messages.
 -- RTL extract: r9999_main_l1_extract.md (L1D/L1I/arbiter); l2.sv read directly.

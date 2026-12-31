@@ -3907,7 +3907,7 @@ Before this, each stopped within 31 instructions.
 ### Status: the 68040's cached ROM stores, RTD, a 64-bit debug tag (2026-11-29)
 
 Closes the two Open items above, and the false positive that stopped the
-from-reset Debian boot on 63a825c in systemd.
+from-reset Debian boot on 6012f86 in systemd.
 
 **ROM stores on a copyback page (harness only).** On a copyback page with
 the data cache on (CACR DE, MMUSR CM 1, from a TT register or the page) the
@@ -3939,7 +3939,7 @@ gjr T, 0`. It moved off the millicode list (it had no routine) and
 the `gjr` through a value loaded from a7 as a return, so the RAS predicts
 RTD like RTS. `make pla-gen` regenerated the PLA tables.
 
-**The pipetrace tag is 64 bits.** The from-reset Debian boot on 63a825c
+**The pipetrace tag is 64 bits.** The from-reset Debian boot on 6012f86
 reached systemd ("Welcome to Debian GNU/Linux trixie/sid!", 2.05B
 instructions in 9 h, no mismatch), then stopped in the 4-uop decode shadow
 (fe.sv FE_SHADOW): a lane equal to the model's in every field but
@@ -4193,7 +4193,7 @@ pushes.
   mapping has the same property, so it has not been testing another colour
   since the L1D grew to 64 KB.
 
-**Also fixed here (a regression from MA, d789345).** exec.sv's in-line rule
+**Also fixed here (a regression from MA, 3a361ab).** exec.sv's in-line rule
 (fault only a page crosser) applied in uisa mode too, where the uisa ISS
 stops at every misaligned access: 8 uisa tests failed (`misalign`,
 `long_flow_fault*`, `wb_misalign_*`, `icq_uncached_fault`). exec.sv now takes
@@ -5608,7 +5608,7 @@ with no CPUSH; lines rewritten after running with CPUSH of both caches and
 with CPUSH D + CINV I (line); lines in the L1I rewritten through a
 noncachable DTT1 with no CINV (the L2's drop); TC.E set, code written
 through a translated VA of another colour than its PA, pushed by PA and run
-at the VA. It fails on the old fetch port (746c23f) at the first case. No DMA
+at the VA. It fails on the old fetch port (c27b203) at the first case. No DMA
 path exists in the board yet (SCSI is CPU pseudo-DMA), so there is no DMA
 case.
 
@@ -5616,7 +5616,7 @@ case.
 60M-cycle cap; IPC 0.212), PRESCHK 0 tracking mismatches, 0 not-in-L2.
 **Regression** (seeds from 440000, one campaign at a time, -j 8): uisa
 162/162 plain, `--crack 15`, `--crack 47`; directed 128/128 (the old fetch
-port, 746c23f: 126/128, `smc_l2` / `smc_l2_8k`); plain 128/128 (1,090,646
+port, c27b203: 126/128, `smc_l2` / `smc_l2_8k`); plain 128/128 (1,090,646
 checked), `--cf`, `--mmu`, `--mmu --cf`, `--unc`, `--unc --afault`,
 `--misalign`, `--misalign --afault`, `--fp`, `--fp --afault`, irq 5, xflush
 97, `--itlb`, `--itlb --unc --afault`, `--itlb --fp --afault`,
@@ -5641,7 +5641,7 @@ both.
 | no fill backpressure | not by these; Linux from 833.5M stops on the queue's overflow check |
 | a drop of a block takes only its line | not caught: block drops come from R10000 block ops only, which 68k code never makes (equivalent here) |
 
-**Linux, uncapped, from 833.5M** (FETCH-L2 278d2ef):
+**Linux, uncapped, from 833.5M** (FETCH-L2 e3828ad):
 
 | From | Checked | Reached | Cycles | IPC | Stop |
 |---|---|---|---|---|---|
@@ -5890,7 +5890,7 @@ resteers of direct branches the BTB has not learned. F4, with the fetch
 pc in RTL, looks up a cycle earlier and takes it back.
 
 Found on the way: `fe68k_unit` fails when rebuilt from the committed tree
-(d0d539b) as well: its harness reads the model's field lanes, and most
+(02a5542) as well: its harness reads the model's field lanes, and most
 instructions now go to the RTL as PLA records or sequencer flows. The
 suite had been running a binary built before that. Open: rework the
 harness to read the hand-off.
@@ -6180,7 +6180,7 @@ Results:
 - Suites: directed and random 174 of 175 (`fe68k_unit` as before),
   control-flow 32 of 32, MMU 32 of 32, the ITLB random modes 112 of 112,
   uisa 162 of 162. No shadow or reference mismatch in the windows.
-- IPC against the flops (8d97208): Linux 0.27899 (0.27900), Mac 2.75B
+- IPC against the flops (881fb8d): Linux 0.27899 (0.27900), Mac 2.75B
   0.19976 (0.19979), Mac 3.0B 0.25520 (same); the fixed 6.32M instructions
   26,700,096 cycles against 26,700,145.
 - Mutants, against 6 directed tests and 12 control-flow seeds:
@@ -6241,7 +6241,7 @@ random choices the 48-bit history never repeats. It gets 53 call
 mispredicts in 1,024 (the BTB alone 768). The test checker gains `("<=",
 k)`.
 
-| Window | IPC, block RAMs (60307d1) | IPC, indirect predictor | Calls / indirect jumps mispredicted |
+| Window | IPC, block RAMs (1618227) | IPC, indirect predictor | Calls / indirect jumps mispredicted |
 |---|---|---|---|
 | Linux 818.65M | 0.27899 | 0.27905 | 11,932 / 8,108 -> 11,926 / 7,466 |
 | Mac 2.75B | 0.19976 | 0.20061 (+0.4%) | 2,298 / 10,762 -> 2,055 / 9,183 |
@@ -6320,7 +6320,7 @@ Results:
 - Suites: directed and random 176 of 177 (`fe68k_unit` as before),
   control-flow, MMU, the ITLB random modes, uisa all clean.
 - Windows: no parcel wrong in about 3 billion checks.
-- IPC identical to 5e538d1, since decode still uses the model's predecode.
+- IPC identical to a4b0927, since decode still uses the model's predecode.
 - The RTL leaves 1.8% (Linux) to 3.6% (Mac) of parcels incomplete that the
   model resolves.
 
@@ -6343,7 +6343,7 @@ always lost the race. Fix: `fe`'s fetch queue sends a fill to the L2
 only when `l1d.sv`'s `gwalk_drained` holds, so every retired store has
 reached the L1D. This is the walker's drain rule.
 
-| Window | IPC, 5e538d1 | F5b, model's predecode | F5b + drain gate, model's | F5b + drain gate, RTL's |
+| Window | IPC, a4b0927 | F5b, model's predecode | F5b + drain gate, model's | F5b + drain gate, RTL's |
 |---|---|---|---|---|
 | Linux 818.65M | 0.27905 | 0.27905 | 0.27499 | 0.27487 |
 | Mac 2.75B | 0.20061 | 0.20061 | 0.19633 | 0.19623 |
@@ -6367,7 +6367,7 @@ still in the LSU" (`lsu_sb.retired_pending` clear) is exactly "every retired
 store is in the L1D". `core_l1d_l1i.sv` gives `fe` that, not
 `gwalk_drained`, which also waited for every load miss.
 
-| Window | IPC, no gate (unsafe) | `gwalk_drained` (5123d92) | retired stores only |
+| Window | IPC, no gate (unsafe) | `gwalk_drained` (4a64203) | retired stores only |
 |---|---|---|---|
 | Linux 818.65M | 0.27886 | 0.27487 | 0.27702 (-0.66%) |
 | Mac 2.75B | 0.20070 | 0.19623 | 0.19814 (-1.3%) |
@@ -6386,7 +6386,7 @@ clean); `smc_l2` / `smc_l2_8k` pass; no mismatch in the windows.
 Measured with the RTL's predecode switched off (decode one 68k instruction a
 cycle; 40M / 57M cycles):
 
-| Window | IPC, predecode (9c5d80d) | IPC, one a cycle |
+| Window | IPC, predecode (9b6bf31) | IPC, one a cycle |
 |---|---|---|
 | Linux 818.65M | 0.277023 | 0.276752 (-0.10%) |
 | Mac 2.75B | 0.198137 | 0.198132 |
@@ -7137,7 +7137,7 @@ verify -> `n_dpc` -> aligner -> decoder).  That loop is already deferred
   the bit is only checked.
 - The Linux 818.65M window does not restore: `restore()` fails silently
   after the checkpoint read, on this binary and on Dec 1's alike, likely
-  since 265a078 attached the disks before the restore.
+  since b7e8d0f attached the disks before the restore.
 - Mac windows: 2.75B 0.116572, 3.0B 0.273264, against Dec 1's binary (before
   DBF and ld.32.f) at 0.115172 / 0.267624. The 2.75B window has run at about
   0.115 since the SCSI fix of Nov 30 (it was 0.198 before), so the drop is
@@ -8981,7 +8981,7 @@ NI=6's cost is bench B's 45K XSEL instructions of 7-8 rows a window
 (MULx.L / DIVx.L variants that lower to at most 8 lanes), now the
 walker's.
 
-**Synthesis** (zen5, out of context; low68k and lw68k read natively
+**Synthesis** (out of context; low68k and lw68k read natively
 behind port-flattening wrappers -- sv2v finishes neither):
 
 | | n9c | NI=6 (committed) | NI=8 |
@@ -9125,7 +9125,7 @@ a whole 40-uop flow.  Those are W2.
 ### W1's area, honestly (2026-12-12)
 
 The whole design synthesized with the hierarchy kept (`-flatten_hierarchy
-none`, zen5, out of context): 261,112 LUTs.  The front end 193.0K:
+none`, out of context): 261,112 LUTs.  The front end 193.0K:
 fe's own logic 61.2K (12.3K of it in PLA_ONLY: about 49K is the slow
 paths' glue -- millicode, the known registers, the take muxes), low68k
 27.9K, lf68k 27.4K, l1i68k 18.0K, fetch68k 15.6K, lfe68k 9.5K, bp68k 8.7K,
@@ -9721,7 +9721,7 @@ same to six digits.  (ooo_core.t4c; t4d is the same without the counter.)
 low68k now takes PC-base index words, .W and memory-indirect full-format
 words, XSEL variants over 4 core uops, and flows over 4 uops.
 
-Synthesized (zen5, ZU7EV, out of context, flatten none), T2a-T4 together
+Synthesized (ZU7EV, out of context, flatten none), T2a-T4 together
 against W3a: whole design 121,206 -> 121,724 LUTs (+0.4%), flip-flops
 39,236 -> 39,208, block RAM 250 -> 256.5 tiles of 312 (RAMB36 224 -> 230,
 RAMB18 52 -> 53).  dec68k 2,426 -> 3,337 LUTs (the field-lane selects and
@@ -9758,7 +9758,7 @@ with the caches (bench A 0.40362 -> 0.24791, bench C 0.52966 -> 0.36274, bench E
 
 ### RTR as a PLA flow, and an overnight boot campaign (2026-12-19)
 
-**The campaign** (main 4be86bc, RTL-only, lockstep against m68k_ref, one
+**The campaign** (main 29152dd, RTL-only, lockstep against m68k_ref, one
 run at a time):
 
 | Run | Checked | IPC | Reached | Stop |
@@ -9830,9 +9830,9 @@ instructions, reference 2,790,342,589).
 
 ### Timing: where to cut the front end (plan, 2026-12-20)
 
-**Measured.** main edcf5b5, the performance configuration, synthesized,
+**Measured.** main 72a142c, the performance configuration, synthesized,
 placed and routed out of context against a 10 ns clock on
-xczu7ev-ffvc1156-2-e (zen5 /mnt/usb/m68k_synth/f2t; the F2's VU47P is not
+xczu7ev-ffvc1156-2-e (the F2's VU47P is not
 installed there; same UltraScale+ fabric and speed grade): 121.0K LUTs,
 38.2K flip-flops, 254.5 block RAM tiles, 4 UltraRAMs.  The worst path is
 38.5 ns (about 26 MHz), 138 logic levels.  The worst endpoint in each block:
@@ -9901,7 +9901,7 @@ or millicode) becomes a register, or a 2-entry queue, between two stages:
 **Then the back end.**  With the front end cut, the back end's 20 ns path,
 through the integer register file into the memory scheduler's
 blocking-store bits, sets the clock.  It ends at the age-matrix logic
-edcf5b5 changed; it is the first back-end target.  Rough goal: 50 MHz or
+72a142c changed; it is the first back-end target.  Rough goal: 50 MHz or
 better first, on the core's own clock (an MMCM on the F2), not the 250 MHz
 `clk_main_a0`.
 
@@ -9979,7 +9979,7 @@ of fetch68k's queue and an 8-way shift -> the next opword -> cmap68k's L1
 LUT ROM -> L2's address.  It advances on a registered credit (`out_room`)
 and reports the blocks behind the head to fetch from a flop (`pop`).
 Synthesized, placed and routed alone (`detect68k_syn.sv`: its inputs from
-flops), xczu7ev-ffvc1156-2-e, 5 ns clock (zen5 /mnt/usb/m68k_synth/d0):
+flops), xczu7ev-ffvc1156-2-e, 5 ns clock:
 1,772 LUTs, 1,227 flip-flops, 17.5 block RAM tiles (cmap68k's L2), worst
 path 5.7 ns and 15-16 logic levels, cmap68k's L2 read -> the length ->
 the next window -> L1 -> L2's address.  The D-TLB's paths are 19-21
@@ -10014,7 +10014,7 @@ include wrong-path ones.)  The regression is unchanged (181 of 182,
 `fe68k_unit` as before) and the random campaigns pass.
 
 (`detect68k` was the prototype only: ptr68k took its place in the front end
-and its files are gone; they are in the history at `dcb9a80`.)
+and its files are gone; they are in the history at `a5512c5`.)
 
 **Not "rare" lengths.**  "Sized slowly" (an index word with bit 8 set: a
 full-format word) is 4.7% of bench A's takes, 3.9% of bench F's and 1.9% of

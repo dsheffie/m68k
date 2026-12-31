@@ -1,4 +1,4 @@
--- r9999_incl.m -- r9999 cache hierarchy (main 27ad537) + an INCLUSIVE L2 with L2->L1
+-- r9999_incl.m -- r9999 cache hierarchy (main 3b78e9b) + an INCLUSIVE L2 with L2->L1
 -- back-invalidate probes (branch inclusive-l2-v2, step 2).  INCL=0 reproduces main
 -- (r9999_main.m, but with per-L1 request/response slots -- see below).
 -- GENERATED from r9999_main.m by gen/make_incl.py; edit the generator, not this file.

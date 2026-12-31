@@ -41,3 +41,4 @@ obj_pla/
 prog.hex
 # generator binary (built by the Makefile)
 gen_lfe68k
+__pycache__/

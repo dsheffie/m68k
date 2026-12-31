@@ -6,7 +6,7 @@ use `$CMURPHI`, default `~/code/murphi/cmurphi`). Rumur reads the same files.
 
 | Model | What it covers |
 |---|---|
-| `r9999_main.m` | the hierarchy at main `27ad537` (L1D, L1I, non-inclusive L2); `r9999_main_l1_extract.md` is the RTL extract it was built from |
+| `r9999_main.m` | the hierarchy at main `3b78e9b` (L1D, L1I, non-inclusive L2); `r9999_main_l1_extract.md` is the RTL extract it was built from |
 | `r9999_incl.m` | inclusive L2 with back-invalidate probes, presence bits and DMA snoop. **Generated** from `r9999_main.m` by `gen/make_incl.py` (+ `gen/{rsp_inline,tagonly,presence,dmasnoop}.py`): edit the generators, then `python3 gen/make_incl.py` in this directory |
 | `r9999_va.m` | VA-indexed L1D with L2 alias tracking (`pd`/`pidx`). Push (the RTL, stage C2b) is `ALIAS_PULL=0`; the file default is pull |
 | `r9999_nb.m` | the probe protocol with a non-blocking L2 |

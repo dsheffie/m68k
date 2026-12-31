@@ -249,7 +249,7 @@ def check(name, img, want, maxcycle=50000000, expect=None):
     return name, False, "rc %d: no clean end" % rc, 0
 
 
-Q800SIM = os.environ.get("Q800SIM", os.path.expanduser("~/code/q800sim/q800sim"))
+Q800SIM = os.environ.get("Q800SIM", os.path.join(TOP, "..", "q800sim", "q800sim"))
 
 
 def q800sim_compare(name, img, wd, spec, con):

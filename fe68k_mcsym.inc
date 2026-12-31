@@ -1,4 +1,4 @@
-// generated from /mnt/usb/wombat33/fp80/uisa/build/uisa_millicode.map by the Makefile: do not edit
+// generated from the uisa tree, build/uisa_millicode.map, by the Makefile: do not edit
 static const uint32_t MC_SYM_move_sr = 0x00000000;
 static const uint32_t MC_SYM_from_sr = 0x00000024;
 static const uint32_t MC_SYM_from_ccr = 0x00000038;
