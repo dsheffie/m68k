@@ -98,6 +98,9 @@ module uisa_alu(op, a, b, imm, pc, y);
    wire [31:0] w_bf_ffo = (w_bf_extu == 32'd0) ? (32'(w_bf_off) + 32'(w_bf_wid)) :
 		(32'(w_bf_off) + 32'(w_bf_clz) - (32'd32 - 32'(w_bf_wid)));
 
+   /* the .w forms' second operand: its low word, sign-extended */
+   wire [31:0] w_bw = {{16{b[15]}}, b[15:0]};
+
    always_comb
      begin
 	case(op)
@@ -134,6 +137,11 @@ module uisa_alu(op, a, b, imm, pc, y);
 	  UISA_SH1ADD: y = a + (b << 1);
 	  UISA_SH2ADD: y = a + (b << 2);
 	  UISA_SH3ADD: y = a + (b << 3);
+	  UISA_ADD_W: y = a + w_bw;
+	  UISA_SUB_W: y = a - w_bw;
+	  UISA_SH1ADD_W: y = a + (w_bw << 1);
+	  UISA_SH2ADD_W: y = a + (w_bw << 2);
+	  UISA_SH3ADD_W: y = a + (w_bw << 3);
 	  UISA_BFMASK: y = w_bf_mask;
 	  UISA_BFEXTU, UISA_BFEXTUI: y = w_bf_extu;
 	  UISA_BFEXTS, UISA_BFEXTSI: y = w_bf_exts;

@@ -868,15 +868,12 @@ static bool pla_shape(uint16_t opword, int cov_cls, const lowered &L, uint32_t i
 
 /* T2 (FE68K.md "T"): pla_shape for a flow that lowering does more to than
  * rename (pla_cov 2-4), when the PLA's core rows (gen_cf) do the same:
- *   idx      a brief index word on a register base: two rows (pla68k_cf.vh
- *            xk), sext16 rd, Xn ; shNadd rd, rs1, rd -- or for .L the one
- *            shNadd rd, rs1, Xn and a skipped nop (lower_idx's); T4: a
- *            full-format one with a .L index, without memory indirection
- *            or a suppressed index, lower_idx's two uops (shNadd rd, rs1,
- *            Xn ; addi rd, rd, bd, or with a suppressed base slli rd, Xn,
- *            scale ; addi rd, rd, bd), a skipped nop for the one it omits
- *   gpcaddi  addi rd, x0, pc + b (pla68k_cf.vh ipc 1), or nothing when a gjr
- *            folds it and nothing else reads its temp (lower's drop)
+ *   idx      a brief index word: one row (pla68k_cf.vh xk), shNadd rd, rs1, Xn
+ *            (its .w form for a .W index), rs1 x0 and addi rd, rd, pc + b
+ *            after it for a PC base (gen_cf puts that constant in the access
+ *            or jump at rd when only they read it)
+ *   gpcaddi  addi rd, x0, pc + b (pla68k_cf.vh ipc 1), or nothing when a gjr or
+ *            an idx folds it and nothing else reads its temp (lower's drop)
  *   gpushr   addi x31, x0, pc + b (ipc 1) ; st.32.pre.gd x31, -4(rs1)
  *   gjr      through a gpcaddi's register: jal x0, its b (gen_cf folds
  *            only a gjr whose own immediate is 0); through x0: jal x0,
@@ -904,9 +901,10 @@ static bool pla_low_shape(uint16_t opword, const std::vector<uisa_model::uisa_fu
     for(size_t k = 0; k < n; k++) {
       const uisa_model::uisa_fuop &u = us[k];
       if(u.op == uisa_model::UISA_PSEUDO_IDX) {
-	if(m >= iw.size() or konst[u.rs1] >= 0) {
-	  return false;   /* (a PC base: lower_idx's constant fold, not the PLA's) */
+	if(m >= iw.size()) {
+	  return false;
 	}
+	fold[k] = konst[u.rs1];
 	ix[k] = idx_xreg(iw[m++].w);
 	konst[u.rd] = -1;
 	continue;
@@ -945,7 +943,8 @@ static bool pla_low_shape(uint16_t opword, const std::vector<uisa_model::uisa_fu
     }
     drop[static_cast<size_t>(j)] = not read;
   }
-  static const uint16_t shadd[4] = {UISA_ADD, UISA_SH1ADD, UISA_SH2ADD, UISA_SH3ADD};
+  static const uint16_t shadd[2][4] = {{UISA_ADD_W, UISA_SH1ADD_W, UISA_SH2ADD_W, UISA_SH3ADD_W},
+				       {UISA_ADD, UISA_SH1ADD, UISA_SH2ADD, UISA_SH3ADD}};
   size_t j = 0, m = 0, cl = 0;
   auto want = [&](uint16_t op, uint8_t rd, uint8_t rs1, uint8_t rs2, uint32_t imm) {
     if(j >= L.u.size()) {
@@ -965,45 +964,15 @@ static bool pla_low_shape(uint16_t opword, const std::vector<uisa_model::uisa_fu
       continue;
     }
     if(u.op == uisa_model::UISA_PSEUDO_IDX) {
-      const bool full = iw[m].full;
-      const uint32_t bd = iw[m].bd;
+      /* (brief words only: gdec68k picks the full-format ones itself) */
+      if(iw[m].full) {
+	return false;
+      }
       const uint16_t w = iw[m++].w;
-      const uint8_t X = static_cast<uint8_t>(idx_xreg(w));
-      const bool lng = (w & 0x800) != 0;
-      const int sh = (w >> 9) & 3;
-      if(full) {
-	/* T4: a full-format word with a .L index, without memory indirection
-	 * or a suppressed index: its template's full variant, two rows as
-	 * lower_idx lowers it, one of them a skipped nop at most */
-	if((w & 0x40) or (w & 7) or not lng) {
-	  return false;
-	}
-	if(w & 0x80) {
-	  /* (a suppressed base: lower_idx's constant 0) */
-	  if(sh != 0 and not want(UISA_SLLI, u.rd, X, 0, static_cast<uint32_t>(sh))) {
-	    return false;
-	  }
-	  if(not want(UISA_ADDI, u.rd, sh != 0 ? u.rd : X, 0, bd)) {
-	    return false;
-	  }
-	  cl += (sh == 0) ? 1 : 0;
-	}
-	else {
-	  if(not want(shadd[sh], u.rd, u.rs1, X, 0) or (bd != 0 and not want(UISA_ADDI, u.rd, u.rd, 0, bd))) {
-	    return false;
-	  }
-	  cl += (bd == 0) ? 1 : 0;
-	}
-	continue;
-      }
-      if(not lng and not want(UISA_SEXT16, u.rd, X, 0, 0)) {
+      const bool pcb = fold[k] >= 0;
+      if(not want(shadd[(w >> 11) & 1][(w >> 9) & 3], u.rd, pcb ? 0 : u.rs1, static_cast<uint8_t>(idx_xreg(w)), 0) or
+	 (pcb and not want(UISA_ADDI, u.rd, u.rd, 0, pc + imms[static_cast<size_t>(fold[k])]))) {
 	return false;
-      }
-      if(not want(shadd[sh], u.rd, u.rs1, lng ? X : u.rd, 0)) {
-	return false;
-      }
-      if(lng) {
-	cl++;   /* (the skipped nop row is still a row of the entry's clen) */
       }
       continue;
     }

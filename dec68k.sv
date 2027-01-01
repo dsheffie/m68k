@@ -100,16 +100,8 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
    /* W2f: the half the decode register writes next, and whether this one is
     * its entry's last (an entry of at most two core uops is one half) */
    logic r_dh, n_dh, t_last;
-   /* T2 (FE68K.md "T"): a .L index's second row (xk 2) is no uop: the
-    * decode register's entry skips it (t_xskip, at row t_xp), so its lanes
-    * are its clen less that, rows past t_xp one on (the accept reserved the
-    * clen).  T4: a full word's nop row too (pla68k_cf.vh pla_xnop) */
-   logic t_xskip;
-   logic [1:0] t_xp;
-   logic [2:0] t_neff;
-   logic [1:0] t_rk[4];
    assign d_half = r_dh;
-   assign t_last = r_dh | (t_neff <= 3'd2);
+   assign t_last = r_dh | (r_clen[r_di0[LG_NQ-1:0]] <= 3'd2);
 
    logic t_restart, t_rew, t_room_ok, t_take0;
    logic [LG_NQ:0] t_di1;
@@ -128,27 +120,6 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
       ridx_of = (r_ixv && (r_ixs == e)) ? w_ix : r_ridx[e];
    endfunction
    pla_crow_t w_row[4];
-   always_comb
-     begin
-	logic [LG_NQ-1:0] e;
-	logic [15:0] x;
-	e = r_di0[LG_NQ-1:0];
-	t_xskip = 1'b0;
-	t_xp = 2'd0;
-	for(int r = 3; r >= 0; r--)
-	  begin
-	     x = pla_xword(w_row[r].f.ioff, r_rec[e].op, r_rec[e].w);
-	     if(r_pla[e] && (3'(r) < r_clen[e]) && pla_xnop(w_row[r].xk, x, pla_xbd(w_row[r].f.ioff, r_rec[e].op, r_rec[e].w, x)))
-	       begin
-		  t_xskip = 1'b1;
-		  t_xp = 2'(r);
-	       end
-	  end
-	t_neff = r_clen[e] - {2'd0, t_xskip};
-	/* the row of lane k */
-	for(int k = 0; k < 4; k++)
-	  t_rk[k] = (t_xskip && (2'(k) >= t_xp)) ? 2'(k + 1) : 2'(k);
-     end
 
    assign free_entries = (LG_NQ+1)'(NQ) - (r_tail - r_ihead) - (LG_NQ+1)'(hand_v);
    assign occ_free = (LG_NQ+1)'(NQ) - (r_tail - r_ihead);
@@ -170,13 +141,15 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 u = pla_xsub(row, rec.op, rec.w[15:0]);   /* (T3: an XSEL variant's selects 5 / 6) */
 	 /* T2: an idx row's field uop (pla68k_cf.vh xk) */
 	 x = pla_xword(u.ioff[2:0], rec.op, rec.w);
-	 if((xk == 3'd1) || (xk == 3'd2)) u.op = 10'(pla_xop(xk, x));
-	 if((xk == 3'd1) && !x[11]) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
-	 if((xk == 3'd1) && x[11]) u.rs2 = pla_xreg(x);
-	 if((xk == 3'd2) && x[11]) begin u.rd = 6'd0; u.rs1 = 6'd0; u.rs2 = 6'd0; end
-	 /* (T4: a suppressed base: slli rd, Xn, scale; addi rd, Xn, bd for scale 1) */
-	 if((xk == 3'd1) && pla_xbs(x)) begin u.rs1 = pla_xreg(x); u.rs2 = 6'd0; end
-	 if((xk == 3'd3) && pla_xbs(x) && (x[10:9] == 2'd0)) u.rs1 = pla_xreg(x);
+	 if(xk == 3'd1) u.op = 10'(pla_xop(x));
+	 if(xk != 3'd0)
+	   begin
+	      u.rs2 = pla_xreg(x);
+	      if(pla_xbs(x))
+		begin
+		   u.rs1 = 6'd0;
+		end
+	   end
 	 /* (T2: the row's place, as pla_cfill's plast -- a dropped
 	  * gpcaddi puts the field steps out of step) */
 	 last = plast;
@@ -187,17 +160,10 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	 l.rs1 = u.rs1;
 	 l.rs2 = u.rs2;
 	 l.imm = pla_resolve(u.ik, u.ioff[2:0], u.imm, rec.op, rec.w);
-	 if((xk == 3'd3) || (xk == 3'd5)) l.imm = pla_xbd(u.ioff[2:0], rec.op, rec.w, x);   /* (T4: addi rd, rd, bd) */
-	 if(xk >= 3'd4)
+	 if(xk == 3'd4)
 	   begin
-	      l.rs2 = pla_xreg(x);
 	      l.ix = {1'b1, x[11:9]};
-	      if((xk == 3'd5) && pla_xbs(x))
-		begin
-		   l.rs1 = 6'd0;
-		end
 	   end
-	 if((xk == 3'd1) && pla_xbs(x)) l.imm = {30'd0, x[10:9]};
 	 if(ipc == 2'd1) l.imm = l.imm + rec.pc;
 	 if(ipc == 2'd2) l.imm = l.imm - rec.pc;
 	 /* (S7: a folded row holds its base update's immediate; a post one's
@@ -235,19 +201,18 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	logic lwb2, dv, wb2, cend;
 	e = r_di0[LG_NQ-1:0];
 	dv = r_dv0;
-	n = t_neff;
+	n = r_clen[e];
 	d_nfield = (r_dv0 && t_last) ? r_flen[e] : 3'd0;
 	lwb2 = 1'b0;
 	wb2 = 1'b0;
 	cend = 1'b0;
 	fs = 3'd0;
 	t_nm1 = n - 3'd1;
-	lwb2 = w_row[t_rk[t_nm1[1:0]]].wb2;
+	lwb2 = w_row[t_nm1[1:0]].wb2;
 	for(int r = 0; r < 4; r++)
 	  begin
-	     /* (a writeback store's second row, and an idx's second and
-	      * third (T2: xk 2, T4: xk 3), are the field uop of the row before) */
-	     if(w_row[r].wb2 || (w_row[r].xk == 3'd2) || (w_row[r].xk == 3'd3))
+	     /* (a writeback store's second row is the field uop of the row before) */
+	     if(w_row[r].wb2)
 	       fs = fs - 3'd1;
 	     t_fs[r] = fs;
 	     fs = fs + 3'd1;
@@ -279,14 +244,14 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 		    end
 		  else if(r_pla[e])
 		    begin
-		       wb2 = w_row[t_rk[k]].wb2;
+		       wb2 = w_row[k].wb2;
 		       cend = {1'b0, k} == (n - 3'd1);
-		       d_slot[j].u = pla_cfill(w_row[t_rk[k]], r_rec[e], cend | (({1'b0, k} == (n - 3'd2)) & lwb2), t_fs[t_rk[k]]);
+		       d_slot[j].u = pla_cfill(w_row[k], r_rec[e], cend | (({1'b0, k} == (n - 3'd2)) & lwb2), t_fs[k]);
 		       d_slot[j].eoi = cend;
 		       d_slot[j].iend = cend;
 `ifdef VERILATOR
-		       d_slot[j].fl = pla_lane(w_row[t_rk[k]].f, w_row[t_rk[k]].xk, w_row[t_rk[k]].ipc,
-				      cf_bwb(w_row[t_rk[k]]), cf_post(w_row[t_rk[k]]), r_rec[e], t_fs[t_rk[k]],
+		       d_slot[j].fl = pla_lane(w_row[k].f, w_row[k].xk, w_row[k].ipc,
+				      cf_bwb(w_row[k]), cf_post(w_row[k]), r_rec[e], t_fs[k],
 				      cend | (({1'b0, k} == (n - 3'd2)) & lwb2));
 		       d_slot[j].fv = !wb2;
 		       d_slot[j].part = wb2;
@@ -322,7 +287,7 @@ module dec68k(clk, reset, dq_clear, restart_valid, dec_ok, xflush, dq_free, pla_
 	t_rew = dq_clear | (r_dv0 & dec_ok & xflush);
 	w0 = r_di0[LG_NQ-1:0];
 	/* (this half's core uops: lanes 2*r_dh .. of clen) */
-	t_dcnt = !d_wr ? 4'd0 : r_dh ? {1'b0, t_neff - 3'd2} : (t_neff > 3'd2) ? 4'd2 : {1'b0, t_neff};
+	t_dcnt = !d_wr ? 4'd0 : r_dh ? {1'b0, r_clen[w0] - 3'd2} : (r_clen[w0] > 3'd2) ? 4'd2 : {1'b0, r_clen[w0]};
 	/* commit: past the written entry, on its last half, when it ends its
 	 * instruction */
 	n_ihead = r_ihead;

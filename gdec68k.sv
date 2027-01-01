@@ -30,15 +30,14 @@
  *              record: its key (pla68k_xkey.vh, from the opword and the
  *              first extension word) has an entry in the XSEL key map
  *              (pla68k_xmap.hex, gen_cf: out.xmap {v, clen[19:16],
- *              len[15:13], base[12:0]}, read with the length ROM).  It is
+ *              len[15:13], base[12:0] (bit 12 0)}, read with the length ROM).  It is
  *              then known, a PLA record of route PLA and class 0, its
  *              length the ROM's (the variant leaves it as it is)
- *   out.fpla   T4: a PLA opword whose one indexed EA has a full-format word
- *              with a .L index, without memory indirection or a suppressed
- *              index, its last extension words (nothing after its
- *              displacement moves), at most 10 bytes: the record is its
- *              template's full variant (gen_cf: at the core base + 4096, the
- *              same rows), and out.pla
+ *   t_fpla     T4: a PLA opword whose one indexed EA has a full-format word
+ *              without memory indirection or a suppressed index (or a PC base
+ *              suppressed), its last extension words (nothing after its
+ *              displacement moves), at most 10 bytes: its record is the
+ *              brief word's (pla68k_imm.vh: its d8 is the bd), so out.pla
  *   out.inc    N6b: not known only because the opword's flow depends on its
  *              extension words, the length otherwise settled: an XSEL
  *              opword low68k may resolve
@@ -133,6 +132,7 @@ module gdec68k(input logic clk,
    logic [15:0] t_op, t_sw, t_dw, t_cmd;
    logic 	t_fpimm;
    logic 	t_sx, t_dx, t_mv, t_inc, t_short, t_rsvd, t_full, t_xpla, t_fpla;
+   logic [2:0] 	t_fm;
    logic [15:0] t_fw;
    logic [5:0] 	t_soff, t_doff, t_blen, t_len;
    logic [3:0] 	t_smore, t_dmore;
@@ -172,13 +172,13 @@ module gdec68k(input logic clk,
 	t_rsvd = (t_sx && ext_rsvd(t_sw)) || (t_dx && ext_rsvd(t_dw));
 	t_full = (t_sx && t_sw[8]) || (t_dx && t_dw[8]);
 	/* (T3: an XSEL variant that is a PLA record, brief words only) */
-	t_xpla = r_xkv && r_xq[20] && t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_full;
+	t_xpla = r_xkv && r_xq[20] && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22) && !t_rsvd && !t_full;
 	out.xpla = t_xpla;
 	/* (T4: a full-format word as a PLA record) */
 	t_fw = t_sx ? t_sw : t_dw;
-	t_fpla = w_q[13] && w_q[12] && !t_inc && (t_sx != t_dx) && t_fw[8] && t_fw[11] && !t_fw[6] && (t_fw[2:0] == 3'd0) &&
+	t_fm = t_sx ? t_op[5:3] : t_op[8:6];
+	t_fpla = w_q[13] && w_q[12] && !t_inc && (t_sx != t_dx) && t_fw[8] && !(t_fw[7] && (t_fm == 3'd7)) && !t_fw[6] && (t_fw[2:0] == 3'd0) &&
 		 !t_rsvd && ((t_sx ? t_soff : t_doff) == t_blen - 6'd2) && (t_len <= 6'd10);
-	out.fpla = t_fpla;
 	out.known = (!t_inc && (t_blen != 6'd0) && !t_short && (t_len <= 6'd22)) || t_xpla;
 	out.fixed = (t_blen != 6'd0) && (t_len <= 6'd22);
 	out.blen = t_blen[4:0];

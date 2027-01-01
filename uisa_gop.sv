@@ -2251,6 +2251,24 @@ package uisa_gop_pkg;
       end
    endfunction
 
+   /* tstd, n = 32 */
+   function automatic uisa_gop_out_t uisa_gop_tstd_32(input logic [31:0] a, input logic [31:0] b,
+      input logic xin, input logic nin, input logic zin, input logic vin, input logic cin);
+      logic [31:0] n, m, r, T;
+      logic N, Z, V, C, X;
+      begin
+         n = 32'd32;
+         m = 32'hffffffff;
+         r = 32'd0; N = nin; Z = zin; V = vin; C = cin; X = xin; T = 32'd0;
+         r = a;
+         N = uisa_msb(64'($unsigned(a)), 32'h20);
+         Z = (32'(a | b) == 32'h0);
+         V = (32'h0 != 32'd0);
+         C = (32'h0 != 32'd0);
+         uisa_gop_tstd_32 = '{r: r, N: N, Z: Z, V: V, C: C, X: X, T: T};
+      end
+   endfunction
+
    /* every guest-op family, by fn and size code */
    function automatic uisa_gop_out_t uisa_gop_eval(input logic [5:0] fn, input logic [1:0] sz,
       input logic [31:0] a, input logic [31:0] b,
@@ -2341,6 +2359,7 @@ package uisa_gop_pkg;
         {6'd31, 2'd2}: o = uisa_gop_bclr_32(a, b, xin, nin, zin, vin, cin);
         {6'd32, 2'd0}: o = uisa_gop_bset_8(a, b, xin, nin, zin, vin, cin);
         {6'd32, 2'd2}: o = uisa_gop_bset_32(a, b, xin, nin, zin, vin, cin);
+        {6'd33, 2'd2}: o = uisa_gop_tstd_32(a, b, xin, nin, zin, vin, cin);
            default: o = '0;
          endcase
          uisa_gop_eval = o;
@@ -2429,6 +2448,7 @@ package uisa_gop_pkg;
         {6'd31, 2'd2}: o = uisa_gop_bclr_32(a, b, xin, nin, zin, vin, cin);
         {6'd32, 2'd0}: o = uisa_gop_bset_8(a, b, xin, nin, zin, vin, cin);
         {6'd32, 2'd2}: o = uisa_gop_bset_32(a, b, xin, nin, zin, vin, cin);
+        {6'd33, 2'd2}: o = uisa_gop_tstd_32(a, b, xin, nin, zin, vin, cin);
            default: o = '0;
          endcase
          uisa_gop_alu = o;
@@ -2522,6 +2542,7 @@ package uisa_gop_pkg;
         {6'd31, 2'd2}: y = flags_on ? 1'b1 : 1'b0;
         {6'd32, 2'd0}: y = flags_on ? 1'b1 : 1'b0;
         {6'd32, 2'd2}: y = flags_on ? 1'b1 : 1'b0;
+        {6'd33, 2'd2}: y = flags_on ? 1'b0 : 1'b0;
            default: y = 1'b0;
          endcase
          uisa_gop_reads_nzvc = y;
@@ -2615,6 +2636,7 @@ package uisa_gop_pkg;
         {6'd31, 2'd2}: y = flags_on ? 1'b0 : 1'b0;
         {6'd32, 2'd0}: y = flags_on ? 1'b0 : 1'b0;
         {6'd32, 2'd2}: y = flags_on ? 1'b0 : 1'b0;
+        {6'd33, 2'd2}: y = flags_on ? 1'b0 : 1'b0;
            default: y = 1'b0;
          endcase
          uisa_gop_reads_x = y;

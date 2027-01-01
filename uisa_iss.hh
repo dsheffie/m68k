@@ -167,6 +167,7 @@ static inline bool implemented(op_t op) {
   case UISA_ZEXT8: case UISA_ZEXT16: case UISA_CZEQZ: case UISA_CZNEZ: case UISA_MRG8: case UISA_MRG16:
   case UISA_RDG: case UISA_WRG:
   case UISA_SH1ADD: case UISA_SH2ADD: case UISA_SH3ADD: case UISA_BFMASK:
+  case UISA_ADD_W: case UISA_SUB_W: case UISA_SH1ADD_W: case UISA_SH2ADD_W: case UISA_SH3ADD_W:
   case UISA_ADDI: case UISA_ANDI: case UISA_ORI: case UISA_XORI: case UISA_SLTI: case UISA_SLTIU:
   case UISA_SLLI: case UISA_SRLI: case UISA_SRAI: case UISA_RORI: case UISA_LUI: case UISA_AUIPC:
   case UISA_JAL: case UISA_JALR: case UISA_CALL: case UISA_RET:

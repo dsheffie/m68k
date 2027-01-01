@@ -18,6 +18,5 @@ typedef struct packed {
    logic [14:0] mce;
    logic 	xpla;
    logic [20:0] xmap;
-   logic 	fpla;
 } gd_t;
 `endif

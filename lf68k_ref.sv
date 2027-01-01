@@ -72,8 +72,9 @@ module lf68k_ref(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, fr
    function automatic logic [15:0] ew(input logic [159:0] ww, input int off);
       ew = (off < 2 || off > 20) ? 16'd0 : ww[16 * ((off - 2) / 2) +: 16];
    endfunction
-   function automatic uisa_op_t shadd(input logic [1:0] sh);
-      shadd = (sh == 2'd0) ? UISA_ADD : (sh == 2'd1) ? UISA_SH1ADD : (sh == 2'd2) ? UISA_SH2ADD : UISA_SH3ADD;
+   function automatic uisa_op_t shadd(input logic [1:0] sh, input logic lng);
+      shadd = lng ? ((sh == 2'd0) ? UISA_ADD : (sh == 2'd1) ? UISA_SH1ADD : (sh == 2'd2) ? UISA_SH2ADD : UISA_SH3ADD) :
+	      ((sh == 2'd0) ? UISA_ADD_W : (sh == 2'd1) ? UISA_SH1ADD_W : (sh == 2'd2) ? UISA_SH2ADD_W : UISA_SH3ADD_W);
    endfunction
 
    /* lower_movem (fe68k_scope.hh): an indexed mode's address setup (slots
@@ -148,43 +149,13 @@ module lf68k_ref(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, fr
 	     /* base_plus_x(cadd), cadd = bd when there is no memory indirection */
 	     if(!full || ((iis == 3'd0) && !is) || ((iis != 3'd0) && (iis < 3'd4) && !is))
 	       begin
-		  if(konst)
+		  t_s[x] = '{v: 1'b1, op: shadd(sh, lng), rd: 6'd30, rs1: konst ? 6'd0 : an, rs2: xr, imm: 32'd0};
+		  x = x + 1;
+		  if(konst || (full && (iis == 3'd0) && (bd != 32'd0)))
 		    begin
-		       r = xr;
-		       if(!lng)
-			 begin
-			    t_s[x] = '{v: 1'b1, op: UISA_SEXT16, rd: 6'd30, rs1: xr, rs2: 6'd0, imm: 32'd0};
-			    x = x + 1;
-			    r = 6'd30;
-			 end
-		       if(sh != 2'd0)
-			 begin
-			    t_s[x] = '{v: 1'b1, op: UISA_SLLI, rd: 6'd30, rs1: r, rs2: 6'd0, imm: {30'd0, sh}};
-			    x = x + 1;
-			    r = 6'd30;
-			 end
-		       t_s[x] = '{v: 1'b1, op: UISA_ADDI, rd: 6'd30, rs1: r, rs2: 6'd0,
-				  imm: c + ((full && (iis == 3'd0)) ? bd : 32'd0)};
+		       t_s[x] = '{v: 1'b1, op: UISA_ADDI, rd: 6'd30, rs1: 6'd30, rs2: 6'd0,
+				  imm: (konst ? c : 32'd0) + ((full && (iis == 3'd0)) ? bd : 32'd0)};
 		       x = x + 1;
-		    end
-		  else
-		    begin
-		       if(lng)
-			 begin
-			    t_s[x] = '{v: 1'b1, op: shadd(sh), rd: 6'd30, rs1: an, rs2: xr, imm: 32'd0};
-			    x = x + 1;
-			 end
-		       else
-			 begin
-			    t_s[x] = '{v: 1'b1, op: UISA_SEXT16, rd: 6'd30, rs1: xr, rs2: 6'd0, imm: 32'd0};
-			    t_s[x + 1] = '{v: 1'b1, op: shadd(sh), rd: 6'd30, rs1: an, rs2: 6'd30, imm: 32'd0};
-			    x = x + 2;
-			 end
-		       if(full && (iis == 3'd0) && (bd != 32'd0))
-			 begin
-			    t_s[x] = '{v: 1'b1, op: UISA_ADDI, rd: 6'd30, rs1: 6'd30, rs2: 6'd0, imm: bd};
-			    x = x + 1;
-			 end
 		    end
 	       end
 	     if(full && (iis == 3'd0) && is)
@@ -204,17 +175,8 @@ module lf68k_ref(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, fr
 		  /* post-indexed: [base + bd] + index + od (the index through x27) */
 		  t_s[x] = '{v: 1'b1, op: UISA_LD_32_GD, rd: 6'd30, rs1: konst ? 6'd0 : an, rs2: 6'd0, imm: konst ? c + bd : bd};
 		  x = x + 1;
-		  if(lng)
-		    begin
-		       t_s[x] = '{v: 1'b1, op: shadd(sh), rd: 6'd30, rs1: 6'd30, rs2: xr, imm: 32'd0};
-		       x = x + 1;
-		    end
-		  else
-		    begin
-		       t_s[x] = '{v: 1'b1, op: UISA_SEXT16, rd: 6'd27, rs1: xr, rs2: 6'd0, imm: 32'd0};
-		       t_s[x + 1] = '{v: 1'b1, op: shadd(sh), rd: 6'd30, rs1: 6'd30, rs2: 6'd27, imm: 32'd0};
-		       x = x + 2;
-		    end
+		  t_s[x] = '{v: 1'b1, op: shadd(sh, lng), rd: 6'd30, rs1: 6'd30, rs2: xr, imm: 32'd0};
+		  x = x + 1;
 	       end
 	     if(full && (iis != 3'd0) && (od != 32'd0))
 	       begin

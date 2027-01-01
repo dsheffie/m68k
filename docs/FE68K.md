@@ -9552,6 +9552,8 @@ words), and anything the PLA rows cannot express.  Bound after 1-4: Mac
 
 ### T2a: brief index words as PLA records (2026-12-14)
 
+(Replaced 2026-12-31: see "Status: one-uop indexes".)
+
 An opword whose flow has an `idx` (an (d8,An,Xn) EA) is now a PLA record
 when its index word is brief, its base a register (not the PC), and
 nothing else of its flow is lowered beyond a rename:
@@ -9620,6 +9622,8 @@ index words, XSEL, and flows over 4 uops (T1's list 3-4 and the rest).
 
 ### T3: XSEL variants as PLA records, a second-level lookup (2026-12-14)
 
+(MULx.L was not taken until 2027-01-01: see "Status: MULx.L on the fast path".)
+
 MULx.L, DIVx.L and the eight bitfield instructions are PLA records when
 their extension word picks a variant of at most 4 core uops.  The variant,
 the instruction's class and its EA fix the flow, up to the registers the
@@ -9672,6 +9676,8 @@ counts).  low68k now takes full-format and PC-base index words, XSEL
 variants over 4 core uops (or with a PC index), and flows over 4 uops.
 
 ### T4: full-format index words as PLA records (2026-12-14)
+
+(Replaced 2026-12-31: see "Status: one-uop indexes".)
 
 A full-format index word with a .L index, no memory indirection and the
 index not suppressed (I/IS 000, IS 0) is a PLA record when it is the
@@ -10520,3 +10526,88 @@ inputs give equal outputs and next registers) as long as:
 - the model's command slots are empty, as they are in hardware.
 
 The netlist has not been run against the source.
+
+### Status: one-uop indexes (2026-12-31)
+
+An index is now one core uop in every form, and a PC-relative one is on the
+fast path.  The sections above describe the two-row index (T2a), the
+full-format variants (T4) and the PC base low68k kept; this replaces them.
+
+- **Five ALU ops** (uisa.yaml): `add.w`, `sh1add.w`, `sh2add.w`, `sh3add.w`
+  and `sub.w` sign-extend the low word of their second operand.  A .W index
+  was `sext16 ; shNadd`, a .L one `shNadd`; both are now one shNadd.
+  ADDA.W and SUBA.W lose their sext16 too.
+- **The displacement is the consumer's own immediate.**  A PC base is not a
+  register but a constant the front end knows, pc + d8.  The index is
+  computed over x0 and the constant goes into the load or the jump that
+  reads it (ipc 1), or into an `addi` when something else does.  So
+  `jmp d8(pc,Xn)` is two uops and the table load before it one or two;
+  both were low68k's.
+- **A full-format word needs no template of its own.**  pla_resolve gives its
+  bd where a brief word gives d8, and a suppressed base reads x0, so the
+  brief template's rows serve (6,472 opwords), for a .W index as well.  The
+  variants at core base + 4096, the nop rows and dec68k's skip are gone:
+  3,441 core rows instead of a 13-bit address (3,515 with the next section's).
+  gdec68k leaves to low68k: memory indirection, a suppressed index, a
+  suppressed PC base, and a word with extension words after it.
+- low68k, lw68k and lf68k lower to the same uops (lower_idx), at most 4 slots
+  for a row instead of 5.  They keep the constant in an `addi`: what reaches
+  them is rare.
+
+How it was found: a pass that lists every uop with one register source whose
+result has one reader, weighted by how often its instruction decodes, put
+`sext16 -> shNadd` first and `gpcaddi -> shNadd` second.  A sketch search
+given the real register ports (one address uop, then a load, an ALU uop, a
+store or a jump, each with its own reads) finds the same flows.
+
+Instructions decoded by low68k, and cycles for the same instructions:
+
+| | low68k before | after | cycles |
+|---|---|---|---|
+| CoreMark (O2) | 0.37% | 0.01% | -0.53% |
+| Mac window 1 (`switch`-heavy) | 5.06% | 0.03% | -4.4% |
+| Mac window 2 | 1.05% | 0.26% | -0.07% |
+| Mac window 3 | 1.71% | 0.59% | -3.3% |
+| Linux FPU test | 4.42% | 4.40% | -0.03% |
+
+Checked: 1,456 of the changed opwords with random brief words and 1,509 with
+full-format ones, and 102 indexed MOVEMs, are proved against the MC68020
+specification (as written, lowered, and folded), but 42 whose random words
+the specification calls reserved.  Directed 194 of 195 (fe68k_unit), random
+24, FP 48, FP with interrupts 36, uisa 161 of 162 (csr): the two failures are
+older.
+
+Area (ZU7EV), each block synthesized on its own: low68k 22,440 -> 20,879 LUTs,
+lf68k 2,891 -> 2,334, dec68k 3,619 -> 3,304, with 17 RAMB36 in dec68k instead
+of 22.  The whole design's count moves by 2-3K LUTs between builds of nearly
+the same source, mostly in blocks that did not change, so it cannot show this.
+
+### Status: MULx.L on the fast path (2027-01-01)
+
+T3 above says MULx.L's 32-bit forms are PLA records.  They were built but never
+taken: gdec68k's t_xpla asked for the length ROM's inc bit (the length depends
+on the extension word), which MULx.L does not have, so low68k took every one.
+The condition is gone, and two more changes:
+
+- **An immediate is the multiplier's operand** (`mului`, `mulsi`; the RTL
+  could already do it).  `mulu.l #imm,Dn` is one uop, `muls.w #imm,Dn` too;
+  each had an `addi` first.
+- **`tstd.32 rd, hi, lo`** copies hi to rd with the flags of the 64 bits.  The
+  64-bit forms were `mulhu ; mul ; sltu ; or.32 ; add` and are `mulhu ; mul ;
+  tstd`: 3 uops, 4 with an immediate or a load, so they are PLA records too
+  (but (d16,PC), 5 uops, which stays low68k's).  176 XSEL keys.
+
+In the Linux FPU test, whose integer code divides by constants, low68k's share
+of the instructions goes from 4.40% to 0.37% and the cycles fall by 4.0%.  The
+Mac windows and CoreMark have almost none (0.0%); Dhrystone -0.16%.
+
+Checked: 350 instructions (every EA, 32- and 64-bit, signed and unsigned,
+MULx.W #imm) proved against the MC68020 specification in each of the three
+forms; a mulh made unsigned is caught.  With Dh = Dl the 64-bit result is
+undefined there, and Dh keeps the high half, as in millicode.  The suites
+pass as in the section above.
+
+Area and clock: low68k 20,879 -> 20,403 LUTs, exec.sv 25,597 -> 25,246, each
+on its own; the whole design routes at 115 MHz (112 before both changes; the
+variation between builds is about 5%).  Not yet done, for this section and
+the last: the netlist against the source in XSIM, and a run on the card.

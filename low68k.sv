@@ -118,7 +118,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
       fold_imm_ok = ($signed(v) >= -32768) && ($signed(v) <= 32767);
    endfunction
 
-   localparam NS = 5 * NI;   /* an input uop lowers to at most 5 (a pre-indexed full word with od) */
+   localparam NS = 4 * NI;   /* an input uop lowers to at most 4 (a pre-indexed full word with od) */
    localparam NL = 8;        /* lanes out (the one-chunk take's) */
 
 
@@ -580,7 +580,6 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
      begin
 	logic konst, lng;
 	logic [1:0] sh;
-	logic [5:0] src;
 	logic [31:0] c, b;
 	uisa_op_t sa;
 	logic fbs, fis, tused;
@@ -599,23 +598,22 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	konst = 1'b0;
 	lng = 1'b0;
 	sh = 2'd0;
-	src = 6'd0;
 	c = 32'd0;
 	b = 32'd0;
 	sa = UISA_ADD;
 	for(int k = 0; k < NI; k++)
 	  begin
-	     for(int m = 0; m < 5; m++)
+	     for(int m = 0; m < 4; m++)
 	       begin
-		  t_s[5 * k + m] = '0;
+		  t_s[4 * k + m] = '0;
 	       end
 	     b = r_imm[k];
 	     konst = (t_fold[k] >= 0);
 	     c = konst ? pc + r_imm[t_fold[k]] : 32'd0;
 	     lng = r_iw[k][11];
 	     sh = r_iw[k][10:9];
-	     sa = (sh == 2'd0) ? UISA_ADD : (sh == 2'd1) ? UISA_SH1ADD : (sh == 2'd2) ? UISA_SH2ADD : UISA_SH3ADD;
-	     src = lng ? r_x[k] : r_rd[k];
+	     sa = lng ? ((sh == 2'd0) ? UISA_ADD : (sh == 2'd1) ? UISA_SH1ADD : (sh == 2'd2) ? UISA_SH2ADD : UISA_SH3ADD) :
+	          ((sh == 2'd0) ? UISA_ADD_W : (sh == 2'd1) ? UISA_SH1ADD_W : (sh == 2'd2) ? UISA_SH2ADD_W : UISA_SH3ADD_W);
 	     if(r_iv[k] && !t_drop[k])
 	       begin
 		  if(r_idx[k])
@@ -644,38 +642,23 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		       if(!r_ifull[k] || (!fis && (fiis < 3'd4)))
 			 begin
 			    /* base_plus_x(cadd), then (pre-indexed) the load */
-			    if(konst)
-			      begin
-				 t_s[5 * k] = '{v: !lng, op: UISA_SEXT16, rd: r_rd[k], rs1: r_x[k], rs2: 6'd0, imm: 32'd0,
-						bwb: 1'b0, binc: 16'd0};
-				 t_s[5 * k + 1] = '{v: sh != 2'd0, op: UISA_SLLI, rd: r_rd[k], rs1: src, rs2: 6'd0,
-						    imm: {30'd0, sh}, bwb: 1'b0, binc: 16'd0};
-				 t_s[5 * k + 2] = '{v: 1'b1, op: UISA_ADDI, rd: r_rd[k], rs1: (sh != 2'd0) ? r_rd[k] : src,
-						    rs2: 6'd0, imm: c + cadd, bwb: 1'b0, binc: 16'd0};
-			      end
-			    else
-			      begin
-				 t_s[5 * k] = '{v: !lng, op: UISA_SEXT16, rd: r_rd[k], rs1: r_x[k], rs2: 6'd0, imm: 32'd0,
-						bwb: 1'b0, binc: 16'd0};
-				 t_s[5 * k + 1] = '{v: 1'b1, op: sa, rd: r_rd[k], rs1: r_rs1[k], rs2: src, imm: 32'd0,
-						    bwb: 1'b0, binc: 16'd0};
-				 t_s[5 * k + 2] = '{v: cadd != 32'd0, op: UISA_ADDI, rd: r_rd[k], rs1: r_rd[k], rs2: 6'd0,
-						    imm: cadd, bwb: 1'b0, binc: 16'd0};
-			      end
-			    t_s[5 * k + 3] = '{v: r_ifull[k] && (fiis != 3'd0), op: UISA_LD_32_GD, rd: r_rd[k], rs1: r_rd[k],
-					       rs2: 6'd0, imm: r_bd[k], bwb: 1'b0, binc: 16'd0};
+			    t_s[4 * k] = '{v: 1'b1, op: sa, rd: r_rd[k], rs1: konst ? 6'd0 : r_rs1[k], rs2: r_x[k], imm: 32'd0, bwb: 1'b0, binc: 16'd0};
+			    t_s[4 * k + 1] = '{v: konst || (cadd != 32'd0), op: UISA_ADDI, rd: r_rd[k], rs1: r_rd[k], rs2: 6'd0, imm: c + cadd, bwb: 1'b0,
+				   binc: 16'd0};
+			    t_s[4 * k + 2] = '{v: r_ifull[k] && (fiis != 3'd0), op: UISA_LD_32_GD, rd: r_rd[k], rs1: r_rd[k], rs2: 6'd0, imm: r_bd[k],
+				   bwb: 1'b0, binc: 16'd0};
 			 end
 		       else if(fis)
 			 begin
 			    /* index suppressed: addi (no indirection) or ld */
-			    t_s[5 * k] = '{v: 1'b1, op: (fiis == 3'd0) ? UISA_ADDI : UISA_LD_32_GD, rd: r_rd[k],
+			    t_s[4 * k] = '{v: 1'b1, op: (fiis == 3'd0) ? UISA_ADDI : UISA_LD_32_GD, rd: r_rd[k],
 					   rs1: konst ? 6'd0 : r_rs1[k], rs2: 6'd0, imm: konst ? c + r_bd[k] : r_bd[k],
 					   bwb: 1'b0, binc: 16'd0};
 			 end
 		       else
 			 begin
-			    /* post-indexed: [base + bd] + index; an index that is rd, or
-			     * a word one, goes through a free temp (x27-x30) */
+			    /* post-indexed: [base + bd] + index; an index that is rd
+			     * goes through a free temp (x27-x30) */
 			    ftmp = 6'd0;
 			    for(int r = 30; r >= 27; r--)
 			      begin
@@ -690,45 +673,41 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 				      ftmp = 6'(r);
 				   end
 			      end
-			    if((!lng || (r_x[k] == r_rd[k])) && (ftmp == 6'd0))
+			    if((r_x[k] == r_rd[k]) && (ftmp == 6'd0))
 			      begin
 				 t_bad1 = 1'b1;   /* no free temp */
 			      end
-			    t_s[5 * k] = '{v: r_x[k] == r_rd[k], op: lng ? UISA_ADDI : UISA_SEXT16, rd: ftmp, rs1: r_x[k],
-					   rs2: 6'd0, imm: 32'd0, bwb: 1'b0, binc: 16'd0};
-			    t_s[5 * k + 1] = '{v: 1'b1, op: UISA_LD_32_GD, rd: r_rd[k], rs1: konst ? 6'd0 : r_rs1[k], rs2: 6'd0,
-					       imm: konst ? c + r_bd[k] : r_bd[k], bwb: 1'b0, binc: 16'd0};
-			    t_s[5 * k + 2] = '{v: !lng && (r_x[k] != r_rd[k]), op: UISA_SEXT16, rd: ftmp, rs1: r_x[k],
-					       rs2: 6'd0, imm: 32'd0, bwb: 1'b0, binc: 16'd0};
-			    t_s[5 * k + 3] = '{v: 1'b1, op: sa, rd: r_rd[k], rs1: r_rd[k],
-					       rs2: (lng && (r_x[k] != r_rd[k])) ? r_x[k] : ftmp, imm: 32'd0, bwb: 1'b0,
-					       binc: 16'd0};
+			    t_s[4 * k] = '{v: r_x[k] == r_rd[k], op: UISA_ADDI, rd: ftmp, rs1: r_x[k], rs2: 6'd0, imm: 32'd0, bwb: 1'b0, binc: 16'd0};
+			    t_s[4 * k + 1] = '{v: 1'b1, op: UISA_LD_32_GD, rd: r_rd[k], rs1: konst ? 6'd0 : r_rs1[k], rs2: 6'd0, imm: c + r_bd[k], bwb: 1'b0,
+				   binc: 16'd0};
+			    t_s[4 * k + 2] = '{v: 1'b1, op: sa, rd: r_rd[k], rs1: r_rd[k], rs2: (r_x[k] == r_rd[k]) ? ftmp : r_x[k], imm: 32'd0, bwb: 1'b0,
+				   binc: 16'd0};
 			 end
-		       t_s[5 * k + 4] = '{v: r_od[k] != 32'd0, op: UISA_ADDI, rd: r_rd[k], rs1: r_rd[k], rs2: 6'd0,
+		       t_s[4 * k + 3] = '{v: r_od[k] != 32'd0, op: UISA_ADDI, rd: r_rd[k], rs1: r_rd[k], rs2: 6'd0,
 					  imm: r_od[k], bwb: 1'b0, binc: 16'd0};
 		    end
 		  else if(r_op[k] == UISA_GPCADDI)
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: UISA_ADDI, rd: r_rd[k], rs1: 6'd0, rs2: 6'd0, imm: pc + b, bwb: 1'b0,
+		       t_s[4 * k] = '{v: 1'b1, op: UISA_ADDI, rd: r_rd[k], rs1: 6'd0, rs2: 6'd0, imm: pc + b, bwb: 1'b0,
 				      binc: 16'd0};
 		    end
 		  else if(r_op[k] == UISA_GPUSHR)
 		    begin
 		       t_bad1 = t_bad1 || (r_rd[k] != r_rs1[k]);
-		       t_s[5 * k] = '{v: 1'b1, op: UISA_GPUSHR, rd: r_rs1[k], rs1: r_rs1[k], rs2: 6'd0, imm: pc + b, bwb: 1'b0,
+		       t_s[4 * k] = '{v: 1'b1, op: UISA_GPUSHR, rd: r_rs1[k], rs1: r_rs1[k], rs2: 6'd0, imm: pc + b, bwb: 1'b0,
 				      binc: 16'd0};
 		    end
 		  /* (gen_pla68k.py's lowerer renamed the guest branches in the ROM:
 		   * gbcc.t is jal, gbz / gbnz b.eq / b.ne, gb.u b.u, gbcc.<c> bcc.<c>) */
 		  else if((r_op[k] == UISA_GBCC_T) || (r_op[k] == UISA_JAL))
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
+		       t_s[4 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
 		       t_cls = BC_UNCOND;
 		       t_direct = 1'b1;
 		    end
 		  else if((r_op[k] == UISA_GBZ) || (r_op[k] == UISA_GBNZ) || (r_op[k] == UISA_B_EQ) || (r_op[k] == UISA_B_NE))
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: ((r_op[k] == UISA_GBNZ) || (r_op[k] == UISA_B_NE)) ? UISA_B_NE : UISA_B_EQ, rd: 6'd0, rs1: r_rs1[k],
+		       t_s[4 * k] = '{v: 1'b1, op: ((r_op[k] == UISA_GBNZ) || (r_op[k] == UISA_B_NE)) ? UISA_B_NE : UISA_B_EQ, rd: 6'd0, rs1: r_rs1[k],
 				      rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
 		       t_cls = BC_COND;
 		       t_direct = 1'b1;
@@ -737,21 +716,21 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		    begin
 		       if(konst)
 			 begin
-			    t_s[5 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: r_imm[t_fold[k]] + b,
+			    t_s[4 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: r_imm[t_fold[k]] + b,
 					   bwb: 1'b0, binc: 16'd0};
 			    t_cls = BC_UNCOND;
 			    t_direct = 1'b1;
 			 end
 		       else if(r_rs1[k] == 6'd0)
 			 begin
-			    t_s[5 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: b - pc, bwb: 1'b0,
+			    t_s[4 * k] = '{v: 1'b1, op: UISA_JAL, rd: 6'd0, rs1: 6'd0, rs2: 6'd0, imm: b - pc, bwb: 1'b0,
 					   binc: 16'd0};
 			    t_cls = BC_UNCOND;
 			    t_direct = 1'b1;
 			 end
 		       else
 			 begin
-			    t_s[5 * k] = '{v: 1'b1, op: UISA_GJR, rd: 6'd0, rs1: r_rs1[k], rs2: 6'd0, imm: b, bwb: 1'b0,
+			    t_s[4 * k] = '{v: 1'b1, op: UISA_GJR, rd: 6'd0, rs1: r_rs1[k], rs2: 6'd0, imm: b, bwb: 1'b0,
 					   binc: 16'd0};
 			    t_cls = t_fsp[k] ? BC_RET : BC_IND;
 			    t_direct = 1'b0;
@@ -760,7 +739,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		  else if((r_op[k] == UISA_B_U) || ((r_op[k] >= UISA_GBCC_T) && (r_op[k] <= UISA_GBCC_LE)) ||
 			  ((r_op[k] > UISA_BCC_T) && (r_op[k] <= uisa_op_t'(UISA_BCC_T + (UISA_GBCC_LE - UISA_GBCC_T)))))
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: (r_op[k] >= UISA_GBCC_T) ? uisa_op_t'(UISA_BCC_T + (r_op[k] - UISA_GBCC_T)) :
+		       t_s[4 * k] = '{v: 1'b1, op: (r_op[k] >= UISA_GBCC_T) ? uisa_op_t'(UISA_BCC_T + (r_op[k] - UISA_GBCC_T)) :
 				      r_op[k], rd: 6'd0, rs1: 6'd0,
 				      rs2: 6'd0, imm: b, bwb: 1'b0, binc: 16'd0};
 		       t_cls = BC_COND;
@@ -768,7 +747,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		    end
 		  else if((r_op[k] >= UISA_GDB_T) && (r_op[k] <= UISA_GDB_LE))
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: r_op[k], rd: r_rd[k], rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0,
+		       t_s[4 * k] = '{v: 1'b1, op: r_op[k], rd: r_rd[k], rs1: 6'd0, rs2: 6'd0, imm: b, bwb: 1'b0,
 				      binc: 16'd0};
 		       t_cls = BC_COND;
 		       t_direct = 1'b1;
@@ -779,7 +758,7 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 		    end
 		  else
 		    begin
-		       t_s[5 * k] = '{v: 1'b1, op: r_op[k], rd: r_rd[k], rs1: r_rs1[k], rs2: r_rs2[k], imm: b, bwb: 1'b0,
+		       t_s[4 * k] = '{v: 1'b1, op: r_op[k], rd: r_rd[k], rs1: r_rs1[k], rs2: r_rs2[k], imm: b, bwb: 1'b0,
 				      binc: 16'd0};
 		    end
 	       end
@@ -807,9 +786,9 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	for(int k = 0; k < NI; k++)
 	  begin
 	     c[k] = 5'd0;
-	     for(int m = 0; m < 5; m++)
+	     for(int m = 0; m < 4; m++)
 	       begin
-		  c[k] = c[k] + {4'd0, t_s[5 * k + m].v};
+		  c[k] = c[k] + {4'd0, t_s[4 * k + m].v};
 	       end
 	  end
 	c01 = c[0] + c[1];
@@ -825,12 +804,12 @@ module low68k(clk, op, w, pc, base, len, no_fold, ok, lok, lmulti, xsel, xfull, 
 	t_n = int'(c05);
 	for(int k = 0; k < NI; k++)
 	  begin
-	     for(int m = 0; m < 5; m++)
+	     for(int m = 0; m < 4; m++)
 	       begin
-		  t_rank[5 * k + m] = b[k];
+		  t_rank[4 * k + m] = b[k];
 		  for(int q = 0; q < m; q++)
 		    begin
-		       t_rank[5 * k + m] = t_rank[5 * k + m] + {4'd0, t_s[5 * k + q].v};
+		       t_rank[4 * k + m] = t_rank[4 * k + m] + {4'd0, t_s[4 * k + q].v};
 		    end
 	       end
 	  end

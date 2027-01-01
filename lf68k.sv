@@ -55,7 +55,7 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    output logic [5:0] un;
 
    import uisa_pkg::*;
-   localparam NB = 40, NX = 6;
+   localparam NB = 40, NX = 4;
    localparam logic [3:0] G_A = 4'd0, G_S = 4'd1, G_M = 4'd2, G_V1 = 4'd3, G_V2 = 4'd4, G_F = 4'd5, G_U = 4'd6,
      G_N = 4'd7, G_DONE = 4'd8;
 
@@ -68,7 +68,7 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 
    /* an address setup uop: its constant is one of a few, so a slot names it
     * (isel) and the 32-bit values are not muxed into every slot */
-   localparam logic [2:0] I_0 = 3'd0, I_SH = 3'd1, I_K = 3'd2, I_BD = 3'd3, I_OD = 3'd4;
+   localparam logic [2:0] I_0 = 3'd0, I_K = 3'd2, I_BD = 3'd3, I_OD = 3'd4;
    typedef struct packed {
       uisa_op_t op;
       logic [5:0] rd, rs1, rs2;
@@ -93,7 +93,6 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 
    /* the setup (A) and the addressing */
    aslot_t t_s[NX];
-   logic [1:0] t_sh;
    logic [31:0] t_sk, t_bd, t_od;
    logic [2:0] t_x;
    logic [5:0] t_b, t_rd0, t_rd1, t_an;
@@ -104,8 +103,9 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    function automatic logic [15:0] ew(input logic [159:0] ww, input int off);
       ew = (off < 2 || off > 20) ? 16'd0 : ww[16 * ((off - 2) / 2) +: 16];
    endfunction
-   function automatic uisa_op_t shadd(input logic [1:0] sh);
-      shadd = (sh == 2'd0) ? UISA_ADD : (sh == 2'd1) ? UISA_SH1ADD : (sh == 2'd2) ? UISA_SH2ADD : UISA_SH3ADD;
+   function automatic uisa_op_t shadd(input logic [1:0] sh, input logic lng);
+      shadd = lng ? ((sh == 2'd0) ? UISA_ADD : (sh == 2'd1) ? UISA_SH1ADD : (sh == 2'd2) ? UISA_SH2ADD : UISA_SH3ADD) :
+	      ((sh == 2'd0) ? UISA_ADD_W : (sh == 2'd1) ? UISA_SH1ADD_W : (sh == 2'd2) ? UISA_SH2ADD_W : UISA_SH3ADD_W);
    endfunction
    /* k registers' bytes (a shift: a product here was built of DSPs) */
    function automatic logic [31:0] kbytes(input logic [5:0] k, input logic four);
@@ -135,8 +135,8 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	logic [2:0] iis;
 	logic [31:0] bd, od, ka, kb;
 	logic bx, bo, ind, post;
-	aslot_t e[7];
-	logic ev[7];
+	aslot_t e[5];
+	logic ev[5];
 	logic [2:0] x;
 	int p;
 	/* (every local set first: no latches) */
@@ -197,37 +197,31 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	ka = (pcb && !bs) ? r_pc : 32'd0;
 	kb = !full ? {{24{iw[7]}}, iw[7:0]} : (bx && ind) ? 32'd0 : bd;
 	t_sk = ka + kb + ((pcb && !bs) ? 32'd4 : 32'd0);
-	t_sh = sh;
 	t_bd = bd;
 	t_od = od;
 	/* the steps in order, those present packed */
-	for(int q = 0; q < 7; q++)
+	for(int q = 0; q < 5; q++)
 	  begin
 	     e[q] = '0;
 	     ev[q] = 1'b0;
 	  end
 	r = konst ? 6'd0 : an;
-	ev[0] = bx && !lng;
-	e[0] = '{op: UISA_SEXT16, rd: 6'd30, rs1: xr, rs2: 6'd0, isel: I_0};
-	ev[1] = bx && (!konst || (sh != 2'd0));
-	e[1] = '{op: konst ? UISA_SLLI : shadd(sh), rd: 6'd30, rs1: !konst ? an : lng ? xr : 6'd30,
-		 rs2: konst ? 6'd0 : lng ? xr : 6'd30, isel: konst ? I_SH : I_0};
-	ev[2] = bo || (bx && (konst || (full && (iis == 3'd0) && (bd != 32'd0))));
-	e[2] = '{op: UISA_ADDI, rd: 6'd30, rs1: bo ? r : (konst && lng && (sh == 2'd0)) ? xr : 6'd30, rs2: 6'd0, isel: I_K};
-	ev[3] = ind;
-	e[3] = '{op: UISA_LD_32_GD, rd: 6'd30, rs1: bx ? 6'd30 : r, rs2: 6'd0, isel: bx ? I_BD : I_K};
-	ev[4] = post && !lng;
-	e[4] = '{op: UISA_SEXT16, rd: 6'd27, rs1: xr, rs2: 6'd0, isel: I_0};
-	ev[5] = post;
-	e[5] = '{op: shadd(sh), rd: 6'd30, rs1: 6'd30, rs2: lng ? xr : 6'd27, isel: I_0};
-	ev[6] = ind && (od != 32'd0);
-	e[6] = '{op: UISA_ADDI, rd: 6'd30, rs1: 6'd30, rs2: 6'd0, isel: I_OD};
+	ev[0] = bx;
+	e[0] = '{op: shadd(sh, lng), rd: 6'd30, rs1: r, rs2: xr, isel: I_0};
+	ev[1] = bo || (bx && (konst || (full && (iis == 3'd0) && (bd != 32'd0))));
+	e[1] = '{op: UISA_ADDI, rd: 6'd30, rs1: bo ? r : 6'd30, rs2: 6'd0, isel: I_K};
+	ev[2] = ind;
+	e[2] = '{op: UISA_LD_32_GD, rd: 6'd30, rs1: bx ? 6'd30 : r, rs2: 6'd0, isel: bx ? I_BD : I_K};
+	ev[3] = post;
+	e[3] = '{op: shadd(sh, lng), rd: 6'd30, rs1: 6'd30, rs2: xr, isel: I_0};
+	ev[4] = ind && (od != 32'd0);
+	e[4] = '{op: UISA_ADDI, rd: 6'd30, rs1: 6'd30, rs2: 6'd0, isel: I_OD};
 	x = 3'd0;
-	for(int q = 0; q < 7; q++)
+	for(int q = 0; q < 5; q++)
 	  begin
 	     if(ev[q])
 	       begin
-		  t_s[x] = e[q];
+		  t_s[x[1:0]] = e[q];
 		  x = x + 3'd1;
 	       end
 	  end
@@ -337,7 +331,6 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
     * (r_shape).  They are the latched instruction's, so they stay for the
     * whole flow, and the pieces are not formed in their cycle */
    aslot_t r_s[NX];
-   logic [1:0] r_sh;
    logic [31:0] r_sk, r_bd, r_od;
    logic [2:0] r_x;
    logic [5:0] r_b, r_an, r_n, r_s0, r_g0;
@@ -350,7 +343,6 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    always_ff@(posedge clk)
      begin
 	r_s <= t_s;
-	r_sh <= t_sh;
 	r_sk <= t_sk;
 	r_bd <= t_bd;
 	r_od <= t_od;
@@ -435,10 +427,10 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 		  r = 6'd32 + {2'd0, (r_mode == 3'd4) ? ~i : i};   /* (15 - i, or i) */
 		  case(sg)
 		    G_A: begin
-		       a = r_s[xi];
+		       a = r_s[xi[1:0]];
 		       u.op = a.op; u.rd = a.rd; u.rs1 = a.rs1; u.rs2 = a.rs2;
 		       u.imm = (a.isel == I_K) ? r_sk : (a.isel == I_BD) ? r_bd : (a.isel == I_OD) ? r_od :
-			       (a.isel == I_SH) ? {30'd0, r_sh} : 32'd0;
+			       32'd0;
 		    end
 		    G_S: begin
 		       u.op = UISA_ADDI; u.rd = 6'd29; u.rs1 = r_an; u.imm = 32'd0 - r_size;

@@ -720,7 +720,6 @@ module fe(clk,
    logic 	 w_e1take, w_utake, w_ucand, r_unc_assist, r_unc_armed, r_unc_at;
    logic [31:0]  r_unc_pc;
    pla_map_t 	 w_gd_map;   /* the opword's PLA map entry, read with the length ROM (gdec68k) */
-   logic 	 w_gd_fpla;   /* T4: a full-format index word's PLA record (gdec68k): its template's full variant */
    logic 	 w_gd_xpla;   /* T3: an XSEL variant that is a PLA record, and its key map entry (gdec68k) */
    logic [20:0]  w_gd_xmap;
    logic [14:0]  w_gd_mce;
@@ -3287,7 +3286,6 @@ module fe(clk,
    assign w_gd_mce = r_al_gd.mce;
    assign w_gd_xpla = r_al_gd.xpla;
    assign w_gd_xmap = r_al_gd.xmap;
-   assign w_gd_fpla = r_al_gd.fpla;
    fetch68k f4(.clk(clk), .reset(reset), .cmd_v(m68k_mode & r_f4_v), .cmd(w_f4_cmd),
 	       .core_rs_v(m68k_mode & restart_valid), .core_rs_pc(32'(restart_pc)), .core_rs_mc(restart_mc),
 	       .a_tr({w_tr_nc, w_tr_untranslated, w_tr_hit}), .a_pa(w_tr_pa), .a_hit(w_lk_hit), .a_w(w_lk_words),
@@ -4331,7 +4329,7 @@ module fe(clk,
 	w_dt_rec.bpu = (w_vf_cls != 3'd0) ? t_bpu_hand : '0;
 	w_dt_rec.frec = {1'b1, w_vf_frec};
 	w_dt_rec.tag = r_next_tag;
-	w_dt_rec.base = w_gd_xpla ? w_gd_xmap[12:0] : {w_gd_fpla, w_dt_map.base};
+	w_dt_rec.base = w_gd_xpla ? w_gd_xmap[11:0] : w_dt_map.base;
 	w_dt_rec.len = w_dt_map.len;
 	w_dhand_n = w_h2_take ? 2'd1 : w_hl_n;
 	for(int f = 0; f < 2; f++)

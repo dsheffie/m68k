@@ -54,9 +54,9 @@ endfunction
 `include "pla68k.vh"
 
 /* T3 (FE68K.md "T"): the core-row ROM's address (pla_tests/gen_cf.cc): an
- * opword's template is below 4096 (pla_map_t base), an XSEL variant's
- * (pla68k_xmap.hex) may be above */
-localparam PLA_CROW_A = 13;
+ * opword's template (pla_map_t base) or an XSEL variant's
+ * (pla68k_xmap.hex) */
+localparam PLA_CROW_A = 12;
 
 /* PLA slice: an instruction the uop sequencer expands itself, from the PLA
  * ROM (pla68k_rows.sv): the decode output register's record of it.  base /

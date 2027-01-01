@@ -1168,7 +1168,9 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
   const uint8_t X = static_cast<uint8_t>(idx_xreg(I.w));
   const bool lng = (I.w & 0x800) != 0;
   const int sh = (I.w >> 9) & 3;
-  static const uint16_t shadd[4] = {UISA_ADD, UISA_SH1ADD, UISA_SH2ADD, UISA_SH3ADD};
+  static const uint16_t shadd[2][4] = {{UISA_ADD_W, UISA_SH1ADD_W, UISA_SH2ADD_W, UISA_SH3ADD_W},
+				       {UISA_ADD, UISA_SH1ADD, UISA_SH2ADD, UISA_SH3ADD}};
+  const uint16_t sa = shadd[lng][sh];
   auto emit = [&](uint16_t op, uint8_t d, uint8_t a, uint8_t bb, uint32_t im) {
     L.u.push_back(low_uop{op, d, a, bb, im});
   };
@@ -1184,40 +1186,20 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
   bool bs = full and (I.w & 0x80);
   bool is = full and (I.w & 0x40);
   int iis = full ? (I.w & 7) : 0;
-  if(bs) {
-    konst = true;
+  if(bs or not konst) {
     C = 0;
   }
+  konst |= bs;
   if(not konst and rd == rs1) {
     return "an idx with rd == rs1 on a register base";
   }
-  /* rd = (a constant | a register base) + Xn * scale, with cadd added to a
-   * constant base */
+  /* rd = (a constant | a register base) + Xn * scale + cadd: one shNadd (its
+   * .w form extends a .W index), and an addi when there is a constant */
   const size_t u0 = L.u.size();
   auto base_plus_x = [&](uint32_t cadd) {
-    if(konst) {
-      uint8_t src = X;
-      if(not lng) {
-	emit(UISA_SEXT16, rd, X, 0, 0);
-	src = rd;
-      }
-      if(sh) {
-	emit(UISA_SLLI, rd, src, 0, static_cast<uint32_t>(sh));
-	src = rd;
-      }
-      emit(UISA_ADDI, rd, src, 0, C + cadd);
-    }
-    else {
-      if(lng) {
-	emit(shadd[sh], rd, rs1, X, 0);
-      }
-      else {
-	emit(UISA_SEXT16, rd, X, 0, 0);
-	emit(shadd[sh], rd, rs1, rd, 0);
-      }
-      if(cadd != 0) {
-	emit(UISA_ADDI, rd, rd, 0, cadd);
-      }
+    emit(sa, rd, konst ? 0 : rs1, X, 0);
+    if(konst or cadd != 0) {
+      emit(UISA_ADDI, rd, rd, 0, C + cadd);
     }
   };
   /* fold_idx's record, of the words the core rows index loads by
@@ -1230,9 +1212,7 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
   };
   if(not full) {
     base_plus_x(0);
-    if(not konst) {
-      note(rs1, 0);
-    }
+    note(konst ? 0 : rs1, C);
     return "";
   }
   if(iis == 0) {
@@ -1242,9 +1222,7 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
     }
     else {
       base_plus_x(I.bd);
-      if(lng and (bs or not konst)) {
-	note(bs ? 0 : rs1, I.bd);
-      }
+      note(konst ? 0 : rs1, C + I.bd);
     }
     return "";
   }
@@ -1263,7 +1241,7 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
      * an index that is rd itself (LEA ([bd,PC],An...),An: rd is the An) is
      * copied to a free temp before it */
     int t = -1;
-    if(not lng or X == rd) {
+    if(X == rd) {
       for(int r = 27; r <= 30 and t < 0; r++) {
 	bool used = (r == rd);
 	for(int i = 0; i < len and not used; i++) {
@@ -1279,19 +1257,10 @@ static inline std::string lower_idx(struct lowered &L, const uisa_model::uisa_fu
       }
     }
     if(X == rd) {
-      emit(lng ? UISA_ADDI : UISA_SEXT16, static_cast<uint8_t>(t), X, 0, 0);
+      emit(UISA_ADDI, static_cast<uint8_t>(t), X, 0, 0);
     }
     emit(UISA_LD_32_GD, rd, konst ? 0 : rs1, 0, konst ? C + I.bd : I.bd);
-    if(X == rd) {
-      emit(shadd[sh], rd, rd, static_cast<uint8_t>(t), 0);
-    }
-    else if(lng) {
-      emit(shadd[sh], rd, rd, X, 0);
-    }
-    else {
-      emit(UISA_SEXT16, static_cast<uint8_t>(t), X, 0, 0);
-      emit(shadd[sh], rd, rd, static_cast<uint8_t>(t), 0);
-    }
+    emit(sa, rd, rd, (X == rd) ? static_cast<uint8_t>(t) : X, 0);
   }
   if(I.od != 0) {
     emit(UISA_ADDI, rd, rd, 0, I.od);

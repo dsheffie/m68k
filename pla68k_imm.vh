@@ -5,7 +5,7 @@
  * C++ model's Machine::imm (the uisa tree's model/uisa_machine.cc), for an
  * instruction whose extension words are where the brief format puts them (a
  * full-format index word only as its last ones, T4: nothing after it moves;
- * its d8 kinds are then 0 / the word's offset, as Machine::imm's).
+ * its d8 kinds are then its base displacement: the index's row adds none).
  *
  *   ik    the immediate kind (gen_model.py IK): bits 5:0 the kind, bit 7
  *         negates, bit 6 adds the bitfield byte offset (T3: an XSEL
@@ -22,9 +22,13 @@ function automatic logic [31:0] pla_resolve(input logic [7:0] ik, input logic [2
    logic [79:0] words;
    logic [15:0] h, l;
    logic [2:0] hi, li;
-   logic [31:0] s16, s8, l32, v;
+   logic [31:0] s16, s8, l32, v, xbd;
+   logic [95:0] xwords;
+   logic [2:0] mi;
+   logic [15:0] m;
    begin
       words = {w, op};
+      xwords = {16'd0, words};
       hi = {1'b0, ioff[2:1]};
       li = hi + 3'd1;
       h = words[16 * hi +: 16];
@@ -32,17 +36,19 @@ function automatic logic [31:0] pla_resolve(input logic [7:0] ik, input logic [2
       s16 = {{16{h[15]}}, h};
       s8 = {{24{h[7]}}, h[7:0]};
       l32 = {h, l};
+      /* (T4: a full word's base displacement: BD SIZE, its bits 5:4) */
+      mi = hi + 3'd2;
+      m = xwords[16 * mi +: 16];
+      xbd = (h[5:4] == 2'd3) ? {l, m} : (h[5:4] == 2'd2) ? {{16{l[15]}}, l} : 32'd0;
       case(ik[5:0])
 	6'd1, 6'd3, 6'd6: v = s16;                 /* d16, abs.W, imm.W */
-	/* (T4: a full-format word's low byte is no d8: its displacement is bd,
-	 * the idx's row: Machine::imm's 0, or the word's offset from the pc) */
-	6'd2: v = h[8] ? 32'd0 : s8;               /* d8 */
+	6'd2: v = h[8] ? xbd : s8;                 /* d8 */
 	6'd4, 6'd7: v = l32;                       /* abs.L, imm.L */
 	6'd5: v = {24'd0, h[7:0]};                 /* imm.B */
 	6'd8: v = s16 + 32'd2;                     /* br.W: from the pc */
 	6'd9: v = l32 + 32'd2;                     /* br.L */
 	6'd10: v = s16 + {29'd0, ioff};            /* (d16,PC): from the pc */
-	6'd11: v = (h[8] ? 32'd0 : s8) + {29'd0, ioff};   /* (d8,PC,Xn) */
+	6'd11: v = (h[8] ? xbd : s8) + {29'd0, ioff};   /* (d8,PC,Xn) */
 	/* T3: the bitfield kinds, an XSEL variant's (low68k_fn.vh resolve_at;
 	 * BF_PACK(off, wid) = off | wid << 5) */
 	6'd12: v = {30'd0, h[10:9]};                                             /* bfb */
