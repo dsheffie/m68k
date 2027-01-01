@@ -66,6 +66,15 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
       logic [31:0] imm;
    } mslot_t;
 
+   /* an address setup uop: its constant is one of a few, so a slot names it
+    * (isel) and the 32-bit values are not muxed into every slot */
+   localparam logic [2:0] I_0 = 3'd0, I_SH = 3'd1, I_K = 3'd2, I_BD = 3'd3, I_OD = 3'd4;
+   typedef struct packed {
+      uisa_op_t op;
+      logic [5:0] rd, rs1, rs2;
+      logic [2:0] isel;
+   } aslot_t;
+
    logic [15:0] r_op, r_mask, r_e16;
    logic [31:0] r_e32, r_pc, r_npc;
    logic [159:0] r_w;
@@ -83,7 +92,9 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    lfe_u_t r_ul[NB];
 
    /* the setup (A) and the addressing */
-   mslot_t t_s[NX];
+   aslot_t t_s[NX];
+   logic [1:0] t_sh;
+   logic [31:0] t_sk, t_bd, t_od;
    logic [2:0] t_x;
    logic [5:0] t_b, t_rd0, t_rd1, t_an;
    logic [31:0] t_d, t_size;
@@ -122,11 +133,15 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	logic full, bs, is, lng, konst;
 	logic [1:0] sh;
 	logic [2:0] iis;
-	logic [31:0] bd, od, c;
-	int x, p;
+	logic [31:0] bd, od, ka, kb;
+	logic bx, bo, ind, post;
+	aslot_t e[7];
+	logic ev[7];
+	logic [2:0] x;
+	int p;
 	/* (every local set first: no latches) */
-	r = 6'd0; b = 6'd0; rd0 = 6'd63; rd1 = 6'd63; d = 32'd0; bw = 16'd0; konst = 1'b0; c = 32'd0;
-	x = 0; p = 0;
+	r = 6'd0; b = 6'd0; rd0 = 6'd63; rd1 = 6'd63; d = 32'd0; bw = 16'd0; konst = 1'b0;
+	p = 0;
 	to_regs = r_op[10];
 	sz4 = r_op[6];
 	size = sz4 ? 32'd4 : 32'd2;
@@ -172,85 +187,48 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	     od = {ew(r_w, p), ew(r_w, p + 2)};
 	  end
 	konst = pcb || bs;
-	c = bs ? 32'd0 : (r_pc + 32'd4 + ((pcb && !full) ? {{24{iw[7]}}, iw[7:0]} : 32'd0));
-	x = 0;
-	if(idx)
+	/* the setup's shape: base + index first (bx; then a load when it is
+	 * pre-indexed), or the base alone (bo), or a load, then the index (post) */
+	bx = idx && (!full || (!is && (iis < 3'd4)));
+	bo = idx && full && is && (iis == 3'd0);
+	ind = idx && full && (iis != 3'd0);
+	post = ind && (iis >= 3'd4);
+	/* the one sum: a constant base with the displacement added in its step */
+	ka = (pcb && !bs) ? r_pc : 32'd0;
+	kb = !full ? {{24{iw[7]}}, iw[7:0]} : (bx && ind) ? 32'd0 : bd;
+	t_sk = ka + kb + ((pcb && !bs) ? 32'd4 : 32'd0);
+	t_sh = sh;
+	t_bd = bd;
+	t_od = od;
+	/* the steps in order, those present packed */
+	for(int q = 0; q < 7; q++)
 	  begin
-	     /* base_plus_x(cadd), cadd = bd when there is no memory indirection */
-	     if(!full || ((iis == 3'd0) && !is) || ((iis != 3'd0) && (iis < 3'd4) && !is))
+	     e[q] = '0;
+	     ev[q] = 1'b0;
+	  end
+	r = konst ? 6'd0 : an;
+	ev[0] = bx && !lng;
+	e[0] = '{op: UISA_SEXT16, rd: 6'd30, rs1: xr, rs2: 6'd0, isel: I_0};
+	ev[1] = bx && (!konst || (sh != 2'd0));
+	e[1] = '{op: konst ? UISA_SLLI : shadd(sh), rd: 6'd30, rs1: !konst ? an : lng ? xr : 6'd30,
+		 rs2: konst ? 6'd0 : lng ? xr : 6'd30, isel: konst ? I_SH : I_0};
+	ev[2] = bo || (bx && (konst || (full && (iis == 3'd0) && (bd != 32'd0))));
+	e[2] = '{op: UISA_ADDI, rd: 6'd30, rs1: bo ? r : (konst && lng && (sh == 2'd0)) ? xr : 6'd30, rs2: 6'd0, isel: I_K};
+	ev[3] = ind;
+	e[3] = '{op: UISA_LD_32_GD, rd: 6'd30, rs1: bx ? 6'd30 : r, rs2: 6'd0, isel: bx ? I_BD : I_K};
+	ev[4] = post && !lng;
+	e[4] = '{op: UISA_SEXT16, rd: 6'd27, rs1: xr, rs2: 6'd0, isel: I_0};
+	ev[5] = post;
+	e[5] = '{op: shadd(sh), rd: 6'd30, rs1: 6'd30, rs2: lng ? xr : 6'd27, isel: I_0};
+	ev[6] = ind && (od != 32'd0);
+	e[6] = '{op: UISA_ADDI, rd: 6'd30, rs1: 6'd30, rs2: 6'd0, isel: I_OD};
+	x = 3'd0;
+	for(int q = 0; q < 7; q++)
+	  begin
+	     if(ev[q])
 	       begin
-		  if(konst)
-		    begin
-		       r = xr;
-		       if(!lng)
-			 begin
-			    t_s[x] = '{v: 1'b1, op: UISA_SEXT16, rd: 6'd30, rs1: xr, rs2: 6'd0, imm: 32'd0};
-			    x = x + 1;
-			    r = 6'd30;
-			 end
-		       if(sh != 2'd0)
-			 begin
-			    t_s[x] = '{v: 1'b1, op: UISA_SLLI, rd: 6'd30, rs1: r, rs2: 6'd0, imm: {30'd0, sh}};
-			    x = x + 1;
-			    r = 6'd30;
-			 end
-		       t_s[x] = '{v: 1'b1, op: UISA_ADDI, rd: 6'd30, rs1: r, rs2: 6'd0,
-				  imm: c + ((full && (iis == 3'd0)) ? bd : 32'd0)};
-		       x = x + 1;
-		    end
-		  else
-		    begin
-		       if(lng)
-			 begin
-			    t_s[x] = '{v: 1'b1, op: shadd(sh), rd: 6'd30, rs1: an, rs2: xr, imm: 32'd0};
-			    x = x + 1;
-			 end
-		       else
-			 begin
-			    t_s[x] = '{v: 1'b1, op: UISA_SEXT16, rd: 6'd30, rs1: xr, rs2: 6'd0, imm: 32'd0};
-			    t_s[x + 1] = '{v: 1'b1, op: shadd(sh), rd: 6'd30, rs1: an, rs2: 6'd30, imm: 32'd0};
-			    x = x + 2;
-			 end
-		       if(full && (iis == 3'd0) && (bd != 32'd0))
-			 begin
-			    t_s[x] = '{v: 1'b1, op: UISA_ADDI, rd: 6'd30, rs1: 6'd30, rs2: 6'd0, imm: bd};
-			    x = x + 1;
-			 end
-		    end
-	       end
-	     if(full && (iis == 3'd0) && is)
-	       begin
-		  t_s[x] = '{v: 1'b1, op: UISA_ADDI, rd: 6'd30, rs1: konst ? 6'd0 : an, rs2: 6'd0, imm: konst ? c + bd : bd};
-		  x = x + 1;
-	       end
-	     if(full && (iis != 3'd0) && (iis < 3'd4))
-	       begin
-		  /* pre-indexed: [base + bd + index] + od */
-		  t_s[x] = is ? '{v: 1'b1, op: UISA_LD_32_GD, rd: 6'd30, rs1: konst ? 6'd0 : an, rs2: 6'd0, imm: konst ? c + bd : bd} :
-			   '{v: 1'b1, op: UISA_LD_32_GD, rd: 6'd30, rs1: 6'd30, rs2: 6'd0, imm: bd};
-		  x = x + 1;
-	       end
-	     if(full && (iis >= 3'd4))
-	       begin
-		  /* post-indexed: [base + bd] + index + od (the index through x27) */
-		  t_s[x] = '{v: 1'b1, op: UISA_LD_32_GD, rd: 6'd30, rs1: konst ? 6'd0 : an, rs2: 6'd0, imm: konst ? c + bd : bd};
-		  x = x + 1;
-		  if(lng)
-		    begin
-		       t_s[x] = '{v: 1'b1, op: shadd(sh), rd: 6'd30, rs1: 6'd30, rs2: xr, imm: 32'd0};
-		       x = x + 1;
-		    end
-		  else
-		    begin
-		       t_s[x] = '{v: 1'b1, op: UISA_SEXT16, rd: 6'd27, rs1: xr, rs2: 6'd0, imm: 32'd0};
-		       t_s[x + 1] = '{v: 1'b1, op: shadd(sh), rd: 6'd30, rs1: 6'd30, rs2: 6'd27, imm: 32'd0};
-		       x = x + 2;
-		    end
-	       end
-	     if(full && (iis != 3'd0) && (od != 32'd0))
-	       begin
-		  t_s[x] = '{v: 1'b1, op: UISA_ADDI, rd: 6'd30, rs1: 6'd30, rs2: 6'd0, imm: od};
-		  x = x + 1;
+		  t_s[x] = e[q];
+		  x = x + 3'd1;
 	       end
 	  end
 	/* the base and displacement; the registers the address reads */
@@ -261,7 +239,7 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	    (mode == 3'd5) ? {{16{r_e16[15]}}, r_e16} : 32'd0;
 	rd0 = ((mode == 3'd7) || bs) ? 6'd63 : an;
 	rd1 = (idx && !is) ? xr : 6'd63;
-	t_x = 3'(x);
+	t_x = x;
 	t_idx = idx;   /* (an indexed mode has at least one setup uop: t_x != 0) */
 	t_b = b;
 	t_d = d;
@@ -358,7 +336,9 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    /* registered: the address setup and the shape, the cycle after a take
     * (r_shape).  They are the latched instruction's, so they stay for the
     * whole flow, and the pieces are not formed in their cycle */
-   mslot_t r_s[NX];
+   aslot_t r_s[NX];
+   logic [1:0] r_sh;
+   logic [31:0] r_sk, r_bd, r_od;
    logic [2:0] r_x;
    logic [5:0] r_b, r_an, r_n, r_s0, r_g0;
    logic [31:0] r_d, r_size;
@@ -370,6 +350,10 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
    always_ff@(posedge clk)
      begin
 	r_s <= t_s;
+	r_sh <= t_sh;
+	r_sk <= t_sk;
+	r_bd <= t_bd;
+	r_od <= t_od;
 	r_x <= t_x;
 	r_b <= t_b;
 	r_an <= t_an;
@@ -428,10 +412,11 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 	logic [2:0] cst;
 	logic first, closed, st, stn, c1, c2;
 	mslot_t u;
+	aslot_t a;
 	int lim;
 	t_seg0 = r_seg; t_rem0 = r_rem; t_xi0 = r_xi; t_j0 = r_j; t_cur0 = r_cur; t_cst0 = r_cst; t_first0 = r_first;
 	seg = t_seg0; rem = t_rem0; xi = t_xi0; j = t_j0; cur = t_cur0; cst = t_cst0; first = t_first0;
-	sg = seg; closed = 1'b0; i = 4'd0; r = 6'd0; k = 6'd0; st = 1'b0; stn = 1'b0; c1 = 1'b0; c2 = 1'b0; u = '0;
+	sg = seg; closed = 1'b0; i = 4'd0; r = 6'd0; k = 6'd0; st = 1'b0; stn = 1'b0; c1 = 1'b0; c2 = 1'b0; u = '0; a = '0;
 	t_pn = 3'd0;
 	lim = r_fill ? 1 : 4;
 	for(int l = 0; l < 4; l++)
@@ -450,7 +435,10 @@ module lf68k(clk, reset, flush, take, ma, op, mask, e16, e32, w, pc, npc, frec, 
 		  r = 6'd32 + {2'd0, (r_mode == 3'd4) ? ~i : i};   /* (15 - i, or i) */
 		  case(sg)
 		    G_A: begin
-		       u = r_s[xi];
+		       a = r_s[xi];
+		       u.op = a.op; u.rd = a.rd; u.rs1 = a.rs1; u.rs2 = a.rs2;
+		       u.imm = (a.isel == I_K) ? r_sk : (a.isel == I_BD) ? r_bd : (a.isel == I_OD) ? r_od :
+			       (a.isel == I_SH) ? {30'd0, r_sh} : 32'd0;
 		    end
 		    G_S: begin
 		       u.op = UISA_ADDI; u.rd = 6'd29; u.rs1 = r_an; u.imm = 32'd0 - r_size;

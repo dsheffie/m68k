@@ -10473,3 +10473,23 @@ CoreMark lost 0.1% with `gdb` and `gpushr`; not explained.
 Synthesized for a ZU7EV with a 256 KB L2: 163,044 LUTs (167,314 without), routed
 at 110 MHz (111 without). The indexed AGU is not among the slowest paths. Not
 yet built for F2, and the netlist has not been run against the source.
+
+### Status: a smaller lf68k (2026-12-31)
+
+The indexed MOVEMs' address setup names its constants with a small selector
+(`isel`) instead of muxing a 32-bit value into each of its 6 slots; the values
+are four registers, looked up when a uop is handed.
+
+| LUTs | before | after |
+|---|---|---|
+| lf68k synthesized alone | 14,076 | 2,891 |
+| whole design, synthesized (ZU7EV, 256 KB L2) | 163,044 | 153,621 |
+| whole design, routed | 162,270 | 151,988 |
+
+Routed at 109 MHz (110 before: within build-to-build variation).
+
+The two units are proved equal: with the old one's constants related to the new
+one's selectors, equal registers and inputs give equal outputs and equal
+registers after the clock (yosys, then Yices). CoreMark, Dhrystone and two
+SimCity windows take exactly the same cycles. The netlist has not been run
+against the source.
