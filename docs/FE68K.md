@@ -10493,3 +10493,30 @@ one's selectors, equal registers and inputs give equal outputs and equal
 registers after the clock (yosys, then Yices). CoreMark, Dhrystone and two
 SimCity windows take exactly the same cycles. The netlist has not been run
 against the source.
+
+### Status: a smaller fetch68k (2026-12-31)
+
+One history correction a cycle instead of two (decode's resteer and the RTL
+take's command share it), and one subtract per block for the comparisons
+against its predictions' ends (`h_cmp`, fe68k_blk.vh).
+
+| LUTs, ZU7EV, 256 KB L2 | before | after |
+|---|---|---|
+| fetch68k, routed in the design | 24,117 | 22,628 |
+| whole design, synthesized | 153,621 | 151,342 |
+| whole design, routed | 151,988 | 149,994 |
+
+Routed at 112 MHz (109 before: within build-to-build variation). The benchmarks
+take exactly the same cycles.
+
+Proved equal to the old unit (yosys, then ABC's `cec`: equal registers and
+inputs give equal outputs and next registers) as long as:
+
+- a resteer from decode never comes with an RTL take's command (`r_rx_cmd`).
+  The old unit needed this for `r_rx_cmd[0]`; `r_rx_cmd[1]` is new, and its
+  take has `!w_take`. The simulation stops on either.
+- no fetched line is the last 16 bytes of the address space. There the two may
+  keep different predictions.
+- the model's command slots are empty, as they are in hardware.
+
+The netlist has not been run against the source.

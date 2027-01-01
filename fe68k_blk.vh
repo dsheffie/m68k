@@ -59,6 +59,29 @@
    function automatic logic [31:0] r_end(input blk_t b, input int i);
       r_end = b.line + {28'd0, b.rslot[i], 1'b0} + 32'd2;
    endfunction
+   /* which of block b's predictions end before e (lt) and at e (eq): one
+    * subtract, e from the block's line, for all of them -- an end is 2 to 16
+    * past the line, which is never the last of the address space */
+   typedef struct packed {
+      logic [NR-1:0] lt;
+      logic [NR-1:0] eq;
+   } hcmp_t;
+   function automatic hcmp_t h_cmp(input blk_t b, input logic [31:0] e);
+      logic [32:0] d;
+      logic [4:0]  o;
+      logic 	   big;
+      begin
+	 d = {1'b0, e} - {1'b0, b.line};
+	 big = (d[31:5] != 27'd0);
+	 h_cmp = '0;
+	 for(int i = 0; i < NR; i++)
+	   begin
+	      o = {1'b0, b.rslot[i], 1'b0} + 5'd2;
+	      h_cmp.lt[i] = !d[32] && (big || (o < d[4:0]));
+	      h_cmp.eq[i] = !d[32] && !big && (o == d[4:0]);
+	   end
+      end
+   endfunction
    /* the history after block b's predictions ending before e (with incl, at e too).
     * N9 step 4: fetch68k's stage B ends a block at its first taken record
     * (a call or a return is always taken), and a resteer only cuts the
@@ -82,11 +105,13 @@
    function automatic hsum_t h_sum(input blk_t b, input logic [31:0] e, input logic incl);
       logic [2:0] m, j, s;
       logic 	  lc;
+      hcmp_t 	  q;
       begin
+	 q = h_cmp(b, e);
 	 m = 3'd0;
 	 for(int i = 0; i < NR; i++)
 	   begin
-	      if((3'(i) < b.nr) && ((r_end(b, i) < e) || (incl && (r_end(b, i) == e))))
+	      if((3'(i) < b.nr) && (q.lt[i] || (incl && q.eq[i])))
 		begin
 		   m = m + 3'd1;
 		end

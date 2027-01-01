@@ -335,6 +335,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 
    hist_t 	 t_h;
    blk_t 	 t_b;
+   hcmp_t 	 t_cmp;
    logic 	 t_can, t_done, t_pending, t_hit, t_stop;
    /* stage B's start: a command that drops its block, the ring's tail, the
     * history and fetch pc (the registers', or the restart's) */
@@ -358,7 +359,10 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
     * the block is done by the pop's end (t_pf; t_pl: it would be, run to its
     * line's end), its history at the steer's point (t_sum) */
    logic [NQ-1:0] t_pf, t_pl;
-   hsum_t 	 t_sum[NQ];
+   hsum_t 	 t_sum[NQ], t_hs;
+   logic 	 t_hs_v, t_si;
+   logic [1:0] 	 t_hop;
+   logic [31:0]  t_se, t_hop_v;
 
    always_comb
      begin
@@ -401,14 +405,24 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 	     n_f[i] = r_f[i];
 	  end
 	t_h = r_spec;
+	/* one history correction a cycle: decode's resteer (c is 6) or the RTL
+	 * take's steer or cut (c is 8), never both.  Each picks its block's
+	 * sum (t_hs); the history takes it once, after the commands, and then
+	 * at most one push or pop (t_hop) */
+	t_se = (r_dt_v && r_dt_rs) ? r_dt_end : (r_rx_cmd[0][3:0] == 4'd3) ? r_rx_cmd[0][127:96] : r_rx_cmd[0][63:32];
+	t_si = (r_dt_v && r_dt_rs) ? r_vf_rs_incl : (r_rx_cmd[0][3:0] == 4'd3);
+	t_hs = '0;
+	t_hs_v = 1'b0;
+	t_hop = 2'd0;
+	t_hop_v = 32'd0;
 	for(int i = 0; i < NQ; i++)
 	  begin
 	     t_pl[i] = (r_q[i].line + 32'd16) <= r_dt_end;
 	     t_pf[i] = r_q[i].filled && !r_q[i].taken && (r_q[i].fin <= r_dt_end);
-	     t_sum[i] = h_sum(r_q[i], (r_rx_cmd[0][3:0] == 4'd3) ? r_rx_cmd[0][127:96] : r_rx_cmd[0][63:32],
-			      r_rx_cmd[0][3:0] == 4'd3);
+	     t_sum[i] = h_sum(r_q[i], t_se, t_si);
 	  end
 	t_b = '0;
+	t_cmp = '0;
 	t_kill = f_v && f_tag[4] && r_f[0].nc;   /* (an uncached fill's fault stops fetch) */
 	t_slot = r_hd + r_qn[2:0];
 	t_slot_m1 = t_slot - 3'd1;
@@ -552,18 +566,26 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 			 end
 		       t_p = n_hd + t_k;
 		       t_b = n_q[t_p];
-		       t_h = (c == 8) ? h_do(n_spec, t_sum[t_p]) : h_at(n_spec, t_b, t_e, t_rincl);
-		       if(t_rhop == 2'd1)
+		       if(c >= 6)
+			 begin
+			    t_hs = t_sum[t_p];
+			    t_hs_v = 1'b1;
+			    t_hop = t_rhop;
+			    t_hop_v = t_e;
+			 end
+		       t_h = (c >= 6) ? n_spec : h_at(n_spec, t_b, t_e, t_rincl);
+		       if((c < 6) && (t_rhop == 2'd1))
 			 begin
 			    t_h = h_push(t_h, t_e);
 			 end
-		       else if(t_rhop == 2'd2)
+		       else if((c < 6) && (t_rhop == 2'd2))
 			 begin
 			    t_h = h_pop(t_h);
 			 end
+		       t_cmp = h_cmp(t_b, t_e);
 		       for(int i = NR - 1; i >= 0; i--)
 			 begin
-			    if((3'(i) < t_b.nr) && !((r_end(t_b, i) < t_e) || (t_rtk && (r_end(t_b, i) == t_e))))
+			    if((3'(i) < t_b.nr) && !(t_cmp.lt[i] || (t_rtk && t_cmp.eq[i])))
 			      begin
 				 t_b.nr = 3'(i);
 			      end
@@ -590,7 +612,15 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       /* steer: every block goes, history = the decode point's (v: dpc) */
 		       if(n_qn != 4'd0)
 			 begin
-			    n_spec = (c == 8) ? h_do(n_spec, t_sum[n_hd]) : h_at(n_spec, n_q[n_hd], t_v, 1'b1);
+			    if(c >= 6)
+			      begin
+				 t_hs = t_sum[n_hd];
+				 t_hs_v = 1'b1;
+			      end
+			    else
+			      begin
+				 n_spec = h_at(n_spec, n_q[n_hd], t_v, 1'b1);
+			      end
 			    n_fr_tail = n_q[n_hd].frec + 5'd1;
 			 end
 		       n_qn = 4'd0;
@@ -601,7 +631,15 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		    end
 		  else if(t_op == 4'd4)
 		    begin
-		       n_spec = h_push(n_spec, t_v);
+		       if(c >= 6)
+			 begin
+			    t_hop = 2'd1;
+			    t_hop_v = t_v;
+			 end
+		       else
+			 begin
+			    n_spec = h_push(n_spec, t_v);
+			 end
 		    end
 		  else if(t_op == 4'd5)
 		    begin
@@ -619,6 +657,12 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
 		       n_hd = n_hd + t_k;
 		       n_qn = n_qn - t_k;
 		    end
+	       end
+	     n_spec = t_hs_v ? h_do(n_spec, t_hs) : n_spec;
+	     n_spec = (t_hop == 2'd1) ? h_push(n_spec, t_hop_v) : (t_hop == 2'd2) ? h_pop(n_spec) : n_spec;
+	     if(t_hs_v)
+	       begin
+		  n_pghr = n_spec.ghr;
 	       end
 	     /* the invalidate */
 	     if(w_inv)
@@ -944,7 +988,7 @@ module fetch68k #(parameter BLK_W = 543) (input logic clk,
    always_ff@(posedge clk)
      begin
 	if(!reset && cmd_v && (((r_rx_cmd[0][3:0] == 4'd2) && (r_rx_cmd[0][12:8] != 5'd0)) ||
-			       ((r_rx_cmd[0][3:0] != 4'd0) && r_dt_v && r_dt_rs)))
+			       (((r_rx_cmd[0][3:0] != 4'd0) || (r_rx_cmd[1][3:0] != 4'd0)) && r_dt_v && r_dt_rs)))
 	  begin
 	     $display("FETCH68K: a resteer with the RTL take's command");
 	     $stop;
