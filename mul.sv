@@ -24,6 +24,8 @@ module mul(clk,
 	   icc_ptr_in,
 	   hi_in,
 	   gv_in,
+	   bdst_ptr_in,
+	   bdst_val_in,
 	   y,
 	   complete,
 	   rob_ptr_out,
@@ -32,7 +34,10 @@ module mul(clk,
 	   cc_out,
 	   icc_ptr_out,
 	   hi_out,
-	   v_out);
+	   v_out,
+	   bdst_ptr_out,
+	   bdst_val_out,
+	   bdst_next);
    
    parameter W = 32;   
    input logic clk;
@@ -54,6 +59,10 @@ module mul(clk,
     * gv_in[0] unsigned (high word nonzero), gv_in[1] signed (the product is
     * not the low word sign-extended); otherwise V = 0 */
    input logic [1:0] 			 gv_in;
+   /* a multiply with two destinations (MULx.L #imm,Dh:Dl; uop.vh bdst): the
+    * high word's register.  bdst_next: one completes next cycle */
+   input logic [`LG_PRF_ENTRIES-1:0] 	 bdst_ptr_in;
+   input logic 				 bdst_val_in;
    
    
    output logic [(2*W)-1:0]		  y;
@@ -65,6 +74,9 @@ module mul(clk,
    output logic [`LG_ICC_PRF_ENTRIES-1:0] icc_ptr_out;
    output logic 			  hi_out;
    output logic 			  v_out;
+   output logic [`LG_PRF_ENTRIES-1:0] 	  bdst_ptr_out;
+   output logic 			  bdst_val_out;
+   output logic 			  bdst_next;
    
    logic [`MUL_LAT:0] 			   r_complete;
    logic [`LG_ROB_ENTRIES-1:0] 		   r_rob_ptr[`MUL_LAT:0];
@@ -72,6 +84,8 @@ module mul(clk,
    logic [`MUL_LAT:0] 			   r_dst_val;
    logic [`MUL_LAT:0] 			   r_cc;
    logic [`MUL_LAT:0] 			   r_hi;
+   logic [`LG_PRF_ENTRIES-1:0] 		   r_bdst_ptr[`MUL_LAT:0];
+   logic [`MUL_LAT:0] 			   r_bdst_val;
    logic [1:0] 				   r_gv[`MUL_LAT:0];
    logic [`LG_ICC_PRF_ENTRIES-1:0] 	   r_icc_ptr[`MUL_LAT:0];
   
@@ -84,6 +98,9 @@ module mul(clk,
    assign cc_out = r_cc[`MUL_LAT];
    assign icc_ptr_out = r_icc_ptr[`MUL_LAT];
    assign hi_out = r_hi[`MUL_LAT];
+   assign bdst_ptr_out = r_bdst_ptr[`MUL_LAT];
+   assign bdst_val_out = r_bdst_val[`MUL_LAT];
+   assign bdst_next = r_bdst_val[`MUL_LAT-1];
    wire [W-1:0] w_hi = r_mul[`MUL_LAT][(2*W)-1:W];
    assign v_out = (r_gv[`MUL_LAT][0] & (w_hi != 'd0)) |
 		  (r_gv[`MUL_LAT][1] & (w_hi != {W{r_mul[`MUL_LAT][W-1]}}));
@@ -143,11 +160,13 @@ module mul(clk,
 		  r_dst_ptr[i] <= 'd0;
 		  r_icc_ptr[i] <= 'd0;
 		  r_gv[i] <= 'd0;
+		  r_bdst_ptr[i] <= 'd0;
 	       end
 	     r_complete <= 'd0;
 	     r_dst_val <= 'd0;
 	     r_cc <= 'd0;
 	     r_hi <= 'd0;
+	     r_bdst_val <= 'd0;
 	  end
 	else
 	  begin
@@ -163,6 +182,8 @@ module mul(clk,
 		       r_cc[0] <= cc_in;
 		       r_hi[0] <= hi_in;
 		       r_gv[0] <= gv_in;
+		       r_bdst_ptr[0] <= bdst_ptr_in;
+		       r_bdst_val[0] <= go & bdst_val_in;
 		    end
 		  else
 		    begin
@@ -174,6 +195,8 @@ module mul(clk,
 		       r_cc[i] <= r_cc[i-1];
 		       r_hi[i] <= r_hi[i-1];
 		       r_gv[i] <= r_gv[i-1];
+		       r_bdst_ptr[i] <= r_bdst_ptr[i-1];
+		       r_bdst_val[i] <= r_bdst_val[i-1];
 		    end
 	       end
 	  end

@@ -3586,6 +3586,7 @@ module fe(clk,
 	 x.t0_trc = 1'b0;
 	 x.t0_br = 1'b0;
 	 x.mis = '0;
+	 x.dst_valid = u.dst_valid & !cf_mul_dd(u);   /* (pla_cfill's rule) */
 	 cf_noflow = x;
       end
    endfunction

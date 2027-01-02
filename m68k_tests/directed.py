@@ -4811,7 +4811,49 @@ def t_fp_denorm():
     return c
 
 
+def t_mul64i(seed):
+    """MULx.L #imm,Dh:Dl (one uop with two destinations, fe68k_scope.hh
+    fold_mul64) among (An)+ / -(An) accesses, which share its second write
+    port, with its results used at once, stored, tested and branched on
+    (mispredicts: the values change every pass); Dh = Dl too"""
+    import random
+    r = random.Random(seed)
+    edge = [0, 1, 2, 10, 0xffffffff, 0x80000000, 0x7fffffff, 0xcccccccd, 0x66666667]
+    c = setup_regs() + [move("l", imm(60, "l"), absw(LOW)), Label("top")] + aregs()[:6]
+    for k in range(150):
+        l, h, x = r.randrange(8), r.randrange(8), r.randrange(8)
+        p = r.randrange(12)
+        if p < 4:
+            v = r.choice(edge) if r.random() < 0.4 else r.getrandbits(32)
+            c.append([0x4c3c, (l << 12) | (r.randrange(2) << 11) | 0x400 | h, v >> 16, v & 0xffff])
+            q = r.randrange(4)
+            if q == 0:      # its flags
+                c += [bcc(r.choice(["eq", "ne", "mi", "pl", "cs", "vs"]), "s%d" % k), addq("l", 3, Dn(x)), Label("s%d" % k)]
+            elif q == 1:    # the high word at once
+                c.append(add("l", Dn(h), x))
+            elif q == 2:    # as an address's index, kept in the buffer
+                c += [andi("l", 0x3c, Dn(h)), move("l", idx(8, 6, h, True), Dn(x))]
+        elif p < 7:
+            a = r.randrange(6)
+            c.append(move("l", post(a), Dn(l)) if p < 6 else move("l", Dn(h), post(a)))
+        elif p < 9:
+            c.append(move("l", pre(r.randrange(6)), Dn(l)))
+        elif p == 9:
+            c.append([0x4c00 | x, (l << 12) | (r.randrange(2) << 11) | (r.randrange(2) << 10) | h])
+        elif p == 10:
+            c += [lsr_bit(x), bcc("cs", "b%d" % k), eor("l", l, Dn(h)), Label("b%d" % k)]
+        else:
+            c.append(add("l", Dn(x), l))
+    return c + [subq("l", 1, absw(LOW)), bcc("ne", "top", "w")]
+
+
+def lsr_bit(dn): return [0xe248 | 0x40 | dn]   # LSR.W #1,Dn: C the low bit
+
+
 TESTS = {
+    "mul64i_1": ("halt", lambda: t_mul64i(1)),
+    "mul64i_2": ("halt", lambda: t_mul64i(2)),
+    "mul64i_3": ("halt", lambda: t_mul64i(3)),
     "nop_moveq": ("halt", t_nop_moveq),
     "mis_basic": ("halt", t_mis_basic),
     # FP1: the FPU

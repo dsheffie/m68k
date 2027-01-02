@@ -425,6 +425,21 @@ int main(int argc, char **argv) {
       frs.erase(frs.begin() + i + 1);
       nfold[1]++;
     }
+    // MULx.L #imm,Dh:Dl: addi t, x0, k ; mulh[u] x, l, t ; mul l, l, t ;
+    // tstd.32 h, x, l: one multiply by k, h in rs2 (fold_mul64)
+    if (pr->fold_en && frs.size() == 4) {
+      const uint64_t a = frs[0].row, h = frs[1].row, m = frs[2].row, d = frs[3].row;
+      bool ok = op_of(a) == uisa::UISA_ADDI && rs1k(a) == 0 && (op_of(h) == uisa::UISA_MULHU || op_of(h) == uisa::UISA_MULH) &&
+                op_of(m) == uisa::UISA_MUL && op_of(d) == uisa::UISA_TSTD_32 && rs2k(h) == rdk(a) && rs1k(h) == rdk(m) &&
+                rs1k(m) == rdk(m) && rs2k(m) == rdk(a) && rs1k(d) == rdk(h) && rs2k(d) == rdk(m) && rdk(h) != rdk(a);
+      for (const frow &f : frs) ok &= f.xk == 0 && f.ipc == 0 && f.fmode == 0;
+      if (ok) {
+        const uint64_t r = with_op((m & ~M_IMMS & ~M_RS2) | (a & M_IMMS) | (static_cast<uint64_t>(rdk(d)) << 12),
+                                   op_of(h) == uisa::UISA_MULH ? uisa::UISA_MULSI_32 : uisa::UISA_MULUI_32);
+        frs.assign(1, {r, r, 0, 0, 2});
+        nfold[1]++;
+      }
+    }
     for (int i = 0; pr->fold_en && i < static_cast<int>(frs.size()); i++) {
       auto plain = [&](const frow &f) { return f.xk == 0 && f.ipc == 0 && f.fmode == 0; };
       if (!plain(frs[i]) || op_of(frs[i].row) != uisa::UISA_ADDI || fld(frs[i].row, 42, 8) != 0 ||

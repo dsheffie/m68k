@@ -634,6 +634,20 @@ static inline bool fold_other(const low_uop &a, const low_uop &m) {
     a.rd >= 40 and a.rd <= 47 and a.rs1 != a.rd and fold_reg_ok(a.rs1) and m.rs1 == a.rd and m.rd != a.rd and
     (a.imm + m.imm) == 0 and static_cast<int32_t>(a.imm) >= -32768 and static_cast<int32_t>(a.imm) <= 32767;
 }
+/* MULx.L #imm,Dh:Dl: addi t, x0, k ; mulh[u] x, l, t ; mul l, l, t ;
+ * tstd.32 h, x, l, the flow's last uops: one multiply by k whose base update
+ * is the product's high word, to h in rs2 (uisa_uop.sv; h = l: h's wins) */
+static inline bool fold_mul64(const low_uop *u) {
+  return u[0].op == uisa::UISA_ADDI and u[0].rs1 == 0 and u[0].rd >= 27 and u[0].rd <= 31 and
+    (u[1].op == uisa::UISA_MULHU or u[1].op == uisa::UISA_MULH) and u[1].rd >= 27 and u[1].rd <= 31 and
+    u[1].rd != u[0].rd and u[1].rs2 == u[0].rd and u[1].rs1 >= 32 and u[1].rs1 <= 39 and
+    u[2].op == uisa::UISA_MUL and u[2].rd == u[1].rs1 and u[2].rs1 == u[1].rs1 and u[2].rs2 == u[0].rd and
+    u[3].op == uisa::UISA_TSTD_32 and u[3].rs1 == u[1].rd and u[3].rs2 == u[2].rd and u[3].rd >= 32 and u[3].rd <= 39;
+}
+/* the register a uop's base update (bwb) writes */
+static inline uint8_t bwb_reg(uint16_t op, uint8_t rs1, uint8_t rs2) {
+  return (uisa::OPS[op].unit == uisa::UNIT_MUL or (uisa::OPS[op].is_load and rs2 != 0)) ? rs2 : rs1;
+}
 /* fold L's base updates (above); the number folded, by kind (post / pre) */
 static inline void fold_bwb(lowered &L, int *n_post = nullptr, int *n_pre = nullptr) {
   std::vector<low_uop> out;
@@ -644,6 +658,17 @@ static inline void fold_bwb(lowered &L, int *n_post = nullptr, int *n_pre = null
     for(size_t i = lo; i <= hi; i++) {
       low_uop u = L.u[i];
       int32_t k = 0;
+      if(i + 3 == hi and fold_mul64(&L.u[i])) {
+	low_uop m = L.u[i + 2];
+	m.op = (L.u[i + 1].op == uisa::UISA_MULH) ? uisa::UISA_MULSI_32 : uisa::UISA_MULUI_32;
+	m.rs2 = L.u[i + 3].rd;
+	m.imm = u.imm;
+	m.bwb = true;
+	out.push_back(m);
+	i += 3;
+	if(n_post) ++*n_post;
+	continue;
+      }
       if(i < hi and fold_other(u, L.u[i + 1])) {
 	low_uop m = L.u[i + 1];
 	m.rs1 = u.rs1;

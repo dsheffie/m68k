@@ -436,6 +436,16 @@ module uisa_uop #(
 	     t_u.x_dst_valid = t_dec.writes_x;
 	     t_u.flags_src_valid = uisa_gop_reads_nzvc(t_dec.gfn, t_dec.gsize, t_dec.writes_nzvc);
 	     t_u.x_src_valid = uisa_gop_reads_x(t_dec.gfn, t_dec.gsize, t_dec.writes_nzvc);
+	     /* MULx.L #imm,Dh:Dl in one uop (fe68k_scope.hh fold_mul64): a
+	      * multiply by an immediate that also writes the product's high
+	      * word, to the register rs2 names (srcB, not read, looks up its
+	      * old mapping, as UNLK's), and takes its flags from all 64 bits */
+	     if(bwb && (t_dec.unit == 3'd1))
+	       begin
+		  t_u.srcB = w_rs2;
+		  t_u.bdst = w_rs2;
+		  t_u.bdst_valid = 1'b1;
+	       end
 	     if(t_dec.tie_violation)
 	       begin
 		  t_u.op = II;

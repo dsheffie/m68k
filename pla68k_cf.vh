@@ -226,6 +226,12 @@ function automatic uop_t cf_strip(input uop_t u, input logic [8:0] keep);
    end
 endfunction
 
+/* MULx.L #imm,Dl:Dl (one uop, uop.vh bdst): the high word wins, so the low
+ * one is not written */
+function automatic logic cf_mul_dd(input uop_t u);
+   cf_mul_dd = (u.op == U_MUL) && u.bdst_valid && (u.bdst == u.dst);
+endfunction
+
 /* a BTB false hit's serialization (uisa_uop.sv) */
 function automatic uop_t cf_pser(input uop_t u);
    uop_t x;
@@ -274,6 +280,7 @@ function automatic uop_t pla_cfill(input pla_crow_t c, input pla_rec_t rec, inpu
       u.srcD = cf_reg(c.r_srcD, c.t.srcD, s);
       u.dst = cf_reg(c.r_dst, c.t.dst, s);
       u.bdst = cf_reg(c.r_bdst, c.t.bdst, s);
+      u.dst_valid = u.dst_valid & !cf_mul_dd(u);
       if(c.i_imm) u.imm = imm[15:0];
       if(c.i_jmp) u.jmp_imm = imm[31:16];
       if(c.i_binc) u.binc = imm[15:0];

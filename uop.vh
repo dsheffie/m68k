@@ -248,7 +248,10 @@ typedef struct packed {
     * generation (exec.sv w_bwb_*) into the BASE bank of the PRF, apart from
     * the access's own result (dst): its own arch name, its own PRF register
     * (core.sv: the ALU pool of the uop's lane parity), its own retire-RAT
-    * port.  A uop that faults commits neither.  Never x0, never a uop's dst. */
+    * port.  A uop that faults commits neither.  Never x0, never a uop's dst.
+    * A multiply's (MULx.L #imm,Dh:Dl) is the register of the product's high
+    * word, and its flags are the 64-bit product's; Dh = Dl has only it (dst
+    * not valid, pla68k_cf.vh pla_cfill). */
    logic [`LG_PRF_ENTRIES-1:0] bdst;
    logic 		       bdst_valid;
    logic [15:0] 	       binc;

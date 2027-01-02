@@ -2081,16 +2081,17 @@ module core(clk,
     * srcA's register (uisa_uop.sv; an illegal tie clears bdst_valid), so it is
     * the srcA read -- slot 1's rd0, slot 2's rd2 (a uop that borrows rd2 for
     * srcC/srcD allocates alone).  (Were two more 64:1 RAT read ports.)
-    * UNLK's names another register: the load's srcB field, not a source. */
+    * UNLK's names another register: the load's srcB field, not a source; so
+    * does MULx.L #imm,Dh:Dl's (Dh). */
    wire [`LG_PRF_ENTRIES-1:0] w_rat_bold0 = (t_uop.bdst == t_uop.srcA) ? w_rat_rd0 : w_rat_rd1;
    wire [`LG_PRF_ENTRIES-1:0] w_rat_bold1 = (t_uop2.bdst == t_uop2.srcA) ? w_rat_rd2 : w_rat_rd3;
 `ifdef VERILATOR
    always_ff@(negedge clk)
      begin
-	if(!reset && ((t_alloc && t_uop.bdst_valid && (arch_idx(t_uop.bdst) >> 3) != 'd5) ||
-		      (t_alloc_two && t_uop2.bdst_valid && (arch_idx(t_uop2.bdst) >> 3) != 'd5)))
+	if(!reset && ((t_alloc && t_uop.bdst_valid && (arch_idx(t_uop.bdst) >> 4) != 'd2) ||
+		      (t_alloc_two && t_uop2.bdst_valid && (arch_idx(t_uop2.bdst) >> 4) != 'd2)))
 	  begin
-	     $display("core: a base update's register %0d / %0d is not A0-A7", t_uop.bdst, t_uop2.bdst);
+	     $display("core: a base update's register %0d / %0d is not D0-A7", t_uop.bdst, t_uop2.bdst);
 	     $stop;
 	  end
 	if(!reset && t_alloc && t_uop.bdst_valid && (t_uop.bdst != t_uop.srcA) && (t_uop.srcB_valid || (t_uop.bdst != t_uop.srcB)))
@@ -3940,7 +3941,7 @@ module core(clk,
 	     /* S7: the folded base update (a different arch register than dst) */
 	     if(t_uop.bdst_valid)
 	       begin
-		  n_alloc_rat[{3'b101, t_uop.bdst[2:0]}] = n_prf_bentry;   /* (bdst is A0-A7, 40-47) */
+		  n_alloc_rat[{2'b10, t_uop.bdst[3:0]}] = n_prf_bentry;   /* (bdst is D0-A7, 32-47) */
 		  t_alloc_uop.bdst = n_prf_bentry;
 	       end
 
@@ -3987,7 +3988,7 @@ module core(clk,
 	/* S7: slot 2's folded base update, last (it is the youngest write) */
 	if(t_alloc_two && t_uop2.bdst_valid)
 	  begin
-	     n_alloc_rat[{3'b101, t_uop2.bdst[2:0]}] = n_prf_bentry2;   /* (A0-A7) */
+	     n_alloc_rat[{2'b10, t_uop2.bdst[3:0]}] = n_prf_bentry2;   /* (D0-A7) */
 	     t_alloc_uop2.bdst = n_prf_bentry2;
 	  end
 	
@@ -4152,7 +4153,7 @@ module core(clk,
 	  end
 	if(t_rrat_wr2)
 	  begin
-	     n_retire_rat[{3'b101, t_rrat_idx2[2:0]}] = t_rrat_val2;   /* (a base update: A0-A7) */
+	     n_retire_rat[{2'b10, t_rrat_idx2[3:0]}] = t_rrat_val2;   /* (a base update: D0-A7) */
 	  end
 	if(t_rrat_wr1)
 	  begin
@@ -4160,7 +4161,7 @@ module core(clk,
 	  end
 	if(t_rrat_wr3)
 	  begin
-	     n_retire_rat[{3'b101, t_rrat_idx3[2:0]}] = t_rrat_val3;   /* (A0-A7) */
+	     n_retire_rat[{2'b10, t_rrat_idx3[3:0]}] = t_rrat_val3;   /* (D0-A7) */
 	  end
 	
      end // always_comb
@@ -5415,8 +5416,9 @@ module core(clk,
    /* the integer free list: six FIFOs of free physical register numbers
     * (free_fifo.sv), two per PRF bank (rf4r2w.sv: ALU 0xx, MEM 100-110, BASE
     * 111 in the top bits), p[0] the parity; pool index {bank, parity}.  Only
-    * A0-A7 take a base update (uisa_uop.sv), so a BASE pool holds the eight
-    * mapped and a 16-entry ROB's.  Rename pops
+    * D0-A7 take a base update (uisa_uop.sv), so the BASE pools together hold
+    * the 16 mapped and a 16-entry ROB's; one of them may run dry, and rename
+    * then waits a cycle for the other parity (r_bank_sel).  Rename pops
     * at most one register per pool per cycle (slot 2 takes the other parity);
     * retire pushes the registers it frees and commits the ones it allocated;
     * recovery (t_rat_copy) returns the in-flight allocations by moving each head

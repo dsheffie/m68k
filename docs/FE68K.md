@@ -10611,3 +10611,37 @@ Area and clock: low68k 20,879 -> 20,403 LUTs, exec.sv 25,597 -> 25,246, each
 on its own; the whole design routes at 115 MHz (112 before both changes; the
 variation between builds is about 5%).  Not yet done, for this section and
 the last: the netlist against the source in XSIM, and a run on the card.
+
+### Status: MULx.L #imm with a 64-bit result in one uop (2027-01-01)
+
+Compilers divide by a constant with `mulu.l #k,Dh:Dl`.  It was four uops
+(`addi ; mulh ; mul ; tstd`) and is one multiply that writes two registers.
+The uisa has no such instruction: like UNLK's load, it is a fold of the
+lowered uops (fe68k_scope.hh fold_mul64, gen_cf.cc's core rows).
+
+- **The high word is the uop's base update** (uop.vh `bdst`), so it needs no new
+  rename or register file port.  Dh's old mapping is looked up on srcB's port,
+  which a multiply by an immediate does not read.
+- **Both words are written in the same cycle**, the high one through the
+  address bank's write port.  The memory scheduler does not pick an access with a
+  base update for that cycle (mul.sv `bdst_next`).
+- **The flags are the 64-bit product's**: N and Z from all of it, V and C zero.
+- With Dh = Dl the high word wins (cf_mul_dd), as before.
+- The BASE bank now maps D0-A7, not only A0-A7.  One of its two free lists can
+  run dry; rename then takes from the other a cycle later.
+
+The Linux FPU test takes 1.9% fewer cycles.  CoreMark, Dhrystone and three Mac
+windows are unchanged.
+
+Checked: of 128 cases against the MC68020 specification (every Dh:Dl, signed and
+unsigned), 102 are proved.  16 have Dh = Dl, which the specification leaves
+undefined, and 10 signed ones with small constants time out; the same fold is
+proved for a multiplier in a register.  A wrong high word is caught.  A new random
+test (mul64i_1 to 3) mixes these multiplies with (An)+ and -(An) accesses; without
+the scheduler's hold it stops in all three.  It also found the retire RAT
+still indexing A0-A7 only, now fixed.  Directed 197 of 198, random 24, FP 48, FP
+with interrupts 36, uisa 162 of 163; the two failures are older.
+
+Area and clock (ZU7EV): exec.sv 25,246 -> 25,720 LUTs, dec68k 3,304 -> 3,369, each
+on its own; the whole design routes at 114.5 MHz.  The eight board tests pass in XSIM
+with no Xs, and so do six on the synthesized gates, with the same output as the source.

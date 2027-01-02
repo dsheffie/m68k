@@ -1248,7 +1248,7 @@ struct kfile {
     }
     const opinfo &o = OPS[u.op];
     if(u.bwb and u.rs1 != 0) {
-      k &= ~(1ull << ((o.is_load and u.rs2 != 0) ? u.rs2 : u.rs1));
+      k &= ~(1ull << bwb_reg(u.op, u.rs1, u.rs2));
     }
     if(not o.writes_rd or u.rd == 0) {
       return;
@@ -4869,7 +4869,10 @@ std::string uop_text(uint32_t tag) {
   /* S7: a folded base update (the model's, or a writeback store the core
    * folds: uisa_uop.sv fold), written as AArch64 writes its indexed forms
    * (index_text) */
-  if(u.bwb) {
+  if(u.bwb and uisa::OPS[u.op].unit == uisa::UNIT_MUL) {
+    t += " [r" + std::to_string(u.rs2) + "=hi]";
+  }
+  else if(u.bwb) {
     t = index_text(t, u.rs1, (uisa::OPS[u.op].is_load and u.rs2 != 0) ? u.rs2 : u.rs1, static_cast<int32_t>(u.imm), u.binc, static_cast<int32_t>(u.imm) == u.binc);
   }
   else if(g_fold and uisa::OPS[u.op].wb != 0 and u.rd != 0) {

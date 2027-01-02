@@ -278,6 +278,12 @@ module exec(clk, m68k_mode,
    logic w_bwb_valid;
    logic [`LG_PRF_ENTRIES-1:0] w_bwb_dst;
    logic [`M_WIDTH-1:0] w_bwb_data;
+   /* MULx.L #imm,Dh:Dl (uop.vh bdst): the multiplier writes the high word
+    * through the same port, in the cycle it writes the low one.  The memory
+    * scheduler keeps the port free for it: no uop with a base update is
+    * picked the cycle before (w_mul_bnext). */
+   wire 	w_mul_bdst_val, w_mul_bnext;
+   wire [`LG_PRF_ENTRIES-1:0] w_mul_bdst;
    /* S8: the port-2 bus.  The PRF's BASE-bank write port (rf4r2w wr2) and
     * the third wakeup / bypass tag carry the AGU's base update or, in a
     * cycle without one, ALU1's result (machine.vh ENABLE_ALU1).  Every
@@ -1804,6 +1810,11 @@ module exec(clk, m68k_mode,
 			 .hi_out(w_mul_hi),
 			 .gv_in({w_gmul_s & !w_gmul_16, w_gmul & !w_gmul_s & !w_gmul_16}),
 			 .v_out(w_mul_v),
+			 .bdst_ptr_in(int_uop.bdst),
+			 .bdst_val_in(int_uop.bdst_valid),
+			 .bdst_ptr_out(w_mul_bdst),
+			 .bdst_val_out(w_mul_bdst_val),
+			 .bdst_next(w_mul_bnext),
 			 .go(t_start_mul&r_start_int),
 			 .src_A(w_gmul ? w_gmul_a : t_srcA),
 			 .src_B(w_gmul ? w_gmul_b : w_s_op2),
@@ -1887,7 +1898,9 @@ module exec(clk, m68k_mode,
 	 * without a register (a uisa compare has none) */
 	t_iwb_flags = (r_start_int & t_wr_flags) | (t_mul_complete & w_mul_cc) | (t_div_complete & r_div_cc);
 	t_iwb_icc_dst = t_mul_complete ? w_mul_icc_dst : t_div_complete ? r_div_icc_dst : int_uop.icc_dst;
-	t_iwb_icc = t_mul_complete ? {t_mul_result[31], (t_mul_result[31:0] == 32'd0), w_mul_v, 1'b0} :
+	/* (a 64-bit product: N and Z of all of it, V = 0) */
+	t_iwb_icc = (t_mul_complete & w_mul_bdst_val) ? {t_mul_result[63], (t_mul_result == 64'd0), 2'b00} :
+		    t_mul_complete ? {t_mul_result[31], (t_mul_result[31:0] == 32'd0), w_mul_v, 1'b0} :
 		    t_div_complete ? w_gdiv_icc :
 		    t_icc_out;
 	t_iwb_x = t_x_out;
@@ -3155,16 +3168,27 @@ module exec(clk, m68k_mode,
 `endif
    /* S7: the folded base update, beside the AGU (above) */
 `ifdef ENABLE_FOLD
-   assign w_bwb_valid = r_mem_ready & !r_mem_uq_commit & mem_uq.bdst_valid;
+   wire w_agu_bwb = r_mem_ready & !r_mem_uq_commit & mem_uq.bdst_valid;
+   assign w_bwb_valid = w_agu_bwb | w_mul_bdst_val;
+`ifdef VERILATOR
+   always_ff@(negedge clk)
+     begin
+	if(!reset && w_agu_bwb && w_mul_bdst_val)
+	  begin
+	     $display("exec: a base update and a multiply's high word both on port 2, cycle %0d", r_cycle);
+	     $stop;
+	  end
+     end
+`endif
 `else
    /* (no folding: the front end never sets bdst, and the PRF's port 2 is
     * never written -- one write port per bank, machine.vh) */
    assign w_bwb_valid = 1'b0;
 `endif
-   assign w_bwb_dst = mem_uq.bdst;
-   assign w_bwb_data = t_mem_srcA + {{(`M_WIDTH-16){mem_uq.binc[15]}}, mem_uq.binc};
+   assign w_bwb_dst = w_mul_bdst_val ? w_mul_bdst : mem_uq.bdst;
+   assign w_bwb_data = w_mul_bdst_val ? t_mul_result[63:32] : t_mem_srcA + {{(`M_WIDTH-16){mem_uq.binc[15]}}, mem_uq.binc};
    assign bwb_rob_valid = w_bwb_valid;
-   assign bwb_rob = mem_uq.rob_ptr;
+   assign bwb_rob = w_mul_bdst_val ? t_rob_ptr_out : mem_uq.rob_ptr;
    assign bwb_rob_data = w_bwb_data;
 
 `ifdef ENABLE_ALU1
@@ -3315,7 +3339,7 @@ module exec(clk, m68k_mode,
 				     /* ld.c / st.c: u's version is written (no wakeup bypass:
 				      * t_mem_kill reads r_u_prf at issue) */
 				     (r_mem_sched_uops[i].u_src_valid ? !r_u_inflight[r_mem_sched_uops[i].u_src] : 1'b1);
-		t_mem_elig[i] = t_mem_entry_rdy[i] &
+		t_mem_elig[i] = t_mem_entry_rdy[i] & !(w_mul_bnext & r_mem_sched_uops[i].bdst_valid) &
 				(r_mem_sched_mv[i] ? 1'b1 :
 				 (t_mem_strict[i] | r_mem_sched_old1[i]) ? ((|r_mem_sched_matrix[i]) == 1'b0) :
 				 ((|(r_mem_sched_matrix[i] & t_mem_pending)) == 1'b0));
