@@ -703,6 +703,7 @@ module core(clk,
       r.is_br = e.is_br;
       r.is_indirect = e.is_indirect;
       r.br_type = e.br_type;
+      r.rstk = e.rstk;
       r.is_cache = e.is_cache;
       r.cache_act = e.cache_act;
       r.ucache = e.ucache;
@@ -795,6 +796,7 @@ module core(clk,
       r.is_br = m.is_br;
       r.is_indirect = m.is_indirect;
       r.br_type = m.br_type;
+      r.rstk = m.rstk;
       r.take_br = c.take_br;
       r.br_go = c.br_go;
       r.is_cache = m.is_cache;
@@ -4201,8 +4203,9 @@ module core(clk,
 	t_rob_tail.is_cache  = t_alloc_uop.is_cache;
 	t_rob_tail.cache_act = t_alloc_uop.cache_act;
 	t_rob_tail.ucache = t_alloc_uop.ucache;
-	t_rob_tail.is_indirect = (t_alloc_uop.br_type == BT_IND);
+	t_rob_tail.is_indirect = (t_alloc_uop.br_type == BT_IND) | (t_alloc_uop.br_type == BT_ICALL);
 	t_rob_tail.br_type = t_alloc_uop.br_type;
+	t_rob_tail.rstk = ((t_uop.br_type == BT_RET) ? t_uop.srcA : t_uop.dst) >= `UISA_RSTK_REG;
 	
 	t_rob_tail.is_ii = 1'b0;
 	t_rob_tail.is_fpe = 1'b0;
@@ -4268,8 +4271,9 @@ module core(clk,
 	t_rob_next_tail.is_cache = t_alloc_uop2.is_cache;
 	t_rob_next_tail.cache_act = t_alloc_uop2.cache_act;
 	t_rob_next_tail.ucache = t_alloc_uop2.ucache;
-	t_rob_next_tail.is_indirect = (t_alloc_uop2.br_type == BT_IND);
+	t_rob_next_tail.is_indirect = (t_alloc_uop2.br_type == BT_IND) | (t_alloc_uop2.br_type == BT_ICALL);
 	t_rob_next_tail.br_type = t_alloc_uop2.br_type;
+	t_rob_next_tail.rstk = ((t_uop2.br_type == BT_RET) ? t_uop2.srcA : t_uop2.dst) >= `UISA_RSTK_REG;
 	t_rob_next_tail.is_fpe = 1'b0;
 	t_rob_next_tail.fp_set_flags = 1'b0;
 	t_rob_next_tail.overflow = 1'b0;
@@ -5960,10 +5964,10 @@ module core(clk,
     * retired insn; the front end keeps the decode-side depth and reloads it
     * from this cycle's retired depth (be_arch_csp) when the queue clears. */
    logic [2:0] r_arch_csp, n_arch_csp;
-   function automatic logic [2:0] csp_delta(input opcode_t op, input br_type_t bt);
+   function automatic logic [2:0] csp_delta(input opcode_t op, input br_type_t bt, input logic rstk);
       begin
-	 csp_delta = ((op == U_BR) && (bt == BT_CALL)) ? 3'd1 :
-		     ((op == U_BR) && (bt == BT_RET)) ? 3'd7 : 3'd0;
+	 csp_delta = (!rstk || (op != U_BR)) ? 3'd0 : (bt == BT_CALL) ? 3'd1 :
+		     (bt == BT_RET) ? 3'd7 : 3'd0;
       end
    endfunction
    always_comb
@@ -5971,11 +5975,11 @@ module core(clk,
 	n_arch_csp = r_arch_csp;
 	if(t_retire)
 	  begin
-	     n_arch_csp = n_arch_csp + csp_delta(opcode_t'(t_rob_head.opcode), t_rob_head.br_type);
+	     n_arch_csp = n_arch_csp + csp_delta(opcode_t'(t_rob_head.opcode), t_rob_head.br_type, t_rob_head.rstk);
 	  end
 	if(t_retire_two)
 	  begin
-	     n_arch_csp = n_arch_csp + csp_delta(opcode_t'(t_rob_next_head.opcode), t_rob_next_head.br_type);
+	     n_arch_csp = n_arch_csp + csp_delta(opcode_t'(t_rob_next_head.opcode), t_rob_next_head.br_type, t_rob_next_head.rstk);
 	  end
 	/* W5: the access-fault assist enters `exception` with an empty
 	 * return stack (a routine may fault inside a call) */

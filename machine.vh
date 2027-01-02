@@ -278,7 +278,7 @@
  `define FLOW_MAX 8
 `endif
 
-`define LG_RET_STACK_ENTRIES 2
+`define LG_RET_STACK_ENTRIES 3
 
 /* non-uop queue */
 `define LG_UQ_ENTRIES 3
@@ -566,12 +566,12 @@ typedef struct packed {
 `define RAM_PA(pa) ((pa) < `PA_WIDTH'(36'h20000000))
 
 /* BTB (l1i.sv): the only thing that identifies a control transfer at fetch.  Four
- * banks, one per instruction slot of a 16B fetch line (pc[3:2]), each 2^LG_BTB_SZ
- * entries indexed by the line address pc[LG_BTB_SZ+3:4] and tagged with the next
+ * banks, one per instruction slot of a 16B fetch line (pc[3:2]), each two ways of
+ * 2^LG_BTB_SZ entries indexed by the line address pc[LG_BTB_SZ+3:4] and tagged with the next
  * BTB_TAG_W pc bits.  The default tag is the whole rest of the pc, so an entry
  * hits only on the pc it was trained on; a narrower tag trades false hits (on a
  * non-branch, caught by decode_uisa.sv) for storage. */
-`define LG_BTB_SZ 7
+`define LG_BTB_SZ 6
 `ifndef BTB_TAG_W
 `define BTB_TAG_W (`M_WIDTH - 4 - `LG_BTB_SZ)
 `endif
@@ -585,9 +585,10 @@ typedef enum logic [2:0] {
    BT_NONE   = 3'd0,
    BT_COND   = 3'd1,   /* b.<cond>: the PHT predicts the direction */
    BT_UNCOND = 3'd2,   /* jal: always taken, direct */
-   BT_CALL   = 3'd3,   /* call: pushes the return stack */
-   BT_RET    = 3'd4,   /* ret: target from the return stack */
+   BT_CALL   = 3'd3,   /* call, jal x1: pushes the return stack */
+   BT_RET    = 3'd4,   /* ret, jalr x0, x1: target from the return stack */
    BT_IND    = 3'd5,   /* jalr / bx: target from the ITT, else the BTB */
+   BT_ICALL  = 3'd6,   /* jalr x1: BT_IND's target, and pushes the return stack */
    BT_NOTBR  = 3'd7    /* not a control transfer, but fetch predicted it taken (a
 			* BTB false hit): retire invalidates the entry */
 } br_type_t;

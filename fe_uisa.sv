@@ -205,13 +205,17 @@ module fe_uisa(clk,
     * recover through the RAT copy.  dec1 decodes with dec0's depth after it
     * (both are taken, or only dec0). */
    logic [2:0] r_dec_csp;
-   function automatic logic [2:0] csp_delta(input opcode_t op, input br_type_t bt);
+   /* (only uisa's own call and ret, which link through those registers: jal x1
+    * and its return are BT_CALL / BT_RET too) */
+   function automatic logic [2:0] csp_delta(input uop_t u);
+      logic [`LG_PRF_ENTRIES-1:0] link;
       begin
-	 csp_delta = ((op == U_BR) && (bt == BT_CALL)) ? 3'd1 :
-		     ((op == U_BR) && (bt == BT_RET)) ? 3'd7 : 3'd0;
+	 link = (u.br_type == BT_RET) ? u.srcA : u.dst;
+	 csp_delta = ((u.op != U_BR) || (link < `UISA_RSTK_REG)) ? 3'd0 : (u.br_type == BT_CALL) ? 3'd1 :
+		     (u.br_type == BT_RET) ? 3'd7 : 3'd0;
       end
    endfunction
-   wire [2:0] w_dec_csp1 = r_dec_csp + csp_delta(t_dec_uop.op, t_dec_uop.br_type);
+   wire [2:0] w_dec_csp1 = r_dec_csp + csp_delta(t_dec_uop);
    always_ff@(posedge clk)
      begin
 	if(reset)
@@ -224,11 +228,11 @@ module fe_uisa(clk,
 	  end
 	else if(be_dq_ack1)
 	  begin
-	     r_dec_csp <= w_dec_csp1 + csp_delta(fe_uop1.op, fe_uop1.br_type);
+	     r_dec_csp <= w_dec_csp1 + csp_delta(fe_uop1);
 	  end
 	else if(be_dq_ack0)
 	  begin
-	     r_dec_csp <= r_dec_csp + csp_delta(fe_uop0.op, fe_uop0.br_type);
+	     r_dec_csp <= r_dec_csp + csp_delta(fe_uop0);
 	  end
      end // always_ff@ (posedge clk)
 

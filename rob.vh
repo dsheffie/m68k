@@ -53,6 +53,7 @@ typedef struct packed {
    logic 			 is_br;
    logic 			 is_indirect;
    br_type_t 			 br_type;
+   logic rstk;	/* a uisa call / ret, which moves the millicode return stack (csp) */
    logic 			 take_br;
    logic br_go;   /* a branch: its jump is made, even to the next pc (T0 trace; take_br: target != npc) */
    logic			 is_cache;   /* a cache op (serializing flush) */
@@ -138,6 +139,7 @@ typedef struct packed {
    logic is_br;
    logic is_indirect;
    br_type_t br_type;
+   logic rstk;	/* a uisa call / ret, which moves the millicode return stack (csp) */
    logic is_cache;
    cache_act_t cache_act;
    ucache_t ucache;

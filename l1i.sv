@@ -235,8 +235,15 @@ module l1i(clk,
    
    logic 				  r_take_br;
    
-   logic [BTB_W-1:0] 			  r_btb_out[3:0];   /* the line's 4 slots, read with n_cache_pc */
-   logic [3:0] 				  t_btb_hit;
+   /* the line's 4 slots, read with n_cache_pc: two ways, and the way used last */
+   logic [BTB_W-1:0] 			  r_btb_out0[3:0];
+   logic [BTB_W-1:0] 			  r_btb_out1[3:0];
+   logic [BTB_W-1:0] 			  t_btb_out[3:0];
+   logic [3:0] 				  r_btb_mru, t_btb_hit0, t_btb_hit1, t_btb_hit;
+   /* per slot, the way its branch updates at retire: the one it hit, else the
+    * one not used last */
+   logic [3:0] 				  t_btb_way, r_bpu_btb_way[N_BPU_TBL-1:0];
+   logic 				  t_btb_wr_way;
    logic [`M_WIDTH-1:0] 		  t_btb_tgt[3:0];
    /* per slot, the steering code the fetch logic below was written around (it was
     * predecode's): 0 none / BTB miss, 1 conditional, 4 indirect, 5 call,
@@ -681,6 +688,7 @@ endfunction
 	t_btb_wr_idx = branch_pc[`LG_BTB_SZ+3:4];
 	t_btb_wr_data = {1'b1, branch_pc[`LG_BTB_SZ+4 +: `BTB_TAG_W], branch_type, branch_target[`M_WIDTH-1:2]};
 	t_btb_wr = 4'd0;
+	t_btb_wr_way = r_bpu_btb_way[branch_bpu_idx][branch_pc[3:2]];
 	if(t_init_pht)
 	  begin
 	     t_btb_wr_idx = r_init_pht_idx[`LG_BTB_SZ-1:0];
@@ -700,14 +708,32 @@ endfunction
    generate
       for(genvar b = 0; b < 4; b = b + 1)
 	begin : btb_bank
-	   ram1r1w #(.WIDTH(BTB_W), .LG_DEPTH(`LG_BTB_SZ)) btb
+	   ram1r1w #(.WIDTH(BTB_W), .LG_DEPTH(`LG_BTB_SZ)) btb0
 	     (
 	      .clk(clk),
 	      .rd_addr(t_btb_n_idx),
 	      .wr_addr(t_btb_wr_idx),
 	      .wr_data(t_btb_wr_data),
+	      .wr_en(t_btb_wr[b] & (t_init_pht | !t_btb_wr_way)),
+	      .rd_data(r_btb_out0[b])
+	      );
+	   ram1r1w #(.WIDTH(BTB_W), .LG_DEPTH(`LG_BTB_SZ)) btb1
+	     (
+	      .clk(clk),
+	      .rd_addr(t_btb_n_idx),
+	      .wr_addr(t_btb_wr_idx),
+	      .wr_data(t_btb_wr_data),
+	      .wr_en(t_btb_wr[b] & (t_init_pht | t_btb_wr_way)),
+	      .rd_data(r_btb_out1[b])
+	      );
+	   ram1r1w #(.WIDTH(1), .LG_DEPTH(`LG_BTB_SZ)) btb_mru
+	     (
+	      .clk(clk),
+	      .rd_addr(t_btb_n_idx),
+	      .wr_addr(t_btb_wr_idx),
+	      .wr_data(t_btb_wr_way & !t_init_pht),
 	      .wr_en(t_btb_wr[b]),
-	      .rd_data(r_btb_out[b])
+	      .rd_data(r_btb_mru[b])
 	      );
 	end
    endgenerate
@@ -721,6 +747,7 @@ endfunction
 	   BT_CALL: btb_type_pd = 4'd5;
 	   BT_RET: btb_type_pd = 4'd7;
 	   BT_IND: btb_type_pd = 4'd4;
+	   BT_ICALL: btb_type_pd = 4'd6;
 	   default: btb_type_pd = 4'd0;
 	 endcase
       end
@@ -730,10 +757,15 @@ endfunction
      begin
 	for(integer b = 0; b < 4; b = b + 1)
 	  begin
-	     t_btb_hit[b] = r_btb_out[b][BTB_W-1] &&
-			    (r_btb_out[b][BTB_W-2 -: `BTB_TAG_W] == r_bp_pc[`LG_BTB_SZ+4 +: `BTB_TAG_W]);
-	     t_btb_tgt[b] = {r_btb_out[b][`M_WIDTH-3:0], 2'd0};
-	     t_btb_pd[4*b +: 4] = t_btb_hit[b] ? btb_type_pd(r_btb_out[b][`M_WIDTH:`M_WIDTH-2]) : 4'd0;
+	     t_btb_hit0[b] = r_btb_out0[b][BTB_W-1] &&
+			     (r_btb_out0[b][BTB_W-2 -: `BTB_TAG_W] == r_bp_pc[`LG_BTB_SZ+4 +: `BTB_TAG_W]);
+	     t_btb_hit1[b] = r_btb_out1[b][BTB_W-1] &&
+			     (r_btb_out1[b][BTB_W-2 -: `BTB_TAG_W] == r_bp_pc[`LG_BTB_SZ+4 +: `BTB_TAG_W]);
+	     t_btb_hit[b] = t_btb_hit0[b] | t_btb_hit1[b];
+	     t_btb_out[b] = t_btb_hit0[b] ? r_btb_out0[b] : r_btb_out1[b];
+	     t_btb_way[b] = t_btb_hit0[b] ? 1'b0 : t_btb_hit1[b] ? 1'b1 : !r_btb_mru[b];
+	     t_btb_tgt[b] = {t_btb_out[b][`M_WIDTH-3:0], 2'd0};
+	     t_btb_pd[4*b +: 4] = t_btb_hit[b] ? btb_type_pd(t_btb_out[b][`M_WIDTH:`M_WIDTH-2]) : 4'd0;
 	  end
      end
 
@@ -794,7 +826,7 @@ endfunction
 	  end
 	t_bp_pd = select_pd(t_btb_pd, t_bp_end);
 	t_bp_call_pc = {r_bp_pc[`M_WIDTH-1:4], t_bp_end, 2'b00};
-	t_bp_call = t_bp_taken && (t_bp_pd == 4'd5);
+	t_bp_call = t_bp_taken && ((t_bp_pd == 4'd5) || (t_bp_pd == 4'd6));
 	t_bp_ret = t_bp_taken && (t_bp_pd == 4'd7);
 	/* targets: the BTB entry; a return the return stack; an indirect the ITT on a hit */
 	t_bp_target = t_btb_tgt[t_bp_end];
@@ -802,7 +834,7 @@ endfunction
 	  begin
 	     t_bp_target = r_spec_return_stack[r_spec_rs_tos + 'd1];
 	  end
-	else if((t_bp_pd == 4'd4) && t_itt_hit)
+	else if(((t_bp_pd == 4'd4) || (t_bp_pd == 4'd6)) && t_itt_hit)
 	  begin
 	     t_bp_target = r_itt_out[`M_WIDTH-1:0];
 	  end
@@ -1454,6 +1486,7 @@ endfunction
 	if(t_bpu_alloc)
 	  begin
 	     r_bpu_tbl[r_bpu_idx] <= r_pht_idx;
+	     r_bpu_btb_way[r_bpu_idx] <= t_btb_way;
 	     r_bpu_itt_idx[r_bpu_idx] <= r_itt_idx;
 	     r_bpu_itt_tag[r_bpu_idx] <= r_itt_tag;
 	     r_bpu_itt_hit[r_bpu_idx] <= t_itt_hit;
@@ -1669,13 +1702,13 @@ endfunction
      end // always_ff@ (posedge clk)
    final
      begin
-	$display("[BTB] %0d entries (4 x %0d), %0d tag bits: lookups %0d hits %0d (%0.2f%%), predicted-taken redirects %0d",
-		 4 << `LG_BTB_SZ, 1 << `LG_BTB_SZ, `BTB_TAG_W, r_btb_lookups, r_btb_hits,
+	$display("[BTB] %0d entries (4 x 2 x %0d), %0d tag bits: lookups %0d hits %0d (%0.2f%%), predicted-taken redirects %0d",
+		 8 << `LG_BTB_SZ, 1 << `LG_BTB_SZ, `BTB_TAG_W, r_btb_lookups, r_btb_hits,
 		 (r_btb_lookups == 0) ? 0.0 : 100.0 * $itor(r_btb_hits) / $itor(r_btb_lookups), r_btb_redirects);
 	$display("[BTB] retired cond %0d (mispred %0d), uncond %0d (mispred %0d), call %0d (mispred %0d), ret %0d (mispred %0d), indirect %0d (mispred %0d), false hits %0d",
 		 r_bt_retired[BT_COND], r_bt_mispred[BT_COND], r_bt_retired[BT_UNCOND], r_bt_mispred[BT_UNCOND],
 		 r_bt_retired[BT_CALL], r_bt_mispred[BT_CALL], r_bt_retired[BT_RET], r_bt_mispred[BT_RET],
-		 r_bt_retired[BT_IND], r_bt_mispred[BT_IND],
+		 r_bt_retired[BT_IND] + r_bt_retired[BT_ICALL], r_bt_mispred[BT_IND] + r_bt_mispred[BT_ICALL],
 		 r_bt_retired[BT_NOTBR]);
 	$display("[FTQ] %0d entries: %0d blocks pushed (%0.2f insns/block), predictor active %0d cycles, avg occupancy %0.2f",
 		 N_FTQ, r_ftq_blocks,
@@ -1834,14 +1867,14 @@ endfunction
 	   );
 	    
 	     
-   /* the architectural return stack: a uisa call pushes pc + 4 and ret pops,
+   /* the architectural return stack: a call pushes pc + 4 and a return pops,
     * when it retires (the branch port).  A restart copies it into the
     * speculative one, n_arch so a push / pop arriving with the restart (a
     * mispredicted ret's, say) is included. */
    logic t_arch_rs_push, t_arch_rs_pop;
    always_comb
      begin
-	t_arch_rs_push = branch_pc_valid & (branch_type == BT_CALL);
+	t_arch_rs_push = branch_pc_valid & ((branch_type == BT_CALL) | (branch_type == BT_ICALL));
 	t_arch_rs_pop = branch_pc_valid & (branch_type == BT_RET);
 	n_arch_rs_tos = r_arch_rs_tos;
 	if(t_arch_rs_push)

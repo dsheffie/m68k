@@ -660,7 +660,11 @@ module uisa_uop #(
 		    t_u.op = U_BR;
 		    t_u.is_int = 1'b1;
 		    t_u.is_br = 1'b1;
-		    t_u.br_type = (t_dec.op == UISA_JAL) ? BT_UNCOND :
+		    /* x1 is the link register: jal x1 and jalr x1 are calls, jalr x0, x1 a
+		     * return.  A guess for the l1i's return stack, no more */
+		    t_u.br_type = (t_dec.op == UISA_JAL) ? ((t_dec.rd == 6'd1) ? BT_CALL : BT_UNCOND) :
+				  ((t_dec.op == UISA_JALR) && (t_dec.rd == 6'd1)) ? BT_ICALL :
+				  ((t_dec.op == UISA_JALR) && (t_dec.rd == 6'd0) && (t_dec.rs1 == 6'd1)) ? BT_RET :
 				  ((t_dec.op == UISA_JALR) || (t_dec.op == UISA_BX)) ? BT_IND : BT_COND;
 		    t_u.cond = t_dec.cond;
 		    /* b.<cond> compares rs1 with rs2 (decoded into rs1/rs2) */
