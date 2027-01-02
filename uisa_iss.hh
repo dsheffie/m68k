@@ -476,8 +476,8 @@ struct machine {
   bool fold = false;
   bool would_be_flow(const dec_t &d) const {
     const opinfo &o = OPS[d.op];
-    if(o.wb != 0) {
-      return not(fold and d.rd != 0 and d.rd != 49);
+    if(o.wb != 0 and o.is_store) {
+      return not(fold and (d.rd >> 4) == 2);
     }
     /* a conditional access (ld.c / st.c) is never cracked (decode_uisa.sv) */
     if(o.reads_u) {
@@ -505,7 +505,9 @@ struct machine {
     /* a two-address guest op (merge, tiedfull) names its rd in rs1 too */
     if(o.gform != GF_NONE and o.tied and d.rs1 != d.rd) return STOP_ILLEGAL;
     /* so does a writeback store (rd receives the updated base) */
-    if(o.wb != 0 and d.rs1 != d.rd) return STOP_ILLEGAL;
+    if(o.wb != 0 and o.is_store and d.rs1 != d.rd) return STOP_ILLEGAL;
+    /* ld.N.post: the base is d0-a7 and not rd */
+    if(o.wb != 0 and o.is_load and ((d.rs1 >> 4) != 2 or d.rs1 == d.rd)) return STOP_ILLEGAL;
     if(o.gform != GF_NONE and
        gop_eval(o.gfn, o.gsize_bits, R[d.rs1], o.reads_rs2 ? R[d.rs2] : d.imm, X, N, Z, V, C).T != 0) {
       return STOP_GTRAP;
@@ -520,7 +522,11 @@ struct machine {
     if((o.is_load or o.is_store) and not cond_off(d)) {
       /* a .post store's address is rs1 itself */
       const uint32_t ea = R[d.rs1] + ((o.wb == 2) ? 0 : d.imm);
-      if(ea & (o.mem_bytes - 1)) return STOP_MISALIGN;
+      /* a guest access may have any alignment, unless it is locked, uncached or
+       * crosses a page under translation (the core doesn't split it) */
+      const bool mis = (ea & (o.mem_bytes - 1)) != 0;
+      const uint32_t pg = (csr[4] & 0x4000) ? 0x1fff : 0xfff;
+      if(mis and (d.sp == 0 or is_cas(d.op) or ((csr[4] & 0x8000) and (ea & pg) + o.mem_bytes > pg + 1))) return STOP_MISALIGN;
       const bool flow = (d.sp != 0) and would_be_flow(d);
       unsigned cm;
       if(flow and is_cas(d.op) and (crack & CRACK_CASRD)) {
@@ -534,6 +540,7 @@ struct machine {
       if(g != STOP_NONE) return g;
       /* after the MMU's own faults, as exec.sv w_g_fault */
       if(flow and not guest_cached(cm)) return STOP_GFLOW;
+      if(mis and not guest_cached(cm)) return STOP_MISALIGN;
     }
     if(d.op == UISA_CALL and rstack.size() == 4) return STOP_RS_OVF;
     if(d.op == UISA_RET and rstack.empty()) return STOP_RS_UNF;
@@ -576,10 +583,11 @@ struct machine {
       R[d.rd] = old;
     }
     else if(o.is_load) {
-      uint32_t v = load(a + d.imm, o.mem_bytes);
+      uint32_t v = load(a + ((o.wb == 2) ? 0 : d.imm), o.mem_bytes);
       if(o.load_signed) v = static_cast<uint32_t>(SX(v, 8 * o.mem_bytes));
       const uint32_t keep = o.reads_rd ? ~MSK(8 * o.mem_bytes) : 0;   /* ld.8.f, ld.16.f */
       R[d.rd] = (R[d.rd] & keep) | v;
+      if(o.wb == 2) R[d.rs1] = a + d.imm;   /* ld.N.post */
       if(o.writes_nzvc) {
 	N = (v >> (8 * o.mem_bytes - 1)) & 1;
 	Z = (v == 0);

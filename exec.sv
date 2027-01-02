@@ -3916,12 +3916,14 @@ module exec(clk, m68k_mode,
     * buffer at 2 mod 4).  An unaligned guest access the l1d finds uncached
     * faults there too (l1d.sv w_unal2).  Hidden-space accesses (uisa mode,
     * millicode temporaries) and locked ones (CAS) still need natural
-    * alignment. */
+    * alignment.  Native uisa code has the same rule, but no re-run: a page
+    * crosser under translation, or an unaligned uncached access, stops it. */
    wire        w_pg8k = r_csr[8'h04][15] & r_csr[8'h04][14];
-   wire        w_pgend = (&w_agu[11:4]) & (!w_pg8k | w_agu[12]);   /* the last line of a page */
+   /* the last line of a page; native code with translation off has no pages */
+   wire        w_pgend = (&w_agu[11:4]) & (!w_pg8k | w_agu[12]) & (m68k_mode | r_csr[8'h04][15]);
    wire        w_x16 = &w_agu[3:0];
    wire        w_x32 = (&w_agu[3:2]) & (|w_agu[1:0]);
-   wire        w_g_inl = w_g_guest & m68k_mode;   /* the in-line rule (m68k mode only) */
+   wire        w_g_inl = w_g_guest;   /* the in-line rule */
    wire        w_bad16 = w_g_inl ? (w_x16 & w_pgend) : w_agu[0];
    wire        w_bad32 = w_g_inl ? (w_x32 & w_pgend) : (w_agu[1:0] != 2'd0);
 

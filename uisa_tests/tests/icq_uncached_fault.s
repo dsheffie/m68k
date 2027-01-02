@@ -14,6 +14,6 @@ L:      st.32.h x3, 0(x9)
         addi x3, x3, 1
         b.ne x3, x4, L
         li x5, 0x600dcafe
-        ld.32.gd x5, 2(x9)
+        ld.32.h x5, 2(x9) 
         gexit
 fail:   halt 1

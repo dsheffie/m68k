@@ -5,6 +5,6 @@ _start:
         li x2, 0x40002
         li x5, 0x11223344
         st.8.h x5, 0(x2)
-        st.32.post.gd x5, 4(x2)
+        st.32.post.h x5, 4(x2)
         addi x2, x2, 1                ; not reached
         gexit

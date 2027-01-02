@@ -10477,8 +10477,7 @@ Cycles, against the shorter flows alone:
 CoreMark lost 0.1% with `gdb` and `gpushr`; not explained.
 
 Synthesized for a ZU7EV with a 256 KB L2: 163,044 LUTs (167,314 without), routed
-at 110 MHz (111 without). The indexed AGU is not among the slowest paths. Not
-yet built for F2, and the netlist has not been run against the source.
+at 110 MHz (111 without). The indexed AGU is not among the slowest paths.
 
 ### Status: a smaller lf68k (2026-12-31)
 
@@ -10497,8 +10496,7 @@ Routed at 109 MHz (110 before: within build-to-build variation).
 The two units are proved equal: with the old one's constants related to the new
 one's selectors, equal registers and inputs give equal outputs and equal
 registers after the clock (yosys, then Yices). CoreMark, Dhrystone and two
-SimCity windows take exactly the same cycles. The netlist has not been run
-against the source.
+SimCity windows take exactly the same cycles.
 
 ### Status: a smaller fetch68k (2026-12-31)
 
@@ -10524,8 +10522,6 @@ inputs give equal outputs and next registers) as long as:
 - no fetched line is the last 16 bytes of the address space. There the two may
   keep different predictions.
 - the model's command slots are empty, as they are in hardware.
-
-The netlist has not been run against the source.
 
 ### Status: one-uop indexes (2026-12-31)
 
@@ -10609,8 +10605,7 @@ pass as in the section above.
 
 Area and clock: low68k 20,879 -> 20,403 LUTs, exec.sv 25,597 -> 25,246, each
 on its own; the whole design routes at 115 MHz (112 before both changes; the
-variation between builds is about 5%).  Not yet done, for this section and
-the last: the netlist against the source in XSIM, and a run on the card.
+variation between builds is about 5%).
 
 ### Status: MULx.L #imm with a 64-bit result in one uop (2027-01-01)
 
@@ -10645,3 +10640,7 @@ with interrupts 36, uisa 162 of 163; the two failures are older.
 Area and clock (ZU7EV): exec.sv 25,246 -> 25,720 LUTs, dec68k 3,304 -> 3,369, each
 on its own; the whole design routes at 114.5 MHz.  The eight board tests pass in XSIM
 with no Xs, and so do six on the synthesized gates, with the same output as the source.
+
+On the F2 card (2027-01-01, 100 MHz), with this and everything since "richer
+uops": the 18 store and load programs, the 12 board tests, and Linux from the
+SCSI disk with the FPU test, whose results are the interpreter's.

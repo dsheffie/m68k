@@ -279,6 +279,12 @@ module uisa_uop #(
 	   UISA_LD_16U_H, UISA_LD_16U_GD, UISA_LD_16U_GP, UISA_LD_16U_GA: mem_op = LHU;
 	   UISA_LD_16S_H, UISA_LD_16S_GD, UISA_LD_16S_GP, UISA_LD_16S_GA: mem_op = LH;
 	   UISA_LD_32_H, UISA_LD_32_GD, UISA_LD_32_GP, UISA_LD_32_GA: mem_op = LW;
+	   /* the loads that also update their base (ld_post, below) */
+	   UISA_LD_8U_POST_H, UISA_LD_8U_POST_GD, UISA_LD_8U_POST_GP, UISA_LD_8U_POST_GA: mem_op = LBU;
+	   UISA_LD_8S_POST_H, UISA_LD_8S_POST_GD, UISA_LD_8S_POST_GP, UISA_LD_8S_POST_GA: mem_op = LB;
+	   UISA_LD_16U_POST_H, UISA_LD_16U_POST_GD, UISA_LD_16U_POST_GP, UISA_LD_16U_POST_GA: mem_op = LHU;
+	   UISA_LD_16S_POST_H, UISA_LD_16S_POST_GD, UISA_LD_16S_POST_GP, UISA_LD_16S_POST_GA: mem_op = LH;
+	   UISA_LD_32_POST_H, UISA_LD_32_POST_GD, UISA_LD_32_POST_GP, UISA_LD_32_POST_GA: mem_op = LW;
 	   /* the loads that also write NZVC (exec.sv w_mwb_icc*) */
 	   UISA_LD_8_F_H, UISA_LD_8_F_GD, UISA_LD_8_F_GP, UISA_LD_8_F_GA,
 	   UISA_LD_8U_F_H, UISA_LD_8U_F_GD, UISA_LD_8U_F_GP, UISA_LD_8U_F_GA: mem_op = LBU;
@@ -308,6 +314,20 @@ module uisa_uop #(
 	 endcase // case (o)
       end
    endfunction // mem_op
+
+   /* ld.N.post: rd = [rs1], rs1 = rs1 + imm */
+   function automatic logic ld_post(input uisa_op_t o);
+      begin
+	 case(o)
+	   UISA_LD_8U_POST_H, UISA_LD_8U_POST_GD, UISA_LD_8U_POST_GP, UISA_LD_8U_POST_GA,
+	   UISA_LD_8S_POST_H, UISA_LD_8S_POST_GD, UISA_LD_8S_POST_GP, UISA_LD_8S_POST_GA,
+	   UISA_LD_16U_POST_H, UISA_LD_16U_POST_GD, UISA_LD_16U_POST_GP, UISA_LD_16U_POST_GA,
+	   UISA_LD_16S_POST_H, UISA_LD_16S_POST_GD, UISA_LD_16S_POST_GP, UISA_LD_16S_POST_GA,
+	   UISA_LD_32_POST_H, UISA_LD_32_POST_GD, UISA_LD_32_POST_GP, UISA_LD_32_POST_GA: ld_post = 1'b1;
+	   default: ld_post = 1'b0;
+	 endcase // case (o)
+      end
+   endfunction // ld_post
 
    /* the writeback stores: the store's size (SB / SH / SW, else II), and
     * whether its address is rs1 + imm (.pre) or rs1 (.post) */
@@ -908,11 +928,11 @@ module uisa_uop #(
 				 /* S7: folded, one uop -- the store and its base
 				  * update (rd = rs1 + imm, the old rs1: bdst).  Not
 				  * a gsr base (it serializes: t_wb) */
-				 /* (A0-A7 only, registers 40-47: core.sv's RATs write
-				  * a base update into those eight; another register's
+				 /* (D0-A7 only, registers 32-47: core.sv's RATs write
+				  * a base update into those; another register's
 				  * writeback store goes unfolded, with uop_wb) */
 				 if(fold && w_wr_rd && (w_rd != `LG_PRF_ENTRIES'(`UISA_GSR_REG)) &&
-				    (w_rd[5:3] == 3'b101))
+				    (w_rd[5:4] == 2'b10))
 				   begin
 				      t_u.eoi = 1'b1;
 				      t_u.bdst = w_rd;
@@ -1007,6 +1027,21 @@ module uisa_uop #(
 			      if(t_dec.is_load && (t_dec.rs2 != 6'd0))
 				begin
 				   t_u.srcB = w_rs2;
+				end
+			   end
+			 /* ld.N.post: one uop, the load at rs1 and the base's update
+			  * (D0-A7, as core.sv's RATs assume, and not rd) */
+			 if(ld_post(t_dec.op))
+			   begin
+			      t_u.imm = 'd0;
+			      t_u.jmp_imm = 'd0;
+			      t_u.bdst = w_rs1;
+			      t_u.bdst_valid = 1'b1;
+			      t_u.binc = t_dec.imm[15:0];
+			      if((t_dec.rs1[5:4] != 2'b10) || (t_dec.rs1 == t_dec.rd))
+				begin
+				   t_u.op = II;
+				   t_u.imm = {8'd0, `UISA_TT_ILLEGAL};
 				end
 			   end
 			 /* gpushr (a 68k call): the store's data is the immediate, the

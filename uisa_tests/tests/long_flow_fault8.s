@@ -33,6 +33,6 @@ L2:     add x20, x20, x8
         li x8, 0x12345678             ; must survive
         andi x2, x1, 0x3fc
         add x2, x2, x9
-        ld.32.gd x8, 2(x2)            ; misaligned: uop 8 faults
+        ld.32.h x8, 2(x2)             ; misaligned: uop 8 faults
         addi x8, x8, 1                ; not reached
         gexit
